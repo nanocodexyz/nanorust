@@ -388,6 +388,11 @@ pub enum Inst {
     PopM {
         dst: Mem,
     },
+    XchgRR {
+        width: Width,
+        dst: Gpr,
+        src: Gpr,
+    },
     XchgMR {
         width: Width,
         dst: Mem,

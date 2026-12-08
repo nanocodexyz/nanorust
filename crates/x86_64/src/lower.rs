@@ -390,6 +390,52 @@ pub fn callee_saved_for(call_conv: nanorust_ir::CallConv) -> &'static [Gpr] {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct CoalescedCopy {
+    pub trigger_inst: u32,
+    pub src_addr: Value,
+    pub src_off: i32,
+    pub dst_addr: Value,
+    pub dst_off: i32,
+    pub len: u32,
+    pub disjoint: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct CoalescedZeroFill {
+    pub trigger_inst: u32,
+    pub dst_addr: Value,
+    pub dst_off: i32,
+    pub len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PendingCopyLoad {
+    pos: usize,
+    inst: Inst,
+    res: Value,
+    src_off: i64,
+    src_addr: Value,
+    raw_src_off: i32,
+    size: u32,
+    matched: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CopyPair {
+    load_pos: usize,
+    store_pos: usize,
+    load_inst: Inst,
+    store_inst: Inst,
+    src_off: i64,
+    dst_off: i64,
+    src_addr: Value,
+    raw_src_off: i32,
+    dst_addr: Value,
+    raw_dst_off: i32,
+    size: u32,
+}
+
 #[derive(Default)]
 pub struct LowerScratch {
     pub func: MachFunction<MInst>,
@@ -431,6 +477,12 @@ pub struct LowerScratch {
     addresses: Vec<(Value, i32)>,
     cand_insts: Vec<Inst>,
     pub(crate) cold_blocks: Vec<bool>,
+    pub(crate) coalesced_copies: Vec<CoalescedCopy>,
+    pub(crate) coalesced_zero_fills: Vec<CoalescedZeroFill>,
+    copy_pending: Vec<PendingCopyLoad>,
+    copy_pairs: Vec<CopyPair>,
+    zero_stores: Vec<(usize, Inst, i64, Value, i32, u32)>,
+    pub(crate) slot_escapes: Vec<bool>,
     pub recent_stores: Vec<(StoreBase, i32, Type, Value)>,
     hc_succs_start: Vec<u32>,
     hc_succs: Vec<u32>,
@@ -529,6 +581,9 @@ impl<'a> Lower<'a> {
         scratch.scaled_adds.clear();
         scratch.block_insts.clear();
         refill(&mut scratch.address_uses, body.values.len(), 0);
+        if !body.slots.is_empty() {
+            refill(&mut scratch.slot_escapes, body.slots.len(), false);
+        }
         scratch.addresses.clear();
         scratch.cold_blocks.clear();
         let mut lower = Lower {
@@ -625,12 +680,12 @@ impl<'a> Lower<'a> {
         }
         if !body.slots.is_empty() {
             for (idx, data) in body.insts.iter().enumerate() {
-                if matches!(data, InstData::StackAddr { .. }) {
+                if let InstData::StackAddr { slot, .. } = *data {
                     let val = body.inst_results(Inst(idx as u32))[0];
                     let resolved = body.resolve(val);
                     if lower.s.use_counts[resolved.index()] != lower.s.address_uses[resolved.index()] {
+                        lower.s.slot_escapes[slot.index()] = true;
                         lower.stack_addr_escapes = true;
-                        break;
                     }
                 }
             }
@@ -1677,9 +1732,35 @@ impl<'a> Lower<'a> {
         self.s.recent_stores.clear();
         self.s.rmw_stores.clear();
         self.s.coalesced_stores.clear();
-        if insts.iter().any(|&i| matches!(self.body.insts[i.index()], InstData::Store { .. })) {
-            self.detect_rmw_stores(insts);
-            self.detect_coalesced_stores(insts);
+        self.s.coalesced_copies.clear();
+        self.s.coalesced_zero_fills.clear();
+        let mut store_count = 0u32;
+        let mut load_count = 0u32;
+        let mut last_store_pos = 0usize;
+        for (idx, &i) in insts.iter().enumerate() {
+            match self.body.insts[i.index()] {
+                InstData::Store { .. } => {
+                    store_count += 1;
+                    last_store_pos = idx;
+                }
+                InstData::Load { .. } => load_count += 1,
+                _ => {}
+            }
+        }
+        if store_count > 0 {
+            let store_slice = &insts[..=last_store_pos];
+            if load_count > 0 {
+                self.detect_rmw_stores(store_slice);
+            }
+            if store_count >= 4 {
+                self.detect_coalesced_zero_fills(store_slice);
+            }
+            if store_count >= 2 {
+                self.detect_coalesced_stores(store_slice);
+            }
+            if store_count >= 2 && load_count >= 2 {
+                self.detect_coalesced_copies(store_slice);
+            }
         }
         for (index, inst) in insts.iter().enumerate() {
             self.inst_index = index;
@@ -1711,17 +1792,61 @@ impl<'a> Lower<'a> {
                     callee: Callee::Direct(callee_id),
                     args,
                 } = body.insts[inst.index()]
-                && let InstData::Return { args: ret_args } = body.insts[insts[index + 1].index()]
             {
-                if !sunk.is_empty() {
-                    self.sunk_order(&mut sunk);
-                    for &deferred in &sunk {
-                        self.lower_sunk_add(deferred)?;
+                match body.insts[insts[index + 1].index()] {
+                    InstData::Return { args: ret_args } => {
+                        if !sunk.is_empty() {
+                            self.sunk_order(&mut sunk);
+                            for &deferred in &sunk {
+                                self.lower_sunk_add(deferred)?;
+                            }
+                            sunk.clear();
+                        }
+                        if self.try_lower_tail_call(*inst, callee_id, body.list(args), body.list(ret_args))? {
+                            break;
+                        }
                     }
-                    sunk.clear();
-                }
-                if self.try_lower_tail_call(*inst, callee_id, body.list(args), body.list(ret_args))? {
-                    break;
+                    InstData::Jump { dest } => {
+                        let target_call = body.block_call(dest);
+                        let target_block = &body.blocks[target_call.block.index()];
+                        if target_block.insts.len() == 1
+                            && let InstData::Return { args: ret_args } = body.insts[target_block.insts[0].index()]
+                        {
+                            let target_params = &target_block.params;
+                            let jump_args = body.list(target_call.args);
+                            let raw_ret = body.list(ret_args);
+                            if raw_ret.len() <= 2 {
+                                let mut resolved_ret = [Value(0); 2];
+                                let mut ok = true;
+                                for (ri, &rv) in raw_ret.iter().enumerate() {
+                                    let rv_res = body.resolve(rv);
+                                    if let Some(pi) = target_params.iter().position(|&p| body.resolve(p) == rv_res) {
+                                        if pi < jump_args.len() {
+                                            resolved_ret[ri] = jump_args[pi];
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                    } else {
+                                        resolved_ret[ri] = rv;
+                                    }
+                                }
+                                if ok {
+                                    if !sunk.is_empty() {
+                                        self.sunk_order(&mut sunk);
+                                        for &deferred in &sunk {
+                                            self.lower_sunk_add(deferred)?;
+                                        }
+                                        sunk.clear();
+                                    }
+                                    if self.try_lower_tail_call(*inst, callee_id, body.list(args), &resolved_ret[..raw_ret.len()])? {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             self.lower_inst(*inst)?;
@@ -1786,7 +1911,11 @@ impl<'a> Lower<'a> {
                 i += 1;
                 continue;
             };
-            if flags1.volatile || self.rmw_store_of(first_inst).is_some() || self.coalesced_store_of(first_inst).is_some() {
+            if flags1.volatile
+                || self.rmw_store_of(first_inst).is_some()
+                || self.coalesced_store_of(first_inst).is_some()
+                || self.coalesced_zero_fill_of(first_inst).is_some()
+            {
                 i += 1;
                 continue;
             }
@@ -1823,6 +1952,7 @@ impl<'a> Lower<'a> {
                         }
                         if self.rmw_store_of(second_inst).is_none()
                             && self.coalesced_store_of(second_inst).is_none()
+                            && self.coalesced_zero_fill_of(second_inst).is_none()
                             && self.value_type(val2) == ty1
                             && let Some(c2) = self.const_of(val2)
                             && (off2 == off1.wrapping_add(size1) || off1 == off2.wrapping_add(size1))
@@ -2014,6 +2144,472 @@ impl<'a> Lower<'a> {
                 self.s.rmw_stores.push((store_inst.0, alu_op, rhs));
             }
         }
+    }
+
+    pub fn in_cold_block(&self) -> bool {
+        self.s.cold_blocks.get(self.current_block as usize).copied().unwrap_or(false)
+    }
+
+    pub fn coalesced_copy_of(&self, inst: Inst) -> Option<CoalescedCopy> {
+        self.s.coalesced_copies.iter().copied().find(|entry| entry.trigger_inst == inst.0)
+    }
+
+    pub fn coalesced_zero_fill_of(&self, inst: Inst) -> Option<CoalescedZeroFill> {
+        self.s
+            .coalesced_zero_fills
+            .iter()
+            .copied()
+            .find(|entry| entry.trigger_inst == inst.0)
+    }
+
+    fn detect_coalesced_zero_fills(&mut self, insts: &[Inst]) {
+        let mut zbuf = std::mem::take(&mut self.s.zero_stores);
+        let threshold: u32 = if self.in_cold_block() { 48 } else { 128 };
+        let mut pos = 0usize;
+        while pos + 3 < insts.len() {
+            let first_inst = insts[pos];
+            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 {
+                pos += 1;
+                continue;
+            }
+            let InstData::Store {
+                offset: off0,
+                args: [val0, addr0],
+                flags: flags0,
+            } = self.body.insts[first_inst.index()]
+            else {
+                pos += 1;
+                continue;
+            };
+            if flags0.volatile || self.rmw_store_of(first_inst).is_some() {
+                pos += 1;
+                continue;
+            }
+            let sz0 = Self::scalar_copy_size(self.value_type(val0));
+            if sz0 == 0 || sz0 > 8 || self.const_of(val0) != Some(0) {
+                pos += 1;
+                continue;
+            }
+            let (base_k, base_id, tot0) = self.resolve_copy_base(addr0, off0);
+            zbuf.clear();
+            zbuf.push((pos, first_inst, tot0, addr0, off0, sz0));
+            let mut cursor = pos + 1;
+            while cursor < insts.len() {
+                let ci = insts[cursor];
+                if (self.s.inst_flags[ci.index()] & INST_ABSORBED) != 0 {
+                    cursor += 1;
+                    continue;
+                }
+                match self.body.insts[ci.index()] {
+                    InstData::Store {
+                        offset: off,
+                        args: [val, addr],
+                        flags,
+                    } => {
+                        if flags.volatile || self.rmw_store_of(ci).is_some() {
+                            break;
+                        }
+                        let sz = Self::scalar_copy_size(self.value_type(val));
+                        if sz == 0 || sz > 8 || self.const_of(val) != Some(0) {
+                            break;
+                        }
+                        let (bk, bid, tot) = self.resolve_copy_base(addr, off);
+                        if bk != base_k || bid != base_id {
+                            break;
+                        }
+                        zbuf.push((cursor, ci, tot, addr, off, sz));
+                    }
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::DataAddr { .. }
+                    | InstData::FuncAddr { .. } => {}
+                    InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Iadd,
+                        ..
+                    } => {}
+                    _ => break,
+                }
+                cursor += 1;
+            }
+            if zbuf.len() < 4 {
+                pos += 1;
+                continue;
+            }
+            let max_pos = zbuf[zbuf.len() - 1].0;
+            zbuf.sort_unstable_by_key(|e| e.2);
+            let mut emitted_any = false;
+            let mut s0 = 0usize;
+            while s0 < zbuf.len() {
+                let mut s1 = s0 + 1;
+                let mut total = zbuf[s0].5;
+                while s1 < zbuf.len() && zbuf[s1].2 == zbuf[s1 - 1].2 + i64::from(zbuf[s1 - 1].5) {
+                    total = total.saturating_add(zbuf[s1].5);
+                    s1 += 1;
+                }
+                let slice = &zbuf[s0..s1];
+                if slice.len() >= 4 && total >= threshold {
+                    let mut last_inst = slice[0].1;
+                    let mut last_p = slice[0].0;
+                    for e in slice {
+                        if e.0 > last_p {
+                            last_p = e.0;
+                            last_inst = e.1;
+                        }
+                    }
+                    let min_e = slice[0];
+                    if min_e.4.checked_add(total as i32).is_some() {
+                        for e in slice {
+                            if e.1 != last_inst {
+                                self.s.inst_flags[e.1.index()] |= INST_ABSORBED;
+                            }
+                        }
+                        self.s.coalesced_zero_fills.push(CoalescedZeroFill {
+                            trigger_inst: last_inst.0,
+                            dst_addr: min_e.3,
+                            dst_off: min_e.4,
+                            len: total,
+                        });
+                        emitted_any = true;
+                    }
+                }
+                s0 = s1;
+            }
+            if emitted_any {
+                pos = max_pos + 1;
+            } else {
+                pos += 1;
+            }
+        }
+        self.s.zero_stores = zbuf;
+    }
+
+    fn resolve_copy_base(&self, addr: Value, offset: i32) -> (u8, u32, i64) {
+        let mut cur = self.body.resolve(addr);
+        let mut total = i64::from(offset);
+        for _ in 0..2 {
+            let ValueDef::Result(def_inst, 0) = self.body.values[cur.index()].def else {
+                break;
+            };
+            match self.body.insts[def_inst.index()] {
+                InstData::StackAddr { slot, offset } => return (1, slot.0, total + i64::from(offset)),
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    args,
+                } => {
+                    if let Some(c) = self.imm32_of(args[1]) {
+                        total += i64::from(c);
+                        cur = self.body.resolve(args[0]);
+                    } else if let Some(c) = self.imm32_of(args[0]) {
+                        total += i64::from(c);
+                        cur = self.body.resolve(args[1]);
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        (0, cur.0, total)
+    }
+
+    fn scalar_copy_size(ty: Type) -> u32 {
+        match ty {
+            Type::V128 => 16,
+            Type::I64 | Type::Ptr | Type::F64 => 8,
+            Type::I32 | Type::F32 => 4,
+            Type::I16 => 2,
+            Type::I8 => 1,
+            _ => 0,
+        }
+    }
+
+    fn detect_coalesced_copies(&mut self, insts: &[Inst]) {
+        if insts.len() < 4 {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.s.copy_pending);
+        let mut pairs = std::mem::take(&mut self.s.copy_pairs);
+        let mut pos = 0usize;
+        while pos + 3 < insts.len() {
+            let first_inst = insts[pos];
+            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 {
+                pos += 1;
+                continue;
+            }
+            let InstData::Load {
+                ty,
+                offset: first_src_raw,
+                addr: first_src_addr,
+                flags: first_flags,
+            } = self.body.insts[first_inst.index()]
+            else {
+                pos += 1;
+                continue;
+            };
+            let first_sz = Self::scalar_copy_size(ty);
+            if first_sz == 0 || first_flags.volatile {
+                pos += 1;
+                continue;
+            }
+            let first_res = self.body.resolve(self.body.inst_results(first_inst)[0]);
+            if self.use_count(first_res) != 1 || (self.s.val_flags[first_res.index()] & VAL_PLAN_OPERAND) != 0 {
+                pos += 1;
+                continue;
+            }
+            let (src_kind, src_id, first_src_off) = self.resolve_copy_base(first_src_addr, first_src_raw);
+            pending.clear();
+            pairs.clear();
+            pending.push(PendingCopyLoad {
+                pos,
+                inst: first_inst,
+                res: first_res,
+                src_off: first_src_off,
+                src_addr: first_src_addr,
+                raw_src_off: first_src_raw,
+                size: first_sz,
+                matched: false,
+            });
+            let mut dst_base: Option<(u8, u32, i64)> = None;
+            let mut cursor = pos + 1;
+            let mut has_unmatched_load_after_store = false;
+            let mut skipped_loads = 0u32;
+            let mut blocked_dst = [(0u8, 0u32, 0i64, 0u32); 4];
+            let mut blocked_dst_len = 0usize;
+            let mut loads_closed = false;
+            while cursor < insts.len() {
+                let cur_inst = insts[cursor];
+                if (self.s.inst_flags[cur_inst.index()] & INST_ABSORBED) != 0 {
+                    cursor += 1;
+                    continue;
+                }
+                match self.body.insts[cur_inst.index()] {
+                    InstData::Load {
+                        ty: lty,
+                        offset: loff,
+                        addr: laddr,
+                        flags: lflags,
+                    } => {
+                        if lflags.volatile {
+                            break;
+                        }
+                        let lsz = Self::scalar_copy_size(lty);
+                        let lres = self.body.resolve(self.body.inst_results(cur_inst)[0]);
+                        let (lk, lid, ltot) = self.resolve_copy_base(laddr, loff);
+                        if !loads_closed
+                            && lsz != 0
+                            && self.use_count(lres) == 1
+                            && (self.s.val_flags[lres.index()] & VAL_PLAN_OPERAND) == 0
+                            && lk == src_kind
+                            && lid == src_id
+                        {
+                            pending.push(PendingCopyLoad {
+                                pos: cursor,
+                                inst: cur_inst,
+                                res: lres,
+                                src_off: ltot,
+                                src_addr: laddr,
+                                raw_src_off: loff,
+                                size: lsz,
+                                matched: false,
+                            });
+                        } else if pairs.is_empty() && skipped_loads < 8 {
+                            skipped_loads += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    InstData::Store {
+                        offset: soff,
+                        args: [sval, saddr],
+                        flags: sflags,
+                    } => {
+                        if sflags.volatile
+                            || self.rmw_store_of(cur_inst).is_some()
+                            || self.coalesced_store_of(cur_inst).is_some()
+                            || self.coalesced_zero_fill_of(cur_inst).is_some()
+                        {
+                            break;
+                        }
+                        let sval_res = self.body.resolve(sval);
+                        let mut found_pi = None;
+                        for (pi, pl) in pending.iter().enumerate() {
+                            if !pl.matched && pl.res == sval_res {
+                                found_pi = Some(pi);
+                                break;
+                            }
+                        }
+                        let Some(pi) = found_pi else {
+                            let (dk, did, dtot) = self.resolve_copy_base(saddr, soff);
+                            let ssz = Self::scalar_copy_size(self.value_type(sval)).max(8);
+                            let safe_skip = blocked_dst_len < 4
+                                && src_kind == 1
+                                && ((dk == 1 && did != src_id) || !self.s.slot_escapes[src_id as usize]);
+                            if safe_skip {
+                                loads_closed = true;
+                                blocked_dst[blocked_dst_len] = (dk, did, dtot, ssz);
+                                blocked_dst_len += 1;
+                                cursor += 1;
+                                continue;
+                            }
+                            break;
+                        };
+                        let (dk, did, dtot) = self.resolve_copy_base(saddr, soff);
+                        let delta = dtot - pending[pi].src_off;
+                        if let Some((exp_dk, exp_did, exp_delta)) = dst_base {
+                            if dk != exp_dk || did != exp_did || delta != exp_delta {
+                                break;
+                            }
+                        } else {
+                            dst_base = Some((dk, did, delta));
+                        }
+                        pending[pi].matched = true;
+                        let pl = pending[pi];
+                        pairs.push(CopyPair {
+                            load_pos: pl.pos,
+                            store_pos: cursor,
+                            load_inst: pl.inst,
+                            store_inst: cur_inst,
+                            src_off: pl.src_off,
+                            dst_off: dtot,
+                            src_addr: pl.src_addr,
+                            raw_src_off: pl.raw_src_off,
+                            dst_addr: saddr,
+                            raw_dst_off: soff,
+                            size: pl.size,
+                        });
+                    }
+                    InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::DataAddr { .. }
+                    | InstData::FuncAddr { .. }
+                    | InstData::Unary { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Fcmp { .. }
+                    | InstData::Select { .. }
+                    | InstData::Cast { .. } => {}
+                    InstData::Binary { op, .. }
+                        if !matches!(
+                            op,
+                            nanorust_ir::BinaryOp::Udiv
+                                | nanorust_ir::BinaryOp::Sdiv
+                                | nanorust_ir::BinaryOp::Urem
+                                | nanorust_ir::BinaryOp::Srem
+                        ) => {}
+                    _ => break,
+                }
+                cursor += 1;
+            }
+            if pairs.len() < 2 {
+                if pairs.is_empty() && skipped_loads == 0 && blocked_dst_len == 0 && cursor > pos {
+                    let is_other_load = cursor < insts.len() && matches!(self.body.insts[insts[cursor].index()], InstData::Load { .. });
+                    pos = if is_other_load { cursor } else { cursor + 1 };
+                } else {
+                    pos += 1;
+                }
+                continue;
+            }
+            let Some((dst_kind, dst_id, _)) = dst_base else {
+                pos += 1;
+                continue;
+            };
+            let mut max_store_pos = 0usize;
+            for p in &pairs {
+                if p.store_pos > max_store_pos {
+                    max_store_pos = p.store_pos;
+                }
+            }
+            for pl in &pending {
+                if !pl.matched && pl.pos < max_store_pos {
+                    has_unmatched_load_after_store = true;
+                    break;
+                }
+            }
+            if has_unmatched_load_after_store {
+                pos += 1;
+                continue;
+            }
+            pairs.sort_unstable_by_key(|p| p.src_off);
+            let mut emitted_any = false;
+            let mut sub_start = 0usize;
+            while sub_start < pairs.len() {
+                let mut sub_end = sub_start + 1;
+                let mut total_bytes = pairs[sub_start].size;
+                while sub_end < pairs.len() && pairs[sub_end].src_off == pairs[sub_end - 1].src_off + i64::from(pairs[sub_end - 1].size) {
+                    total_bytes = total_bytes.saturating_add(pairs[sub_end].size);
+                    sub_end += 1;
+                }
+                let slice = &pairs[sub_start..sub_end];
+                if slice.len() >= 2 && total_bytes >= 16 {
+                    let mut min_sp = usize::MAX;
+                    let mut max_sp = 0usize;
+                    let mut max_lp = 0usize;
+                    let mut last_store_inst = Inst(0);
+                    for p in slice {
+                        if p.store_pos < min_sp {
+                            min_sp = p.store_pos;
+                        }
+                        if p.store_pos > max_sp {
+                            max_sp = p.store_pos;
+                            last_store_inst = p.store_inst;
+                        }
+                        if p.load_pos > max_lp {
+                            max_lp = p.load_pos;
+                        }
+                    }
+                    let min_src = slice[0].src_off;
+                    let min_dst = slice[0].dst_off;
+                    let total_i64 = i64::from(total_bytes);
+                    let disjoint = match (src_kind, dst_kind) {
+                        (1, 1) => src_id != dst_id || min_dst + total_i64 <= min_src || min_src + total_i64 <= min_dst,
+                        (1, 0) => !self.s.slot_escapes[src_id as usize],
+                        (0, 1) => !self.s.slot_escapes[dst_id as usize],
+                        _ => src_id == dst_id && (min_dst + total_i64 <= min_src || min_src + total_i64 <= min_dst),
+                    };
+                    let all_loads_before_stores = max_lp < min_sp;
+                    let mut overlaps_blocked = false;
+                    for &(bk, bid, boff, bsz) in &blocked_dst[..blocked_dst_len] {
+                        let same_dst = bk == dst_kind && bid == dst_id;
+                        if !same_dst || (boff < min_dst + total_i64 && boff + i64::from(bsz) > min_dst) {
+                            overlaps_blocked = true;
+                            break;
+                        }
+                    }
+                    let min_pair = slice[0];
+                    if !overlaps_blocked
+                        && (disjoint || all_loads_before_stores)
+                        && min_pair.raw_src_off.checked_add(total_bytes as i32).is_some()
+                        && min_pair.raw_dst_off.checked_add(total_bytes as i32).is_some()
+                    {
+                        for p in slice {
+                            self.s.inst_flags[p.load_inst.index()] |= INST_ABSORBED;
+                            if p.store_inst != last_store_inst {
+                                self.s.inst_flags[p.store_inst.index()] |= INST_ABSORBED;
+                            }
+                        }
+                        self.s.coalesced_copies.push(CoalescedCopy {
+                            trigger_inst: last_store_inst.0,
+                            src_addr: min_pair.src_addr,
+                            src_off: min_pair.raw_src_off,
+                            dst_addr: min_pair.dst_addr,
+                            dst_off: min_pair.raw_dst_off,
+                            len: total_bytes,
+                            disjoint,
+                        });
+                        emitted_any = true;
+                    }
+                }
+                sub_start = sub_end;
+            }
+            if emitted_any {
+                pos = max_store_pos + 1;
+            } else {
+                pos += 1;
+            }
+        }
+        self.s.copy_pending = pending;
+        self.s.copy_pairs = pairs;
     }
 
     pub fn load_folds(&self, inst: Inst) -> bool {

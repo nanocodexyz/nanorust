@@ -83,6 +83,37 @@ impl Lower<'_> {
                     self.s.recent_stores.clear();
                     return Ok(());
                 }
+                if let Some(zf) = self.coalesced_zero_fill_of(inst) {
+                    let dst_base = self.amode(zf.dst_addr, zf.dst_off)?;
+                    let dst_reg = self.int();
+                    self.push(MInst::Lea {
+                        dst: virt(dst_reg),
+                        src: dst_base,
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: gpr_reg(Gpr::Rdi),
+                        src: virt(dst_reg),
+                    });
+                    self.push(MInst::MovImm {
+                        width: Width::W32,
+                        dst: gpr_reg(Gpr::Rax),
+                        imm: 0,
+                    });
+                    self.push(MInst::MovImm {
+                        width: Width::W32,
+                        dst: gpr_reg(Gpr::Rcx),
+                        imm: i64::from(zf.len),
+                    });
+                    self.push(MInst::RepStosb);
+                    self.s.recent_stores.clear();
+                    return Ok(());
+                }
+                if let Some(copy) = self.coalesced_copy_of(inst) {
+                    self.lower_coalesced_copy(copy)?;
+                    self.s.recent_stores.clear();
+                    return Ok(());
+                }
                 if let Some((min_off, new_size, imm)) = self.coalesced_store_of(inst) {
                     let dst = self.amode(args[1], min_off)?;
                     match new_size {
@@ -1364,14 +1395,28 @@ impl Lower<'_> {
         args: &[Value],
         ret_args: &[Value],
     ) -> Lowered<bool> {
+        let caller_sret = self.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret);
         if self.stack_addr_escapes
             || self.sig.variadic.is_some()
-            || self.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret)
             || self.sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. }))
         {
             return Ok(false);
         }
         let callee_sig = self.callee_signature(nanorust_ir::Callee::Direct(callee_id));
+        let callee_sret = callee_sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret);
+        if caller_sret != callee_sret {
+            return Ok(false);
+        }
+        if caller_sret {
+            let entry_params = self.body.block_params(self.body.entry());
+            if entry_params.is_empty()
+                || args.is_empty()
+                || !callee_sig.returns.is_empty()
+                || self.body.resolve(args[0]) != self.body.resolve(entry_params[0])
+            {
+                return Ok(false);
+            }
+        }
         if callee_sig.call_conv != self.sig.call_conv
             || callee_sig.variadic.is_some()
             || callee_sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. }))
@@ -2244,6 +2289,144 @@ impl Lower<'_> {
                 dst: Self::offset_amode(dst, chunk_offset as i32),
             });
             offset = chunk_offset + size;
+        }
+        Ok(())
+    }
+
+    fn lower_coalesced_copy(&mut self, copy: crate::lower::CoalescedCopy) -> Lowered<()> {
+        let src_base = self.amode(copy.src_addr, copy.src_off)?;
+        let dst_base = self.amode(copy.dst_addr, copy.dst_off)?;
+        let rep_threshold = if self.in_cold_block() { 48 } else { 128 };
+        if copy.disjoint && copy.len >= rep_threshold {
+            let dst_reg = self.int();
+            self.push(MInst::Lea {
+                dst: virt(dst_reg),
+                src: dst_base,
+            });
+            let src_reg = self.int();
+            self.push(MInst::Lea {
+                dst: virt(src_reg),
+                src: src_base,
+            });
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::Rdi),
+                src: virt(dst_reg),
+            });
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::Rsi),
+                src: virt(src_reg),
+            });
+            self.push(MInst::MovImm {
+                width: Width::W32,
+                dst: gpr_reg(Gpr::Rcx),
+                imm: i64::from(copy.len),
+            });
+            self.push(MInst::RepMovsb);
+            return Ok(());
+        }
+        if !copy.disjoint {
+            let memmove_threshold = if self.in_cold_block() { 64 } else { 128 };
+            if copy.len > memmove_threshold {
+                let dst_reg = self.int();
+                self.push(MInst::Lea {
+                    dst: virt(dst_reg),
+                    src: dst_base,
+                });
+                let src_reg = self.int();
+                self.push(MInst::Lea {
+                    dst: virt(src_reg),
+                    src: src_base,
+                });
+                let len_reg = self.int();
+                self.push(MInst::MovImm {
+                    width: Width::W32,
+                    dst: virt(len_reg),
+                    imm: i64::from(copy.len),
+                });
+                self.call_extern("memmove", &[dst_reg, src_reg, len_reg], &[], &[], &[]);
+                return Ok(());
+            }
+            let mut chunks = std::mem::take(&mut self.s.chunks);
+            chunks.clear();
+            let mut off: u32 = 0;
+            while off < copy.len {
+                let rem = copy.len - off;
+                let (chunk_off, size) = if rem >= 16 {
+                    (off, 16)
+                } else if copy.len >= 16 {
+                    (copy.len - 16, 16)
+                } else if rem >= 8 {
+                    (off, 8)
+                } else if rem >= 4 {
+                    (off, 4)
+                } else if rem >= 2 {
+                    (off, 2)
+                } else {
+                    (off, 1)
+                };
+                let src = Self::offset_amode(src_base, chunk_off as i32);
+                let reg = if size == 16 {
+                    let r = self.float();
+                    self.push(MInst::VectorLoad { dst: virt(r), src });
+                    r
+                } else {
+                    let r = self.int();
+                    let w = match size {
+                        8 => Width::W64,
+                        4 => Width::W32,
+                        2 => Width::W16,
+                        _ => Width::W8,
+                    };
+                    self.push(MInst::Load {
+                        width: w,
+                        extend: Extend::None,
+                        dst: virt(r),
+                        src,
+                    });
+                    r
+                };
+                chunks.push((chunk_off, size, reg));
+                off = chunk_off + size;
+            }
+            for &(chunk_off, size, reg) in &chunks {
+                let dst = Self::offset_amode(dst_base, chunk_off as i32);
+                if size == 16 {
+                    self.push(MInst::VectorStore { src: virt(reg), dst });
+                } else {
+                    let w = match size {
+                        8 => Width::W64,
+                        4 => Width::W32,
+                        2 => Width::W16,
+                        _ => Width::W8,
+                    };
+                    self.push(MInst::Store {
+                        width: w,
+                        src: virt(reg),
+                        dst,
+                    });
+                }
+            }
+            self.s.chunks = chunks;
+            return Ok(());
+        }
+        let mut off: u32 = 0;
+        while off + 16 <= copy.len {
+            let src = Self::offset_amode(src_base, off as i32);
+            let dst = Self::offset_amode(dst_base, off as i32);
+            let tmp = self.float();
+            self.push(MInst::VectorLoad { dst: virt(tmp), src });
+            self.push(MInst::VectorStore { src: virt(tmp), dst });
+            off += 16;
+        }
+        if off < copy.len {
+            let tail_off = (copy.len - 16) as i32;
+            let src = Self::offset_amode(src_base, tail_off);
+            let dst = Self::offset_amode(dst_base, tail_off);
+            let tmp = self.float();
+            self.push(MInst::VectorLoad { dst: virt(tmp), src });
+            self.push(MInst::VectorStore { src: virt(tmp), dst });
         }
         Ok(())
     }

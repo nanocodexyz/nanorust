@@ -99,6 +99,7 @@ pub struct Encoder {
     aligns: Vec<AlignPoint>,
     added_through: Vec<u32>,
     finished: bool,
+    canary_rex_base: bool,
     scratch: Vec<u8>,
 }
 
@@ -186,7 +187,16 @@ fn assert_imm_fits(width: Width, imm: i64) {
 
 impl Encoder {
     pub fn new() -> Encoder {
-        Encoder::default()
+        Encoder {
+            canary_rex_base: nanorust_sim_core::armed(nanorust_sim_core::Canary::X86EncodeRexBase),
+            ..Encoder::default()
+        }
+    }
+
+    pub fn reserve_bytes(&mut self, additional: usize) {
+        if self.bytes.capacity() < additional {
+            self.bytes.reserve(additional - self.bytes.len());
+        }
     }
 
     pub fn clear(&mut self) {
@@ -201,6 +211,7 @@ impl Encoder {
         self.aligns.clear();
         self.added_through.clear();
         self.finished = false;
+        self.canary_rex_base = nanorust_sim_core::armed(nanorust_sim_core::Canary::X86EncodeRexBase);
     }
 
     pub fn offset(&self) -> u32 {
@@ -330,37 +341,108 @@ impl Encoder {
         }
     }
 
-    fn rex(&mut self, w: bool, reg: u8, index: u8, base: u8, force: bool) {
-        let base = if base >= 8 && nanorust_sim_core::armed(nanorust_sim_core::Canary::X86EncodeRexBase) {
-            base & 7
-        } else {
-            base
-        };
+    #[inline]
+    fn rex_byte(&self, w: bool, reg: u8, index: u8, base: u8, force: bool) -> u8 {
+        let base = if base >= 8 && self.canary_rex_base { base & 7 } else { base };
         let rex = 0x40 | (u8::from(w) << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
-        if rex != 0x40 || force {
-            self.put(rex);
+        if rex != 0x40 || force { rex } else { 0 }
+    }
+
+    #[inline]
+    fn rex(&mut self, w: bool, reg: u8, index: u8, base: u8, force: bool) {
+        let r = self.rex_byte(w, reg, index, base, force);
+        if r != 0 {
+            self.put(r);
         }
     }
 
+    #[inline]
     fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
         self.put((mode << 6) | ((reg & 7) << 3) | (rm & 7));
     }
 
+    #[inline]
     fn op_rr(&mut self, prefixes: &[u8], w: bool, opcode: &[u8], reg: u8, rm: u8, force: bool) {
-        self.put_slice(prefixes);
-        self.rex(w, reg, 0, rm, force);
-        self.put_slice(opcode);
-        self.modrm(3, reg, rm);
+        let mut buf = [0u8; 8];
+        let mut len = 0usize;
+        for &b in prefixes {
+            buf[len] = b;
+            len += 1;
+        }
+        let r = self.rex_byte(w, reg, 0, rm, force);
+        if r != 0 {
+            buf[len] = r;
+            len += 1;
+        }
+        for &b in opcode {
+            buf[len] = b;
+            len += 1;
+        }
+        buf[len] = (3 << 6) | ((reg & 7) << 3) | (rm & 7);
+        len += 1;
+        self.bytes.extend_from_slice(&buf[..len]);
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn op_rm(&mut self, prefixes: &[u8], w: bool, opcode: &[u8], reg: u8, mem: &Mem, force: bool, trailing: u32) {
+        if let Mem::Base { base, index, disp } = *mem {
+            let mut buf = [0u8; 16];
+            let mut len = 0usize;
+            for &b in prefixes {
+                buf[len] = b;
+                len += 1;
+            }
+            let idx_num = index.map_or(0, |(i, _)| i.number());
+            let r = self.rex_byte(w, reg, idx_num, base.number(), force);
+            if r != 0 {
+                buf[len] = r;
+                len += 1;
+            }
+            for &b in opcode {
+                buf[len] = b;
+                len += 1;
+            }
+            let mode = if disp == 0 && base.low() != 5 {
+                0
+            } else if fits_i8(disp as i64) {
+                1
+            } else {
+                2
+            };
+            match index {
+                Some((idx, scale)) => {
+                    assert!(idx != Gpr::Rsp, "rsp cannot be an index register");
+                    buf[len] = (mode << 6) | ((reg & 7) << 3) | 4;
+                    buf[len + 1] = (scale.bits() << 6) | (idx.low() << 3) | base.low();
+                    len += 2;
+                }
+                None if base.low() == 4 => {
+                    buf[len] = (mode << 6) | ((reg & 7) << 3) | 4;
+                    buf[len + 1] = 0x24;
+                    len += 2;
+                }
+                None => {
+                    buf[len] = (mode << 6) | ((reg & 7) << 3) | base.low();
+                    len += 1;
+                }
+            }
+            match mode {
+                0 => {}
+                1 => {
+                    buf[len] = disp as u8;
+                    len += 1;
+                }
+                _ => {
+                    buf[len..len + 4].copy_from_slice(&disp.to_le_bytes());
+                    len += 4;
+                }
+            }
+            self.bytes.extend_from_slice(&buf[..len]);
+            return;
+        }
         self.put_slice(prefixes);
-        let (index, base) = match *mem {
-            Mem::Base { base, index, .. } => (index.map_or(0, |(index, _)| index.number()), base.number()),
-            Mem::Symbol { .. } | Mem::Label { .. } => (0, 0),
-        };
-        self.rex(w, reg, index, base, force);
+        self.rex(w, reg, 0, 0, force);
         self.put_slice(opcode);
         self.mem_operand(reg, mem, trailing);
     }
@@ -734,6 +816,27 @@ impl Encoder {
             }
             Inst::PushM { src } => self.op_rm(&[], false, &[0xff], 6, &src, false, 0),
             Inst::PopM { dst } => self.op_rm(&[], false, &[0x8f], 0, &dst, false, 0),
+            Inst::XchgRR { width, dst, src } => {
+                if dst == src {
+                    return;
+                }
+                if (width == Width::W64 || width == Width::W32) && (dst == Gpr::Rax || src == Gpr::Rax) {
+                    let other = if dst == Gpr::Rax { src } else { dst };
+                    self.rex(width == Width::W64, 0, 0, other.number(), false);
+                    self.put(0x90 + other.low());
+                } else {
+                    let force = width == Width::W8 && (dst.needs_rex_as_byte() || src.needs_rex_as_byte());
+                    let opcode = byte_opcode(width, 0x87);
+                    self.op_rr(
+                        width_prefix(width),
+                        width == Width::W64,
+                        &[opcode],
+                        src.number(),
+                        dst.number(),
+                        force,
+                    );
+                }
+            }
             Inst::XchgMR { width, dst, src } => {
                 let force = width == Width::W8 && src.needs_rex_as_byte();
                 let opcode = byte_opcode(width, 0x87);
@@ -991,7 +1094,13 @@ impl Encoder {
                 };
                 self.op_rr(packed_prefix(precision), false, &[0x0f, opcode], dst.number(), src.number(), false);
             }
-            Inst::Pxor { dst, src } => self.op_rr(&[0x66], false, &[0x0f, 0xef], dst.number(), src.number(), false),
+            Inst::Pxor { dst, src } => {
+                if dst == src {
+                    self.op_rr(&[], false, &[0x0f, 0x57], dst.number(), src.number(), false);
+                } else {
+                    self.op_rr(&[0x66], false, &[0x0f, 0xef], dst.number(), src.number(), false);
+                }
+            }
             Inst::Punpcklqdq { dst, src } => self.op_rr(&[0x66], false, &[0x0f, 0x6c], dst.number(), src.number(), false),
             Inst::Movhlps { dst, src } => self.op_rr(&[], false, &[0x0f, 0x12], dst.number(), src.number(), false),
             Inst::CmpScalar {
