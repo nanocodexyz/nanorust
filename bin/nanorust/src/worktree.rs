@@ -195,13 +195,7 @@ fn hash_file_stream(path: &Path, buffer: &mut [u8; HASH_STACK_BYTES]) -> Result<
     Ok((hasher.finish(), stamp_from_file_metadata(&metadata)))
 }
 
-fn validate_file_stream(
-    path: &Path,
-    recorded: Stamp,
-    expected: Digest,
-    buffer: &mut [u8; HASH_STACK_BYTES],
-    fresh_ws: Option<&AtomicBool>,
-) -> Option<Stamp> {
+fn validate_file_stream(path: &Path, recorded: Stamp, expected: Digest, buffer: &mut [u8], fresh_ws: Option<&AtomicBool>) -> Option<Stamp> {
     let skip_prestat = fresh_ws.is_some_and(|flag| flag.load(Ordering::Relaxed));
     if recorded != Stamp::ABSENT && !skip_prestat {
         let meta = fs::metadata(path).ok()?;
@@ -537,7 +531,7 @@ fn validate_and_stamp(
     index: usize,
     ws: &Path,
     store: &Store,
-    buffer: &mut [u8; HASH_STACK_BYTES],
+    buffer: &mut [u8],
     scratch: &mut PathBuf,
     fresh_ws: Option<&AtomicBool>,
 ) -> Option<Stamp> {
@@ -820,7 +814,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             let (view, input_indices, stale, next, fresh_ws, batch_ref) = (&view, &input_indices, &stale, &next, &fresh_ws, batch.as_ref());
             valid_handles.push(scope.spawn(move || {
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
-                let mut buffer = [0u8; HASH_STACK_BYTES];
+                let mut buffer = vec![0u8; HASH_STACK_BYTES * 2];
                 let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
                 loop {
                     if stale.load(Ordering::Relaxed) {
@@ -868,17 +862,6 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                 }));
             }
         }
-        for handle in valid_handles {
-            for (index, current) in handle.join().unwrap_or_default() {
-                stamps[index] = current;
-            }
-        }
-        if stale.load(Ordering::Relaxed) {
-            for handle in stage_handles {
-                let _ = handle.join();
-            }
-            return (Vec::new(), false);
-        }
         let mut unique_parents: BTreeSet<PathBuf> = BTreeSet::new();
         let mut dir_ok = true;
         for &(index, _, _, _) in &plain_outputs {
@@ -906,6 +889,17 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     }
                 }
             }
+        }
+        for handle in valid_handles {
+            for (index, current) in handle.join().unwrap_or_default() {
+                stamps[index] = current;
+            }
+        }
+        if stale.load(Ordering::Relaxed) {
+            for handle in stage_handles {
+                let _ = handle.join();
+            }
+            return (Vec::new(), false);
         }
         if dir_ok {
             for parent in &unique_parents {
@@ -994,10 +988,13 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     }
 
     let mut mat_parts: Vec<Vec<(usize, Stamp)>> = plain_parts;
+    type RelocNote = (PathBuf, Digest, String);
+    type RelocPart = (Vec<(usize, Stamp)>, Vec<RelocNote>);
+    let mut deferred_reloc_notes: Vec<RelocNote> = Vec::new();
     if !relocated_outputs.is_empty() && !mat_failed.load(Ordering::Relaxed) {
-        let reloc_threads = threads.min(16).min(relocated_outputs.len());
+        let reloc_threads = threads.min(24).min(relocated_outputs.len());
         let reloc_next = AtomicUsize::new(0);
-        let reloc_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
+        let reloc_parts: Vec<RelocPart> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(reloc_threads);
             for _ in 0..reloc_threads {
                 let (view, target, relocated_outputs, prestaged_results, ws_plain, reloc_next, mat_failed) = (
@@ -1011,13 +1008,14 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                 );
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
+                    let mut notes = Vec::new();
                     loop {
                         if mat_failed.load(Ordering::Relaxed) {
-                            return local;
+                            return (local, notes);
                         }
                         let rpos = reloc_next.fetch_add(1, Ordering::Relaxed);
                         let Some(spec) = relocated_outputs.get(rpos) else {
-                            return local;
+                            return (local, notes);
                         };
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
                         let placed_meta = prestaged_results
@@ -1026,7 +1024,9 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                             .and_then(Option::as_ref)
                             .and_then(|alias| {
                                 if fs::rename(&spec.staging, &path).is_ok() {
-                                    store.note_written_relocated_meta(&path, &spec.digest, alias)
+                                    let meta = fs::metadata(&path).ok()?;
+                                    notes.push((path.clone(), spec.digest, alias.clone()));
+                                    Some(meta)
                                 } else {
                                     let _ = fs::remove_file(&spec.staging);
                                     None
@@ -1042,7 +1042,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                 .is_err()
                             {
                                 mat_failed.store(true, Ordering::Relaxed);
-                                return local;
+                                return (local, notes);
                             }
                             stamp(&path)
                         };
@@ -1057,7 +1057,10 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             }
             out
         });
-        mat_parts.extend(reloc_parts);
+        for (part, notes) in reloc_parts {
+            mat_parts.push(part);
+            deferred_reloc_notes.extend(notes);
+        }
     }
     if mat_failed.load(Ordering::Relaxed) {
         for spec in &relocated_outputs {
@@ -1068,9 +1071,6 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         }
         return None;
     }
-    if let Some(dir) = &local_stage_dir {
-        let _ = fs::remove_dir_all(dir);
-    }
     let mut restored = 0usize;
     for part in mat_parts {
         for (index, current) in part {
@@ -1080,35 +1080,36 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     }
 
     let ws_prefix = ws.to_string_lossy();
-    let ws_base = ws_prefix.trim_end_matches('/');
+    let ws_base = ws_prefix.trim_end_matches('/').as_bytes();
     let target_prefix = target.to_string_lossy();
-    let target_base = target_prefix.trim_end_matches('/');
-    let mut entries: Vec<(String, Stamp)> = Vec::with_capacity(count);
+    let target_base = target_prefix.trim_end_matches('/').as_bytes();
+    let avg_prefix = ws_base.len().max(target_base.len()) + 48;
+    let mut arena: Vec<u8> = Vec::with_capacity(count * avg_prefix);
+    let mut entries: Vec<(u32, u32, Stamp)> = Vec::with_capacity(count);
+    let mut sorted = true;
+    let mut prev_span: Option<(usize, usize)> = None;
     for (index, current) in stamps.into_iter().enumerate() {
         let raw_bytes = view.path(index);
-        let path_str = if let Ok(raw) = std::str::from_utf8(raw_bytes) {
+        let start = arena.len();
+        if std::str::from_utf8(raw_bytes).is_ok() {
             match view.kind(index) {
-                KIND_EXTERNAL => raw.to_string(),
+                KIND_EXTERNAL => arena.extend_from_slice(raw_bytes),
                 KIND_OUTPUT | KIND_EXECUTABLE => {
-                    if raw.starts_with('/') {
-                        raw.to_string()
+                    if raw_bytes.first() == Some(&b'/') {
+                        arena.extend_from_slice(raw_bytes);
                     } else {
-                        let mut out = String::with_capacity(target_base.len() + 1 + raw.len());
-                        out.push_str(target_base);
-                        out.push('/');
-                        out.push_str(raw);
-                        out
+                        arena.extend_from_slice(target_base);
+                        arena.push(b'/');
+                        arena.extend_from_slice(raw_bytes);
                     }
                 }
                 _ => {
-                    if raw.starts_with('/') {
-                        raw.to_string()
+                    if raw_bytes.first() == Some(&b'/') {
+                        arena.extend_from_slice(raw_bytes);
                     } else {
-                        let mut out = String::with_capacity(ws_base.len() + 1 + raw.len());
-                        out.push_str(ws_base);
-                        out.push('/');
-                        out.push_str(raw);
-                        out
+                        arena.extend_from_slice(ws_base);
+                        arena.push(b'/');
+                        arena.extend_from_slice(raw_bytes);
                     }
                 }
             }
@@ -1119,9 +1120,17 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                 KIND_OUTPUT | KIND_EXECUTABLE => target.join(raw),
                 _ => ws.join(raw),
             };
-            path.to_string_lossy().into_owned()
-        };
-        entries.push((path_str, current));
+            arena.extend_from_slice(path.to_string_lossy().as_bytes());
+        }
+        let len = arena.len() - start;
+        if sorted
+            && let Some((ps, pl)) = prev_span
+            && arena[ps..ps + pl] > arena[start..start + len]
+        {
+            sorted = false;
+        }
+        prev_span = Some((start, len));
+        entries.push((start as u32, len as u32, current));
     }
     let hashed: u64 = (0..count)
         .filter(|index| view.kind(*index) == KIND_FILE)
@@ -1130,6 +1139,14 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let bound = u128::from(hashed) / (HASH_BYTES_PER_US * threads as u128) + (count / threads) as u128 + restored as u128 * LINK_US;
     crate::noop::component("worktree", clock.elapsed().as_micros(), bound);
     std::thread::scope(|scope| {
+        let cleanup_handle = scope.spawn(|| {
+            if let Some(dir) = &local_stage_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            for (path, digest, alias) in &deferred_reloc_notes {
+                let _ = store.note_written_relocated_meta(path, digest, alias);
+            }
+        });
         let neutral_handle = scope.spawn(|| {
             if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
                 let units = crate::direct::units_path(plan);
@@ -1138,24 +1155,32 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             let neutral_file = crate::noop::neutral_path(plan);
             if crate::neutral::enabled()
                 && let Ok(raw_neutral) = fs::read(neutral_record_path(store, key))
-                && let Some(relative_neutral) = crate::neutral::decode_journal(&raw_neutral)
             {
                 let ws_norm = nanorust_syntax::crate_table::normalize(&ws.to_string_lossy());
-                let mut expanded: BTreeMap<String, Digest> = BTreeMap::new();
-                for (rel, digest) in relative_neutral {
-                    expanded.insert(format!("{ws_norm}/{rel}"), digest);
+                if let Some(expanded) = crate::neutral::expand_relative_journal(&raw_neutral, &ws_norm) {
+                    let _ = write_atomic(&neutral_file, &expanded, 0o644);
+                } else {
+                    let _ = fs::remove_file(&neutral_file);
                 }
-                let _ = write_atomic(&neutral_file, &crate::neutral::encode_journal(&expanded), 0o644);
             } else {
                 let _ = fs::remove_file(&neutral_file);
             }
         });
-        if !entries.windows(2).all(|w| w[0].0 <= w[1].0) {
-            entries.sort_by(|left, right| left.0.cmp(&right.0));
+        if !sorted {
+            entries.sort_by(|left, right| {
+                let a = &arena[left.0 as usize..(left.0 + left.1) as usize];
+                let b = &arena[right.0 as usize..(right.0 + right.1) as usize];
+                a.cmp(b)
+            });
         }
-        entries.dedup_by(|left, right| left.0 == right.0);
-        let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+        entries.dedup_by(|right, left| {
+            let a = &arena[left.0 as usize..(left.0 + left.1) as usize];
+            let b = &arena[right.0 as usize..(right.0 + right.1) as usize];
+            a == b
+        });
+        let _ = write_atomic(&plan.path, &journal::encode_arena(&plan.environment, &arena, &entries), 0o644);
         let _ = neutral_handle.join();
+        let _ = cleanup_handle.join();
     });
     Some(format!(
         "    Finished nanorust: {restored} outputs restored from the store, {count} inputs checked, no cargo ({:.1} ms)",

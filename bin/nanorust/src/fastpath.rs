@@ -406,7 +406,7 @@ fn matching_uplifts(unit: &Unit, bin_out: &Path) -> Vec<PathBuf> {
 }
 
 const SHARD_IDX_FILE: &str = "nanorust-shard-idx.bin";
-const SHARD_IDX_MAGIC: [u8; 8] = *b"NRSI0004";
+const SHARD_IDX_MAGIC: [u8; 8] = *b"NRSI0006";
 const SHARD_PRUNE_MIN: usize = 12;
 const SHARD_SEED_FANOUT_MAX: usize = 12;
 
@@ -652,11 +652,112 @@ fn collect_body_seed_hashes(
         }
         if !found_any && bytes.len() <= 65_536 {
             push_ident_tokens(text, &mut hashes);
+        } else {
+            push_type_ident_tokens(text, &mut hashes);
         }
     }
     hashes.sort_unstable();
     hashes.dedup();
     hashes
+}
+
+fn is_common_std_type(seg: &[u8]) -> bool {
+    matches!(
+        seg,
+        b"String"
+            | b"Vec"
+            | b"Option"
+            | b"Result"
+            | b"Box"
+            | b"Arc"
+            | b"Cow"
+            | b"Path"
+            | b"PathBuf"
+            | b"OsStr"
+            | b"OsString"
+            | b"Error"
+            | b"Formatter"
+            | b"Display"
+            | b"Debug"
+            | b"Clone"
+            | b"Copy"
+            | b"Default"
+            | b"Send"
+            | b"Sync"
+            | b"Sized"
+            | b"PhantomData"
+            | b"ManuallyDrop"
+            | b"MaybeUninit"
+            | b"NonNull"
+            | b"Pin"
+            | b"Range"
+            | b"Ordering"
+            | b"Iterator"
+            | b"IntoIterator"
+            | b"Some"
+            | b"None"
+            | b"Err"
+            | b"Self"
+    )
+}
+
+fn push_type_ident_tokens(text: &str, out: &mut Vec<u64>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_uppercase() {
+            let start = i;
+            let mut has_lower = false;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                if bytes[i].is_ascii_lowercase() {
+                    has_lower = true;
+                }
+                i += 1;
+            }
+            let seg = &bytes[start..i];
+            if has_lower && seg.len() >= 3 && !is_common_std_type(seg) {
+                out.push(fnv1a_bytes(seg));
+            }
+        } else if b.is_ascii_lowercase() || b == b'_' {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn push_mangled_type_hashes(sym: &str, shard_idx: u16, out: &mut Vec<(u64, u16)>) {
+    let bytes = sym.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut n = 0usize;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                n = n.saturating_mul(10).saturating_add((bytes[i] - b'0') as usize);
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'_' {
+                i += 1;
+            }
+            if (3..=128).contains(&n) && i + n <= bytes.len() {
+                let seg = &bytes[i..i + n];
+                if seg[0].is_ascii_uppercase()
+                    && !is_common_std_type(seg)
+                    && seg.iter().any(|b| b.is_ascii_lowercase())
+                    && seg.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    out.push((fnv1a_bytes(seg), shard_idx));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn shard_dir_listing(session_dir: &Path) -> Option<(Vec<PathBuf>, u64)> {
@@ -824,6 +925,9 @@ fn build_shard_index(paths: &[PathBuf], fp: u64, idx_path: &Path) -> Option<Vec<
                                 if sym.contains("alloc") || sym.contains("core") || sym.contains("std") {
                                     local.push((fnv1a_bytes(b"__fmt_std"), shard_idx));
                                 }
+                            } else if name == "drop_in_place" && r < sym_n {
+                                let sym = rec.str(rec.u32(S::MonoSymbol, r));
+                                push_mangled_type_hashes(sym, shard_idx, &mut local);
                             }
                         }
                         let parent = rec.def_parent(def);
@@ -1147,9 +1251,29 @@ fn map_nrx_paths(nrx_paths: &[PathBuf]) -> Vec<Option<&'static [u8]>> {
     out
 }
 
+fn append_unique_nrx(dst: &mut Vec<&'static [u8]>, paths: &[PathBuf], seen_crates: &mut HashSet<u64>) {
+    for mapped in map_nrx_paths(paths) {
+        if let Some(buf) = mapped
+            && let Ok(rec) = nanorust_export::Record::open(buf)
+            && seen_crates.insert(rec.stable_crate_id())
+        {
+            dst.push(buf);
+        }
+    }
+}
+
+fn push_unique_record(dst: &mut Vec<&'static [u8]>, buf: &'static [u8], seen_crates: &mut HashSet<u64>) {
+    if let Ok(rec) = nanorust_export::Record::open(buf)
+        && seen_crates.insert(rec.stable_crate_id())
+    {
+        dst.push(buf);
+    }
+}
+
 enum DeltaResult {
     Compiled(Vec<u8>),
     NoInstances,
+    MissingCallee,
     Failed,
     HardRefused,
 }
@@ -1309,6 +1433,13 @@ fn compile_delta_object(
                     eprintln!("nanorust-fastpath: refused {}: {:?}", r.0, r.1);
                 }
             }
+            let all_missing_callee = splice.refused.iter().all(|(_, err)| match err {
+                nanorust_front::Error::Missing(msg) => msg.contains("callee instance missing"),
+                _ => false,
+            });
+            if all_missing_callee {
+                return DeltaResult::MissingCallee;
+            }
             let all_hard = splice.refused.iter().all(|(_, err)| match err {
                 nanorust_front::Error::Missing(msg) => msg.contains("std::") || msg.contains("core::") || msg.contains("alloc::"),
                 _ => true,
@@ -1361,7 +1492,7 @@ fn has_inline_always_near(source_path: &str, fn_name: &str) -> bool {
     has_inline_always_in_text(&text, fn_name)
 }
 
-type MappedSession = (Vec<&'static [u8]>, Option<(&'static [u8], (String, u64))>, BTreeSet<String>);
+type MappedSession = (Vec<&'static [u8]>, Option<(&'static [u8], u64)>, BTreeSet<String>);
 
 fn extract_only_fn_names(only: &HashSet<String>) -> HashSet<&str> {
     only.iter()
@@ -2049,21 +2180,16 @@ fn try_live_patch_root(
     let mut all_deps_static: Vec<&'static [u8]> = Vec::with_capacity(local_shards.len() + nrx_paths.len());
     all_deps_static.extend(local_shards);
 
-    let mut seen_crates: HashSet<(String, u64)> = HashSet::new();
-    seen_crates.insert((local_krate.clone(), local_stable));
+    let mut seen_crates: HashSet<u64> = HashSet::with_capacity(nrx_paths.len() + 8);
+    seen_crates.insert(local_stable);
+    let mut all_seen_crates: HashSet<u64> = HashSet::with_capacity(nrx_paths.len() + 8);
+    all_seen_crates.insert(local_stable);
     let mut nrx_tier0_pruned = false;
     let mut deps_static = if let Some(tier0_paths) = prune_nrx_tier0(&nrx_paths, &file_idents) {
         nrx_tier0_pruned = true;
         let mut out = Vec::with_capacity(local_check_end + tier0_paths.len());
         out.extend_from_slice(&all_deps_static[..local_check_end]);
-        for mapped in map_nrx_paths(&tier0_paths) {
-            if let Some(buf) = mapped
-                && let Ok(rec) = nanorust_export::Record::open(buf)
-                && seen_crates.insert((rec.krate().to_string(), rec.stable_crate_id()))
-            {
-                out.push(buf);
-            }
-        }
+        append_unique_nrx(&mut out, &tier0_paths, &mut seen_crates);
         out
     } else if let Some(pruned_paths) = prune_nrx_paths_indexed(
         &export_dir,
@@ -2075,14 +2201,7 @@ fn try_live_patch_root(
     ) {
         let mut out = Vec::with_capacity(local_check_end + pruned_paths.len());
         out.extend_from_slice(&all_deps_static[..local_check_end]);
-        for mapped in map_nrx_paths(&pruned_paths) {
-            if let Some(buf) = mapped
-                && let Ok(rec) = nanorust_export::Record::open(buf)
-                && seen_crates.insert((rec.krate().to_string(), rec.stable_crate_id()))
-            {
-                out.push(buf);
-            }
-        }
+        append_unique_nrx(&mut out, &pruned_paths, &mut seen_crates);
         out
     } else {
         let mapped_nrx = map_nrx_paths(&nrx_paths);
@@ -2091,8 +2210,9 @@ fn try_live_patch_root(
             if let Some(buf) = mapped
                 && let Ok(rec) = nanorust_export::Record::open(buf)
             {
-                let key = (rec.krate().to_string(), rec.stable_crate_id());
+                let key = rec.stable_crate_id();
                 if seen_crates.insert(key) {
+                    all_seen_crates.insert(key);
                     all_deps_static.push(buf);
                     nrx_records.push((buf, rec));
                 }
@@ -2169,7 +2289,7 @@ fn try_live_patch_root(
             start,
         ) {
             DeltaResult::Compiled(bytes) => bytes,
-            DeltaResult::Failed | DeltaResult::HardRefused if arch_pruned => {
+            DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused if arch_pruned => {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
@@ -2177,7 +2297,7 @@ fn try_live_patch_root(
                     all_deps_static.extend(rest);
                 }
                 if !all_deps_loaded {
-                    all_deps_static.extend(map_nrx_paths(&nrx_paths).into_iter().flatten());
+                    append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
                 }
                 let DeltaResult::Compiled(bytes) = compile_delta_object(
                     full_table.as_ref(),
@@ -2239,11 +2359,8 @@ fn try_live_patch_root(
                 shards_pruned = true;
             }
             deps_static.extend(bin_shards);
-            if let Some(bin_rec) = map_file(&sess.join(SESSION_RECORD))
-                && let Ok(parsed) = nanorust_export::Record::open(bin_rec)
-                && seen_crates.insert((parsed.krate().to_string(), parsed.stable_crate_id()))
-            {
-                deps_static.push(bin_rec);
+            if let Some(bin_rec) = map_file(&sess.join(SESSION_RECORD)) {
+                push_unique_record(&mut deps_static, bin_rec, &mut seen_crates);
             }
         }
         let pruned_was_smaller = shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len();
@@ -2264,7 +2381,7 @@ fn try_live_patch_root(
             start,
         ) {
             DeltaResult::Compiled(bytes) => bytes,
-            DeltaResult::Failed | DeltaResult::HardRefused if pruned_was_smaller => {
+            DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused if pruned_was_smaller || !is_root_bin => {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
@@ -2272,7 +2389,7 @@ fn try_live_patch_root(
                     all_deps_static.extend(rest);
                 }
                 if !all_deps_loaded {
-                    all_deps_static.extend(map_nrx_paths(&nrx_paths).into_iter().flatten());
+                    append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
                 }
                 if !is_root_bin
                     && let Some((inc_dir, cn, bin_root)) = bin_targets[0].3.as_ref()
@@ -2280,7 +2397,7 @@ fn try_live_patch_root(
                 {
                     all_deps_static.extend(map_shards(&sess));
                     if let Some(bin_rec) = map_file(&sess.join(SESSION_RECORD)) {
-                        all_deps_static.push(bin_rec);
+                        push_unique_record(&mut all_deps_static, bin_rec, &mut all_seen_crates);
                     }
                 }
                 let DeltaResult::Compiled(bytes) = compile_delta_object(
@@ -2342,6 +2459,7 @@ fn try_live_patch_root(
         local_bufs.extend_from_slice(&deps_static[..local_check_end]);
         let local_has_mono = !matching_mono_symbols(&local_bufs, local_krate.as_bytes(), &only_names).is_empty();
         let mut retry_indices: Vec<usize> = Vec::new();
+        let mut need_archive_patch = false;
         if local_has_mono {
             let mut shared_delta = compile_delta_object(
                 full_table.as_ref(),
@@ -2359,8 +2477,10 @@ fn try_live_patch_root(
                 trace,
                 start,
             );
-            if matches!(shared_delta, DeltaResult::Failed | DeltaResult::HardRefused)
-                && (shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len())
+            if matches!(
+                shared_delta,
+                DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
+            ) && (shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len())
             {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
@@ -2370,9 +2490,10 @@ fn try_live_patch_root(
                     local_shards_pruned = false;
                 }
                 if !all_deps_loaded {
-                    all_deps_static.extend(map_nrx_paths(&nrx_paths).into_iter().flatten());
+                    append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
                     all_deps_loaded = true;
                 }
+                seen_crates = all_seen_crates.clone();
                 deps_static = all_deps_static.clone();
                 shared_delta = compile_delta_object(
                     full_table.as_ref(),
@@ -2391,25 +2512,22 @@ fn try_live_patch_root(
                     start,
                 );
             }
-            if !archive_targets.is_empty() {
-                let DeltaResult::Compiled(delta_obj) = &shared_delta else {
-                    return None;
-                };
-                let (syms, bytes, arch_paths) = match patch_archive_targets(delta_obj, &archive_targets) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if trace {
-                            eprintln!("nanorust-fastpath: archive patch err: {e}");
-                        }
-                        return None;
-                    }
-                };
-                total_symbols += syms;
-                total_bytes += bytes;
-                patched_paths.extend(arch_paths);
-            }
             match &shared_delta {
                 DeltaResult::Compiled(delta_obj) => {
+                    if !archive_targets.is_empty() {
+                        let (syms, bytes, arch_paths) = match patch_archive_targets(delta_obj, &archive_targets) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if trace {
+                                    eprintln!("nanorust-fastpath: archive patch err: {e}");
+                                }
+                                return None;
+                            }
+                        };
+                        total_symbols += syms;
+                        total_bytes += bytes;
+                        patched_paths.extend(arch_paths);
+                    }
                     let patch_workers = std::thread::available_parallelism()
                         .map_or(1, |c| c.get())
                         .min(8)
@@ -2464,6 +2582,13 @@ fn try_live_patch_root(
                     }
                 }
                 DeltaResult::NoInstances => {
+                    if !archive_targets.is_empty() {
+                        return None;
+                    }
+                    retry_indices.extend(0..bin_targets.len());
+                }
+                DeltaResult::MissingCallee => {
+                    need_archive_patch = !archive_targets.is_empty();
                     retry_indices.extend(0..bin_targets.len());
                 }
                 DeltaResult::Failed | DeltaResult::HardRefused => {
@@ -2524,7 +2649,7 @@ fn try_live_patch_root(
                                 let (shards, _) = map_shards_pruned(sess, only_ref, seed_ref, SHARD_SEED_FANOUT_MAX);
                                 let rec = map_file(&sess.join(SESSION_RECORD)).and_then(|buf| {
                                     let parsed = nanorust_export::Record::open(buf).ok()?;
-                                    Some((buf, (parsed.krate().to_string(), parsed.stable_crate_id())))
+                                    Some((buf, parsed.stable_crate_id()))
                                 });
                                 let mut bufs: Vec<&[u8]> = Vec::with_capacity(shards.len() + usize::from(rec.is_some()));
                                 bufs.extend(shards.iter().copied());
@@ -2558,7 +2683,7 @@ fn try_live_patch_root(
                         bin_deps.extend(shards.iter().copied());
                         matched.extend(sess_matched.iter().cloned());
                         if let Some((buf, key)) = rec
-                            && bin_seen.insert(key.clone())
+                            && bin_seen.insert(*key)
                         {
                             bin_deps.push(*buf);
                         }
@@ -2592,7 +2717,7 @@ fn try_live_patch_root(
                         if let Some((shards, rec, _)) = mapped_sessions.get(sess) {
                             union_deps.extend(shards.iter().copied());
                             if let Some((buf, key)) = rec
-                                && union_seen.insert(key.clone())
+                                && union_seen.insert(*key)
                             {
                                 union_deps.push(*buf);
                             }
@@ -2615,26 +2740,30 @@ fn try_live_patch_root(
                     trace,
                     start,
                 );
-                if matches!(union_res, DeltaResult::Failed | DeltaResult::HardRefused)
-                    && (shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len())
-                {
+                if matches!(
+                    union_res,
+                    DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
+                ) {
                     if local_shards_pruned {
                         let full_local = map_shards(&session_dir);
                         let rest = all_deps_static.split_off(local_check_end);
                         all_deps_static = full_local;
                         all_deps_static.extend(rest);
+                        local_shards_pruned = false;
                     }
                     if !all_deps_loaded {
-                        all_deps_static.extend(map_nrx_paths(&nrx_paths).into_iter().flatten());
+                        append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
+                        all_deps_loaded = true;
                     }
                     let mut full_union = all_deps_static.clone();
+                    let mut full_union_crates = all_seen_crates.clone();
                     let mut full_seen: HashSet<&Path> = HashSet::new();
                     for &slot in &all_slots {
                         for sess in &extra_sessions[slot].0 {
                             if full_seen.insert(sess.as_path()) {
                                 full_union.extend(map_shards(sess));
                                 if let Some(buf) = map_file(&sess.join(SESSION_RECORD)) {
-                                    full_union.push(buf);
+                                    push_unique_record(&mut full_union, buf, &mut full_union_crates);
                                 }
                             }
                         }
@@ -2661,6 +2790,21 @@ fn try_live_patch_root(
                         group_lists.clear();
                     }
                     DeltaResult::Compiled(union_obj) => {
+                        if need_archive_patch {
+                            let (syms, bytes, arch_paths) = match patch_archive_targets(&union_obj, &archive_targets) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    if trace {
+                                        eprintln!("nanorust-fastpath: archive patch err: {e}");
+                                    }
+                                    return None;
+                                }
+                            };
+                            total_symbols += syms;
+                            total_bytes += bytes;
+                            patched_paths.extend(arch_paths);
+                            need_archive_patch = false;
+                        }
                         let union_ref = &union_obj;
                         let retry_indices_ref = &retry_indices;
                         let bin_targets_ref = &bin_targets;
@@ -2715,10 +2859,181 @@ fn try_live_patch_root(
                             !slots.is_empty()
                         });
                     }
-                    DeltaResult::Failed | DeltaResult::HardRefused => {}
+                    DeltaResult::MissingCallee | DeltaResult::HardRefused => {
+                        return None;
+                    }
+                    DeltaResult::Failed => {}
                 }
             }
-            if !group_lists.is_empty() {
+            if group_lists.len() == 1 {
+                let slots = &group_lists[0];
+                let primary_slot = slots[0];
+                let (primary_sessions, complete) = &extra_sessions[primary_slot];
+                let allow_none = *complete;
+                let mut primary_res = compile_delta_object(
+                    full_table.as_ref(),
+                    &mut parsed_cache,
+                    &root_file,
+                    edition,
+                    local_static,
+                    slot_deps[primary_slot].clone(),
+                    panic_map.clone(),
+                    cfg.clone(),
+                    overflow_checks,
+                    fast_upstream_dirs.clone(),
+                    &only,
+                    allow_none,
+                    trace,
+                    start,
+                );
+                if matches!(
+                    primary_res,
+                    DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
+                ) {
+                    if local_shards_pruned {
+                        let full_local = map_shards(&session_dir);
+                        let rest = all_deps_static.split_off(local_check_end);
+                        all_deps_static = full_local;
+                        all_deps_static.extend(rest);
+                    }
+                    if !all_deps_loaded {
+                        append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
+                    }
+                    let mut full_primary = all_deps_static.clone();
+                    let mut full_crates = all_seen_crates.clone();
+                    let mut seen_sess: HashSet<&Path> = HashSet::new();
+                    for sess in primary_sessions {
+                        if seen_sess.insert(sess.as_path()) {
+                            full_primary.extend(map_shards(sess));
+                            if let Some(buf) = map_file(&sess.join(SESSION_RECORD)) {
+                                push_unique_record(&mut full_primary, buf, &mut full_crates);
+                            }
+                        }
+                    }
+                    primary_res = compile_delta_object(
+                        full_table.as_ref(),
+                        &mut parsed_cache,
+                        &root_file,
+                        edition,
+                        local_static,
+                        full_primary,
+                        panic_map.clone(),
+                        cfg.clone(),
+                        overflow_checks,
+                        upstream_shard_dirs.clone(),
+                        &only,
+                        allow_none,
+                        trace,
+                        start,
+                    );
+                }
+                match primary_res {
+                    DeltaResult::NoInstances => {
+                        if need_archive_patch {
+                            return None;
+                        }
+                    }
+                    DeltaResult::Compiled(bin_delta) => {
+                        if need_archive_patch {
+                            let (syms, bytes, arch_paths) = match patch_archive_targets(&bin_delta, &archive_targets) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    if trace {
+                                        eprintln!("nanorust-fastpath: archive patch err: {e}");
+                                    }
+                                    return None;
+                                }
+                            };
+                            total_symbols += syms;
+                            total_bytes += bytes;
+                            patched_paths.extend(arch_paths);
+                        }
+                        let retry_indices_ref = &retry_indices;
+                        let bin_targets_ref = &bin_targets;
+                        let slot_deps_ref = &slot_deps;
+                        let extra_sessions_ref = &extra_sessions;
+                        let full_table_ref = full_table.as_ref();
+                        let root_file_ref = root_file.as_str();
+                        let panic_ref = &panic_map;
+                        let cfg_ref = &cfg;
+                        let upstream_ref = &upstream_shard_dirs;
+                        let only_ref = &only;
+                        let bin_delta_ref = &bin_delta;
+                        let patch_one = |slot: usize| -> Option<Option<(usize, usize, usize)>> {
+                            let pos = retry_indices_ref[slot];
+                            let (_, bin_out, uplifts, _) = &bin_targets_ref[pos];
+                            let extra_refs: Vec<&Path> = uplifts.iter().map(PathBuf::as_path).collect();
+                            match patch::patch_binary_with(bin_delta_ref, bin_out, &extra_refs, false) {
+                                Ok(r) => Some(Some((pos, r.patched_symbols, r.bytes_written))),
+                                Err(e) => {
+                                    if slot == primary_slot {
+                                        if trace {
+                                            eprintln!("nanorust-fastpath: patch err ({}): {e}", bin_out.display());
+                                        }
+                                        return None;
+                                    }
+                                    let mut retry_cache = HashMap::new();
+                                    let fallback_delta = match compile_delta_object(
+                                        full_table_ref,
+                                        &mut retry_cache,
+                                        root_file_ref,
+                                        edition,
+                                        local_static,
+                                        slot_deps_ref[slot].clone(),
+                                        panic_ref.clone(),
+                                        cfg_ref.clone(),
+                                        overflow_checks,
+                                        upstream_ref.clone(),
+                                        only_ref,
+                                        extra_sessions_ref[slot].1,
+                                        trace,
+                                        start,
+                                    ) {
+                                        DeltaResult::Compiled(bytes) => bytes,
+                                        DeltaResult::NoInstances => return Some(None),
+                                        DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused => return None,
+                                    };
+                                    match patch::patch_binary_with(&fallback_delta, bin_out, &extra_refs, false) {
+                                        Ok(r) => Some(Some((pos, r.patched_symbols, r.bytes_written))),
+                                        Err(e2) => {
+                                            if trace {
+                                                eprintln!("nanorust-fastpath: patch err ({}): {e2}", bin_out.display());
+                                            }
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        let results: Vec<Option<Option<(usize, usize, usize)>>> = if slots.len() == 1 {
+                            vec![patch_one(slots[0])]
+                        } else {
+                            std::thread::scope(|inner| {
+                                let mut sub = Vec::with_capacity(slots.len());
+                                for &slot in slots {
+                                    sub.push(inner.spawn(move || patch_one(slot)));
+                                }
+                                sub.into_iter().map(|h| h.join().ok().flatten()).collect()
+                            })
+                        };
+                        for res in results {
+                            if let Some((pos, s, b)) = res? {
+                                total_symbols += s;
+                                total_bytes += b;
+                                if s > 0 {
+                                    let (_, bin_out, uplifts, _) = &bin_targets[pos];
+                                    patched_paths.push(bin_out.clone());
+                                    patched_paths.extend(uplifts.iter().cloned());
+                                }
+                            }
+                        }
+                    }
+                    DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused => return None,
+                }
+            } else if !group_lists.is_empty() {
+                if need_archive_patch {
+                    return None;
+                }
                 let group_results: Vec<Option<Vec<(usize, usize, usize)>>> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(group_lists.len());
                     for slots in &group_lists {
@@ -2729,6 +3044,7 @@ fn try_live_patch_root(
                         let root_file_ref = root_file.as_str();
                         let panic_clone = panic_map.clone();
                         let cfg_clone = cfg.clone();
+                        let fast_up_clone = fast_upstream_dirs.clone();
                         let upstream_clone = upstream_shard_dirs.clone();
                         let only_ref = &only;
                         let allow_none = *complete;
@@ -2748,7 +3064,7 @@ fn try_live_patch_root(
                                 panic_clone.clone(),
                                 cfg_clone.clone(),
                                 overflow_checks,
-                                upstream_clone.clone(),
+                                fast_up_clone,
                                 only_ref,
                                 allow_none,
                                 trace,
@@ -2756,7 +3072,7 @@ fn try_live_patch_root(
                             ) {
                                 DeltaResult::Compiled(bytes) => bytes,
                                 DeltaResult::NoInstances => return Some(Vec::new()),
-                                DeltaResult::Failed | DeltaResult::HardRefused => return None,
+                                DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused => return None,
                             };
                             let patch_one = |slot: usize| -> Option<Option<(usize, usize, usize)>> {
                                 let pos = retry_indices_ref[slot];
@@ -2790,7 +3106,7 @@ fn try_live_patch_root(
                                         ) {
                                             DeltaResult::Compiled(bytes) => bytes,
                                             DeltaResult::NoInstances => return Some(None),
-                                            DeltaResult::Failed | DeltaResult::HardRefused => return None,
+                                            DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused => return None,
                                         };
                                         match patch::patch_binary_with(&fallback_delta, bin_out, &extra_refs, false) {
                                             Ok(r) => Some(Some((pos, r.patched_symbols, r.bytes_written))),

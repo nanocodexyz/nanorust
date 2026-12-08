@@ -234,6 +234,30 @@ fn backend_delegates(config: &Config, backend: &Path) -> bool {
     found
 }
 
+fn backend_digest_cached(config: &Config, backend: &Path) -> nanorust::sha256::Digest {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(metadata) = fs::metadata(backend) {
+        let mut key_hasher = nanorust::sha256::Sha256::new();
+        key_hasher.field("path", backend.as_os_str().as_encoded_bytes());
+        key_hasher.field("size", &metadata.size().to_le_bytes());
+        key_hasher.field("mtime", &metadata.mtime_nsec().to_le_bytes());
+        key_hasher.field("mtime-seconds", &metadata.mtime().to_le_bytes());
+        let cached = config
+            .home
+            .join("backend")
+            .join(format!("digest-{}", &key_hasher.finish().hex()[..16]));
+        if let Ok(text) = fs::read_to_string(&cached)
+            && let Some(digest) = nanorust::sha256::Digest::from_hex(text.trim())
+        {
+            return digest;
+        }
+        let digest = nanorust::sha256::digest(&fs::read(backend).unwrap_or_default());
+        let _ = crate::store::write_atomic(&cached, format!("{}\n", digest.hex()).as_bytes(), 0o644);
+        return digest;
+    }
+    nanorust::sha256::digest(&fs::read(backend).unwrap_or_default())
+}
+
 fn rustdoc_link(exe: &Path) -> Option<PathBuf> {
     named_link(exe, "rustdoc")
 }
@@ -287,7 +311,7 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool, ir_libraries: bool) -
             .filter(|parent| parent.parent() == Some(config.home.join("backend").as_path()))
             .and_then(|parent| parent.file_name()?.to_str())
             .and_then(nanorust::sha256::Digest::from_hex);
-        let digest = installed.unwrap_or_else(|| nanorust::sha256::digest(&fs::read(backend).unwrap_or_default()));
+        let digest = installed.unwrap_or_else(|| backend_digest_cached(config, backend));
         hasher.field("backend", &digest.0);
     }
     let mut crates = config.llvm_crates.clone();

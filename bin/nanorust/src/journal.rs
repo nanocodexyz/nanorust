@@ -71,6 +71,43 @@ pub fn encode(environment: &Digest, entries: &[(String, Stamp)]) -> Vec<u8> {
     out
 }
 
+pub fn encode_arena(environment: &Digest, arena: &[u8], entries: &[(u32, u32, Stamp)]) -> Vec<u8> {
+    assert!(entries.len() <= ENTRIES_MAX);
+    assert!(entries.windows(2).all(|pair| {
+        let left = &arena[pair[0].0 as usize..(pair[0].0 + pair[0].1) as usize];
+        let right = &arena[pair[1].0 as usize..(pair[1].0 + pair[1].1) as usize];
+        left < right
+    }));
+    let paths: usize = entries.iter().map(|(_, len, _)| *len as usize).sum();
+    let mut out = Vec::with_capacity(HEADER_BYTES + entries.len() * ROW_BYTES + 4 + paths);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&environment.0);
+    out.extend_from_slice(&u32::try_from(entries.len()).expect("entry count fits u32").to_le_bytes());
+    out.extend_from_slice(&u32::try_from(paths).expect("path bytes fit u32").to_le_bytes());
+    for (_, _, stamp) in entries {
+        out.extend_from_slice(&stamp.size.to_le_bytes());
+    }
+    for (_, _, stamp) in entries {
+        out.extend_from_slice(&stamp.mtime.to_le_bytes());
+    }
+    for (_, _, stamp) in entries {
+        out.extend_from_slice(&stamp.ctime.to_le_bytes());
+    }
+    for (_, _, stamp) in entries {
+        out.extend_from_slice(&stamp.inode.to_le_bytes());
+    }
+    let mut offset = 0u32;
+    for (_, len, _) in entries {
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += *len;
+    }
+    out.extend_from_slice(&offset.to_le_bytes());
+    for &(start, len, _) in entries {
+        out.extend_from_slice(&arena[start as usize..(start + len) as usize]);
+    }
+    out
+}
+
 pub struct View<'a> {
     pub environment: Digest,
     count: usize,

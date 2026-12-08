@@ -495,10 +495,13 @@ fn modified(path: &Path) -> i128 {
 
 fn covered(by_key: &BTreeMap<String, Unit>, json_outputs: &BTreeSet<String>) -> bool {
     let known: BTreeSet<&String> = by_key.values().flat_map(|unit| unit.outputs.iter()).collect();
+    let uplifted: BTreeSet<&String> = by_key.values().flat_map(|unit| unit.uplifts.iter().map(|(_, dst)| dst)).collect();
     let produced: BTreeSet<(u64, u64)> = known.iter().filter_map(|output| inode(output)).collect();
-    json_outputs
-        .iter()
-        .all(|output| known.contains(output) || inode(output).is_some_and(|id| produced.contains(&id)))
+    json_outputs.iter().all(|output| {
+        known.contains(output)
+            || (uplifted.contains(output) && Path::new(output).exists())
+            || inode(output).is_some_and(|id| produced.contains(&id))
+    })
 }
 
 fn borrow(by_key: &mut BTreeMap<String, Unit>, siblings: &Path, own: &Path) {
@@ -562,6 +565,14 @@ pub fn collect(
             }
         }
     }
+    let mut prior_uplifts: BTreeMap<String, String> = BTreeMap::new();
+    for unit in by_key.values() {
+        for (src, dst) in &unit.uplifts {
+            if known.contains(src) {
+                prior_uplifts.entry(dst.clone()).or_insert_with(|| src.clone());
+            }
+        }
+    }
     let mut uplifts: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for output in json_outputs {
         if known.contains(output) {
@@ -569,6 +580,7 @@ pub fn collect(
         }
         let from = inode(output)
             .and_then(|id| produced.get(&id))
+            .or_else(|| prior_uplifts.get(output).filter(|_| Path::new(output).exists()))
             .ok_or_else(|| format!("no recorded rustc invocation produced {output}"))?;
         uplifts.entry(from.clone()).or_default().push((from.clone(), output.clone()));
     }
@@ -1018,86 +1030,110 @@ fn update_journals_live(
         }
         journal_patched = crate::noop::patch_stamps_in_place(&plan.path, info.journal_count, &patches);
     }
-    if !journal_patched && let Ok(mut bytes) = fs::read(&plan.path) {
-        let mut change_bytes: std::collections::HashSet<&[u8]> = changes.iter().map(String::as_bytes).collect();
-        for path in patched_paths {
-            change_bytes.insert(path.as_os_str().as_bytes());
-        }
-        let mut patches: Vec<(usize, Stamp)> = Vec::new();
-        let mut count = 0usize;
-        if let Some(view) = View::open(&bytes) {
-            count = view.len();
-            for index in 0..view.len() {
-                let raw = view.path(index);
-                if change_bytes.contains(raw) {
-                    let path = Path::new(std::ffi::OsStr::from_bytes(raw));
-                    let mut s = stamp(path);
-                    if s != Stamp::ABSENT && target.is_some_and(|t| path.starts_with(t)) {
-                        s.ctime = journal::CTIME_ANY;
+    std::thread::scope(|scope| {
+        let neutral_handle = scope.spawn(|| {
+            let neutral_file = crate::noop::neutral_path(plan);
+            if let Ok(mut existing_bytes) = fs::read(&neutral_file) {
+                let mut precomputed: BTreeMap<String, nanorust::sha256::Digest> = BTreeMap::new();
+                if let Some(list) = hint.and_then(|info| info.changed_rs.as_ref()) {
+                    for (_, path, _, digest) in list {
+                        if let Some(digest) = digest {
+                            precomputed.insert(nanorust_syntax::crate_table::normalize(path), *digest);
+                        }
                     }
-                    patches.push((index, s));
+                }
+                let mut all_patched = true;
+                let mut writes: Vec<(u64, nanorust::sha256::Digest)> = Vec::new();
+                for path in changes {
+                    let normalized = nanorust_syntax::crate_table::normalize(path);
+                    if !Path::new(&normalized).is_file() {
+                        all_patched = false;
+                        break;
+                    }
+                    let digest = precomputed.get(&normalized).copied().or_else(|| {
+                        let src = fs::read(&normalized).ok()?;
+                        crate::neutral::digest_of(&src)
+                    });
+                    if let Some(digest) = digest
+                        && let Some(offset) = crate::neutral::find_journal_offset(&existing_bytes, &normalized)
+                    {
+                        writes.push((offset, digest));
+                    }
+                }
+                if all_patched {
+                    if !writes.is_empty() && !crate::neutral::patch_journal_file_inplace(&neutral_file, &writes) {
+                        for (offset, digest) in writes {
+                            let pos = offset as usize;
+                            let hex = digest.hex();
+                            existing_bytes[pos..pos + 64].copy_from_slice(hex.as_bytes());
+                        }
+                        let _ = crate::store::write_atomic(&neutral_file, &existing_bytes, 0o644);
+                    }
+                } else {
+                    let mut updates: Vec<(String, Option<nanorust::sha256::Digest>)> = Vec::with_capacity(changes.len());
+                    for path in changes {
+                        let normalized = nanorust_syntax::crate_table::normalize(path);
+                        if !Path::new(&normalized).is_file() {
+                            updates.push((normalized, None));
+                        } else if let Some(digest) = precomputed.get(&normalized).copied().or_else(|| {
+                            let src = fs::read(&normalized).ok()?;
+                            crate::neutral::digest_of(&src)
+                        }) {
+                            updates.push((normalized, Some(digest)));
+                        }
+                    }
+                    if let Some(patched) = crate::neutral::patch_journal_bytes(&existing_bytes, &updates) {
+                        let _ = crate::store::write_atomic(&neutral_file, &patched, 0o644);
+                    }
                 }
             }
-        }
-        if !patches.is_empty() && !crate::noop::patch_stamps_in_place(&plan.path, count, &patches) {
-            for (index, current) in patches {
-                journal::patch_stamp(&mut bytes, index, current);
-            }
-            let _ = crate::store::write_atomic(&plan.path, &bytes, 0o644);
-        }
-    }
-    let neutral_file = crate::noop::neutral_path(plan);
-    if let Ok(mut existing_bytes) = fs::read(&neutral_file) {
-        let mut precomputed: BTreeMap<String, nanorust::sha256::Digest> = BTreeMap::new();
-        if let Some(list) = hint.and_then(|info| info.changed_rs.as_ref()) {
-            for (_, path, _, digest) in list {
-                if let Some(digest) = digest {
-                    precomputed.insert(nanorust_syntax::crate_table::normalize(path), *digest);
+        });
+        if !journal_patched && let Ok(mut bytes) = fs::read(&plan.path) {
+            let mut patches: Vec<(usize, Stamp)> = Vec::with_capacity(changes.len() + patched_paths.len());
+            let mut count = 0usize;
+            if let Some(view) = View::open(&bytes) {
+                count = view.len();
+                let lookup = |needle: &[u8]| -> Option<usize> {
+                    let mut lo = 0usize;
+                    let mut hi = count;
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        match view.path(mid).cmp(needle) {
+                            std::cmp::Ordering::Equal => return Some(mid),
+                            std::cmp::Ordering::Less => lo = mid + 1,
+                            std::cmp::Ordering::Greater => hi = mid,
+                        }
+                    }
+                    None
+                };
+                let mut add = |raw: &[u8]| {
+                    if let Some(index) = lookup(raw)
+                        && !patches.iter().any(|(existing, _)| *existing == index)
+                    {
+                        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+                        let mut s = stamp(path);
+                        if s != Stamp::ABSENT && target.is_some_and(|t| path.starts_with(t)) {
+                            s.ctime = journal::CTIME_ANY;
+                        }
+                        patches.push((index, s));
+                    }
+                };
+                for path in changes {
+                    add(path.as_bytes());
+                }
+                for path in patched_paths {
+                    add(path.as_os_str().as_bytes());
                 }
             }
-        }
-        let mut all_patched = true;
-        let mut writes: Vec<(u64, nanorust::sha256::Digest)> = Vec::new();
-        for path in changes {
-            let normalized = nanorust_syntax::crate_table::normalize(path);
-            if !Path::new(&normalized).is_file() {
-                all_patched = false;
-                break;
-            }
-            let digest = precomputed.get(&normalized).copied().or_else(|| {
-                let src = fs::read(&normalized).ok()?;
-                crate::neutral::digest_of(&src)
-            });
-            if let Some(digest) = digest
-                && let Some(offset) = crate::neutral::find_journal_offset(&existing_bytes, &normalized)
-            {
-                writes.push((offset, digest));
-            }
-        }
-        if all_patched {
-            if !writes.is_empty() && !crate::neutral::patch_journal_file_inplace(&neutral_file, &writes) {
-                for (offset, digest) in writes {
-                    let pos = offset as usize;
-                    let hex = digest.hex();
-                    existing_bytes[pos..pos + 64].copy_from_slice(hex.as_bytes());
+            if !patches.is_empty() && !crate::noop::patch_stamps_in_place(&plan.path, count, &patches) {
+                for (index, current) in patches {
+                    journal::patch_stamp(&mut bytes, index, current);
                 }
-                let _ = crate::store::write_atomic(&neutral_file, &existing_bytes, 0o644);
+                let _ = crate::store::write_atomic(&plan.path, &bytes, 0o644);
             }
-        } else if let Some(mut digests) = crate::neutral::decode_journal(&existing_bytes) {
-            for path in changes {
-                let normalized = nanorust_syntax::crate_table::normalize(path);
-                if !Path::new(&normalized).is_file() {
-                    digests.remove(&normalized);
-                } else if digests.contains_key(&normalized)
-                    && let Ok(src) = fs::read(&normalized)
-                    && let Some(digest) = crate::neutral::digest_of(&src)
-                {
-                    digests.insert(normalized, digest);
-                }
-            }
-            let _ = crate::store::write_atomic(&neutral_file, &crate::neutral::encode_journal(&digests), 0o644);
         }
-    }
+        let _ = neutral_handle.join();
+    });
 }
 
 fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes: &[String], target: Option<&Path>) {

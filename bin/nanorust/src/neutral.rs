@@ -441,6 +441,67 @@ pub fn encode_journal(digests: &BTreeMap<String, Digest>) -> Vec<u8> {
     out
 }
 
+pub fn expand_relative_journal(bytes: &[u8], ws_norm: &str) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (first, rest) = text.split_once('\n')?;
+    if first.trim_end_matches('\r') != JOURNAL_SCHEMA {
+        return None;
+    }
+    let lines_est = rest.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    let mut out = Vec::with_capacity(bytes.len() + lines_est * (ws_norm.len() + 1));
+    out.extend_from_slice(JOURNAL_SCHEMA.as_bytes());
+    out.push(b'\n');
+    let ws_bytes = ws_norm.as_bytes();
+    for line in rest.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (hex, rel) = line.split_once(' ')?;
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) || rel.is_empty() || rel.contains('\n') {
+            return None;
+        }
+        out.extend_from_slice(hex.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(ws_bytes);
+        out.push(b'/');
+        out.extend_from_slice(rel.as_bytes());
+        out.push(b'\n');
+    }
+    Some(out)
+}
+
+pub fn patch_journal_bytes(bytes: &[u8], updates: &[(String, Option<Digest>)]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (first, rest) = text.split_once('\n')?;
+    if first.trim_end_matches('\r') != JOURNAL_SCHEMA {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() + updates.len() * 128);
+    out.extend_from_slice(JOURNAL_SCHEMA.as_bytes());
+    out.push(b'\n');
+    for line in rest.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (hex, path) = line.split_once(' ')?;
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if let Some((_, replacement)) = updates.iter().find(|(p, _)| p == path) {
+            if let Some(digest) = replacement {
+                out.extend_from_slice(digest.hex().as_bytes());
+                out.push(b' ');
+                out.extend_from_slice(path.as_bytes());
+                out.push(b'\n');
+            }
+        } else {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    Some(out)
+}
+
 pub fn decode_journal(bytes: &[u8]) -> Option<BTreeMap<String, Digest>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
