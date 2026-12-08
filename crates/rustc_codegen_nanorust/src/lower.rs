@@ -37,11 +37,11 @@ pub struct FunctionCx<'m, 'tcx> {
     pub locals: IndexVec<Local, CPlace<'tcx>>,
     pub caller_location: Option<CValue<'tcx>>,
     pub exception: Option<Variable>,
-    pub pads: FxHashMap<BasicBlock, Block>,
-    pub terminate_pads: FxHashMap<(u8, Option<Span>), Block>,
+    pub pads: Vec<Option<Block>>,
+    pub terminate_pads: Vec<((u8, Option<Span>), Block)>,
     pub empty_cleanup: Vec<bool>,
     pub pending_unwind: Option<(UnwindAction, Span)>,
-    pub const_locals: FxHashMap<Local, &'tcx ConstOperand<'tcx>>,
+    pub const_locals: Vec<Option<&'tcx ConstOperand<'tcx>>>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub call_args: Vec<Value>,
     pub call_values: Vec<(CValue<'tcx>, bool)>,
@@ -143,10 +143,31 @@ fn is_noop_statement(kind: &StatementKind<'_>) -> bool {
     )
 }
 
-fn compute_empty_cleanup(mir: &Body<'_>, out: &mut Vec<bool>) {
+fn place_is_noop_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, place: Place<'tcx>) -> bool {
+    if place
+        .projection
+        .iter()
+        .any(|elem| matches!(elem, PlaceElem::Deref | PlaceElem::Index(_)))
+    {
+        return false;
+    }
+    let raw_ty = if place.projection.is_empty() {
+        fx.mir.local_decls[place.local].ty
+    } else {
+        place.ty(fx.mir, fx.tcx).ty
+    };
+    let mono_ty = fx.monomorphize_ty(raw_ty);
+    !fx.mcx.type_needs_drop(mono_ty)
+}
+
+fn compute_empty_cleanup<'tcx>(fx: &mut FunctionCx<'_, 'tcx>) {
+    let mir = fx.mir;
+    fx.empty_cleanup.clear();
+    if !mir.basic_blocks.iter().any(|data| data.is_cleanup) {
+        return;
+    }
     let n = mir.basic_blocks.len();
-    out.clear();
-    out.resize(n, false);
+    fx.empty_cleanup.resize(n, false);
     for (bb, data) in mir.basic_blocks.iter_enumerated() {
         if !data.is_cleanup {
             continue;
@@ -160,12 +181,23 @@ fn compute_empty_cleanup(mir: &Body<'_>, out: &mut Vec<bool>) {
             }
             match cur_data.terminator().kind {
                 TerminatorKind::UnwindResume => {
-                    out[bb.index()] = true;
+                    fx.empty_cleanup[bb.index()] = true;
                     break;
                 }
                 TerminatorKind::Goto { target, .. } => {
-                    if out[target.index()] {
-                        out[bb.index()] = true;
+                    if fx.empty_cleanup[target.index()] {
+                        fx.empty_cleanup[bb.index()] = true;
+                        break;
+                    }
+                    cur = target;
+                    steps += 1;
+                }
+                TerminatorKind::Drop { place, target, .. } => {
+                    if !place_is_noop_drop(fx, place) {
+                        break;
+                    }
+                    if fx.empty_cleanup[target.index()] {
+                        fx.empty_cleanup[bb.index()] = true;
                         break;
                     }
                     cur = target;
@@ -194,7 +226,7 @@ fn is_pure_zst_rvalue(rvalue: &Rvalue<'_>) -> bool {
     }
 }
 
-fn compute_cold_blocks<'tcx>(mir: &Body<'tcx>, reachable: &[bool], cold: &mut Vec<bool>, fast_debug: bool) {
+fn compute_cold_blocks<'tcx>(mcx: &ModuleCx<'tcx>, mir: &Body<'tcx>, reachable: &[bool], cold: &mut Vec<bool>, fast_debug: bool) {
     let count = mir.basic_blocks.len();
     cold.clear();
     cold.resize(count, false);
@@ -207,13 +239,23 @@ fn compute_cold_blocks<'tcx>(mir: &Body<'tcx>, reachable: &[bool], cold: &mut Ve
             continue;
         }
         if !fast_debug {
-            let is_cold_term = matches!(
-                &data.terminator().kind,
+            let is_cold_term = match &data.terminator().kind {
                 TerminatorKind::Unreachable
-                    | TerminatorKind::UnwindResume
-                    | TerminatorKind::UnwindTerminate(_)
-                    | TerminatorKind::Call { target: None, .. }
-            );
+                | TerminatorKind::UnwindResume
+                | TerminatorKind::UnwindTerminate(_)
+                | TerminatorKind::Call { target: None, .. } => true,
+                TerminatorKind::Call {
+                    func: Operand::Constant(constant),
+                    ..
+                } => {
+                    if let ty::FnDef(def_id, _) = *constant.const_.ty().kind() {
+                        mcx.fn_attr_summary(ty::InstanceKind::Item(def_id)).cold
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
             if is_cold_term && index != 0 {
                 cold[index] = true;
                 any_cold = true;
@@ -265,25 +307,54 @@ fn compute_cold_blocks<'tcx>(mir: &Body<'tcx>, reachable: &[bool], cold: &mut Ve
     }
 }
 
-fn compute_reachable(
-    mir: &Body<'_>,
-    mono_reachable: &rustc_index::bit_set::DenseBitSet<BasicBlock>,
-    empty_cleanup: &[bool],
-    unwind: bool,
-    worklist: &mut Vec<BasicBlock>,
-    reachable: &mut Vec<bool>,
-) {
+fn eval_const_bits<'tcx>(fx: &FunctionCx<'_, 'tcx>, constant: &ConstOperand<'tcx>) -> Option<u128> {
+    let value = fx.monomorphize_const(constant.const_);
+    let mir::ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int)) = fx.mcx.eval_const(value, constant.span)? else {
+        return None;
+    };
+    Some(int.to_bits(int.size()))
+}
+
+fn const_mono_switchint<'a, 'tcx>(fx: &FunctionCx<'_, 'tcx>, block: &'a BasicBlockData<'tcx>) -> Option<(u128, &'a SwitchTargets)> {
+    let TerminatorKind::SwitchInt { discr, targets } = &block.terminator().kind else {
+        return None;
+    };
+    let place = match discr {
+        Operand::Constant(constant) => return Some((eval_const_bits(fx, constant)?, targets)),
+        Operand::RuntimeChecks(check) => return Some((u128::from(check.value(fx.tcx.sess)), targets)),
+        Operand::Move(place) | Operand::Copy(place) => place,
+    };
+    let last_stmt = block
+        .statements
+        .iter()
+        .rev()
+        .find(|stmt| !matches!(stmt.kind, StatementKind::StorageDead(_) | StatementKind::StorageLive(_)))?;
+    let (lhs, rvalue) = last_stmt.kind.as_assign()?;
+    if place != lhs {
+        return None;
+    }
+    match rvalue {
+        Rvalue::Use(Operand::Constant(constant), _) => Some((eval_const_bits(fx, constant)?, targets)),
+        Rvalue::Use(Operand::RuntimeChecks(check), _) => Some((u128::from(check.value(fx.tcx.sess)), targets)),
+        _ => None,
+    }
+}
+
+fn assert_always_succeeds<'tcx>(fx: &FunctionCx<'_, 'tcx>, cond: &Operand<'tcx>, expected: bool) -> bool {
+    match cond {
+        Operand::Constant(constant) => eval_const_bits(fx, constant).is_some_and(|bits| (bits != 0) == expected),
+        Operand::RuntimeChecks(check) => check.value(fx.tcx.sess) == expected,
+        _ => false,
+    }
+}
+
+fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<BasicBlock>, reachable: &mut Vec<bool>) {
+    let mir = fx.mir;
+    let unwind = fx.mcx.unwind;
     let n = mir.basic_blocks.len();
     reachable.clear();
     reachable.resize(n, false);
-    if !mono_reachable.contains(START_BLOCK) {
-        return;
-    }
-    let prune_cleanup = !unwind || empty_cleanup.iter().any(|&v| v);
-    if !prune_cleanup {
-        for bb in mono_reachable.iter() {
-            reachable[bb.index()] = true;
-        }
+    if n == 0 {
         return;
     }
     worklist.clear();
@@ -292,18 +363,61 @@ fn compute_reachable(
     while let Some(bb) = worklist.pop() {
         let data = &mir.basic_blocks[bb];
         let term = data.terminator();
+        match &term.kind {
+            TerminatorKind::SwitchInt { .. } => {
+                if let Some((bits, targets)) = const_mono_switchint(fx, data) {
+                    let succ = targets.target_for_value(bits);
+                    if (unwind || !mir.basic_blocks[succ].is_cleanup) && !reachable[succ.index()] {
+                        reachable[succ.index()] = true;
+                        worklist.push(succ);
+                    }
+                    continue;
+                }
+            }
+            TerminatorKind::Drop {
+                place,
+                target,
+                unwind: UnwindAction::Cleanup(_),
+                ..
+            } if unwind => {
+                if place_is_noop_drop(fx, *place) {
+                    let succ = *target;
+                    if !reachable[succ.index()] {
+                        reachable[succ.index()] = true;
+                        worklist.push(succ);
+                    }
+                    continue;
+                }
+            }
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                msg,
+                target,
+                unwind: UnwindAction::Cleanup(_),
+                ..
+            } if unwind
+                && ((!fx.tcx.sess.overflow_checks() && msg.is_optional_overflow_check())
+                    || assert_always_succeeds(fx, cond, *expected)) =>
+            {
+                let succ = *target;
+                if !reachable[succ.index()] {
+                    reachable[succ.index()] = true;
+                    worklist.push(succ);
+                }
+                continue;
+            }
+            _ => {}
+        }
         let elided_unwind = if unwind {
             match term.unwind() {
-                Some(UnwindAction::Cleanup(target)) if empty_cleanup.get(target.index()).copied().unwrap_or(false) => Some(*target),
+                Some(UnwindAction::Cleanup(target)) if fx.empty_cleanup.get(target.index()).copied().unwrap_or(false) => Some(*target),
                 _ => None,
             }
         } else {
             None
         };
         for succ in term.successors() {
-            if !mono_reachable.contains(succ) {
-                continue;
-            }
             if !unwind && mir.basic_blocks[succ].is_cleanup {
                 continue;
             }
@@ -430,10 +544,10 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     scratch.locals.clear();
     scratch.locals.reserve(mir.local_decls.len());
     scratch.pads.clear();
+    scratch.pads.resize(mir.basic_blocks.len(), None);
     scratch.terminate_pads.clear();
     scratch.empty_cleanup.clear();
     scratch.worklist.clear();
-    scratch.const_locals.clear();
     scratch.mono_tys.clear();
     scratch.call_args.clear();
     scratch.call_values.clear();
@@ -443,7 +557,6 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     let mut layouts = std::mem::take(&mut scratch.layouts);
     let mut needs_addr = std::mem::take(&mut scratch.needs_addr);
     let mut const_stores = std::mem::take(&mut scratch.const_stores);
-    let mut const_operands = std::mem::take(&mut scratch.const_operands);
     let mut const_disqualified = std::mem::take(&mut scratch.const_disqualified);
     let mut worklist = std::mem::take(&mut scratch.worklist);
     let mut reachable = std::mem::take(&mut scratch.reachable);
@@ -469,7 +582,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         terminate_pads: scratch.terminate_pads,
         empty_cleanup: scratch.empty_cleanup,
         pending_unwind: None,
-        const_locals: scratch.const_locals,
+        const_locals: scratch.const_operands,
         mono_tys: scratch.mono_tys,
         call_args: scratch.call_args,
         call_values: scratch.call_values,
@@ -481,7 +594,6 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         &mut layouts,
         &mut needs_addr,
         &mut const_stores,
-        &mut const_operands,
         &mut const_disqualified,
         &mut worklist,
         &mut reachable,
@@ -525,7 +637,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         layouts,
         needs_addr,
         const_stores,
-        const_operands,
+        const_operands: const_locals,
         const_disqualified,
         entry_params,
         call_results,
@@ -533,7 +645,6 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         terminate_pads,
         empty_cleanup,
         worklist,
-        const_locals,
         mono_tys,
         call_args,
         call_values,
@@ -666,7 +777,6 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         layouts_buf: &mut Vec<TyAndLayout<'tcx>>,
         needs_addr_buf: &mut Vec<bool>,
         const_stores_buf: &mut Vec<u32>,
-        const_operands_buf: &mut Vec<Option<&'tcx ConstOperand<'tcx>>>,
         const_disqualified_buf: &mut Vec<bool>,
         worklist: &mut Vec<BasicBlock>,
         reachable: &mut Vec<bool>,
@@ -702,10 +812,9 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             }
         } else {
             if self.mcx.unwind {
-                compute_empty_cleanup(mir, &mut self.empty_cleanup);
+                compute_empty_cleanup(self);
             }
-            let mono = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
-            compute_reachable(mir, &mono, &self.empty_cleanup, self.mcx.unwind, worklist, reachable);
+            compute_reachable(self, worklist, reachable);
         }
         let mut reachable_count = 0usize;
         for &is_reach in reachable.iter() {
@@ -734,8 +843,8 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         field_checks.clear();
         const_stores_buf.clear();
         const_stores_buf.resize(local_count, 0);
-        const_operands_buf.clear();
-        const_operands_buf.resize(local_count, None);
+        self.const_locals.clear();
+        self.const_locals.resize(local_count, None);
         const_disqualified_buf.clear();
         const_disqualified_buf.resize(local_count, false);
         let mut scan = BodyScan {
@@ -745,14 +854,14 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             needs_addr: IndexVec::from_raw(std::mem::take(needs_addr_buf)),
             field_checks,
             stores: IndexVec::from_raw(std::mem::take(const_stores_buf)),
-            constants: IndexVec::from_raw(std::mem::take(const_operands_buf)),
+            constants: IndexVec::from_raw(std::mem::take(&mut self.const_locals)),
             disqualified: IndexVec::from_raw(std::mem::take(const_disqualified_buf)),
         };
         scan.visit_body(mir);
         let BodyScan {
             mut needs_addr,
             stores,
-            constants,
+            mut constants,
             disqualified,
             ..
         } = scan;
@@ -803,25 +912,31 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             }
         }
         if has_const_candidate {
+            constants[RETURN_PLACE] = None;
+            for local in mir.args_iter() {
+                constants[local] = None;
+            }
             for local in mir.vars_and_temps_iter() {
-                if !local_used[local.index()] {
+                if constants[local].is_none() {
                     continue;
                 }
                 let layout = layouts[local];
-                let ty = layout.ty;
-                if stores[local] == 1
+                let keep = local_used[local.index()]
+                    && stores[local] == 1
                     && !disqualified[local]
                     && matches!(layout.backend_repr, BackendRepr::Memory { .. })
                     && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
-                    && self.mcx.type_const_flags(ty) == 1
-                    && let Some(constant) = constants[local]
-                {
-                    self.const_locals.insert(local, constant);
+                    && self.mcx.type_const_flags(layout.ty) == 1;
+                if !keep {
+                    constants[local] = None;
                 }
             }
+            self.const_locals = constants.raw;
+        } else {
+            constants.raw.clear();
+            self.const_locals = constants.raw;
         }
         *const_stores_buf = stores.raw;
-        *const_operands_buf = constants.raw;
         *const_disqualified_buf = disqualified.raw;
         let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used.as_slice());
         *layouts_buf = layouts.raw;
@@ -829,7 +944,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         prelude_res?;
         let start = self.block(START_BLOCK);
         self.b.jump(start, &[]);
-        compute_cold_blocks(mir, reachable, cold, self.mcx.fast_debug);
+        compute_cold_blocks(self.mcx, mir, reachable, cold, self.mcx.fast_debug);
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
             if !reachable[bb.index()] {
                 continue;
@@ -879,7 +994,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             StatementKind::Assign(assign) => {
                 let (place, rvalue) = &**assign;
                 if place.projection.is_empty() {
-                    if self.const_locals.contains_key(&place.local) {
+                    if self.const_locals.get(place.local.index()).copied().flatten().is_some() {
                         return Ok(());
                     }
                     if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue
@@ -906,12 +1021,22 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                         return unsupported("copy_nonoverlapping through a non-pointer");
                     };
                     let elem_size = self.layout_of(pointee).size.bytes();
+                    if elem_size == 0 {
+                        return Ok(());
+                    }
                     let dst = dst.load_scalar(self)?;
                     let src = self.lower_operand(src)?.load_scalar(self)?;
                     let count = self.lower_operand(count)?.load_scalar(self)?;
                     let count = self.convert_int(count, Type::Ptr, false)?;
-                    let size = self.b.iconst(Type::Ptr, u128::from(elem_size));
-                    let bytes = self.b.binary(BinaryOp::Imul, count, size);
+                    let bytes = if elem_size == 1 {
+                        count
+                    } else if elem_size.is_power_of_two() {
+                        let shift = self.b.iconst(Type::Ptr, u128::from(elem_size.trailing_zeros()));
+                        self.b.binary(BinaryOp::Ishl, count, shift)
+                    } else {
+                        let size = self.b.iconst(Type::Ptr, u128::from(elem_size));
+                        self.b.binary(BinaryOp::Imul, count, size)
+                    };
                     self.b.memcpy(dst, src, bytes);
                     Ok(())
                 }
@@ -1106,6 +1231,19 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 let Some(times) = self.monomorphize(times).try_to_target_usize(self.tcx) else {
                     return unsupported("repeat count not known after monomorphization");
                 };
+                if dest.layout.is_zst() || times == 0 {
+                    return Ok(());
+                }
+                if times > 1
+                    && let Operand::Constant(constant) = operand
+                    && let Some(fill_byte) = self.repeat_fill_byte(constant)
+                {
+                    let (ptr, _) = dest.addr()?;
+                    let byte = self.b.iconst(Type::I8, u128::from(fill_byte));
+                    let len = self.b.iconst(Type::Ptr, u128::from(dest.layout.size.bytes()));
+                    self.b.memset(ptr, byte, len);
+                    return Ok(());
+                }
                 let operand = self.lower_operand(operand)?;
                 self.lower_repeat(dest, operand, times)
             }
@@ -1139,6 +1277,9 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 for (index, operand) in operands.iter_enumerated() {
                     let field = active_field.unwrap_or(index);
                     let value = self.lower_operand(operand)?;
+                    if value.layout.is_zst() {
+                        continue;
+                    }
                     let target = if is_array {
                         variant_dest.place_constant_index(self, u64::from(field.as_u32()))?
                     } else {
@@ -1244,8 +1385,57 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         Ok(())
     }
 
+    fn repeat_fill_byte(&mut self, constant: &ConstOperand<'tcx>) -> Option<u8> {
+        let value = self.monomorphize_const(constant.const_);
+        let ty = value.ty();
+        let layout = self.layout_of(ty);
+        if layout.is_unsized() || layout.is_zst() {
+            return None;
+        }
+        let evaluated = self.mcx.eval_const(value, constant.span)?;
+        match evaluated {
+            mir::ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int)) => {
+                if int.size() != layout.size {
+                    return None;
+                }
+                let bits = int.to_bits(int.size());
+                if bits == 0 {
+                    return Some(0);
+                }
+                let byte = (bits & 0xff) as u8;
+                let mut acc = 0u128;
+                for _ in 0..int.size().bytes() {
+                    acc = (acc << 8) | u128::from(byte);
+                }
+                (bits == acc).then_some(byte)
+            }
+            mir::ConstValue::Indirect { alloc_id, offset } => {
+                let rustc_middle::mir::interpret::GlobalAlloc::Memory(alloc) = self.mcx.global_alloc(alloc_id) else {
+                    return None;
+                };
+                let inner = alloc.inner();
+                if !inner.provenance().ptrs().is_empty() {
+                    return None;
+                }
+                let start = usize::try_from(offset.bytes()).ok()?;
+                let len = usize::try_from(layout.size.bytes()).ok()?;
+                let end = start.checked_add(len)?;
+                if end > inner.len() {
+                    return None;
+                }
+                let bytes = inner.inspect_with_uninit_and_ptr_outside_interpreter(start..end);
+                let first = *bytes.first()?;
+                bytes.iter().all(|&b| b == first).then_some(first)
+            }
+            _ => None,
+        }
+    }
+
     pub fn set_discriminant(&mut self, place: CPlace<'tcx>, variant: VariantIdx) -> R<()> {
         let layout = place.layout;
+        if matches!(layout.variants, Variants::Single { .. }) {
+            return Ok(());
+        }
         if self.mcx.variant_layout(layout, variant).is_uninhabited() {
             return Ok(());
         }
@@ -1650,8 +1840,8 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 if self.empty_cleanup.get(bb.index()).copied().unwrap_or(false) {
                     return Ok(None);
                 }
-                if let Some(pad) = self.pads.get(&bb) {
-                    return Ok(Some(*pad));
+                if let Some(pad) = self.pads[bb.index()] {
+                    return Ok(Some(pad));
                 }
                 let saved = self.b.current_block();
                 let pad = self.b.create_block();
@@ -1662,7 +1852,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 self.b.def_var(var, exception);
                 let target = self.block(bb);
                 self.b.jump(target, &[]);
-                self.pads.insert(bb, pad);
+                self.pads[bb.index()] = Some(pad);
                 if let Some(saved) = saved {
                     self.b.switch_to_block(saved);
                 }
@@ -1676,8 +1866,8 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     UnwindTerminateReason::InCleanup => 1u8,
                 };
                 let key = (tag, needs_span.then_some(span));
-                if let Some(pad) = self.terminate_pads.get(&key) {
-                    return Ok(Some(*pad));
+                if let Some(&(_, pad)) = self.terminate_pads.iter().find(|&&(k, _)| k == key) {
+                    return Ok(Some(pad));
                 }
                 let saved = self.b.current_block();
                 let pad = self.b.create_block();
@@ -1685,7 +1875,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 self.b.set_cold(pad);
                 self.b.switch_to_block(pad);
                 self.panic_lang_item(reason.lang_item(), &[], span)?;
-                self.terminate_pads.insert(key, pad);
+                self.terminate_pads.push((key, pad));
                 if let Some(saved) = saved {
                     self.b.switch_to_block(saved);
                 }
@@ -1710,12 +1900,17 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } => Some((*unwind, source_info.span)),
             _ => None,
         };
-        let result = self.lower_terminator_kind(terminator, source_info);
+        let result = self.lower_terminator_kind(data, terminator, source_info);
         self.pending_unwind = None;
         result
     }
 
-    fn lower_terminator_kind(&mut self, terminator: &'tcx Terminator<'tcx>, source_info: SourceInfo) -> R<()> {
+    fn lower_terminator_kind(
+        &mut self,
+        data: &'tcx BasicBlockData<'tcx>,
+        terminator: &'tcx Terminator<'tcx>,
+        source_info: SourceInfo,
+    ) -> R<()> {
         match &terminator.kind {
             TerminatorKind::Goto { target, .. } => {
                 let block = self.block(*target);
@@ -1731,7 +1926,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 unwind,
             } => {
                 let target = self.block(*target);
-                if !self.tcx.sess.overflow_checks() && msg.is_optional_overflow_check() {
+                if (!self.tcx.sess.overflow_checks() && msg.is_optional_overflow_check()) || assert_always_succeeds(self, cond, *expected) {
                     self.b.jump(target, &[]);
                     return Ok(());
                 }
@@ -1778,6 +1973,11 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 }
             }
             TerminatorKind::SwitchInt { discr, targets } => {
+                if let Some((bits, targets)) = const_mono_switchint(self, data) {
+                    let target = self.block(targets.target_for_value(bits));
+                    self.b.jump(target, &[]);
+                    return Ok(());
+                }
                 let discr_value = self.lower_operand(discr)?;
                 let is_bool = discr_value.layout.ty == self.tcx.types.bool;
                 let discr = discr_value.load_scalar(self)?;
@@ -1855,6 +2055,16 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 crate::abi::lower_return(self)
             }
             TerminatorKind::Drop { place, target, .. } => {
+                let noop = if place.projection.is_empty() {
+                    !self.mcx.type_needs_drop(self.locals[place.local].layout.ty)
+                } else {
+                    place_is_noop_drop(self, *place)
+                };
+                if noop {
+                    let target = self.block(*target);
+                    self.b.jump(target, &[]);
+                    return Ok(());
+                }
                 let place = self.lower_place(*place)?;
                 let target = self.block(*target);
                 crate::abi::lower_drop(self, source_info, place, target)

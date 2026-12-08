@@ -107,7 +107,7 @@ pub fn const_u32s<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) 
     let ConstValue::Indirect { alloc_id, offset } = evaluated else {
         return unsupported("SIMD shuffle indices without memory");
     };
-    let GlobalAlloc::Memory(alloc) = fx.tcx.global_alloc(alloc_id) else {
+    let GlobalAlloc::Memory(alloc) = fx.mcx.global_alloc(alloc_id) else {
         return unsupported("SIMD shuffle indices outside memory");
     };
     let alloc = alloc.inner();

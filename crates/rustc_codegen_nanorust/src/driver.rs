@@ -1228,20 +1228,21 @@ impl WriteBackendMethods for Driver {
         modules: Vec<FatLtoInput<Self>>,
     ) -> CompiledModule {
         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
-        let mut parts: Vec<NanoModule> = Vec::with_capacity(modules.len());
-        let mut name = None;
+        let mut named: Vec<(String, NanoModule)> = Vec::with_capacity(modules.len());
         for input in modules {
             match input {
                 FatLtoInput::InMemory(module) => {
-                    name.get_or_insert(module.name.clone());
-                    parts.push(module.module_llvm);
+                    named.push((module.name, module.module_llvm));
                 }
                 FatLtoInput::Serialized { .. } => dcx.handle().fatal(format!(
                     "{UNSUPPORTED_PREFIX} -C lto with modules cached by incremental compilation"
                 )),
             }
         }
-        let name = format!("{}.lto", name.unwrap_or_else(|| "lto".to_string()));
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        let first_name = named.first().map(|(n, _)| n.clone());
+        let parts: Vec<NanoModule> = named.into_iter().map(|(_, m)| m).collect();
+        let name = format!("{}.lto", first_name.unwrap_or_else(|| "lto".to_string()));
         let emitted = match crate::ltocache::fat_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto) {
             Ok(crate::ltocache::Output::Object(bytes)) => write_compiled(cgcx, bytes, ModuleKind::Regular, name),
             Ok(crate::ltocache::Output::Module(module)) => emit_module(cgcx, *module, ModuleKind::Regular, name),
@@ -1259,8 +1260,7 @@ impl WriteBackendMethods for Driver {
         each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<ThinLtoInput<Self>>,
     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
-        let mut parts: Vec<NanoModule> = Vec::with_capacity(modules.len());
-        let mut name = None;
+        let mut named: Vec<(String, NanoModule)> = Vec::with_capacity(modules.len());
         for input in modules {
             let ThinLtoInput::Red {
                 name: part_name,
@@ -1271,14 +1271,17 @@ impl WriteBackendMethods for Driver {
                     "{UNSUPPORTED_PREFIX} thin LTO with modules cached by incremental compilation"
                 ));
             };
-            name.get_or_insert(part_name);
             let Some(module) = buffer.0.into_inner().ok().flatten() else {
                 dcx.fatal("nanorust: thin LTO module taken twice");
             };
-            parts.push(module);
+            named.push((part_name, module));
         }
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        let first_name = named.first().map(|(n, _)| n.clone());
+        let parts: Vec<NanoModule> = named.into_iter().map(|(_, m)| m).collect();
         let merged = merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).unwrap_or_else(|error| dcx.fatal(error));
-        let name = std::ffi::CString::new(format!("{}.lto", name.unwrap_or_else(|| "thin".to_string()))).expect("module names have no NUL");
+        let name =
+            std::ffi::CString::new(format!("{}.lto", first_name.unwrap_or_else(|| "thin".to_string()))).expect("module names have no NUL");
         let shared = Arc::new(ThinShared {
             data: (),
             modules: vec![SerializedModule::Local(NanoBuffer(std::sync::Mutex::new(Some(merged))))],

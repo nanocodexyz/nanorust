@@ -391,7 +391,7 @@ pub fn prelude<'tcx>(
             });
             continue;
         }
-        if let Some(constant) = fx.const_locals.get(&local).copied() {
+        if let Some(constant) = fx.const_locals.get(local.index()).copied().flatten() {
             let value = crate::constant::lower_constant(fx, constant)?;
             if let CValueInner::Ref(ptr, None) = value.inner {
                 fx.locals.push(CPlace::for_ptr(ptr, layouts[local]));
@@ -889,6 +889,11 @@ fn method_of_dyn<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, mut arg: CValue<'tcx>, ind
 
 pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceInfo, place: CPlace<'tcx>, target: Block) -> R<()> {
     let ty = place.layout.ty;
+    let drop_instance = fx.mcx.resolve_drop_glue(ty);
+    if let InstanceKind::Shim(ShimKind::DropGlue(_, None)) = drop_instance.def {
+        fx.b.jump(target, &[]);
+        return Ok(());
+    }
     let place = if let CPlaceInner::Vars(_) = place.inner {
         let value = place.to_cvalue(fx)?;
         let temp = CPlace::new_stack_slot(fx, place.layout)?;
@@ -897,11 +902,6 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
     } else {
         place
     };
-    let drop_instance = fx.mcx.resolve_drop_glue(ty);
-    if let InstanceKind::Shim(ShimKind::DropGlue(_, None)) = drop_instance.def {
-        fx.b.jump(target, &[]);
-        return Ok(());
-    }
     match ty.kind() {
         ty::Dynamic(..) => {
             let (ptr, Some(vtable)) = place.addr()? else {
@@ -918,8 +918,7 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
                 args: drop_instance.args,
             };
             let fn_abi = fx.fn_abi_of_instance(virtual_drop, ty::List::empty());
-            let sig = fx.mcx.signature_of(fn_abi)?;
-            let sig_id = fx.mcx.module.add_sig(sig);
+            let sig_id = fx.mcx.intern_sig_of(fn_abi)?;
             let mut results = std::mem::take(&mut fx.call_results);
             let call_res = emit_call_returns(fx, Callee::Indirect(sig_id), &[], &[drop_fn, ptr], fn_abi.can_unwind, &mut results);
             fx.call_results = results;

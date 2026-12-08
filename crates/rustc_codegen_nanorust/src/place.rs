@@ -480,16 +480,39 @@ impl<'tcx> CPlace<'tcx> {
             ty::Str => (fx.layout_of(fx.tcx.types.u8), self.addr()?.0),
             _ => return unsupported(format!("index into {}", self.layout.ty)),
         };
+        let elem_bytes = elem_layout.size.bytes();
+        if elem_bytes == 0 {
+            return Ok(CPlace::for_ptr(base, elem_layout));
+        }
         let index = fx.convert_int(index, Type::Ptr, false)?;
-        let size = fx.b.iconst(Type::Ptr, u128::from(elem_layout.size.bytes()));
-        let scaled = fx.b.binary(BinaryOp::Imul, index, size);
+        let scaled = if elem_bytes == 1 {
+            index
+        } else if elem_bytes.is_power_of_two() {
+            let shift = fx.b.iconst(Type::Ptr, u128::from(elem_bytes.trailing_zeros()));
+            fx.b.binary(BinaryOp::Ishl, index, shift)
+        } else {
+            let size = fx.b.iconst(Type::Ptr, u128::from(elem_bytes));
+            fx.b.binary(BinaryOp::Imul, index, size)
+        };
         let addr = fx.b.binary(BinaryOp::Iadd, base, scaled);
         Ok(CPlace::for_ptr(addr, elem_layout))
     }
 
     pub fn place_constant_index(self, fx: &mut FunctionCx<'_, 'tcx>, index: u64) -> R<CPlace<'tcx>> {
-        let index = fx.b.iconst(Type::Ptr, u128::from(index));
-        self.place_index(fx, index)
+        let (elem_layout, base) = match self.layout.ty.kind() {
+            ty::Array(elem, _) => (fx.layout_of(*elem), self.addr()?.0),
+            ty::Slice(elem) => (fx.layout_of(*elem), self.addr()?.0),
+            ty::Str => (fx.layout_of(fx.tcx.types.u8), self.addr()?.0),
+            _ => return unsupported(format!("index into {}", self.layout.ty)),
+        };
+        let offset = index.saturating_mul(elem_layout.size.bytes());
+        let addr = if let Ok(signed) = i64::try_from(offset) {
+            fx.ptr_offset(base, signed)
+        } else {
+            let off = fx.b.iconst(Type::Ptr, u128::from(offset));
+            fx.b.binary(BinaryOp::Iadd, base, off)
+        };
+        Ok(CPlace::for_ptr(addr, elem_layout))
     }
 
     pub fn place_deref(self, fx: &mut FunctionCx<'_, 'tcx>) -> R<CPlace<'tcx>> {

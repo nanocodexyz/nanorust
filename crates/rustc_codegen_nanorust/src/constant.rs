@@ -45,7 +45,7 @@ pub fn lower_const_value<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: ConstValue,
         }
         ConstValue::Scalar(Scalar::Ptr(pointer, _)) => {
             let (provenance, offset) = pointer.prov_and_relative_offset();
-            let base = match fx.tcx.global_alloc(provenance.alloc_id()) {
+            let base = match fx.mcx.global_alloc(provenance.alloc_id()) {
                 GlobalAlloc::Memory(alloc) => {
                     if alloc.inner().len() == 0 {
                         fx.b.iconst(Type::Ptr, u128::from(alloc.inner().align.bytes()))
@@ -96,7 +96,7 @@ pub fn lower_const_value<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: ConstValue,
 }
 
 fn pointer_for_alloc(fx: &mut FunctionCx<'_, '_>, alloc_id: AllocId) -> R<Value> {
-    let GlobalAlloc::Memory(alloc) = fx.tcx.global_alloc(alloc_id) else {
+    let GlobalAlloc::Memory(alloc) = fx.mcx.global_alloc(alloc_id) else {
         return unsupported("constant pointing at a non-memory allocation");
     };
     let data = data_for_alloc(fx.mcx, alloc_id, alloc.inner().mutability)?;
@@ -114,7 +114,7 @@ fn hash_alloc<'tcx>(
 ) -> bool {
     use std::hash::Hasher;
     let tcx = mcx.tcx;
-    match tcx.global_alloc(alloc_id) {
+    match mcx.global_alloc(alloc_id) {
         GlobalAlloc::Memory(alloc) => {
             let alloc = alloc.inner();
             if alloc.mutability.is_mut() || depth == 0 {
@@ -258,7 +258,7 @@ pub fn define_static(mcx: &mut ModuleCx<'_>, def_id: DefId, linkage: Linkage, vi
 }
 
 pub fn thread_local_ref<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, def_id: DefId, layout: TyAndLayout<'tcx>) -> R<CValue<'tcx>> {
-    let pointer = if !def_id.is_local() && fx.tcx.needs_thread_local_shim(def_id) {
+    let pointer = if !def_id.is_local() && fx.mcx.needs_thread_local_shim(def_id) {
         let instance = Instance {
             def: ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(def_id)),
             args: ty::GenericArgs::empty(),
@@ -280,7 +280,7 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
         }
         let (id, alloc) = match item {
             TodoItem::Alloc(alloc_id) => {
-                let GlobalAlloc::Memory(alloc) = tcx.global_alloc(alloc_id) else {
+                let GlobalAlloc::Memory(alloc) = mcx.global_alloc(alloc_id) else {
                     return unsupported("allocation that is not memory");
                 };
                 (mcx.allocs[&alloc_id], alloc)
@@ -318,7 +318,7 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
             let Ok(addend) = read_target_uint(tcx.data_layout.endian, &bytes[at..at + pointer_bytes]) else {
                 return unsupported("unreadable pointer in a constant");
             };
-            let target = match tcx.global_alloc(provenance.alloc_id()) {
+            let target = match mcx.global_alloc(provenance.alloc_id()) {
                 GlobalAlloc::Function { instance, .. } => SymbolRef::Func(mcx.get_func(instance)?),
                 GlobalAlloc::Memory(target) => SymbolRef::Data(data_for_alloc(mcx, provenance.alloc_id(), target.inner().mutability)?),
                 GlobalAlloc::VTable(vtable_ty, dyn_ty) => {
