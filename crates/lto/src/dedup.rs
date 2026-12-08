@@ -165,26 +165,42 @@ fn resolve_sym(target: SymbolRef, func_alias: &[FuncId], data_alias: &[DataId]) 
     }
 }
 
-fn is_dedupable_rodata(data: &Data, linkage: Linkage, live: bool, pinned: bool) -> bool {
-    if !live || pinned {
+#[inline]
+fn is_rodata_participant(data: &Data, linkage: Linkage, live: bool) -> bool {
+    if !live || data.mutable || data.tls || data.section.is_some() || data.init.is_none() {
         return false;
     }
-    if data.mutable || data.tls || data.section.is_some() {
-        return false;
+    match linkage {
+        Linkage::Local => matches!(data.visibility, Visibility::Hidden | Visibility::Default),
+        Linkage::Export => data.visibility == Visibility::Hidden,
+        _ => false,
     }
-    if linkage != Linkage::Local || data.visibility != Visibility::Hidden && data.visibility != Visibility::Default {
-        return false;
-    }
-    if !data.name.starts_with(ALLOC_NAME_PREFIX) {
-        return false;
-    }
-    data.init.is_some()
 }
 
-fn hash_data_base(data: &Data, linkage: Linkage) -> (Key, bool) {
+#[inline]
+fn can_eliminate_rodata(data: &Data, linkage: Linkage, pinned: bool) -> bool {
+    !pinned && linkage == Linkage::Local && data.name.starts_with(ALLOC_NAME_PREFIX)
+}
+
+#[inline]
+fn is_func_participant(func: &Function, live: bool) -> bool {
+    if !live {
+        return false;
+    }
+    match func.linkage {
+        Linkage::Local => true,
+        Linkage::Export => func.visibility == Visibility::Hidden,
+        _ => false,
+    }
+}
+
+#[inline]
+fn can_eliminate_func(func: &Function, pinned: bool, addr_taken: bool) -> bool {
+    !pinned && !addr_taken && func.linkage == Linkage::Local
+}
+
+fn hash_data_base(data: &Data) -> (Key, bool) {
     let mut sink = StreamDigest::new();
-    sink.u8(linkage as u8);
-    sink.u8(data.visibility as u8);
     sink.u32(data.align);
     let mut has_relocs = false;
     match &data.init {
@@ -230,8 +246,8 @@ fn hash_data_with_base(base: Key, data: &Data, func_alias: &[FuncId], data_alias
     sink.finish_key()
 }
 
-fn data_equal_canonical(a: &Data, a_linkage: Linkage, b: &Data, b_linkage: Linkage, func_alias: &[FuncId], data_alias: &[DataId]) -> bool {
-    if a_linkage != b_linkage || a.visibility != b.visibility || a.align != b.align {
+fn data_equal_canonical(a: &Data, b: &Data, func_alias: &[FuncId], data_alias: &[DataId]) -> bool {
+    if a.align != b.align {
         return false;
     }
     match (&a.init, &b.init) {
@@ -254,8 +270,9 @@ fn data_equal_canonical(a: &Data, a_linkage: Linkage, b: &Data, b_linkage: Linka
     }
 }
 
-fn build_data_image_callers(func_infos: &[Option<FuncDedupInfo<'_>>], live_funcs: &[bool], data_count: usize) -> CallerLists {
-    let mut edge_count = 0usize;
+fn build_image_callers(func_infos: &[Option<FuncDedupInfo<'_>>], live_funcs: &[bool], data_count: usize) -> (CallerLists, CallerLists) {
+    let mut data_edges = 0usize;
+    let mut func_edges = 0usize;
     for (idx, info) in func_infos.iter().enumerate() {
         if !live_funcs[idx] {
             continue;
@@ -264,13 +281,15 @@ fn build_data_image_callers(func_infos: &[Option<FuncDedupInfo<'_>>], live_funcs
             && info.is_image
         {
             for sym in info.refs {
-                if matches!(sym, SymbolRef::Data(_)) {
-                    edge_count += 1;
+                match sym {
+                    SymbolRef::Data(_) => data_edges += 1,
+                    SymbolRef::Func(_) => func_edges += 1,
                 }
             }
         }
     }
-    let mut callers = CallerLists::new(data_count, edge_count, func_infos.len());
+    let mut data_callers = CallerLists::new(data_count, data_edges, func_infos.len());
+    let mut func_callers = CallerLists::new(func_infos.len(), func_edges, func_infos.len());
     for (idx, info) in func_infos.iter().enumerate() {
         if !live_funcs[idx] {
             continue;
@@ -279,47 +298,14 @@ fn build_data_image_callers(func_infos: &[Option<FuncDedupInfo<'_>>], live_funcs
             && info.is_image
         {
             for &sym in info.refs {
-                if let SymbolRef::Data(d) = sym {
-                    callers.push(d.index(), idx as u32);
+                match sym {
+                    SymbolRef::Data(d) => data_callers.push(d.index(), idx as u32),
+                    SymbolRef::Func(f) => func_callers.push(f.index(), idx as u32),
                 }
             }
         }
     }
-    callers
-}
-
-fn build_func_image_callers(func_infos: &[Option<FuncDedupInfo<'_>>], live_funcs: &[bool]) -> CallerLists {
-    let mut edge_count = 0usize;
-    for (idx, info) in func_infos.iter().enumerate() {
-        if !live_funcs[idx] {
-            continue;
-        }
-        if let Some(info) = info
-            && info.is_image
-        {
-            for sym in info.refs {
-                if matches!(sym, SymbolRef::Func(_)) {
-                    edge_count += 1;
-                }
-            }
-        }
-    }
-    let mut callers = CallerLists::new(func_infos.len(), edge_count, func_infos.len());
-    for (idx, info) in func_infos.iter().enumerate() {
-        if !live_funcs[idx] {
-            continue;
-        }
-        if let Some(info) = info
-            && info.is_image
-        {
-            for &sym in info.refs {
-                if let SymbolRef::Func(f) = sym {
-                    callers.push(f.index(), idx as u32);
-                }
-            }
-        }
-    }
-    callers
+    (data_callers, func_callers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -334,13 +320,14 @@ fn dedup_rodata(
     image_callers: &mut CallerLists,
     entries: &mut Vec<(Key, u32)>,
     reps: &mut Vec<u32>,
+    bucket: &mut Vec<u32>,
 ) -> u32 {
     let mut total_merged = 0u32;
     for round in 0..RODATA_ROUNDS_MAX {
         let skip_plain = only_relocs || round > 0;
         entries.clear();
         for idx in 0..datas.len() {
-            if !live_datas[idx] || pinned_datas[idx] {
+            if !live_datas[idx] {
                 continue;
             }
             let Some((base, has_relocs)) = base_hashes[idx] else {
@@ -369,20 +356,27 @@ fn dedup_rodata(
                 run_end += 1;
             }
             if run_end - run_start > 1 {
+                bucket.clear();
+                for &(_, idx) in &entries[run_start..run_end] {
+                    bucket.push(idx);
+                }
+                bucket.sort_unstable_by_key(|&idx| {
+                    let i = idx as usize;
+                    let keep_alive = !can_eliminate_rodata(datas.get(i), datas.linkage(i), pinned_datas[i]);
+                    (!keep_alive, idx)
+                });
                 reps.clear();
-                for &(_, cand_u32) in &entries[run_start..run_end] {
+                for &cand_u32 in bucket.iter() {
                     let cand = cand_u32 as usize;
+                    if !can_eliminate_rodata(datas.get(cand), datas.linkage(cand), pinned_datas[cand]) {
+                        reps.push(cand_u32);
+                        continue;
+                    }
                     let mut merged_into = None;
                     for &rep_u32 in reps.iter() {
                         let rep = rep_u32 as usize;
-                        if data_equal_canonical(
-                            datas.get(rep),
-                            datas.linkage(rep),
-                            datas.get(cand),
-                            datas.linkage(cand),
-                            func_alias,
-                            data_alias,
-                        ) && !image_callers.intersects(rep, cand)
+                        if data_equal_canonical(datas.get(rep), datas.get(cand), func_alias, data_alias)
+                            && !image_callers.intersects(rep, cand)
                         {
                             merged_into = Some(rep);
                             break;
@@ -394,7 +388,7 @@ fn dedup_rodata(
                         image_callers.splice(rep, cand);
                         round_merged += 1;
                     } else {
-                        reps.push(cand as u32);
+                        reps.push(cand_u32);
                     }
                 }
             }
@@ -446,15 +440,22 @@ fn compute_func_addr_taken(
     addr_taken
 }
 
-fn hash_func_canonical(self_idx: u32, func: &Function, info: &FuncDedupInfo<'_>, func_alias: &[FuncId], data_alias: &[DataId]) -> Key {
+fn hash_func_base(func: &Function, info: &FuncDedupInfo<'_>) -> (Key, bool) {
     let mut sink = StreamDigest::new();
     sink.write(&info.body_hash.to_bytes());
-    sink.u8(func.linkage as u8);
-    sink.u8(func.visibility as u8);
     sink.u64(func.target_features);
     sink.u8(u8::from(func.cold));
     func.sig.hash(&mut sink);
     sink.u64(info.refs.len() as u64);
+    (sink.finish_key(), !info.refs.is_empty())
+}
+
+fn hash_func_with_base(base: Key, self_idx: u32, info: &FuncDedupInfo<'_>, func_alias: &[FuncId], data_alias: &[DataId]) -> Key {
+    if info.refs.is_empty() {
+        return base;
+    }
+    let mut sink = StreamDigest::new();
+    sink.write(&base.to_bytes());
     for (&sym, &taken) in info.refs.iter().zip(info.addr_taken.iter()) {
         sink.u8(u8::from(taken));
         match resolve_sym(sym, func_alias, data_alias) {
@@ -488,12 +489,7 @@ fn funcs_equal_canonical(
     if a_info.body_hash != b_info.body_hash {
         return false;
     }
-    if a_fn.linkage != b_fn.linkage
-        || a_fn.visibility != b_fn.visibility
-        || a_fn.target_features != b_fn.target_features
-        || a_fn.cold != b_fn.cold
-        || a_fn.sig != b_fn.sig
-    {
+    if a_fn.target_features != b_fn.target_features || a_fn.cold != b_fn.cold || a_fn.sig != b_fn.sig {
         return false;
     }
     if a_info.refs.len() != b_info.refs.len() {
@@ -524,6 +520,8 @@ fn funcs_equal_canonical(
 fn dedup_funcs(
     funcs: &[Function],
     func_infos: &[Option<FuncDedupInfo<'_>>],
+    base_hashes: &[Option<(Key, bool)>],
+    only_refs: bool,
     live_funcs: &mut [bool],
     pinned_funcs: &[bool],
     addr_taken: &[bool],
@@ -535,19 +533,27 @@ fn dedup_funcs(
     bucket: &mut Vec<u32>,
 ) -> u32 {
     let mut total_merged = 0u32;
-    for _ in 0..FUNC_ROUNDS_MAX {
+    for round in 0..FUNC_ROUNDS_MAX {
+        let skip_plain = only_refs || round > 0;
         entries.clear();
         for (idx, info) in func_infos.iter().enumerate() {
-            if !live_funcs[idx] || pinned_funcs[idx] {
+            if !live_funcs[idx] {
                 continue;
             }
-            if funcs[idx].linkage != Linkage::Local {
+            let Some((base, has_refs)) = base_hashes[idx] else {
+                continue;
+            };
+            if skip_plain && !has_refs {
                 continue;
             }
             let Some(info) = info.as_ref() else {
                 continue;
             };
-            let key = hash_func_canonical(idx as u32, &funcs[idx], info, func_alias, data_alias);
+            let key = if has_refs {
+                hash_func_with_base(base, idx as u32, info, func_alias, data_alias)
+            } else {
+                base
+            };
             entries.push((key, idx as u32));
         }
         if entries.len() < 2 {
@@ -569,14 +575,15 @@ fn dedup_funcs(
                 }
                 bucket.sort_unstable_by_key(|&idx| {
                     let i = idx as usize;
+                    let keep_alive = !can_eliminate_func(&funcs[i], pinned_funcs[i], addr_taken[i]);
                     let is_img = func_infos[i].as_ref().is_some_and(|info| info.is_image);
-                    (!addr_taken[i], !is_img, idx)
+                    (!keep_alive, !is_img, idx)
                 });
                 reps.clear();
                 for &cand_u32 in bucket.iter() {
                     let cand = cand_u32 as usize;
                     let cand_info = func_infos[cand].as_ref().expect("dedup candidate has info");
-                    if addr_taken[cand] {
+                    if !can_eliminate_func(&funcs[cand], pinned_funcs[cand], addr_taken[cand]) {
                         reps.push(cand_u32);
                         continue;
                     }
@@ -662,25 +669,35 @@ pub(crate) fn deduplicate(
     let mut data_alias: Vec<DataId> = (0..datas.len()).map(|i| DataId(i as u32)).collect();
     let mut stats = DedupStats::default();
 
-    let mut data_callers = build_data_image_callers(func_infos, live_funcs, datas.len());
-    let mut func_callers = build_func_image_callers(func_infos, live_funcs);
+    let (mut data_callers, mut func_callers) = build_image_callers(func_infos, live_funcs, datas.len());
     let addr_taken = compute_func_addr_taken(funcs.len(), datas, live_datas, func_infos, live_funcs);
 
     let data_base_hashes: Vec<Option<(Key, bool)>> = (0..datas.len())
         .map(|idx| {
             let data = datas.get(idx);
             let linkage = datas.linkage(idx);
-            if is_dedupable_rodata(data, linkage, live_datas[idx], pinned_datas[idx]) {
-                Some(hash_data_base(data, linkage))
+            if is_rodata_participant(data, linkage, live_datas[idx]) {
+                Some(hash_data_base(data))
             } else {
                 None
             }
         })
         .collect();
 
-    let mut entries: Vec<(Key, u32)> = Vec::new();
-    let mut reps: Vec<u32> = Vec::new();
-    let mut bucket: Vec<u32> = Vec::new();
+    let func_base_hashes: Vec<Option<(Key, bool)>> = func_infos
+        .iter()
+        .enumerate()
+        .map(|(idx, info)| {
+            if !is_func_participant(&funcs[idx], live_funcs[idx]) {
+                return None;
+            }
+            info.as_ref().map(|info| hash_func_base(&funcs[idx], info))
+        })
+        .collect();
+
+    let mut entries: Vec<(Key, u32)> = Vec::with_capacity(funcs.len().max(datas.len()));
+    let mut reps: Vec<u32> = Vec::with_capacity(32);
+    let mut bucket: Vec<u32> = Vec::with_capacity(32);
 
     for outer in 0..OUTER_ROUNDS_MAX {
         let r = dedup_rodata(
@@ -694,10 +711,13 @@ pub(crate) fn deduplicate(
             &mut data_callers,
             &mut entries,
             &mut reps,
+            &mut bucket,
         );
         let f = dedup_funcs(
             funcs,
             func_infos,
+            &func_base_hashes,
+            outer > 0,
             live_funcs,
             pinned_funcs,
             &addr_taken,

@@ -8,6 +8,7 @@ use nanorust_ir::{
     SymbolRef, Type, UnaryOp, Value, ValueDef, ValueList, Visibility,
 };
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -33,6 +34,7 @@ const THIN_SPEC_CLONES_MAX: usize = 96;
 const THIN_DEVIRT_SPLITS_MAX: usize = 6;
 const THIN_INLINE_CHUNK: usize = 16;
 const THIN_EXTRACT_CHUNK: usize = 128;
+const NO_SUMMARY: u32 = u32::MAX;
 
 const BONUS_CONST_ARG: u32 = 16;
 const BONUS_FUNC_ARG: u32 = 40;
@@ -702,9 +704,9 @@ fn analyze_known_values(
     body: &Body,
     datas: &DataTable<'_>,
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[Option<usize>],
+    upstream_by_func: &[u32],
     own_summaries: &[ThinSummary],
-    own_by_func: &[Option<usize>],
+    own_by_func: &[u32],
     known: &mut Vec<KnownVal>,
     phi_lat: &mut Vec<PhiLat>,
     slot_stores: &mut Vec<(u32, i64, u8, KnownVal)>,
@@ -1001,16 +1003,20 @@ fn record_block_call_phi(body: &Body, call: BlockCall, known: &[KnownVal], phi_l
 fn lookup_ret_info(
     target: FuncId,
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[Option<usize>],
+    upstream_by_func: &[u32],
     own_summaries: &[ThinSummary],
-    own_by_func: &[Option<usize>],
+    own_by_func: &[u32],
 ) -> RetInfo {
     let idx = target.index();
-    if let Some(Some(s)) = upstream_by_func.get(idx) {
-        return upstream_summaries[*s].ret_info;
+    if let Some(&s) = upstream_by_func.get(idx)
+        && s != NO_SUMMARY
+    {
+        return upstream_summaries[s as usize].ret_info;
     }
-    if let Some(Some(s)) = own_by_func.get(idx) {
-        return own_summaries[*s].ret_info;
+    if let Some(&s) = own_by_func.get(idx)
+        && s != NO_SUMMARY
+    {
+        return own_summaries[s as usize].ret_info;
     }
     RetInfo::None
 }
@@ -1019,16 +1025,20 @@ fn lookup_ret_info(
 fn lookup_summary<'a>(
     target: FuncId,
     upstream_summaries: &'a [ThinSummary],
-    upstream_by_func: &[Option<usize>],
+    upstream_by_func: &[u32],
     own_summaries: &'a [ThinSummary],
-    own_by_func: &[Option<usize>],
+    own_by_func: &[u32],
 ) -> Option<&'a ThinSummary> {
     let idx = target.index();
-    if let Some(Some(s)) = upstream_by_func.get(idx) {
-        return Some(&upstream_summaries[*s]);
+    if let Some(&s) = upstream_by_func.get(idx)
+        && s != NO_SUMMARY
+    {
+        return Some(&upstream_summaries[s as usize]);
     }
-    if let Some(Some(s)) = own_by_func.get(idx) {
-        return Some(&own_summaries[*s]);
+    if let Some(&s) = own_by_func.get(idx)
+        && s != NO_SUMMARY
+    {
+        return Some(&own_summaries[s as usize]);
     }
     None
 }
@@ -1182,10 +1192,18 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         out
     };
 
+    let mut summary_by_func = vec![NO_SUMMARY; count];
+    for (slot, summary) in summaries.iter().enumerate() {
+        summary_by_func[summary.func as usize] = slot as u32;
+    }
     let mut reachable = vec![false; count];
+    let mut worklist: Vec<u32> = Vec::with_capacity(summaries.len());
     for (idx, func) in module.funcs.iter().enumerate() {
         if func.linkage != Linkage::Local {
             reachable[idx] = true;
+            if summary_by_func[idx] != NO_SUMMARY {
+                worklist.push(idx as u32);
+            }
         }
     }
     for data in &module.datas {
@@ -1194,49 +1212,59 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         {
             for reloc in relocs {
                 if let SymbolRef::Func(f) = reloc.target {
-                    reachable[f.index()] = true;
-                }
-            }
-        }
-    }
-    for _ in 0..THIN_CALLER_ROUNDS_MAX {
-        let mut expanded = false;
-        for summary in &summaries {
-            if !reachable[summary.func as usize] {
-                continue;
-            }
-            if let RetInfo::ConstFunc(f) = summary.ret_info
-                && !reachable[f.index()]
-            {
-                reachable[f.index()] = true;
-                expanded = true;
-            }
-            if (summary.flags & THIN_FLAG_HAS_BODY) != 0
-                && let Some(body) = module.funcs[summary.func as usize].body.as_ref()
-            {
-                for &b in &body.layout {
-                    for &inst in &body.blocks[b.index()].insts {
-                        match body.insts[inst.index()] {
-                            InstData::FuncAddr { func }
-                            | InstData::Call {
-                                callee: Callee::Direct(func),
-                                ..
-                            }
-                            | InstData::Invoke {
-                                callee: Callee::Direct(func),
-                                ..
-                            } if !reachable[func.index()] => {
-                                reachable[func.index()] = true;
-                                expanded = true;
-                            }
-                            _ => {}
+                    let idx = f.index();
+                    if !reachable[idx] {
+                        reachable[idx] = true;
+                        if summary_by_func[idx] != NO_SUMMARY {
+                            worklist.push(idx as u32);
                         }
                     }
                 }
             }
         }
-        if !expanded {
-            break;
+    }
+    let mut head = 0usize;
+    while head < worklist.len() {
+        let fid = worklist[head] as usize;
+        head += 1;
+        let slot = summary_by_func[fid] as usize;
+        let summary = &summaries[slot];
+        if let RetInfo::ConstFunc(f) = summary.ret_info {
+            let idx = f.index();
+            if !reachable[idx] {
+                reachable[idx] = true;
+                if summary_by_func[idx] != NO_SUMMARY {
+                    worklist.push(idx as u32);
+                }
+            }
+        }
+        if (summary.flags & THIN_FLAG_HAS_BODY) != 0
+            && let Some(body) = module.funcs[fid].body.as_ref()
+        {
+            for &b in &body.layout {
+                for &inst in &body.blocks[b.index()].insts {
+                    match body.insts[inst.index()] {
+                        InstData::FuncAddr { func }
+                        | InstData::Call {
+                            callee: Callee::Direct(func),
+                            ..
+                        }
+                        | InstData::Invoke {
+                            callee: Callee::Direct(func),
+                            ..
+                        } => {
+                            let idx = func.index();
+                            if !reachable[idx] {
+                                reachable[idx] = true;
+                                if summary_by_func[idx] != NO_SUMMARY {
+                                    worklist.push(idx as u32);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
     let mut summaries = summaries;
@@ -1418,7 +1446,7 @@ fn extract_own_summaries(
     taken_bodies: &[Option<Body>],
     own_referenced: &[bool],
     threads: usize,
-) -> (Vec<ThinSummary>, Vec<Option<Body>>, Vec<Option<usize>>) {
+) -> (Vec<ThinSummary>, Vec<Option<Body>>, Vec<u32>) {
     let count = own_func_ids.len();
     let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
     let pairs: Vec<(ThinSummary, Option<Body>)> = if threads <= 1 || chunks <= 1 {
@@ -1482,10 +1510,10 @@ fn extract_own_summaries(
 
     let mut summaries = Vec::with_capacity(pairs.len());
     let mut frozen = Vec::with_capacity(pairs.len());
-    let mut by_func = vec![None; funcs.len()];
+    let mut by_func = vec![NO_SUMMARY; funcs.len()];
     for (summary, body_opt) in pairs {
-        let slot = summaries.len();
-        by_func[summary.func as usize] = Some(slot);
+        let slot = summaries.len() as u32;
+        by_func[summary.func as usize] = slot;
         summaries.push(summary);
         frozen.push(body_opt);
     }
@@ -1681,9 +1709,9 @@ fn devirtualize_and_fold_body(
     funcs: &[Function],
     sigs: &[Signature],
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[Option<usize>],
+    upstream_by_func: &[u32],
     own_summaries: &[ThinSummary],
-    own_by_func: &[Option<usize>],
+    own_by_func: &[u32],
     scratch: &mut InlineScratch,
 ) -> (usize, bool) {
     let mut devirtualized = 0usize;
@@ -2504,11 +2532,11 @@ fn inline_into_body(
     body: &mut Body,
     funcs: &[Function],
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[Option<usize>],
+    upstream_by_func: &[u32],
     upstream_cache: &UpstreamBodyCache<'_>,
     own_summaries: &[ThinSummary],
     own_frozen: &[Option<Body>],
-    own_by_func: &[Option<usize>],
+    own_by_func: &[u32],
     summary_sig_map: &[SigId],
     call_counts: &[u32],
     scratch: &mut InlineScratch,
@@ -2547,10 +2575,14 @@ fn inline_into_body(
                 pos += 1;
                 continue;
             }
-            let (summary, summary_slot, remap_sigs) = if let Some(Some(s)) = upstream_by_func.get(callee_id.index()) {
-                (&upstream_summaries[*s], *s, true)
-            } else if let Some(Some(s)) = own_by_func.get(callee_id.index()) {
-                (&own_summaries[*s], *s, false)
+            let (summary, summary_slot, remap_sigs) = if let Some(&s) = upstream_by_func.get(callee_id.index())
+                && s != NO_SUMMARY
+            {
+                (&upstream_summaries[s as usize], s as usize, true)
+            } else if let Some(&s) = own_by_func.get(callee_id.index())
+                && s != NO_SUMMARY
+            {
+                (&own_summaries[s as usize], s as usize, false)
             } else {
                 pos += 1;
                 continue;
@@ -2717,9 +2749,9 @@ fn collect_specialization_sites(
     body: &Body,
     funcs: &[Function],
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[Option<usize>],
+    upstream_by_func: &[u32],
     own_summaries: &[ThinSummary],
-    own_by_func: &[Option<usize>],
+    own_by_func: &[u32],
     scratch: &mut InlineScratch,
     out: &mut Vec<SpecSite>,
 ) {
@@ -2744,10 +2776,14 @@ fn collect_specialization_sites(
             if callee.index() == caller_fid {
                 continue;
             }
-            let (summary, from_upstream) = if let Some(Some(s)) = upstream_by_func.get(callee.index()) {
-                (&upstream_summaries[*s], true)
-            } else if let Some(Some(s)) = own_by_func.get(callee.index()) {
-                (&own_summaries[*s], false)
+            let (summary, from_upstream) = if let Some(&s) = upstream_by_func.get(callee.index())
+                && s != NO_SUMMARY
+            {
+                (&upstream_summaries[s as usize], true)
+            } else if let Some(&s) = own_by_func.get(callee.index())
+                && s != NO_SUMMARY
+            {
+                (&own_summaries[s as usize], false)
             } else {
                 continue;
             };
@@ -3043,31 +3079,55 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     }
     let mut own_bodies: Vec<Option<Body>> = input.own_func_ids.iter().map(|&fid| input.funcs[fid.index()].body.take()).collect();
 
-    let mut sig_index: HashMap<Signature, SigId, FxBuild> =
-        HashMap::with_capacity_and_hasher(input.sigs.len() + input.summary_sigs.len(), FxBuild);
-    for (i, sig) in input.sigs.iter().enumerate() {
-        sig_index.entry(sig.clone()).or_insert(SigId(i as u32));
-    }
-    let summary_sig_map: Vec<SigId> = input
-        .summary_sigs
-        .iter()
-        .map(|sig| {
-            if let Some(&id) = sig_index.get(sig) {
-                id
-            } else {
-                let id = SigId(input.sigs.len() as u32);
-                input.sigs.push(sig.clone());
-                sig_index.insert(sig.clone(), id);
-                id
+    let summary_sig_map: Vec<SigId> = if input.summary_sigs.is_empty() {
+        Vec::new()
+    } else {
+        let hash_sig = |sig: &Signature| -> usize { FxBuild.hash_one(sig) as usize };
+        let cap = (input.sigs.len().saturating_add(input.summary_sigs.len()).saturating_mul(2))
+            .next_power_of_two()
+            .max(64);
+        let mask = cap - 1;
+        let mut sig_table: Vec<u32> = vec![u32::MAX; cap];
+        for (i, sig) in input.sigs.iter().enumerate() {
+            let mut slot = hash_sig(sig) & mask;
+            loop {
+                let existing = sig_table[slot];
+                if existing == u32::MAX {
+                    sig_table[slot] = i as u32;
+                    break;
+                }
+                if input.sigs[existing as usize] == *sig {
+                    break;
+                }
+                slot = (slot + 1) & mask;
             }
-        })
-        .collect();
+        }
+        let mut map = Vec::with_capacity(input.summary_sigs.len());
+        for sig in input.summary_sigs {
+            let mut slot = hash_sig(sig) & mask;
+            let id = loop {
+                let existing = sig_table[slot];
+                if existing == u32::MAX {
+                    let id = input.sigs.len() as u32;
+                    input.sigs.push(sig.clone());
+                    sig_table[slot] = id;
+                    break SigId(id);
+                }
+                if input.sigs[existing as usize] == *sig {
+                    break SigId(existing);
+                }
+                slot = (slot + 1) & mask;
+            };
+            map.push(id);
+        }
+        map
+    };
 
-    let mut upstream_by_func: Vec<Option<usize>> = vec![None; input.funcs.len()];
+    let mut upstream_by_func: Vec<u32> = vec![NO_SUMMARY; input.funcs.len()];
     for (slot, summary) in input.summaries.iter().enumerate() {
         let fid = summary.func as usize;
         if fid < input.upstream_count && input.upstream_active[fid] {
-            upstream_by_func[fid] = Some(slot);
+            upstream_by_func[fid] = slot as u32;
         }
     }
 
@@ -3098,19 +3158,23 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
         let mut total_inlined = 0usize;
         let mut total_devirt = 0usize;
         let mut any_changed = false;
+        let mut known_fresh = false;
 
         for _round in 0..THIN_CALLER_ROUNDS_MAX {
-            analyze_known_values(
-                body,
-                datas_ref,
-                summaries_ref,
-                &upstream_by_func,
-                &own_summaries,
-                &own_by_func,
-                &mut scratch.known,
-                &mut scratch.phi_lat,
-                &mut scratch.slot_stores,
-            );
+            if !known_fresh {
+                analyze_known_values(
+                    body,
+                    datas_ref,
+                    summaries_ref,
+                    &upstream_by_func,
+                    &own_summaries,
+                    &own_by_func,
+                    &mut scratch.known,
+                    &mut scratch.phi_lat,
+                    &mut scratch.slot_stores,
+                );
+                known_fresh = true;
+            }
             let (devirt, folded) = devirtualize_and_fold_body(
                 body,
                 funcs_ref,
@@ -3135,6 +3199,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                     &mut scratch.phi_lat,
                     &mut scratch.slot_stores,
                 );
+                known_fresh = true;
             }
             let inlined = inline_into_body(
                 fid,
@@ -3154,23 +3219,26 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
             total_inlined += inlined;
             if inlined > 0 {
                 any_changed = true;
+                known_fresh = false;
             }
             if inlined == 0 && !folded {
                 break;
             }
         }
 
-        analyze_known_values(
-            body,
-            datas_ref,
-            summaries_ref,
-            &upstream_by_func,
-            &own_summaries,
-            &own_by_func,
-            &mut scratch.known,
-            &mut scratch.phi_lat,
-            &mut scratch.slot_stores,
-        );
+        if !known_fresh {
+            analyze_known_values(
+                body,
+                datas_ref,
+                summaries_ref,
+                &upstream_by_func,
+                &own_summaries,
+                &own_by_func,
+                &mut scratch.known,
+                &mut scratch.phi_lat,
+                &mut scratch.slot_stores,
+            );
+        }
         let mut sites = Vec::new();
         collect_specialization_sites(
             pos,
@@ -3292,11 +3360,13 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                 }
                 let callee_idx = site.key.callee.index();
                 let callee_body: &Body = if site.from_upstream {
-                    upstream_cache.get(upstream_by_func[callee_idx].expect("upstream summary"))
+                    let slot = upstream_by_func[callee_idx];
+                    debug_assert_ne!(slot, NO_SUMMARY);
+                    upstream_cache.get(slot as usize)
                 } else {
-                    own_frozen[own_by_func[callee_idx].expect("own summary")]
-                        .as_ref()
-                        .expect("own summary body")
+                    let slot = own_by_func[callee_idx];
+                    debug_assert_ne!(slot, NO_SUMMARY);
+                    own_frozen[slot as usize].as_ref().expect("own summary body")
                 };
                 let base_name = if !input.funcs[callee_idx].name.is_empty() {
                     input.funcs[callee_idx].name.as_str()

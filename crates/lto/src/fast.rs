@@ -468,7 +468,11 @@ impl Worker {
                     if matches!(fin.srcs[dup_idx], Src::Image(_)) {
                         self.pack_hits += 1;
                     }
-                    let dup_code = decode(key, bytes, dup_refs).expect("validated pack record decodes for dup");
+                    let dup_code = if dup_refs.as_slice() == self.refs.as_slice() {
+                        code.clone()
+                    } else {
+                        decode(key, bytes, dup_refs).expect("validated pack record decodes for dup")
+                    };
                     done.push((dup_idx, Ok((dup_code, key, dup_link))));
                 }
                 done.push((index, Ok((code, key, link))));
@@ -493,7 +497,11 @@ impl Worker {
                 } else {
                     Key([0, 0])
                 };
-                let dup_code = decode(key, &self.record, dup_refs).expect("validated store record decodes for dup");
+                let dup_code = if dup_refs.as_slice() == self.refs.as_slice() {
+                    code.clone()
+                } else {
+                    decode(key, &self.record, dup_refs).expect("validated store record decodes for dup")
+                };
                 done.push((dup_idx, Ok((dup_code, key, dup_link))));
             }
             done.push((index, Ok((code, key, link))));
@@ -536,11 +544,7 @@ impl Worker {
                                 *symbol = self.refs[pos];
                             }
                             let _ = fill_final_refs(fin, index, dup_refs);
-                            let primary_code = if encoded_ok {
-                                decode(key, &self.record, dup_refs).expect("fresh record decodes")
-                            } else {
-                                remap_compiled(&local_code, &self.refs, dup_refs).expect("same-key remap")
-                            };
+                            let primary_code = remap_compiled(&local_code, &self.refs, dup_refs).expect("same-key remap");
                             self.hits += group_dups.len();
                             for &dup_idx in group_dups {
                                 let _ = fill_final_refs(fin, dup_idx, dup_refs);
@@ -552,11 +556,7 @@ impl Worker {
                                 if dup_idx == local_dup {
                                     done.push((dup_idx, Ok((local_code.clone(), key, dup_link))));
                                 } else {
-                                    let dup_code = if encoded_ok {
-                                        decode(key, &self.record, dup_refs).expect("fresh record decodes")
-                                    } else {
-                                        remap_compiled(&local_code, &self.refs, dup_refs).expect("same-key remap")
-                                    };
+                                    let dup_code = remap_compiled(&local_code, &self.refs, dup_refs).expect("same-key remap");
                                     done.push((dup_idx, Ok((dup_code, key, dup_link))));
                                 }
                             }
@@ -606,11 +606,7 @@ impl Worker {
             } else {
                 Key([0, 0])
             };
-            let dup_code = if encoded_ok {
-                decode(key, &self.record, dup_refs).expect("fresh record decodes for dup")
-            } else {
-                remap_compiled(&code, &self.refs, dup_refs).expect("same-key remap")
-            };
+            let dup_code = remap_compiled(&code, &self.refs, dup_refs).expect("same-key remap");
             done.push((dup_idx, Ok((dup_code, key, dup_link))));
         }
         done.push((index, Ok((code, key, link))));
@@ -1321,18 +1317,22 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                         SymbolRef::Data(d) => SymbolRef::Data(dedup_res.data_alias[d.index()]),
                     };
                 }
-                let mut collided = false;
-                for i in 0..refs.len() {
-                    for j in (i + 1)..refs.len() {
-                        if refs[i] == refs[j] {
-                            collided = true;
-                            break;
+                let collided = if refs.len() <= 16 {
+                    let mut found = false;
+                    'outer: for i in 0..refs.len() {
+                        for j in (i + 1)..refs.len() {
+                            if refs[i] == refs[j] {
+                                found = true;
+                                break 'outer;
+                            }
                         }
                     }
-                    if collided {
-                        break;
-                    }
-                }
+                    found
+                } else {
+                    let mut sorted = refs.clone();
+                    sorted.sort_unstable();
+                    sorted.windows(2).any(|w| w[0] == w[1])
+                };
                 if collided {
                     rehash_targets.push(idx);
                 }
@@ -1593,24 +1593,36 @@ fn group_for_generate(fin: &Final<'_>, threads: usize) -> (Vec<GenGroup>, Vec<us
         out
     };
 
-    let mut key_to_group: HashMap<Key, usize, FxBuild> = HashMap::with_capacity_and_hasher(keyed.len(), FxBuild);
+    let table_cap = (keyed.len().saturating_mul(2)).next_power_of_two().max(64);
+    let table_mask = table_cap - 1;
+    let mut key_table: Vec<u32> = vec![u32::MAX; table_cap];
     let mut group_first: Vec<usize> = Vec::with_capacity(keyed.len());
     let mut group_keys: Vec<Key> = Vec::with_capacity(keyed.len());
     let mut group_next: Vec<usize> = vec![usize::MAX; keyed.len()];
     let mut group_tail: Vec<usize> = Vec::with_capacity(keyed.len());
-    for (pos, &(func_idx, key)) in keyed.iter().enumerate() {
-        if let Some(&gid) = key_to_group.get(&key) {
+    for (pos, &(_func_idx, key)) in keyed.iter().enumerate() {
+        let mut slot = (key.0[0] as usize) & table_mask;
+        let found = loop {
+            let gid = key_table[slot];
+            if gid == u32::MAX {
+                break None;
+            }
+            if group_keys[gid as usize] == key {
+                break Some(gid as usize);
+            }
+            slot = (slot + 1) & table_mask;
+        };
+        if let Some(gid) = found {
             let prev = group_tail[gid];
             group_next[prev] = pos;
             group_tail[gid] = pos;
         } else {
             let gid = group_first.len();
-            key_to_group.insert(key, gid);
+            key_table[slot] = gid as u32;
             group_first.push(pos);
             group_keys.push(key);
             group_tail.push(pos);
         }
-        let _ = func_idx;
     }
 
     let mut groups: Vec<GenGroup> = Vec::with_capacity(group_first.len());
@@ -1675,8 +1687,8 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
             .map(|_| {
                 scope.spawn(|| {
                     let mut worker = Worker {
-                        record: Vec::new(),
-                        refs: Vec::new(),
+                        record: Vec::with_capacity(4096),
+                        refs: Vec::with_capacity(32),
                         generator: None,
                         mini: MiniScratch::new(),
                         hits: 0,

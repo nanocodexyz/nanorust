@@ -301,7 +301,8 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
     let section_count = next + 1;
 
     let _ = relocation_count;
-    s.strings.reset(name_bytes);
+    let est_entries = sec_len.saturating_mul(2).saturating_add(object.symbols.len()).saturating_add(8);
+    s.strings.reset(name_bytes, est_entries);
     s.section_names.clear();
     s.section_names.resize(sec_len, 0);
     s.headers.clear();
@@ -364,9 +365,9 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
             flags |= SHF_GNU_RETAIN;
         }
         let name = if section.relocations.is_empty() {
-            s.strings.append(b"", section.name.as_bytes())
+            s.strings.add(section.name.as_bytes())
         } else {
-            s.strings.append(b".rela", section.name.as_bytes()) + 5
+            s.strings.add_prefixed_with_suffix(b".rela", section.name.as_bytes()) + 5
         };
         s.section_names[index] = name;
         let body = if section.kind.is_zero_fill() {
@@ -443,14 +444,11 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
                 let name = symbol.name.as_bytes();
                 if own.len() > name.len() && own.ends_with(name) && own[own.len() - name.len() - 1] == b'.' {
                     s.section_names[section.index()] + (own.len() - name.len()) as u32
-                } else if symbol.binding == Binding::Local {
-                    s.strings.add(name)
                 } else {
-                    s.strings.append(b"", name)
+                    s.strings.add(name)
                 }
             }
-            _ if symbol.binding == Binding::Local => s.strings.add(symbol.name.as_bytes()),
-            _ => s.strings.append(b"", symbol.name.as_bytes()),
+            _ => s.strings.add(symbol.name.as_bytes()),
         };
         s.symbol_names.push(name);
     }

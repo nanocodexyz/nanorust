@@ -818,10 +818,24 @@ impl Out {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StrBucket {
+    stamp: u32,
+    hash: u32,
+    offset: u32,
+}
+
+const EMPTY_STR_BUCKET: StrBucket = StrBucket {
+    stamp: 0,
+    hash: 0,
+    offset: 0,
+};
+
 pub(crate) struct StringTable {
     pub bytes: Vec<u8>,
-    buckets: Vec<(u64, u32)>,
+    buckets: Vec<StrBucket>,
     used: usize,
+    stamp: u32,
 }
 
 #[derive(Default)]
@@ -846,11 +860,20 @@ impl Hasher for FastHasher {
     }
 }
 
+#[inline]
 fn name_hash(prefix: &[u8], name: &[u8]) -> u64 {
     let mut hasher = FastHasher::default();
-    hasher.write(prefix);
+    if !prefix.is_empty() {
+        hasher.write(prefix);
+    }
     hasher.write(name);
     hasher.finish()
+}
+
+#[inline]
+fn str_hash32(prefix: &[u8], name: &[u8]) -> u32 {
+    let h = name_hash(prefix, name);
+    (h ^ (h >> 32)) as u32
 }
 
 impl StringTable {
@@ -859,36 +882,83 @@ impl StringTable {
             bytes: vec![0],
             buckets: Vec::new(),
             used: 0,
+            stamp: 1,
         }
     }
 
-    pub fn reset(&mut self, reserve_bytes: usize) {
+    pub fn with_capacity(reserve_bytes: usize, reserve_entries: usize) -> StringTable {
+        let mut table = StringTable::new();
+        table.reset(reserve_bytes, reserve_entries);
+        table
+    }
+
+    pub fn reset(&mut self, reserve_bytes: usize, reserve_entries: usize) {
         self.bytes.clear();
         if self.bytes.capacity() < reserve_bytes {
             self.bytes.reserve(reserve_bytes);
         }
         self.bytes.push(0);
-        if self.used > 0 {
-            self.buckets.fill((0, 0));
-            self.used = 0;
+        self.used = 0;
+        let needed_buckets = if reserve_entries == 0 {
+            0
+        } else {
+            reserve_entries.saturating_mul(2).next_power_of_two().max(64)
+        };
+        if self.buckets.len() < needed_buckets {
+            self.buckets.resize(needed_buckets, EMPTY_STR_BUCKET);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamp = 1;
+            self.buckets.fill(EMPTY_STR_BUCKET);
         }
     }
 
     fn grow_buckets(&mut self) {
         let next_cap = if self.buckets.is_empty() { 64 } else { self.buckets.len() * 2 };
-        let mut next = vec![(0u64, 0u32); next_cap];
+        let mut next = vec![EMPTY_STR_BUCKET; next_cap];
         let mask = next_cap - 1;
-        for &(h, off) in &self.buckets {
-            if off == 0 {
+        let stamp = self.stamp;
+        for &bucket in &self.buckets {
+            if bucket.stamp != stamp {
                 continue;
             }
-            let mut slot = (h as usize) & mask;
-            while next[slot].1 != 0 {
+            let mut slot = (bucket.hash as usize) & mask;
+            while next[slot].stamp == stamp {
                 slot = (slot + 1) & mask;
             }
-            next[slot] = (h, off);
+            next[slot] = bucket;
         }
         self.buckets = next;
+    }
+
+    fn insert_alias(&mut self, name: &[u8], offset: u32) {
+        if name.is_empty() {
+            return;
+        }
+        let hash = str_hash32(b"", name);
+        let length = name.len();
+        if self.used * 2 >= self.buckets.len() {
+            self.grow_buckets();
+        }
+        let mask = self.buckets.len() - 1;
+        let stamp = self.stamp;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let bucket = self.buckets[slot];
+            if bucket.stamp != stamp {
+                self.buckets[slot] = StrBucket { stamp, hash, offset };
+                self.used += 1;
+                return;
+            }
+            if bucket.hash == hash {
+                let at = bucket.offset as usize;
+                if at + length < self.bytes.len() && self.bytes[at + length] == 0 && &self.bytes[at..at + length] == name {
+                    return;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     pub fn add(&mut self, name: &[u8]) -> u32 {
@@ -899,22 +969,23 @@ impl StringTable {
         if prefix.is_empty() && name.is_empty() {
             return 0;
         }
-        let hash = name_hash(prefix, name);
+        let hash = str_hash32(prefix, name);
         let length = prefix.len() + name.len();
+        let stamp = self.stamp;
         if !self.buckets.is_empty() {
             let mask = self.buckets.len() - 1;
             let mut slot = (hash as usize) & mask;
             loop {
-                let (h, off) = self.buckets[slot];
-                if off == 0 {
+                let bucket = self.buckets[slot];
+                if bucket.stamp != stamp {
                     break;
                 }
-                if h == hash {
-                    let at = off as usize;
+                if bucket.hash == hash {
+                    let at = bucket.offset as usize;
                     if at + length < self.bytes.len() && self.bytes[at + length] == 0 {
                         let stored = &self.bytes[at..at + length];
                         if stored[..prefix.len()] == *prefix && stored[prefix.len()..] == *name {
-                            return off;
+                            return bucket.offset;
                         }
                     }
                 }
@@ -930,19 +1001,23 @@ impl StringTable {
         self.bytes.push(0);
         let mask = self.buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
-        while self.buckets[slot].1 != 0 {
+        while self.buckets[slot].stamp == stamp {
             slot = (slot + 1) & mask;
         }
-        self.buckets[slot] = (hash, offset);
+        self.buckets[slot] = StrBucket { stamp, hash, offset };
         self.used += 1;
         offset
     }
 
-    pub fn append(&mut self, prefix: &[u8], name: &[u8]) -> u32 {
-        let offset = self.bytes.len() as u32;
-        self.bytes.extend_from_slice(prefix);
-        self.bytes.extend_from_slice(name);
-        self.bytes.push(0);
+    pub fn add_prefixed_with_suffix(&mut self, prefix: &[u8], name: &[u8]) -> u32 {
+        if prefix.is_empty() {
+            return self.add(name);
+        }
+        let prev_len = self.bytes.len();
+        let offset = self.add_prefixed(prefix, name);
+        if self.bytes.len() != prev_len {
+            self.insert_alias(name, offset + prefix.len() as u32);
+        }
         offset
     }
 }

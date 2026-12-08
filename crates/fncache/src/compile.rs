@@ -4,8 +4,7 @@ use crate::record::{decode, encode, remap_compiled};
 use nanorust_backend::{BackendError, CodeGenerator, CompiledFunction, FUNCTION_ALIGN_BYTES_MAX, OptLevel, Precompiled, Target};
 use nanorust_ir::{FuncId, Module, SymbolRef, verify_decls, verify_function, verify_module};
 use nanorust_object::Format;
-use std::collections::{BTreeMap, HashMap};
-use std::hash::{BuildHasher, Hasher};
+use std::collections::BTreeMap;
 
 pub trait RecordStore {
     fn get(&self, key: Key, out: &mut Vec<u8>) -> bool;
@@ -32,40 +31,94 @@ impl Stats {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct KeyHashBuilder;
+#[derive(Clone, Copy)]
+struct RefBucket {
+    stamp: u32,
+    key: u64,
+    index: u32,
+}
 
-#[derive(Default)]
-struct KeyHasher(u64);
+const EMPTY_REF_BUCKET: RefBucket = RefBucket {
+    stamp: 0,
+    key: 0,
+    index: 0,
+};
 
-impl Hasher for KeyHasher {
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.0
+struct RefLookup {
+    buckets: Vec<RefBucket>,
+    stamp: u32,
+}
+
+impl RefLookup {
+    fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            stamp: 0,
+        }
     }
 
     #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        if bytes.len() >= 8 {
-            self.0 ^= u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
-        } else {
-            for &b in bytes {
-                self.0 = self.0.wrapping_mul(0x517cc1b727220a95).wrapping_add(u64::from(b));
+    fn encode_sym(sym: SymbolRef) -> u64 {
+        match sym {
+            SymbolRef::Func(id) => u64::from(id.0) << 1,
+            SymbolRef::Data(id) => (u64::from(id.0) << 1) | 1,
+        }
+    }
+
+    #[inline(always)]
+    fn hash_sym(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize
+    }
+
+    fn populate(&mut self, refs: &[SymbolRef]) {
+        let needed = (refs.len().saturating_mul(2)).next_power_of_two().max(64);
+        if self.buckets.len() < needed {
+            self.buckets.resize(needed, EMPTY_REF_BUCKET);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamp = 1;
+            self.buckets.fill(EMPTY_REF_BUCKET);
+        }
+        let mask = self.buckets.len() - 1;
+        let stamp = self.stamp;
+        for (idx, &sym) in refs.iter().enumerate() {
+            let key = Self::encode_sym(sym);
+            let mut slot = Self::hash_sym(key) & mask;
+            loop {
+                let b = self.buckets[slot];
+                if b.stamp != stamp {
+                    self.buckets[slot] = RefBucket {
+                        stamp,
+                        key,
+                        index: idx as u32,
+                    };
+                    break;
+                }
+                if b.key == key {
+                    break;
+                }
+                slot = (slot + 1) & mask;
             }
         }
     }
 
     #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.0 ^= i;
-    }
-}
-
-impl BuildHasher for KeyHashBuilder {
-    type Hasher = KeyHasher;
-
-    fn build_hasher(&self) -> KeyHasher {
-        KeyHasher(0)
+    fn lookup(&self, sym: SymbolRef) -> Option<u32> {
+        let key = Self::encode_sym(sym);
+        let mask = self.buckets.len() - 1;
+        let stamp = self.stamp;
+        let mut slot = Self::hash_sym(key) & mask;
+        loop {
+            let b = self.buckets[slot];
+            if b.stamp != stamp {
+                return None;
+            }
+            if b.key == key {
+                return Some(b.index);
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 }
 
@@ -196,18 +249,31 @@ fn key_and_group(module: &Module, context: &KeyContext, threads: usize) -> Keyed
         }
     }
 
-    let mut key_to_group: HashMap<Key, usize, KeyHashBuilder> = HashMap::with_capacity_and_hasher(entries.len(), KeyHashBuilder);
+    let table_cap = (entries.len().saturating_mul(2)).next_power_of_two().max(64);
+    let table_mask = table_cap - 1;
+    let mut key_table: Vec<u32> = vec![u32::MAX; table_cap];
     let mut group_first: Vec<usize> = Vec::with_capacity(entries.len());
     let mut group_next: Vec<usize> = vec![usize::MAX; entries.len()];
     let mut group_tail: Vec<usize> = Vec::with_capacity(entries.len());
     for (entry_idx, entry) in entries.iter().enumerate() {
-        if let Some(&gid) = key_to_group.get(&entry.key) {
+        let mut slot = (entry.key.0[0] as usize) & table_mask;
+        let found = loop {
+            let gid = key_table[slot];
+            if gid == u32::MAX {
+                break None;
+            }
+            if entries[group_first[gid as usize]].key == entry.key {
+                break Some(gid as usize);
+            }
+            slot = (slot + 1) & table_mask;
+        };
+        if let Some(gid) = found {
             let prev = group_tail[gid];
             group_next[prev] = entry_idx;
             group_tail[gid] = entry_idx;
         } else {
             let gid = group_first.len();
-            key_to_group.insert(entry.key, gid);
+            key_table[slot] = gid as u32;
             group_first.push(entry_idx);
             group_tail.push(entry_idx);
         }
@@ -276,8 +342,8 @@ pub fn compile_module(
     }
 
     let mut generator: Option<Box<dyn CodeGenerator>> = None;
-    let mut keyer = Keyer::new();
-    let mut record: Vec<u8> = Vec::new();
+    let mut ref_lookup = RefLookup::new();
+    let mut record: Vec<u8> = Vec::with_capacity(4096);
     let mut compiled: Vec<Option<CompiledFunction>> = vec![None; module.funcs.len()];
 
     for group in &batch.groups {
@@ -325,8 +391,8 @@ pub fn compile_module(
                 &mut record,
             )
         } else {
-            let _ = keyer.key(module, FuncId::new(primary.func), context);
-            encode(group.key, &code, |symbol| keyer.ref_index(symbol), &mut record)
+            ref_lookup.populate(primary_refs);
+            encode(group.key, &code, |symbol| ref_lookup.lookup(symbol), &mut record)
         };
         if encoded_ok {
             store.put(group.key, &record);
@@ -336,9 +402,7 @@ pub fn compile_module(
         for &dup_idx in dups {
             let dup = &batch.entries[dup_idx];
             let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
-            let dup_code = if encoded_ok {
-                decode(group.key, &record, dup_refs).expect("fresh record decodes for dup")
-            } else if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
+            let dup_code = if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
                 remapped
             } else {
                 gen_ref.compile_function(module, FuncId::new(dup.func), context.opt)?
@@ -361,7 +425,7 @@ pub const CHUNK_FUNCTIONS: usize = 8;
 type Generated = (usize, Result<CompiledFunction, BackendError>);
 
 struct Worker {
-    keyer: Keyer,
+    ref_lookup: RefLookup,
     record: Vec<u8>,
     generator: Option<Box<dyn CodeGenerator>>,
     stats: Stats,
@@ -370,8 +434,8 @@ struct Worker {
 impl Worker {
     fn new() -> Worker {
         Worker {
-            keyer: Keyer::new(),
-            record: Vec::new(),
+            ref_lookup: RefLookup::new(),
+            record: Vec::with_capacity(4096),
             generator: None,
             stats: Stats::default(),
         }
@@ -438,9 +502,9 @@ impl Worker {
                 &mut self.record,
             )
         } else {
-            let _ = self.keyer.key(module, FuncId::new(primary.func), context);
-            let keyer = &self.keyer;
-            encode(group.key, &code, |symbol| keyer.ref_index(symbol), &mut self.record)
+            self.ref_lookup.populate(primary_refs);
+            let ref_lookup = &self.ref_lookup;
+            encode(group.key, &code, |symbol| ref_lookup.lookup(symbol), &mut self.record)
         };
         if encoded_ok {
             store.put(group.key, &self.record);
@@ -450,9 +514,7 @@ impl Worker {
         for &dup_idx in dups {
             let dup = &batch.entries[dup_idx];
             let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
-            let dup_code = if encoded_ok {
-                decode(group.key, &self.record, dup_refs).expect("fresh record decodes for dup")
-            } else if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
+            let dup_code = if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
                 remapped
             } else {
                 match gen_ref.compile_function(module, FuncId::new(dup.func), context.opt) {

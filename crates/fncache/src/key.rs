@@ -322,16 +322,16 @@ impl Default for Keyer {
 impl Keyer {
     pub fn new() -> Keyer {
         Keyer {
-            refs: Vec::new(),
-            addr_taken: Vec::new(),
+            refs: Vec::with_capacity(32),
+            addr_taken: Vec::with_capacity(32),
             slots: Vec::new(),
             stamps: Vec::new(),
             stamp: 0,
             funcs: 0,
-            block_slots: Vec::new(),
-            block_stamps: Vec::new(),
-            val_slots: Vec::new(),
-            val_stamps: Vec::new(),
+            block_slots: Vec::with_capacity(64),
+            block_stamps: Vec::with_capacity(64),
+            val_slots: Vec::with_capacity(256),
+            val_stamps: Vec::with_capacity(256),
             body_stamp: 0,
         }
     }
@@ -377,12 +377,13 @@ impl Keyer {
 
     fn begin(&mut self, func_count: usize, data_count: usize, body: &Body) {
         let symbols = func_count + data_count;
-        if self.funcs != func_count || self.stamps.len() < symbols || self.stamp == u32::MAX {
-            self.funcs = func_count;
-            self.stamps.clear();
+        self.funcs = func_count;
+        if self.stamps.len() < symbols {
             self.stamps.resize(symbols, 0);
-            self.slots.clear();
             self.slots.resize(symbols, 0);
+        }
+        if self.stamp == u32::MAX {
+            self.stamps.fill(0);
             self.stamp = 1;
         } else {
             self.stamp += 1;

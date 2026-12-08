@@ -209,8 +209,8 @@ pub fn summarize(
     let mut ref_addr_taken = Vec::with_capacity(total_refs);
     let mut funcs = Vec::with_capacity(func_count);
     let mut func_kept = Vec::with_capacity(func_count);
-    let mut sigs: Vec<Signature> = Vec::new();
-    let mut sig_intern: HashMap<&Signature, u32, FxBuild> = HashMap::with_hasher(FxBuild);
+    let mut sigs: Vec<Signature> = Vec::with_capacity(func_count.min(256));
+    let mut sig_intern: HashMap<&Signature, u32, FxBuild> = HashMap::with_capacity_and_hasher(func_count.min(256), FxBuild);
 
     for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
         let Some(chunk) = chunk else { continue };

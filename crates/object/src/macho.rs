@@ -574,7 +574,8 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         cursor += records[at].len() as u64 * RELOCATION_SIZE_BYTES;
     }
     let symbols_offset = align_up(cursor, 8);
-    let mut strings = StringTable::new();
+    let est_str_bytes: usize = all.iter().map(|entry| entry.name.len() + 1).sum::<usize>() + 1;
+    let mut strings = StringTable::with_capacity(est_str_bytes, all.len());
     let names: Vec<u32> = all.iter().map(|entry| strings.add(&entry.name)).collect();
     let mut string_bytes = strings.bytes;
     string_bytes.resize(align_up(string_bytes.len() as u64, 8) as usize, 0);

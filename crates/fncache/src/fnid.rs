@@ -1,7 +1,8 @@
-use crate::key::{Key, digest};
+use crate::key::{Key, StreamDigest};
 use crate::record::RecordError;
 use nanorust_ir::{Module, SymbolRef};
 use nanorust_sim_core::{Canary, armed};
+use std::hash::Hasher;
 
 pub const FNID_SECTION: &str = ".nanorust.fnid";
 pub const FNID_MAGIC: u32 = u32::from_le_bytes(*b"NRID");
@@ -15,34 +16,44 @@ pub struct FnId {
     pub link: Key,
 }
 
-pub fn link_id(module: &Module, code: Key, refs: &[SymbolRef], scratch: &mut Vec<u8>) -> Key {
-    scratch.clear();
-    scratch.extend_from_slice(&code.to_bytes());
-    scratch.extend_from_slice(&(refs.len() as u32).to_le_bytes());
+pub fn link_id(module: &Module, code: Key, refs: &[SymbolRef], _scratch: &mut Vec<u8>) -> Key {
+    let mut sink = StreamDigest::new();
+    sink.write(&code.to_bytes());
+    sink.u32(refs.len() as u32);
     if !armed(Canary::FnidIgnoresNames) {
         for target in refs {
             let name = match *target {
                 SymbolRef::Func(func) => module.func(func).name.as_str(),
                 SymbolRef::Data(data) => module.data(data).name.as_str(),
             };
-            scratch.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            scratch.extend_from_slice(name.as_bytes());
+            sink.u32(name.len() as u32);
+            sink.write(name.as_bytes());
         }
     }
-    digest(scratch)
+    sink.finish_key()
 }
 
 pub fn encode_fnids(module: &Module, ids: &mut [FnId], out: &mut Vec<u8>) {
     ids.sort_by(|a, b| module.funcs[a.func].name.cmp(&module.funcs[b.func].name));
+    let total_bytes: usize = 12
+        + ids
+            .iter()
+            .map(|id| FNID_ENTRY_FIXED_BYTES + module.funcs[id.func].name.len())
+            .sum::<usize>();
     out.clear();
-    out.extend_from_slice(&FNID_MAGIC.to_le_bytes());
-    out.extend_from_slice(&FNID_VERSION.to_le_bytes());
-    out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    out.reserve(total_bytes);
+    let mut header = [0u8; 12];
+    header[0..4].copy_from_slice(&FNID_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&FNID_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&(ids.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
     for id in ids.iter() {
         let name = module.funcs[id.func].name.as_bytes();
-        out.extend_from_slice(&id.code.to_bytes());
-        out.extend_from_slice(&id.link.to_bytes());
-        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        let mut entry = [0u8; FNID_ENTRY_FIXED_BYTES];
+        entry[0..16].copy_from_slice(&id.code.to_bytes());
+        entry[16..32].copy_from_slice(&id.link.to_bytes());
+        entry[32..36].copy_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(&entry);
         out.extend_from_slice(name);
     }
 }

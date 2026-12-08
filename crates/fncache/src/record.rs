@@ -3,6 +3,7 @@ use nanorust_backend::{CodeReloc, CodeTarget, CompiledFunction, FUNCTION_ALIGN_B
 use nanorust_ir::SymbolRef;
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::{Action, CallSite, Cfi};
+use std::cell::RefCell;
 use std::fmt;
 
 pub const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"NRFC");
@@ -34,27 +35,182 @@ impl fmt::Display for RecordError {
     }
 }
 
+const _: () = {
+    let mut i = 0usize;
+    while i < RelocKind::ALL.len() {
+        assert!(RelocKind::ALL[i] as usize == i);
+        i += 1;
+    }
+};
+
+const INLINE_EXTERNS: usize = 16;
+
+struct ExternBuf<'a> {
+    inline: [&'a str; INLINE_EXTERNS],
+    len: usize,
+    overflow: Vec<&'a str>,
+}
+
+impl<'a> ExternBuf<'a> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [""; INLINE_EXTERNS],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> Option<&'a str> {
+        if index < self.len {
+            if index < INLINE_EXTERNS {
+                Some(self.inline[index])
+            } else {
+                Some(self.overflow[index - INLINE_EXTERNS])
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, name: &'a str) {
+        if self.len < INLINE_EXTERNS {
+            self.inline[self.len] = name;
+        } else {
+            self.overflow.push(name);
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn intern(&mut self, name: &'a str) -> u32 {
+        let inline_len = self.len.min(INLINE_EXTERNS);
+        for (i, &existing) in self.inline[..inline_len].iter().enumerate() {
+            if existing == name {
+                return i as u32;
+            }
+        }
+        for (i, &existing) in self.overflow.iter().enumerate() {
+            if existing == name {
+                return (INLINE_EXTERNS + i) as u32;
+            }
+        }
+        let idx = self.len as u32;
+        self.push(name);
+        idx
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RemapBucket {
+    stamp: u32,
+    key: u64,
+    dst_idx: u32,
+}
+
+const EMPTY_REMAP_BUCKET: RemapBucket = RemapBucket {
+    stamp: 0,
+    key: 0,
+    dst_idx: 0,
+};
+
+struct RemapScratch {
+    buckets: Vec<RemapBucket>,
+    stamp: u32,
+}
+
+impl RemapScratch {
+    const fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            stamp: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn encode_sym(sym: SymbolRef) -> u64 {
+        match sym {
+            SymbolRef::Func(id) => u64::from(id.0) << 1,
+            SymbolRef::Data(id) => (u64::from(id.0) << 1) | 1,
+        }
+    }
+
+    #[inline(always)]
+    fn hash_sym(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize
+    }
+
+    fn populate(&mut self, refs: &[SymbolRef]) {
+        let needed = (refs.len().saturating_mul(2)).next_power_of_two().max(64);
+        if self.buckets.len() < needed {
+            self.buckets.resize(needed, EMPTY_REMAP_BUCKET);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamp = 1;
+            self.buckets.fill(EMPTY_REMAP_BUCKET);
+        }
+        let mask = self.buckets.len() - 1;
+        let stamp = self.stamp;
+        for (idx, &sym) in refs.iter().enumerate() {
+            let key = Self::encode_sym(sym);
+            let mut slot = Self::hash_sym(key) & mask;
+            loop {
+                let b = self.buckets[slot];
+                if b.stamp != stamp {
+                    self.buckets[slot] = RemapBucket {
+                        stamp,
+                        key,
+                        dst_idx: idx as u32,
+                    };
+                    break;
+                }
+                if b.key == key {
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn lookup(&self, sym: SymbolRef) -> Option<usize> {
+        let key = Self::encode_sym(sym);
+        let mask = self.buckets.len() - 1;
+        let stamp = self.stamp;
+        let mut slot = Self::hash_sym(key) & mask;
+        loop {
+            let b = self.buckets[slot];
+            if b.stamp != stamp {
+                return None;
+            }
+            if b.key == key {
+                return Some(b.dst_idx as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+thread_local! {
+    static REMAP_SCRATCH: RefCell<RemapScratch> = const { RefCell::new(RemapScratch::new()) };
+}
+
 #[inline(always)]
 fn push_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
 #[inline(always)]
-fn push_i64(out: &mut Vec<u8>, value: i64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn write_u32_at(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline(always)]
-fn kind_index(kind: RelocKind) -> Option<u8> {
-    RelocKind::ALL
-        .iter()
-        .position(|candidate| *candidate == kind)
-        .map(|index| index as u8)
+fn kind_index(kind: RelocKind) -> u8 {
+    kind as u8
 }
 
 #[inline(always)]
@@ -88,19 +244,10 @@ fn cfi_from(tag: u8, register: u16, value: i64) -> Option<Cfi> {
 }
 
 #[inline(always)]
-fn target_of<'a>(target: &'a CodeTarget, ref_index: &impl Fn(SymbolRef) -> Option<u32>, externs: &mut Vec<&'a str>) -> Option<(u8, u32)> {
+fn target_of<'a>(target: &'a CodeTarget, ref_index: &impl Fn(SymbolRef) -> Option<u32>, externs: &mut ExternBuf<'a>) -> Option<(u8, u32)> {
     match target {
         CodeTarget::Symbol(symbol) => ref_index(*symbol).map(|index| (TAG_REF, index)),
-        CodeTarget::Extern(name) => {
-            let index = match externs.iter().position(|existing| *existing == name.as_str()) {
-                Some(index) => index,
-                None => {
-                    externs.push(name.as_str());
-                    externs.len() - 1
-                }
-            };
-            Some((TAG_EXTERN, index as u32))
-        }
+        CodeTarget::Extern(name) => Some((TAG_EXTERN, externs.intern(name.as_str()))),
     }
 }
 
@@ -129,25 +276,23 @@ pub fn encode(key: Key, compiled: &CompiledFunction, ref_index: impl Fn(SymbolRe
     if fixed_bytes > RECORD_BYTES_MAX {
         return false;
     }
-    out.reserve(fixed_bytes);
+    out.reserve(fixed_bytes.saturating_add(64));
     out.resize(HEADER_BYTES, 0);
     out.extend_from_slice(&compiled.code);
 
-    let mut externs: Vec<&str> = Vec::new();
+    let mut externs = ExternBuf::new();
     for reloc in &compiled.relocs {
-        let (Ok(offset), Some(kind), Some((tag, target))) = (
-            u32::try_from(reloc.offset),
-            kind_index(reloc.kind),
-            target_of(&reloc.target, &ref_index, &mut externs),
-        ) else {
+        let (Ok(offset), Some((tag, target))) = (u32::try_from(reloc.offset), target_of(&reloc.target, &ref_index, &mut externs)) else {
             out.clear();
             return false;
         };
-        push_u32(out, offset);
-        out.push(kind);
-        out.push(tag);
-        push_u32(out, target);
-        push_i64(out, reloc.addend);
+        let mut buf = [0u8; 18];
+        buf[0..4].copy_from_slice(&offset.to_le_bytes());
+        buf[4] = kind_index(reloc.kind);
+        buf[5] = tag;
+        buf[6..10].copy_from_slice(&target.to_le_bytes());
+        buf[10..18].copy_from_slice(&reloc.addend.to_le_bytes());
+        out.extend_from_slice(&buf);
     }
 
     let personality = match &compiled.personality {
@@ -163,40 +308,59 @@ pub fn encode(key: Key, compiled: &CompiledFunction, ref_index: impl Fn(SymbolRe
 
     for (offset, cfi) in &compiled.cfi {
         let (tag, register, value) = cfi_parts(*cfi);
-        push_u32(out, *offset);
-        out.push(tag);
-        out.extend_from_slice(&register.to_le_bytes());
-        push_i64(out, value);
+        let mut buf = [0u8; 15];
+        buf[0..4].copy_from_slice(&offset.to_le_bytes());
+        buf[4] = tag;
+        buf[5..7].copy_from_slice(&register.to_le_bytes());
+        buf[7..15].copy_from_slice(&value.to_le_bytes());
+        out.extend_from_slice(&buf);
     }
     for site in &compiled.call_sites {
-        push_u32(out, site.start);
-        push_u32(out, site.length);
-        push_u32(out, site.landing_pad.unwrap_or(NONE_U32));
-        out.push(match site.action {
+        let mut buf = [0u8; 13];
+        buf[0..4].copy_from_slice(&site.start.to_le_bytes());
+        buf[4..8].copy_from_slice(&site.length.to_le_bytes());
+        buf[8..12].copy_from_slice(&site.landing_pad.unwrap_or(NONE_U32).to_le_bytes());
+        buf[12] = match site.action {
             Action::Cleanup => 0,
             Action::CatchAll => 1,
-        });
+        };
+        out.extend_from_slice(&buf);
     }
-    for name in &externs {
-        push_u32(out, name.len() as u32);
-        out.extend_from_slice(name.as_bytes());
+    let ext_len = externs.len();
+    if ext_len > 0 {
+        let mut ext_bytes = 0usize;
+        for i in 0..ext_len {
+            ext_bytes = ext_bytes.saturating_add(4 + externs.get(i).expect("extern index in bounds").len());
+        }
+        if out.len().saturating_add(ext_bytes) > RECORD_BYTES_MAX {
+            out.clear();
+            return false;
+        }
+        out.reserve(ext_bytes);
+        for i in 0..ext_len {
+            let name = externs.get(i).expect("extern index in bounds");
+            push_u32(out, name.len() as u32);
+            out.extend_from_slice(name.as_bytes());
+        }
     }
     if out.len() > RECORD_BYTES_MAX {
         out.clear();
         return false;
     }
 
-    write_u32_at(out, 0, RECORD_MAGIC);
-    write_u32_at(out, 4, RECORD_VERSION);
-    out[8..24].copy_from_slice(&key.to_bytes());
-    write_u32_at(out, 24, code_len);
-    write_u32_at(out, 28, align);
-    write_u32_at(out, 32, reloc_count);
-    write_u32_at(out, 36, cfi_count);
-    write_u32_at(out, 40, site_count);
-    write_u32_at(out, 44, u32::from(personality.0));
-    write_u32_at(out, 48, personality.1);
-    write_u32_at(out, 52, externs.len() as u32);
+    let mut header = [0u8; HEADER_BYTES];
+    header[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
+    header[4..8].copy_from_slice(&RECORD_VERSION.to_le_bytes());
+    header[8..24].copy_from_slice(&key.to_bytes());
+    header[24..28].copy_from_slice(&code_len.to_le_bytes());
+    header[28..32].copy_from_slice(&align.to_le_bytes());
+    header[32..36].copy_from_slice(&reloc_count.to_le_bytes());
+    header[36..40].copy_from_slice(&cfi_count.to_le_bytes());
+    header[40..44].copy_from_slice(&site_count.to_le_bytes());
+    header[44..48].copy_from_slice(&u32::from(personality.0).to_le_bytes());
+    header[48..52].copy_from_slice(&personality.1.to_le_bytes());
+    header[52..56].copy_from_slice(&(ext_len as u32).to_le_bytes());
+    out[0..HEADER_BYTES].copy_from_slice(&header);
     true
 }
 
@@ -207,33 +371,66 @@ pub fn remap_compiled(source: &CompiledFunction, src_refs: &[SymbolRef], dst_ref
     if src_refs == dst_refs {
         return Some(source.clone());
     }
-    let find_dst =
-        |symbol: SymbolRef| -> Option<SymbolRef> { src_refs.iter().position(|&candidate| candidate == symbol).map(|idx| dst_refs[idx]) };
-    let mut relocs = Vec::with_capacity(source.relocs.len());
-    for reloc in &source.relocs {
-        let target = match &reloc.target {
-            CodeTarget::Symbol(symbol) => CodeTarget::Symbol(find_dst(*symbol)?),
-            CodeTarget::Extern(name) => CodeTarget::Extern(name.clone()),
+    if src_refs.len() <= 16 {
+        let find_dst = |symbol: SymbolRef| -> Option<SymbolRef> {
+            src_refs.iter().position(|&candidate| candidate == symbol).map(|idx| dst_refs[idx])
         };
-        relocs.push(CodeReloc {
-            offset: reloc.offset,
-            kind: reloc.kind,
-            target,
-            addend: reloc.addend,
+        let mut relocs = Vec::with_capacity(source.relocs.len());
+        for reloc in &source.relocs {
+            let target = match &reloc.target {
+                CodeTarget::Symbol(symbol) => CodeTarget::Symbol(find_dst(*symbol)?),
+                CodeTarget::Extern(name) => CodeTarget::Extern(name.clone()),
+            };
+            relocs.push(CodeReloc {
+                offset: reloc.offset,
+                kind: reloc.kind,
+                target,
+                addend: reloc.addend,
+            });
+        }
+        let personality = match &source.personality {
+            None => None,
+            Some(CodeTarget::Symbol(symbol)) => Some(CodeTarget::Symbol(find_dst(*symbol)?)),
+            Some(CodeTarget::Extern(name)) => Some(CodeTarget::Extern(name.clone())),
+        };
+        return Some(CompiledFunction {
+            code: source.code.clone(),
+            align: source.align,
+            relocs,
+            cfi: source.cfi.clone(),
+            call_sites: source.call_sites.clone(),
+            personality,
         });
     }
-    let personality = match &source.personality {
-        None => None,
-        Some(CodeTarget::Symbol(symbol)) => Some(CodeTarget::Symbol(find_dst(*symbol)?)),
-        Some(CodeTarget::Extern(name)) => Some(CodeTarget::Extern(name.clone())),
-    };
-    Some(CompiledFunction {
-        code: source.code.clone(),
-        align: source.align,
-        relocs,
-        cfi: source.cfi.clone(),
-        call_sites: source.call_sites.clone(),
-        personality,
+    REMAP_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.populate(src_refs);
+        let mut relocs = Vec::with_capacity(source.relocs.len());
+        for reloc in &source.relocs {
+            let target = match &reloc.target {
+                CodeTarget::Symbol(symbol) => CodeTarget::Symbol(dst_refs[scratch.lookup(*symbol)?]),
+                CodeTarget::Extern(name) => CodeTarget::Extern(name.clone()),
+            };
+            relocs.push(CodeReloc {
+                offset: reloc.offset,
+                kind: reloc.kind,
+                target,
+                addend: reloc.addend,
+            });
+        }
+        let personality = match &source.personality {
+            None => None,
+            Some(CodeTarget::Symbol(symbol)) => Some(CodeTarget::Symbol(dst_refs[scratch.lookup(*symbol)?])),
+            Some(CodeTarget::Extern(name)) => Some(CodeTarget::Extern(name.clone())),
+        };
+        Some(CompiledFunction {
+            code: source.code.clone(),
+            align: source.align,
+            relocs,
+            cfi: source.cfi.clone(),
+            call_sites: source.call_sites.clone(),
+            personality,
+        })
     })
 }
 
@@ -252,26 +449,9 @@ impl<'a> Cursor<'a> {
     }
 
     #[inline(always)]
-    fn u8(&mut self) -> Result<u8, RecordError> {
-        Ok(self.take(1)?[0])
-    }
-
-    #[inline(always)]
-    fn u16(&mut self) -> Result<u16, RecordError> {
-        let s = self.take(2)?;
-        Ok(u16::from_le_bytes([s[0], s[1]]))
-    }
-
-    #[inline(always)]
     fn u32(&mut self) -> Result<u32, RecordError> {
         let s = self.take(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    #[inline(always)]
-    fn i64(&mut self) -> Result<i64, RecordError> {
-        let s = self.take(8)?;
-        Ok(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
     }
 
     #[inline(always)]
@@ -323,7 +503,7 @@ pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunc
         return Err(RecordError::Truncated);
     }
 
-    let mut externs: Vec<&str> = Vec::with_capacity(extern_count);
+    let mut externs = ExternBuf::new();
     if extern_count > 0 {
         let mut ext_cursor = Cursor { bytes, at: externs_at };
         for _ in 0..extern_count {
@@ -346,20 +526,25 @@ pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunc
                 .ok_or(RecordError::Field("reference")),
             TAG_EXTERN => externs
                 .get(target as usize)
-                .map(|name| CodeTarget::Extern((*name).to_string()))
+                .map(|name| CodeTarget::Extern(name.to_string()))
                 .ok_or(RecordError::Field("extern")),
             _ => Err(RecordError::Field("target tag")),
         }
     };
 
-    let code = cursor.take(code_len)?.to_vec();
+    let code_end = HEADER_BYTES + code_len;
+    let relocs_end = code_end + reloc_count * 18;
+    let cfi_end = relocs_end + cfi_count * 15;
+    let code = bytes[HEADER_BYTES..code_end].to_vec();
     let mut relocs = Vec::with_capacity(reloc_count);
-    for _ in 0..reloc_count {
-        let offset = cursor.u32()?;
-        let kind = *RelocKind::ALL.get(cursor.u8()? as usize).ok_or(RecordError::Field("reloc kind"))?;
-        let tag = cursor.u8()?;
-        let target = cursor.u32()?;
-        let addend = cursor.i64()?;
+    for chunk in bytes[code_end..relocs_end].as_chunks::<18>().0 {
+        let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let kind = *RelocKind::ALL.get(chunk[4] as usize).ok_or(RecordError::Field("reloc kind"))?;
+        let tag = chunk[5];
+        let target = u32::from_le_bytes([chunk[6], chunk[7], chunk[8], chunk[9]]);
+        let addend = i64::from_le_bytes([
+            chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15], chunk[16], chunk[17],
+        ]);
         if offset as usize >= code_len {
             return Err(RecordError::Field("reloc offset"));
         }
@@ -371,19 +556,19 @@ pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunc
         });
     }
     let mut cfi = Vec::with_capacity(cfi_count);
-    for _ in 0..cfi_count {
-        let offset = cursor.u32()?;
-        let tag = cursor.u8()?;
-        let register = cursor.u16()?;
-        let value = cursor.i64()?;
+    for chunk in bytes[relocs_end..cfi_end].as_chunks::<15>().0 {
+        let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let tag = chunk[4];
+        let register = u16::from_le_bytes([chunk[5], chunk[6]]);
+        let value = i64::from_le_bytes([chunk[7], chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14]]);
         cfi.push((offset, cfi_from(tag, register, value).ok_or(RecordError::Field("cfi"))?));
     }
     let mut call_sites = Vec::with_capacity(site_count);
-    for _ in 0..site_count {
-        let start = cursor.u32()?;
-        let length = cursor.u32()?;
-        let landing = cursor.u32()?;
-        let action = match cursor.u8()? {
+    for chunk in bytes[cfi_end..externs_at].as_chunks::<13>().0 {
+        let start = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let length = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let landing = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let action = match chunk[12] {
             0 => Action::Cleanup,
             1 => Action::CatchAll,
             _ => return Err(RecordError::Field("call site action")),

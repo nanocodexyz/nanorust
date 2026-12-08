@@ -47,100 +47,138 @@ pub struct CallSite {
     pub action: Action,
 }
 
+#[inline]
 fn uleb(out: &mut Vec<u8>, mut value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut len = 0usize;
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
         if value == 0 {
-            out.push(byte);
+            buf[len] = byte;
+            len += 1;
+            out.extend_from_slice(&buf[..len]);
             return;
         }
-        out.push(byte | 0x80);
+        buf[len] = byte | 0x80;
+        len += 1;
     }
 }
 
+#[inline]
 fn sleb(out: &mut Vec<u8>, mut value: i64) {
+    if (-64..64).contains(&value) {
+        out.push((value as u8) & 0x7f);
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut len = 0usize;
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
         let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
         if done {
-            out.push(byte);
+            buf[len] = byte;
+            len += 1;
+            out.extend_from_slice(&buf[..len]);
             return;
         }
-        out.push(byte | 0x80);
+        buf[len] = byte | 0x80;
+        len += 1;
     }
 }
 
+#[inline]
 fn uleb_len(value: u64) -> usize {
-    let bits = (64 - value.leading_zeros()).max(1) as usize;
+    if value < 0x80 {
+        return 1;
+    }
+    let bits = (64 - value.leading_zeros()) as usize;
     bits.div_ceil(7)
+}
+
+thread_local! {
+    static LSDA_SCRATCH: RefCell<Vec<[u64; 4]>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn lsda_into(call_sites: &[CallSite], out: &mut Vec<u8>) {
     assert!(call_sites.len() <= CALL_SITE_COUNT_MAX);
-    let mut merged: Vec<[u64; 4]> = Vec::with_capacity(call_sites.len());
-    let mut catches = false;
-    for site in call_sites {
-        let lp = site.landing_pad.map_or(0, u64::from);
-        let action = match (site.landing_pad, site.action) {
-            (Some(_), Action::CatchAll) => {
-                catches = true;
-                1u64
-            }
-            _ => 0u64,
-        };
-        let start = u64::from(site.start);
-        let end = start + u64::from(site.length);
-        if let Some(prev) = merged.last_mut()
-            && prev[2] == lp
-            && prev[3] == action
-            && start >= prev[0] + prev[1]
-        {
-            prev[1] = end - prev[0];
-        } else {
-            merged.push([start, end - start, lp, action]);
+    LSDA_SCRATCH.with(|cell| {
+        let mut merged = cell.borrow_mut();
+        merged.clear();
+        if merged.capacity() < call_sites.len() {
+            merged.reserve(call_sites.len());
         }
-    }
-    let table_len: usize = merged
-        .iter()
-        .map(|fields| fields.iter().map(|&field| uleb_len(field)).sum::<usize>())
-        .sum();
-    let table = |out: &mut Vec<u8>| {
-        for fields in &merged {
-            for &field in fields {
-                uleb(out, field);
+        let mut catches = false;
+        for site in call_sites {
+            let lp = site.landing_pad.map_or(0, u64::from);
+            let action = match (site.landing_pad, site.action) {
+                (Some(_), Action::CatchAll) => {
+                    catches = true;
+                    1u64
+                }
+                _ => 0u64,
+            };
+            let start = u64::from(site.start);
+            let end = start + u64::from(site.length);
+            if let Some(prev) = merged.last_mut()
+                && prev[2] == lp
+                && prev[3] == action
+                && start >= prev[0] + prev[1]
+            {
+                prev[1] = end - prev[0];
+            } else {
+                merged.push([start, end - start, lp, action]);
             }
         }
-    };
-    let actions: &[u8] = if catches { &[0x01, 0x00] } else { &[] };
-    out.push(0xff);
-    if !catches {
-        out.push(0xff);
-        out.push(0x01);
-        uleb(out, table_len as u64);
-        table(out);
-        return;
-    }
-    out.push(0x03);
-    let tail = 1 + uleb_len(table_len as u64) + table_len + actions.len();
-    let mut base = tail + 4;
-    loop {
-        let header = 2 + uleb_len(base as u64);
-        let padding = (4 - (header + tail) % 4) % 4;
-        let next = tail + padding + 4;
-        if next == base {
-            uleb(out, base as u64);
-            out.push(0x01);
+        let table_len: usize = merged
+            .iter()
+            .map(|fields| uleb_len(fields[0]) + uleb_len(fields[1]) + uleb_len(fields[2]) + uleb_len(fields[3]))
+            .sum();
+        let table_len_uleb = uleb_len(table_len as u64);
+        if !catches {
+            out.reserve(3 + table_len_uleb + table_len);
+            out.extend_from_slice(&[0xff, 0xff, 0x01]);
             uleb(out, table_len as u64);
-            table(out);
-            out.extend_from_slice(actions);
-            out.resize(out.len() + padding, 0);
-            out.extend_from_slice(&[0, 0, 0, 0]);
+            for fields in merged.iter() {
+                uleb(out, fields[0]);
+                uleb(out, fields[1]);
+                uleb(out, fields[2]);
+                uleb(out, fields[3]);
+            }
             return;
         }
-        base = next;
-    }
+        let actions: &[u8] = &[0x01, 0x00];
+        let tail = 1 + table_len_uleb + table_len + actions.len();
+        let mut base = tail + 4;
+        loop {
+            let header = 2 + uleb_len(base as u64);
+            let padding = (4 - (header + tail) % 4) % 4;
+            let next = tail + padding + 4;
+            if next == base {
+                out.reserve(header + next);
+                out.extend_from_slice(&[0xff, 0x03]);
+                uleb(out, base as u64);
+                out.push(0x01);
+                uleb(out, table_len as u64);
+                for fields in merged.iter() {
+                    uleb(out, fields[0]);
+                    uleb(out, fields[1]);
+                    uleb(out, fields[2]);
+                    uleb(out, fields[3]);
+                }
+                out.extend_from_slice(actions);
+                out.resize(out.len() + padding, 0);
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                return;
+            }
+            base = next;
+        }
+    });
 }
 
 struct CieKey {
@@ -604,8 +642,8 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
         let dwarf_len = s.dwarf_idx.len();
         let eh_frame: SectionId = object.add_section(".eh_frame", SectionKind::EhFrame, 8);
         let section = &mut object.sections[eh_frame.index()];
-        section.bytes.reserve(dwarf_len * FDE_RESERVE_BYTES);
-        section.relocations.reserve(dwarf_len * 2);
+        section.bytes.reserve(dwarf_len * FDE_RESERVE_BYTES + 64);
+        section.relocations.reserve(dwarf_len * 2 + 4);
         let section_count = object.sections.len();
         object.symbols.reserve(section_count.min(dwarf_len));
         s.refs.clear();
@@ -712,11 +750,80 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
             } else {
                 uleb(entry, 0);
             }
+            let (mut cfa_reg, mut cfa_off, mut cfa_known) = match conventions.initial.first() {
+                Some(&Cfi::DefCfa { register, offset }) => (register, offset, true),
+                _ => (0u16, 0i64, false),
+            };
+            let mut state_stack = [(0u16, 0i64, false); 8];
+            let mut state_depth = 0usize;
             let mut location = 0u32;
             for &(offset, cfi) in &frame.cfi {
-                advance(offset - location, entry);
-                location = offset;
-                encode_cfi(object, frame, cfi, conventions.data_align, entry)?;
+                let emitted = match cfi {
+                    Cfi::DefCfa { register, offset: cfa } => {
+                        if cfa < 0 {
+                            let _ = factored(object, frame, cfa, conventions.data_align)?;
+                        }
+                        if cfa_known && register == cfa_reg && cfa == cfa_off {
+                            None
+                        } else if cfa_known && register == cfa_reg {
+                            cfa_off = cfa;
+                            Some(Cfi::DefCfaOffset(cfa))
+                        } else if cfa_known && cfa == cfa_off {
+                            cfa_reg = register;
+                            Some(Cfi::DefCfaRegister(register))
+                        } else {
+                            cfa_reg = register;
+                            cfa_off = cfa;
+                            cfa_known = true;
+                            Some(cfi)
+                        }
+                    }
+                    Cfi::DefCfaOffset(cfa) => {
+                        if cfa < 0 {
+                            let _ = factored(object, frame, cfa, conventions.data_align)?;
+                        }
+                        if cfa_known && cfa == cfa_off {
+                            None
+                        } else {
+                            cfa_off = cfa;
+                            Some(cfi)
+                        }
+                    }
+                    Cfi::DefCfaRegister(register) => {
+                        if cfa_known && register == cfa_reg {
+                            None
+                        } else {
+                            cfa_reg = register;
+                            Some(cfi)
+                        }
+                    }
+                    Cfi::RememberState => {
+                        if state_depth < state_stack.len() {
+                            state_stack[state_depth] = (cfa_reg, cfa_off, cfa_known);
+                        }
+                        state_depth += 1;
+                        Some(cfi)
+                    }
+                    Cfi::RestoreState => {
+                        if state_depth > 0 {
+                            state_depth -= 1;
+                            if state_depth < state_stack.len() {
+                                (cfa_reg, cfa_off, cfa_known) = state_stack[state_depth];
+                            } else {
+                                cfa_known = false;
+                            }
+                        } else {
+                            cfa_known = false;
+                        }
+                        Some(cfi)
+                    }
+                    _ => Some(cfi),
+                };
+                if let Some(op) = emitted {
+                    advance(offset - location, entry);
+                    location = offset;
+                    encode_cfi(object, frame, op, conventions.data_align, entry)?;
+                }
             }
             finish_entry(entry, conventions.pointer_bytes as usize);
             let at = object.append(eh_frame, entry, conventions.pointer_bytes);
