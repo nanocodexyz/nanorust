@@ -110,8 +110,8 @@ struct Header {
 #[derive(Clone, Copy)]
 enum BodyKind {
     Section(usize),
-    Group(usize, usize),
-    Rela(usize, usize),
+    Group(usize),
+    Rela(usize),
     Symtab,
     Shndx,
     Strtab,
@@ -121,19 +121,16 @@ enum BodyKind {
 struct ElfScratch {
     symbol_order: Vec<usize>,
     symbol_index: Vec<u32>,
+    symbol_names: Vec<u32>,
     group_counts: Vec<u32>,
     group_offsets: Vec<u32>,
     group_members: Vec<usize>,
-    group_bytes: Out,
     section_index: Vec<u32>,
     rela_index: Vec<u32>,
     section_names: Vec<u32>,
     headers: Vec<Header>,
     bodies: Vec<BodyKind>,
     strings: StringTable,
-    relas: Out,
-    symtab: Out,
-    shndx: Out,
 }
 
 impl ElfScratch {
@@ -141,19 +138,16 @@ impl ElfScratch {
         Self {
             symbol_order: Vec::new(),
             symbol_index: Vec::new(),
+            symbol_names: Vec::new(),
             group_counts: Vec::new(),
             group_offsets: Vec::new(),
             group_members: Vec::new(),
-            group_bytes: Out::new(),
             section_index: Vec::new(),
             rela_index: Vec::new(),
             section_names: Vec::new(),
             headers: Vec::new(),
             bodies: Vec::new(),
             strings: StringTable::new(),
-            relas: Out::new(),
-            symtab: Out::new(),
-            shndx: Out::new(),
         }
     }
 
@@ -306,13 +300,8 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
     let strtab_index = next;
     let section_count = next + 1;
 
+    let _ = relocation_count;
     s.strings.reset(name_bytes);
-    s.relas.bytes.clear();
-    let rela_cap = relocation_count * RELA_SIZE_BYTES as usize;
-    if s.relas.bytes.capacity() < rela_cap {
-        s.relas.bytes.reserve(rela_cap);
-    }
-    s.group_bytes.bytes.clear();
     s.section_names.clear();
     s.section_names.resize(sec_len, 0);
     s.headers.clear();
@@ -344,16 +333,12 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
             if start == end {
                 continue;
             }
-            let body_start = s.group_bytes.bytes.len();
-            s.group_bytes.u32(GRP_COMDAT);
+            let mut words = 1usize;
             for pos in start..end {
                 let member = s.group_members[pos];
-                s.group_bytes.u32(s.section_index[member]);
-                if s.rela_index[member] != 0 {
-                    s.group_bytes.u32(s.rela_index[member]);
-                }
+                words += 1 + usize::from(s.rela_index[member] != 0);
             }
-            let body_len = s.group_bytes.bytes.len() - body_start;
+            let body_len = words * 4;
             let signature = s.symbol_index[object.groups[group].signature.index()];
             let header = Header {
                 name: group_name,
@@ -366,7 +351,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
                 align: 4,
                 entsize: 4,
             };
-            s.push_section(header, BodyKind::Group(body_start, body_len));
+            s.push_section(header, BodyKind::Group(group));
         }
     }
 
@@ -405,20 +390,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
         if section.relocations.is_empty() {
             continue;
         }
-        let rela_start = s.relas.bytes.len();
-        for relocation in &section.relocations {
-            let Some(kind) = reloc_type(relocation.kind) else {
-                return Err(ObjectError::Unsupported {
-                    target: object.target,
-                    what: format!("relocation {:?}", relocation.kind),
-                });
-            };
-            s.relas.u64(relocation.offset_bytes);
-            s.relas
-                .u64((u64::from(s.symbol_index[relocation.symbol.index()]) << 32) | u64::from(kind));
-            s.relas.i64(relocation.addend);
-        }
-        let rela_len = s.relas.bytes.len() - rela_start;
+        let rela_len = section.relocations.len() as u64 * RELA_SIZE_BYTES;
         let rela_name = name - 5;
         let mut rela_flags = SHF_INFO_LINK;
         if section.group.is_some() {
@@ -429,13 +401,13 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
             kind: SHT_RELA,
             flags: rela_flags,
             offset: 0,
-            size: rela_len as u64,
+            size: rela_len,
             link: symtab_index,
             info: s.section_index[index],
             align: 8,
             entsize: RELA_SIZE_BYTES,
         };
-        let at = s.push_section(header, BodyKind::Rela(rela_start, rela_len));
+        let at = s.push_section(header, BodyKind::Rela(index));
         assert_eq!(at, s.rela_index[index]);
     }
 
@@ -458,57 +430,13 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
         assert_eq!(at, stack_note_index);
     }
 
-    let symtab_cap = (s.symbol_order.len() + 1) * SYMBOL_SIZE_BYTES as usize;
-    s.symtab.bytes.clear();
-    if s.symtab.bytes.capacity() < symtab_cap {
-        s.symtab.bytes.reserve(symtab_cap);
+    s.symbol_names.clear();
+    if s.symbol_names.capacity() < s.symbol_order.len() {
+        s.symbol_names.reserve(s.symbol_order.len());
     }
-    s.symtab.bytes.resize(SYMBOL_SIZE_BYTES as usize, 0);
-    s.shndx.bytes.clear();
-    if needs_xindex {
-        let shndx_cap = (s.symbol_order.len() + 1) * 4;
-        if s.shndx.bytes.capacity() < shndx_cap {
-            s.shndx.bytes.reserve(shndx_cap);
-        }
-        s.shndx.u32(0);
-    }
-    let bad_symbol_value = nanorust_sim_core::armed(nanorust_sim_core::Canary::ObjectElfSymbolValue);
     for pos in 0..s.symbol_order.len() {
         let index = s.symbol_order[pos];
         let symbol = &object.symbols[index];
-        let bind: u8 = match symbol.binding {
-            Binding::Local => 0,
-            Binding::Global => 1,
-            Binding::Weak => 2,
-        };
-        let kind: u8 = match symbol.kind {
-            SymbolKind::NoType => 0,
-            SymbolKind::Data => 1,
-            SymbolKind::Func => 2,
-            SymbolKind::Tls => 6,
-        };
-        let other: u8 = match symbol.visibility {
-            Visibility::Default => 0,
-            Visibility::Hidden => 2,
-            Visibility::Protected => 3,
-        };
-        let (section, value, size, extended) = match symbol.definition {
-            Definition::Undefined => (0u16, 0u64, 0u64, 0u32),
-            Definition::Absolute { value } => (SHN_ABS, value, 0, 0),
-            Definition::Common { size_bytes, align_bytes } => (SHN_COMMON, align_bytes, size_bytes, 0),
-            Definition::Defined {
-                section,
-                offset_bytes,
-                size_bytes,
-            } => {
-                let at = s.section_index[section.index()];
-                if at >= SECTION_INDEX_RESERVED_MIN {
-                    (SHN_XINDEX, offset_bytes, size_bytes, at)
-                } else {
-                    (at as u16, offset_bytes, size_bytes, 0)
-                }
-            }
-        };
         let name = match symbol.definition {
             Definition::Defined { section, .. } => {
                 let own = object.sections[section.index()].name.as_bytes();
@@ -524,19 +452,10 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
             _ if symbol.binding == Binding::Local => s.strings.add(symbol.name.as_bytes()),
             _ => s.strings.append(b"", symbol.name.as_bytes()),
         };
-        s.symtab.u32(name);
-        s.symtab.u8((bind << 4) | kind);
-        s.symtab.u8(other);
-        s.symtab.u16(section);
-        let value = if bad_symbol_value { value ^ 1 } else { value };
-        s.symtab.u64(value);
-        s.symtab.u64(size);
-        if needs_xindex {
-            s.shndx.u32(extended);
-        }
+        s.symbol_names.push(name);
     }
     let symtab_name = s.strings.add(b".symtab");
-    let symtab_len = s.symtab.len();
+    let symtab_len = (s.symbol_order.len() as u64 + 1) * SYMBOL_SIZE_BYTES;
     let at = s.push_section(
         Header {
             name: symtab_name,
@@ -554,7 +473,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
     assert_eq!(at, symtab_index);
     if needs_xindex {
         let name = s.strings.add(b".symtab_shndx");
-        let shndx_len = s.shndx.len();
+        let shndx_len = (s.symbol_order.len() as u64 + 1) * 4;
         let at = s.push_section(
             Header {
                 name,
@@ -634,32 +553,123 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
         strtab_index as u16
     });
     assert_eq!(out.len(), HEADER_SIZE_BYTES);
+    let bad_symbol_value = nanorust_sim_core::armed(nanorust_sim_core::Canary::ObjectElfSymbolValue);
     for (header, &body) in s.headers.iter().zip(&s.bodies).skip(1) {
-        let bytes: &[u8] = match body {
-            BodyKind::Section(idx) => &object.sections[idx].bytes,
-            BodyKind::Group(start, len) => &s.group_bytes.bytes[start..start + len],
-            BodyKind::Rela(start, len) => &s.relas.bytes[start..start + len],
-            BodyKind::Symtab => &s.symtab.bytes,
-            BodyKind::Shndx => &s.shndx.bytes,
-            BodyKind::Strtab => &s.strings.bytes,
-            BodyKind::Empty => continue,
-        };
+        if matches!(body, BodyKind::Empty) {
+            continue;
+        }
         assert!(out.len() <= header.offset);
         out.bytes.resize(header.offset as usize, 0);
-        out.bytes.extend_from_slice(bytes);
+        match body {
+            BodyKind::Section(idx) => out.bytes.extend_from_slice(&object.sections[idx].bytes),
+            BodyKind::Group(group) => {
+                out.u32(GRP_COMDAT);
+                let start = s.group_offsets[group] as usize;
+                let end = s.group_offsets[group + 1] as usize;
+                for pos in start..end {
+                    let member = s.group_members[pos];
+                    out.u32(s.section_index[member]);
+                    if s.rela_index[member] != 0 {
+                        out.u32(s.rela_index[member]);
+                    }
+                }
+            }
+            BodyKind::Rela(idx) => {
+                for relocation in &object.sections[idx].relocations {
+                    let Some(kind) = reloc_type(relocation.kind) else {
+                        return Err(ObjectError::Unsupported {
+                            target: object.target,
+                            what: format!("relocation {:?}", relocation.kind),
+                        });
+                    };
+                    let info = (u64::from(s.symbol_index[relocation.symbol.index()]) << 32) | u64::from(kind);
+                    let mut entry = [0u8; 24];
+                    entry[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
+                    entry[8..16].copy_from_slice(&info.to_le_bytes());
+                    entry[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                    out.bytes.extend_from_slice(&entry);
+                }
+            }
+            BodyKind::Symtab => {
+                out.bytes.extend_from_slice(&[0u8; 24]);
+                for pos in 0..s.symbol_order.len() {
+                    let index = s.symbol_order[pos];
+                    let symbol = &object.symbols[index];
+                    let bind: u8 = match symbol.binding {
+                        Binding::Local => 0,
+                        Binding::Global => 1,
+                        Binding::Weak => 2,
+                    };
+                    let kind: u8 = match symbol.kind {
+                        SymbolKind::NoType => 0,
+                        SymbolKind::Data => 1,
+                        SymbolKind::Func => 2,
+                        SymbolKind::Tls => 6,
+                    };
+                    let other: u8 = match symbol.visibility {
+                        Visibility::Default => 0,
+                        Visibility::Hidden => 2,
+                        Visibility::Protected => 3,
+                    };
+                    let (section, value, size) = match symbol.definition {
+                        Definition::Undefined => (0u16, 0u64, 0u64),
+                        Definition::Absolute { value } => (SHN_ABS, value, 0),
+                        Definition::Common { size_bytes, align_bytes } => (SHN_COMMON, align_bytes, size_bytes),
+                        Definition::Defined {
+                            section,
+                            offset_bytes,
+                            size_bytes,
+                        } => {
+                            let at = s.section_index[section.index()];
+                            if at >= SECTION_INDEX_RESERVED_MIN {
+                                (SHN_XINDEX, offset_bytes, size_bytes)
+                            } else {
+                                (at as u16, offset_bytes, size_bytes)
+                            }
+                        }
+                    };
+                    let value = if bad_symbol_value { value ^ 1 } else { value };
+                    let mut entry = [0u8; 24];
+                    entry[0..4].copy_from_slice(&s.symbol_names[pos].to_le_bytes());
+                    entry[4] = (bind << 4) | kind;
+                    entry[5] = other;
+                    entry[6..8].copy_from_slice(&section.to_le_bytes());
+                    entry[8..16].copy_from_slice(&value.to_le_bytes());
+                    entry[16..24].copy_from_slice(&size.to_le_bytes());
+                    out.bytes.extend_from_slice(&entry);
+                }
+            }
+            BodyKind::Shndx => {
+                out.u32(0);
+                for pos in 0..s.symbol_order.len() {
+                    let symbol = &object.symbols[s.symbol_order[pos]];
+                    let extended = match symbol.definition {
+                        Definition::Defined { section, .. } => {
+                            let at = s.section_index[section.index()];
+                            if at >= SECTION_INDEX_RESERVED_MIN { at } else { 0 }
+                        }
+                        _ => 0,
+                    };
+                    out.u32(extended);
+                }
+            }
+            BodyKind::Strtab => out.bytes.extend_from_slice(&s.strings.bytes),
+            BodyKind::Empty => unreachable!(),
+        }
     }
     out.bytes.resize(section_headers_offset as usize, 0);
     for header in &s.headers {
-        out.u32(header.name);
-        out.u32(header.kind);
-        out.u64(header.flags);
-        out.u64(0);
-        out.u64(header.offset);
-        out.u64(header.size);
-        out.u32(header.link);
-        out.u32(header.info);
-        out.u64(header.align);
-        out.u64(header.entsize);
+        let mut entry = [0u8; 64];
+        entry[0..4].copy_from_slice(&header.name.to_le_bytes());
+        entry[4..8].copy_from_slice(&header.kind.to_le_bytes());
+        entry[8..16].copy_from_slice(&header.flags.to_le_bytes());
+        entry[24..32].copy_from_slice(&header.offset.to_le_bytes());
+        entry[32..40].copy_from_slice(&header.size.to_le_bytes());
+        entry[40..44].copy_from_slice(&header.link.to_le_bytes());
+        entry[44..48].copy_from_slice(&header.info.to_le_bytes());
+        entry[48..56].copy_from_slice(&header.align.to_le_bytes());
+        entry[56..64].copy_from_slice(&header.entsize.to_le_bytes());
+        out.bytes.extend_from_slice(&entry);
     }
     assert_eq!(out.len(), total);
     Ok(out.bytes)

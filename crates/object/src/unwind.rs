@@ -460,27 +460,31 @@ fn personality_pointer(object: &mut Object, personality: SymbolId, refs: &mut Ve
     symbol
 }
 
-fn local_alias(object: &mut Object, symbol: SymbolId, aliases: &mut [Option<SymbolId>]) -> SymbolId {
+fn local_alias(object: &mut Object, symbol: SymbolId, section_aliases: &mut [Option<SymbolId>]) -> (SymbolId, i64) {
     let original = &object.symbols[symbol.index()];
-    if object.target.format() == Format::MachO
-        || original.binding == Binding::Local
-        || !matches!(original.definition, Definition::Defined { .. })
-    {
-        return symbol;
+    let Definition::Defined { section, offset_bytes, .. } = original.definition else {
+        return (symbol, 0);
+    };
+    if object.target.format() == Format::MachO || original.binding == Binding::Local {
+        return (symbol, 0);
     }
-    if let Some(alias) = aliases[symbol.index()] {
-        return alias;
+    let addend = offset_bytes as i64;
+    if let Some(alias) = section_aliases[section.index()] {
+        return (alias, addend);
     }
-    let definition = original.definition;
     let alias = object.add_symbol(Symbol {
         name: String::from(EH_ALIAS_NAME),
         binding: Binding::Local,
         visibility: Visibility::Default,
         kind: SymbolKind::NoType,
-        definition,
+        definition: Definition::Defined {
+            section,
+            offset_bytes: 0,
+            size_bytes: 0,
+        },
     });
-    aliases[symbol.index()] = Some(alias);
-    alias
+    section_aliases[section.index()] = Some(alias);
+    (alias, addend)
 }
 
 fn pointer_reloc(conventions: &Conventions) -> RelocKind {
@@ -602,10 +606,11 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
         let section = &mut object.sections[eh_frame.index()];
         section.bytes.reserve(dwarf_len * FDE_RESERVE_BYTES);
         section.relocations.reserve(dwarf_len * 2);
-        object.symbols.reserve(dwarf_len);
+        let section_count = object.sections.len();
+        object.symbols.reserve(section_count.min(dwarf_len));
         s.refs.clear();
         s.aliases.clear();
-        s.aliases.resize(object.symbols.len(), None);
+        s.aliases.resize(section_count, None);
         s.cies.clear();
         let pointer_kind = pointer_reloc(&conventions);
         let UnwindScratch {
@@ -716,24 +721,24 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
             finish_entry(entry, conventions.pointer_bytes as usize);
             let at = object.append(eh_frame, entry, conventions.pointer_bytes);
             assert_eq!(at, fde_at);
-            let begin = local_alias(object, frame.function, aliases);
+            let (begin, begin_addend) = local_alias(object, frame.function, aliases);
             object.add_relocation(
                 eh_frame,
                 Relocation {
                     offset_bytes: at + begin_field as u64,
                     symbol: begin,
-                    addend: 0,
+                    addend: begin_addend,
                     kind: pointer_kind,
                 },
             );
             if let (Some(lsda), Some(field)) = (frame.lsda, lsda_field) {
-                let lsda = local_alias(object, lsda, aliases);
+                let (lsda_sym, lsda_addend) = local_alias(object, lsda, aliases);
                 object.add_relocation(
                     eh_frame,
                     Relocation {
                         offset_bytes: at + field as u64,
-                        symbol: lsda,
-                        addend: 0,
+                        symbol: lsda_sym,
+                        addend: lsda_addend,
                         kind: pointer_kind,
                     },
                 );

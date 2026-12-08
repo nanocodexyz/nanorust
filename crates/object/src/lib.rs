@@ -789,10 +789,6 @@ pub(crate) struct Out {
 }
 
 impl Out {
-    pub fn new() -> Out {
-        Out { bytes: Vec::new() }
-    }
-
     pub fn len(&self) -> u64 {
         self.bytes.len() as u64
     }
@@ -810,10 +806,6 @@ impl Out {
     }
 
     pub fn u64(&mut self, value: u64) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    pub fn i64(&mut self, value: i64) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
 
