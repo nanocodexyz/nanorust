@@ -2490,6 +2490,20 @@ pub fn run(body: &mut Body) -> bool {
                                 (BinaryOp::Urem | BinaryOp::Srem, _, Some(1)) => Some(Ok(0u128)),
                                 _ => None,
                             };
+                            let simplified = simplified.or_else(|| {
+                                if args[0] != args[1]
+                                    && matches!(op, BinaryOp::Isub | BinaryOp::Bxor | BinaryOp::Band | BinaryOp::Bor)
+                                    && facts.query(body, IntCC::Eq, args[0], args[1]) == Some(true)
+                                {
+                                    match op {
+                                        BinaryOp::Isub | BinaryOp::Bxor => Some(Ok(0u128)),
+                                        BinaryOp::Band | BinaryOp::Bor => Some(Err(args[0])),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            });
                             if let Some(sim) = simplified {
                                 let v = match sim {
                                     Ok(imm) => iconst(body, &mut out, ty, imm),

@@ -999,6 +999,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
         .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
         .collect();
     let mut devirt: Vec<FuncId> = Vec::new();
+    let mut devirt_seen: Vec<bool> = vec![false; module.funcs.len()];
     for scc in graph.order.clone() {
         let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
         if scc.len() > 1 && scc.len() <= INLINE_SCC_MEMBERS_MAX {
@@ -1020,10 +1021,13 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
                 base: &base,
                 scc: &scc_snap,
             };
-            inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind);
+            let (_, hit_devirt) = inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind, &|callee| {
+                devirt_seen[callee.index()]
+            });
             let ind_before = indirect_calls(&body);
             early(module, func, &mut body, &nounwind);
-            if ind_before > 0 && indirect_calls(&body) < ind_before {
+            if hit_devirt || (ind_before > 0 && indirect_calls(&body) < ind_before) {
+                devirt_seen[func.index()] = true;
                 devirt.push(func);
             }
             costs[func.index()] = cost(&body);
@@ -1042,7 +1046,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
                 continue;
             };
             let base = InModule { module, costs: &costs };
-            if inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind) {
+            if inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind, &|_| false).0 {
                 let ind_before = indirect_calls(&body);
                 early(module, func, &mut body, &nounwind);
                 let more = ind_before > 0 && indirect_calls(&body) < ind_before;
@@ -1151,11 +1155,13 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 let Some(body) = body else {
                     continue;
                 };
-                inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind);
+                let (_, hit_devirt) = inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind, &|callee| {
+                    devirt_flags[callee.index()].load(Ordering::Acquire)
+                });
                 let ind_before = indirect_calls(body);
                 early(shared, *func, body, &nounwind);
-                if ind_before > 0 && indirect_calls(body) < ind_before {
-                    devirt_flags[func.index()].store(true, Ordering::Relaxed);
+                if hit_devirt || (ind_before > 0 && indirect_calls(body) < ind_before) {
+                    devirt_flags[func.index()].store(true, Ordering::Release);
                 }
             }
             for (func, body) in members {
@@ -1228,7 +1234,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 let Some(mut body) = shared.funcs[func.index()].body.clone() else {
                     continue;
                 };
-                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind) {
+                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind, &|_| false).0 {
                     let ind_before = indirect_calls(&body);
                     early(shared, func, &mut body, &nounwind);
                     let more = ind_before > 0 && indirect_calls(&body) < ind_before;
@@ -1268,13 +1274,15 @@ fn inline_into(
     body: &mut Body,
     resume: Option<FuncId>,
     nounwind: &[bool],
-) -> bool {
+    callee_devirt: &dyn Fn(FuncId) -> bool,
+) -> (bool, bool) {
     simplify_invokes(body, resume, nounwind);
     if !has_direct_call(body) {
-        return false;
+        return (false, false);
     }
     crate::cfgopt::mark_cold(module, body);
     let mut did_inline = false;
+    let mut saw_devirt = false;
     let original = crate::util::placed_insts(body);
     let budget = (original * CALLER_GROWTH_FACTOR)
         .max(original + CALLER_GROWTH_SLACK)
@@ -1360,6 +1368,9 @@ fn inline_into(
                 scc_inlined += 1;
             }
             did_inline = true;
+            if callee_devirt(callee) {
+                saw_devirt = true;
+            }
             let (cont, cont_reachable, inserted) = inline_site(body, block, position, callee_body, resume, nounwind);
             if block.index() >= layout_after.len() {
                 layout_after.resize_with(block.index() + 1, Vec::new);
@@ -1424,7 +1435,7 @@ fn inline_into(
         }
         body.layout = new_layout;
     }
-    did_inline
+    (did_inline, saw_devirt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1520,6 +1531,14 @@ fn should_inline(
     {
         return false;
     }
+    let has_slot_arg = args.iter().any(|&a| {
+        matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))
+            || matches!(
+                crate::util::def_data(caller_body, a),
+                Some(InstData::Binary { op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub, args: inner })
+                    if matches!(crate::util::def_data(caller_body, inner[0]), Some(InstData::StackAddr { .. }))
+            )
+    });
     if !single && !in_loop {
         let inst_cap = match callee_function.inline {
             nanorust_ir::InlineHint::None => Some(if sites >= 6 { 64 } else { INLINE_MULTI_SITE_INSTS_MAX }),
@@ -1551,14 +1570,6 @@ fn should_inline(
     if cost <= limit {
         return true;
     }
-    let has_slot_arg = args.iter().any(|&a| {
-        matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))
-            || matches!(
-                crate::util::def_data(caller_body, a),
-                Some(InstData::Binary { op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub, args: inner })
-                    if matches!(crate::util::def_data(caller_body, inner[0]), Some(InstData::StackAddr { .. }))
-            )
-    });
     let single_limit = if in_loop && has_slot_arg {
         INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX
     } else if in_loop {

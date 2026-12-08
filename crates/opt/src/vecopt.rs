@@ -518,16 +518,15 @@ enum VecAddr {
     Indexed { base: Value, elem_bytes: u32 },
 }
 
+#[derive(Clone, Copy)]
+enum ReduceOp {
+    Bin(nanorust_ir::BinaryOp),
+    MinMax(nanorust_ir::IntCC),
+}
+
 enum VecKind {
-    Reduce {
-        op: nanorust_ir::BinaryOp,
-        vec_op: VectorOp,
-        lanes: Lanes,
-    },
-    ByteCount {
-        needle: Value,
-        acc_ty: Type,
-    },
+    Reduce { op: ReduceOp, vec_op: VectorOp, lanes: Lanes },
+    ByteCount { needle: Value, acc_ty: Type },
 }
 
 struct VecLoopPlan {
@@ -540,6 +539,7 @@ struct VecLoopPlan {
     limit: Value,
     is_ne: bool,
     addr: VecAddr,
+    load_offset: i32,
     kind: VecKind,
 }
 
@@ -575,6 +575,35 @@ fn vec_op_for_reduce(op: nanorust_ir::BinaryOp) -> Option<VectorOp> {
         nanorust_ir::BinaryOp::Bxor => Some(VectorOp::Xor),
         nanorust_ir::BinaryOp::Bor => Some(VectorOp::Or),
         nanorust_ir::BinaryOp::Band => Some(VectorOp::And),
+        _ => None,
+    }
+}
+
+fn match_minmax_reduce(body: &Body, acc: Value, loaded: Value, acc_next: Value, lanes: Lanes) -> Option<(nanorust_ir::IntCC, VectorOp)> {
+    use nanorust_ir::IntCC;
+    let Some(InstData::Select { args: [cond, t, f] }) = def_data(body, acc_next) else {
+        return None;
+    };
+    if !((t == acc && f == loaded) || (t == loaded && f == acc)) {
+        return None;
+    }
+    let Some(InstData::Icmp {
+        cond: mut cc,
+        args: [x, y],
+    }) = def_data(body, cond)
+    else {
+        return None;
+    };
+    if x == f && y == t {
+        cc = invert_vec_cc(cc);
+    } else if !(x == t && y == f) {
+        return None;
+    }
+    match (cc, lanes) {
+        (IntCC::Ugt | IntCC::Uge, Lanes::I8x16) => Some((IntCC::Ugt, VectorOp::MaxU)),
+        (IntCC::Ult | IntCC::Ule, Lanes::I8x16) => Some((IntCC::Ult, VectorOp::MinU)),
+        (IntCC::Sgt | IntCC::Sge, Lanes::I16x8) => Some((IntCC::Sgt, VectorOp::MaxS)),
+        (IntCC::Slt | IntCC::Sle, Lanes::I16x8) => Some((IntCC::Slt, VectorOp::MinS)),
         _ => None,
     }
 }
@@ -897,16 +926,24 @@ fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
     match plan.kind {
         VecKind::Reduce { op, vec_op, lanes } => {
             let reduce_blk = body.make_block();
-            let id_imm = if op == BinaryOp::Band { u128::MAX } else { 0u128 };
-            let id_vec = body.append_inst(
-                check_v,
-                InstData::Iconst {
-                    ty: Type::V128,
-                    imm: id_imm,
-                },
-                &[Type::V128],
-            );
-            let id_vec = body.inst_results(id_vec)[0];
+            let id_vec = match op {
+                ReduceOp::MinMax(_) => {
+                    let sp = body.append_inst(check_v, InstData::Splat { lanes, arg: guard_acc }, &[Type::V128]);
+                    body.inst_results(sp)[0]
+                }
+                ReduceOp::Bin(bin_op) => {
+                    let id_imm = if bin_op == BinaryOp::Band { u128::MAX } else { 0u128 };
+                    let ic = body.append_inst(
+                        check_v,
+                        InstData::Iconst {
+                            ty: Type::V128,
+                            imm: id_imm,
+                        },
+                        &[Type::V128],
+                    );
+                    body.inst_results(ic)[0]
+                }
+            };
             let to_vloop = body.make_block_call(vloop, &[guard_iv, id_vec]);
             body.append_inst(
                 check_v,
@@ -925,7 +962,7 @@ fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
                 InstData::Load {
                     ty: Type::V128,
                     flags: MemFlags::aligned(1),
-                    offset: 0,
+                    offset: plan.load_offset,
                     addr: v_addr,
                 },
                 &[Type::V128],
@@ -985,8 +1022,32 @@ fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
                     &[elem_ty],
                 );
                 let el = body.inst_results(el)[0];
-                let comb = body.append_inst(reduce_blk, InstData::Binary { op, args: [s_acc, el] }, &[elem_ty]);
-                s_acc = body.inst_results(comb)[0];
+                s_acc = match op {
+                    ReduceOp::Bin(bin_op) => {
+                        let comb = body.append_inst(
+                            reduce_blk,
+                            InstData::Binary {
+                                op: bin_op,
+                                args: [s_acc, el],
+                            },
+                            &[elem_ty],
+                        );
+                        body.inst_results(comb)[0]
+                    }
+                    ReduceOp::MinMax(cc) => {
+                        let cmp = body.append_inst(
+                            reduce_blk,
+                            InstData::Icmp {
+                                cond: cc,
+                                args: [s_acc, el],
+                            },
+                            &[Type::I8],
+                        );
+                        let cmp_v = body.inst_results(cmp)[0];
+                        let sel = body.append_inst(reduce_blk, InstData::Select { args: [cmp_v, s_acc, el] }, &[elem_ty]);
+                        body.inst_results(sel)[0]
+                    }
+                };
             }
             let mut tail_args = [r_iv; 2];
             tail_args[plan.iv_index] = r_iv;
@@ -1027,7 +1088,7 @@ fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
                 InstData::Load {
                     ty: Type::V128,
                     flags: MemFlags::aligned(1),
-                    offset: 0,
+                    offset: plan.load_offset,
                     addr: v_addr,
                 },
                 &[Type::V128],
@@ -1286,22 +1347,17 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         if latch_insts.len() < 2 || latch_insts.len() > 16 {
             continue;
         }
-        let mut load_info: Option<(Inst, Type, Value)> = None;
+        let mut load_info: Option<(Inst, Type, i32, Value)> = None;
         let mut body_ok = true;
         for &inst in &latch_insts[..latch_insts.len() - 1] {
             let data = body.insts[inst.index()];
             match data {
-                InstData::Load {
-                    ty,
-                    flags,
-                    offset: 0,
-                    addr,
-                } if !flags.volatile => {
+                InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                     if load_info.is_some() {
                         body_ok = false;
                         break;
                     }
-                    load_info = Some((inst, ty, addr));
+                    load_info = Some((inst, ty, offset, addr));
                 }
                 _ if crate::util::is_pure(&data) => {}
                 _ => {
@@ -1310,7 +1366,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
                 }
             }
         }
-        let Some((load_inst, elem_ty, load_addr)) = load_info else {
+        let Some((load_inst, elem_ty, load_offset, load_addr)) = load_info else {
             continue;
         };
         if !body_ok {
@@ -1361,7 +1417,20 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             && ((a == acc && b == loaded) || (b == acc && a == loaded))
             && let Some(vec_op) = vec_op_for_reduce(op)
         {
-            VecKind::Reduce { op, vec_op, lanes }
+            VecKind::Reduce {
+                op: ReduceOp::Bin(op),
+                vec_op,
+                lanes,
+            }
+        } else if acc_ty == elem_ty
+            && let Some(lanes) = lanes_for_int(elem_ty)
+            && let Some((cc, vec_op)) = match_minmax_reduce(body, acc, loaded, acc_next, lanes)
+        {
+            VecKind::Reduce {
+                op: ReduceOp::MinMax(cc),
+                vec_op,
+                lanes,
+            }
         } else if elem_ty == Type::I8
             && let Some(needle) = match_byte_count(body, &cfg, &defined_in, header, latch, acc, acc_next, loaded)
         {
@@ -1380,6 +1449,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             limit,
             is_ne,
             addr: vec_addr,
+            load_offset,
             kind,
         });
     }

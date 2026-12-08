@@ -198,7 +198,7 @@ fn select_candidates(
                 let def_blk = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
                 let outside = def_blk == u32::MAX || !in_loop[def_blk as usize];
                 if outside {
-                    if non_cand {
+                    if non_cand && !cold {
                         outside_non_cand_uses[value.index()] = outside_non_cand_uses[value.index()].saturating_add(1);
                     }
                     if !cold && !live_in_seen[value.index()] {
@@ -397,18 +397,106 @@ fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> bool 
     crate::alias::is_readonly_call(module, readonly, data)
 }
 
-fn collect_dom_derefs(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool]) -> Vec<(Loc, u32)> {
-    let mut out_preds = cfg.preds(lp.header).iter().copied().filter(|p| !in_loop[p.index()]);
-    let Some(first) = out_preds.next() else {
-        return Vec::new();
-    };
-    if out_preds.next().is_some() {
-        return Vec::new();
+fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, nonnull: &mut Vec<bool>) {
+    nonnull.clear();
+    nonnull.resize(body.values.len(), false);
+    let mut cur = lp.header;
+    for _ in 0..64 {
+        let Some(parent) = cfg.idom_of(cur) else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        if let Some(term) = body.terminator(parent)
+            && let InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } = body.insts[term.index()]
+        {
+            let tb = body.block_call(then_dest).block;
+            let eb = body.block_call(else_dest).block;
+            if tb != eb && cfg.preds(cur).len() == 1 {
+                if cur == tb {
+                    if body.value_type(cond) == Type::Ptr {
+                        nonnull[cond.index()] = true;
+                    } else if let Some(InstData::Icmp {
+                        cond: nanorust_ir::IntCC::Ne,
+                        args: [a, b],
+                    }) = crate::util::def_data(body, cond)
+                    {
+                        if crate::util::iconst_of(body, b) == Some(0) {
+                            nonnull[a.index()] = true;
+                        } else if crate::util::iconst_of(body, a) == Some(0) {
+                            nonnull[b.index()] = true;
+                        }
+                    }
+                } else if cur == eb
+                    && let Some(InstData::Icmp {
+                        cond: nanorust_ir::IntCC::Eq,
+                        args: [a, b],
+                    }) = crate::util::def_data(body, cond)
+                {
+                    if crate::util::iconst_of(body, b) == Some(0) {
+                        nonnull[a.index()] = true;
+                    } else if crate::util::iconst_of(body, a) == Some(0) {
+                        nonnull[b.index()] = true;
+                    }
+                }
+            }
+        }
+        for &inst in &body.blocks[parent.index()].insts {
+            match body.insts[inst.index()] {
+                InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. } => {
+                    for &r in body.inst_results(inst) {
+                        nonnull[r.index()] = true;
+                    }
+                }
+                InstData::Load { flags, offset, addr, .. } if !flags.volatile => {
+                    let (root, base) = root_of(body, addr, i64::from(offset));
+                    if let Root::Value(v) = root
+                        && (0..4096).contains(&base)
+                    {
+                        nonnull[v.index()] = true;
+                    }
+                }
+                InstData::Store { flags, offset, args } if !flags.volatile => {
+                    let (root, base) = root_of(body, args[1], i64::from(offset));
+                    if let Root::Value(v) = root
+                        && (0..4096).contains(&base)
+                    {
+                        nonnull[v.index()] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cur = parent;
     }
-    let mut derefs: Vec<(Loc, u32)> = Vec::new();
-    let mut cur = first;
-    for _ in 0..8 {
-        for &inst in body.blocks[cur.index()].insts.iter().rev() {
+}
+
+fn collect_dom_derefs(
+    body: &Body,
+    cfg: &Cfg,
+    lp: &Loop,
+    in_loop: &[bool],
+    memory: &Memory,
+    noalias: &[Option<u32>],
+    derefs: &mut Vec<(Loc, u32)>,
+) {
+    derefs.clear();
+    let mut cur = lp.header;
+    let mut saw_barrier = false;
+    for _ in 0..32 {
+        let Some(parent) = cfg.idom_of(cur) else {
+            break;
+        };
+        if parent == cur || in_loop[parent.index()] {
+            break;
+        }
+        let mut block_barrier = false;
+        for &inst in body.blocks[parent.index()].insts.iter().rev() {
             match body.insts[inst.index()] {
                 InstData::Call { .. }
                 | InstData::Invoke { .. }
@@ -416,42 +504,50 @@ fn collect_dom_derefs(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool]) -> Ve
                 | InstData::AtomicStore { .. }
                 | InstData::AtomicRmw { .. }
                 | InstData::AtomicCas { .. }
-                | InstData::Fence { .. } => return derefs,
+                | InstData::Fence { .. } => {
+                    block_barrier = true;
+                }
                 InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                     let (root, base) = root_of(body, addr, i64::from(offset));
-                    derefs.push((
-                        Loc {
-                            root,
-                            offset: base,
-                            size: ty.bytes(),
-                        },
-                        flags.align(),
-                    ));
+                    let stable =
+                        matches!(root, Root::Slot(_)) || matches!(root, Root::Value(v) if memory.noalias_param_bytes(v, noalias).is_some());
+                    if (!saw_barrier && !block_barrier) || stable {
+                        derefs.push((
+                            Loc {
+                                root,
+                                offset: base,
+                                size: ty.bytes(),
+                            },
+                            flags.align(),
+                        ));
+                    }
                 }
                 InstData::Store { flags, offset, args } if !flags.volatile => {
                     let (root, base) = root_of(body, args[1], i64::from(offset));
-                    derefs.push((
-                        Loc {
-                            root,
-                            offset: base,
-                            size: body.value_type(args[0]).bytes(),
-                        },
-                        flags.align(),
-                    ));
+                    let stable =
+                        matches!(root, Root::Slot(_)) || matches!(root, Root::Value(v) if memory.noalias_param_bytes(v, noalias).is_some());
+                    if (!saw_barrier && !block_barrier) || stable {
+                        derefs.push((
+                            Loc {
+                                root,
+                                offset: base,
+                                size: body.value_type(args[0]).bytes(),
+                            },
+                            flags.align(),
+                        ));
+                    }
                 }
                 _ => {}
             }
             if derefs.len() >= 64 {
-                return derefs;
+                return;
             }
         }
-        let preds = cfg.preds(cur);
-        if preds.len() != 1 || preds[0] == cur {
-            break;
+        if block_barrier {
+            saw_barrier = true;
         }
-        cur = preds[0];
+        cur = parent;
     }
-    derefs
 }
 
 fn loop_writes(module: &Module, body: &Body, lp: &Loop, readonly: &[bool]) -> Writes {
@@ -499,8 +595,10 @@ fn loop_writes(module: &Module, body: &Body, lp: &Loop, readonly: &[bool]) -> Wr
 struct Hoist<'a> {
     module: &'a Module,
     memory: &'a Memory,
+    noalias: &'a [Option<u32>],
     writes: Writes,
-    dom_derefs: Vec<(Loc, u32)>,
+    dom_derefs: &'a [(Loc, u32)],
+    dom_nonnull: &'a [bool],
 }
 
 impl Hoist<'_> {
@@ -536,6 +634,15 @@ impl Hoist<'_> {
                 };
                 base >= 0 && (base as u64).checked_add(u64::from(ty.bytes())).is_some_and(|end| end <= data_len)
             }
+            Root::Value(v) => {
+                self.dom_nonnull.get(v.index()).copied().unwrap_or(false)
+                    && self.memory.noalias_param_bytes(v, self.noalias).is_some_and(|bytes| {
+                        base >= 0
+                            && (base as u64)
+                                .checked_add(u64::from(ty.bytes()))
+                                .is_some_and(|end| end <= u64::from(bytes))
+                    })
+            }
             _ => false,
         };
         if !dereferenceable {
@@ -561,6 +668,8 @@ struct LicmScratch {
     in_loop: Vec<bool>,
     hoisted: Vec<bool>,
     ordered_blocks: Vec<Block>,
+    dom_nonnull: Vec<bool>,
+    dom_derefs: Vec<(Loc, u32)>,
 }
 
 impl LicmScratch {
@@ -570,6 +679,8 @@ impl LicmScratch {
             in_loop: Vec::new(),
             hoisted: Vec::new(),
             ordered_blocks: Vec::new(),
+            dom_nonnull: Vec::new(),
+            dom_derefs: Vec::new(),
         }
     }
 }
@@ -599,6 +710,8 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             in_loop,
             hoisted,
             ordered_blocks,
+            dom_nonnull,
+            dom_derefs,
         } = &mut *sc;
         defined_in.clear();
         defined_in.resize(body.values.len(), u32::MAX);
@@ -633,11 +746,15 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);
             let mut candidates: Vec<(Block, Inst)> = Vec::new();
             let mut trap_deps: Vec<Option<usize>> = Vec::new();
+            collect_dom_nonnull(body, &cfg, lp, dom_nonnull);
+            collect_dom_derefs(body, &cfg, lp, in_loop, &memory, noalias, dom_derefs);
             let hoist = Hoist {
                 module,
                 memory: &memory,
+                noalias,
                 writes: loop_writes(module, body, lp, readonly),
-                dom_derefs: collect_dom_derefs(body, &cfg, lp, in_loop),
+                dom_derefs,
+                dom_nonnull,
             };
             let mut header_prefix_ok = true;
             let mut last_header_trap: Option<usize> = None;
@@ -692,7 +809,20 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             if candidates.is_empty() {
                 if let Some(pre) = existing_preheader(body, &cfg, lp, in_loop)
                     && (promote(body, &memory, lp, in_loop, pre, defined_in)
-                        || forward_loop_loads(module, body, &cfg, &memory, lp, in_loop, pre, defined_in, readonly)
+                        || forward_loop_loads(
+                            module,
+                            body,
+                            &cfg,
+                            &memory,
+                            lp,
+                            in_loop,
+                            pre,
+                            defined_in,
+                            readonly,
+                            noalias,
+                            hoist.dom_nonnull,
+                            hoist.dom_derefs,
+                        )
                         || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
                 {
                     for block in &lp.blocks {
@@ -1111,6 +1241,9 @@ fn forward_loop_loads(
     pre: Block,
     defined_in: &[u32],
     readonly: &[bool],
+    noalias: &[Option<u32>],
+    dom_nonnull: &[bool],
+    dom_derefs: &[(Loc, u32)],
 ) -> bool {
     if body.blocks[lp.header.index()].catch || cfg.edges_in[lp.header.index()] != 2 {
         return false;
@@ -1240,10 +1373,27 @@ fn forward_loop_loads(
                 && invariant(addr)
             {
                 let (root, base) = root_of(body, addr, i64::from(offset));
-                let dereferenceable = match root {
+                let mut dereferenceable = match root {
                     Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
+                    Root::Value(v) => {
+                        dom_nonnull.get(v.index()).copied().unwrap_or(false)
+                            && memory.noalias_param_bytes(v, noalias).is_some_and(|bytes| {
+                                base >= 0
+                                    && (base as u64)
+                                        .checked_add(u64::from(ty.bytes()))
+                                        .is_some_and(|end| end <= u64::from(bytes))
+                            })
+                    }
                     _ => false,
                 };
+                if !dereferenceable {
+                    dereferenceable = dom_derefs.iter().any(|&(d, align)| {
+                        d.root == root
+                            && d.offset <= base
+                            && base + i64::from(ty.bytes()) <= d.offset + i64::from(d.size)
+                            && align >= flags.align()
+                    });
+                }
                 if saw_trap && !dereferenceable {
                     continue;
                 }

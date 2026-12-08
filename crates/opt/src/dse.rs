@@ -498,11 +498,21 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     InstData::Memcpy { args } | InstData::Memmove { args } => {
                         let len_opt = iconst_of(body, args[2]).and_then(|l| usize::try_from(l).ok());
                         let (dst_root, dst_off) = root_of(body, args[0], 0);
+                        let (src_root, src_off) = root_of(body, args[1], 0);
                         if let Root::Slot(s) = dst_root
                             && !memory.escaped[s as usize]
                             && let Some(len) = len_opt
                             && let Some(m) = slot_range(body, s, dst_off, len)
                         {
+                            let src_safe = match src_root {
+                                Root::Slot(ss) => slot_range(body, ss, src_off, len).is_some(),
+                                _ => false,
+                            };
+                            if src_safe && (m.disjoint(read_mask[s as usize]) || m.is_subset_of(dead_slots[s as usize])) {
+                                keep[idx] = false;
+                                block_changed = true;
+                                continue;
+                            }
                             dead_slots[s as usize].union_assign(m);
                         } else if let Some(len) = len_opt
                             && let Ok(sz) = u32::try_from(len)
@@ -514,7 +524,6 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                                 size: sz,
                             });
                         }
-                        let (src_root, src_off) = root_of(body, args[1], 0);
                         match src_root {
                             Root::Slot(s) if !memory.escaped[s as usize] => {
                                 if let Some(len) = len_opt

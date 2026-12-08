@@ -111,6 +111,15 @@ impl Memory {
         }
     }
 
+    pub fn noalias_param_bytes(&self, value: Value, noalias: &[Option<u32>]) -> Option<u32> {
+        let owner = self.owner.get(value.index()).copied().unwrap_or(NO_OWNER);
+        if owner == NO_OWNER {
+            return None;
+        }
+        let bytes = noalias.get(owner as usize).copied().flatten()?;
+        if bytes > 0 { Some(bytes) } else { None }
+    }
+
     pub fn slot_of_value(&self, value: Value) -> u32 {
         self.slot_owner.get(value.index()).copied().unwrap_or(NO_OWNER)
     }

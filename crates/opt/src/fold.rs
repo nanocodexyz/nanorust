@@ -947,7 +947,7 @@ impl Folder<'_> {
                 cond,
                 then_dest,
                 else_dest,
-            } => self.brif(body, inst, cond, then_dest, else_dest),
+            } => self.brif(body, inst, out, cond, then_dest, else_dest),
             InstData::Switch { arg, table } => {
                 if let Some(InstData::Select { args: picks }) = def_data(body, arg)
                     && let (Some(a), Some(b)) = (iconst_of(body, picks[1]), iconst_of(body, picks[2]))
@@ -1361,6 +1361,84 @@ impl Folder<'_> {
                     );
                 } else if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr) {
                     return self.const_result(body, inst, ty, 0);
+                }
+            }
+            if op == BinaryOp::Ishl {
+                let inner_a = match def_data(body, a) {
+                    Some(InstData::Cast {
+                        op: CastOp::Bitcast, arg, ..
+                    }) if body.value_type(arg).bytes() == ty.bytes() => Some(arg),
+                    _ => None,
+                };
+                if let Some(bc_arg) = inner_a
+                    && let Some(InstData::Binary {
+                        op: BinaryOp::Ishl,
+                        args: inner_args,
+                    }) = def_data(body, bc_arg)
+                    && let Some(c2) = iconst_of(body, inner_args[1])
+                {
+                    let inner_amt_ty = body.value_type(inner_args[1]);
+                    let amount2 = (c2 & inner_amt_ty.mask()) % u128::from(bits);
+                    let total = amount + amount2;
+                    if total < u128::from(bits) {
+                        let base_v = if body.value_type(inner_args[0]) == ty {
+                            inner_args[0]
+                        } else {
+                            let cast_i = body.make_inst(
+                                InstData::Cast {
+                                    op: CastOp::Bitcast,
+                                    to: ty,
+                                    arg: inner_args[0],
+                                },
+                                &[ty],
+                            );
+                            out.push(cast_i);
+                            body.inst_results(cast_i)[0]
+                        };
+                        let k = iconst(body, out, amount_ty, total);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Ishl,
+                                args: [base_v, k],
+                            },
+                        );
+                    } else {
+                        return self.const_result(body, inst, ty, 0);
+                    }
+                }
+                let mul_src = inner_a.unwrap_or(a);
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Imul,
+                    args: inner_args,
+                }) = def_data(body, mul_src)
+                    && let Some(c2) = iconst_of(body, inner_args[1])
+                {
+                    let prod = (c2.wrapping_shl(amount as u32)) & mask;
+                    let base_v = if body.value_type(inner_args[0]) == ty {
+                        inner_args[0]
+                    } else {
+                        let cast_i = body.make_inst(
+                            InstData::Cast {
+                                op: CastOp::Bitcast,
+                                to: ty,
+                                arg: inner_args[0],
+                            },
+                            &[ty],
+                        );
+                        out.push(cast_i);
+                        body.inst_results(cast_i)[0]
+                    };
+                    let k = iconst(body, out, ty, prod);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Imul,
+                            args: [base_v, k],
+                        },
+                    );
                 }
             }
             if op == BinaryOp::Ushr {
@@ -1784,6 +1862,135 @@ impl Folder<'_> {
                     return self.const_result(body, inst, Type::I8, u128::from(cond == IntCC::Ne));
                 }
             }
+            if let Some((ord_a, ord_b, ord_signed, ord_swapped)) = match_three_way_cmp(body, args[0]) {
+                let (lt_val, gt_val) = if ord_swapped { (1u128, ty.mask()) } else { (ty.mask(), 1u128) };
+                let lt_t = eval_icmp(ty, cond, lt_val, k);
+                let eq_t = eval_icmp(ty, cond, 0, k);
+                let gt_t = eval_icmp(ty, cond, gt_val, k);
+                match (lt_t, eq_t, gt_t) {
+                    (false, false, false) => return self.const_result(body, inst, Type::I8, 0),
+                    (true, true, true) => return self.const_result(body, inst, Type::I8, 1),
+                    (true, false, false) => {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: if ord_signed { IntCC::Slt } else { IntCC::Ult },
+                                args: [ord_a, ord_b],
+                            },
+                        );
+                    }
+                    (false, true, false) => {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: IntCC::Eq,
+                                args: [ord_a, ord_b],
+                            },
+                        );
+                    }
+                    (false, false, true) => {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: if ord_signed { IntCC::Sgt } else { IntCC::Ugt },
+                                args: [ord_a, ord_b],
+                            },
+                        );
+                    }
+                    (true, true, false) => {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: if ord_signed { IntCC::Sle } else { IntCC::Ule },
+                                args: [ord_a, ord_b],
+                            },
+                        );
+                    }
+                    (false, true, true) => {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: if ord_signed { IntCC::Sge } else { IntCC::Uge },
+                                args: [ord_a, ord_b],
+                            },
+                        );
+                    }
+                    (true, false, true) => {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: IntCC::Ne,
+                                args: [ord_a, ord_b],
+                            },
+                        );
+                    }
+                }
+            }
+            if matches!(cond, IntCC::Eq | IntCC::Ne)
+                && let Some(InstData::Select {
+                    args: [sel_c, sel_t, sel_f],
+                }) = def_data(body, args[0])
+            {
+                let t_eq = iconst_of(body, sel_t).is_some_and(|tv| (tv & ty.mask()) == k);
+                let f_eq = iconst_of(body, sel_f).is_some_and(|fv| (fv & ty.mask()) == k);
+                let sel_ty = body.value_type(sel_c);
+                if t_eq && !f_eq && unsigned_bounds(body, sel_f, 0).1 < k {
+                    if cond == IntCC::Eq {
+                        if sel_ty == Type::I8 && unsigned_bounds(body, sel_c, 0).1 <= 1 {
+                            return self.replace(body, inst, sel_c);
+                        }
+                        let zero = iconst(body, out, sel_ty, 0);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: IntCC::Ne,
+                                args: [sel_c, zero],
+                            },
+                        );
+                    }
+                    let zero = iconst(body, out, sel_ty, 0);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Icmp {
+                            cond: IntCC::Eq,
+                            args: [sel_c, zero],
+                        },
+                    );
+                }
+                if f_eq && !t_eq && unsigned_bounds(body, sel_t, 0).1 < k {
+                    if cond == IntCC::Ne {
+                        if sel_ty == Type::I8 && unsigned_bounds(body, sel_c, 0).1 <= 1 {
+                            return self.replace(body, inst, sel_c);
+                        }
+                        let zero = iconst(body, out, sel_ty, 0);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: IntCC::Ne,
+                                args: [sel_c, zero],
+                            },
+                        );
+                    }
+                    let zero = iconst(body, out, sel_ty, 0);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Icmp {
+                            cond: IntCC::Eq,
+                            args: [sel_c, zero],
+                        },
+                    );
+                }
+            }
             let (_, u_max) = unsigned_bounds(body, args[0], 0);
             if let Some(folded) = fold_icmp_umax(ty, cond, u_max, k) {
                 return self.const_result(body, inst, Type::I8, u128::from(folded));
@@ -2099,10 +2306,31 @@ impl Folder<'_> {
         &mut self,
         body: &mut Body,
         inst: Inst,
+        out: &mut Vec<Inst>,
         cond: Value,
         then_dest: nanorust_ir::BlockCall,
         else_dest: nanorust_ir::BlockCall,
     ) -> Action {
+        if let Some((ord_a, ord_b, _, _)) = match_three_way_cmp(body, cond) {
+            let cmp = body.make_inst(
+                InstData::Icmp {
+                    cond: IntCC::Ne,
+                    args: [ord_a, ord_b],
+                },
+                &[Type::I8],
+            );
+            out.push(cmp);
+            let cmp_v = body.inst_results(cmp)[0];
+            return self.mutate(
+                body,
+                inst,
+                InstData::Brif {
+                    cond: cmp_v,
+                    then_dest,
+                    else_dest,
+                },
+            );
+        }
         if let Some(imm) = iconst_of(body, cond) {
             let dest = if imm != 0 { then_dest } else { else_dest };
             return self.mutate(body, inst, InstData::Jump { dest });
@@ -2510,4 +2738,56 @@ fn fold_icmp_umax(ty: Type, cond: IntCC, u_max: u128, k: u128) -> Option<bool> {
         }
     }
     None
+}
+
+fn same_val_or_const(body: &Body, a: Value, b: Value) -> bool {
+    if a == b {
+        return true;
+    }
+    match (iconst_of(body, a), iconst_of(body, b)) {
+        (Some(ca), Some(cb)) => body.value_type(a) == body.value_type(b) && ca == cb,
+        _ => false,
+    }
+}
+
+pub(crate) fn match_three_way_cmp(body: &Body, mut value: Value) -> Option<(Value, Value, bool, bool)> {
+    while let Some(InstData::Cast {
+        op: CastOp::Sext | CastOp::Trunc,
+        arg,
+        ..
+    }) = def_data(body, value)
+    {
+        value = arg;
+    }
+    let Some(InstData::Binary {
+        op: BinaryOp::Isub,
+        args: [lhs, rhs],
+    }) = def_data(body, value)
+    else {
+        return None;
+    };
+    let strip_zext = |v: Value| match def_data(body, v) {
+        Some(InstData::Cast { op: CastOp::Zext, arg, .. }) => arg,
+        _ => v,
+    };
+    let l = strip_zext(lhs);
+    let r = strip_zext(rhs);
+    let (Some(InstData::Icmp { cond: c1, args: a1 }), Some(InstData::Icmp { cond: c2, args: a2 })) = (def_data(body, l), def_data(body, r))
+    else {
+        return None;
+    };
+    let c2_norm = if same_val_or_const(body, a1[0], a2[0]) && same_val_or_const(body, a1[1], a2[1]) {
+        c2
+    } else if same_val_or_const(body, a1[0], a2[1]) && same_val_or_const(body, a1[1], a2[0]) {
+        swap_cond(c2)
+    } else {
+        return None;
+    };
+    match (c1, c2_norm) {
+        (IntCC::Sgt, IntCC::Slt) => Some((a1[0], a1[1], true, false)),
+        (IntCC::Slt, IntCC::Sgt) => Some((a1[0], a1[1], true, true)),
+        (IntCC::Ugt, IntCC::Ult) => Some((a1[0], a1[1], false, false)),
+        (IntCC::Ult, IntCC::Ugt) => Some((a1[0], a1[1], false, true)),
+        _ => None,
+    }
 }

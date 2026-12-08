@@ -436,6 +436,9 @@ fn late(
         if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
         }
+        if sroa::forward_slot_copies(body) | sroa::elide_slot_sret_copies(module, body) {
+            sroa::forward_slot_copies(body);
+        }
         dse::run(module, body, noalias);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         if step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
