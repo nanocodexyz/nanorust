@@ -221,6 +221,23 @@ impl Facts {
         }
     }
 
+    fn ruled_out_const(&self, body: &Body, value: Value, k: u128) -> bool {
+        if k == 0 && self.is_nonzero(value) {
+            return true;
+        }
+        for fact in self.list.iter().rev() {
+            if fact.cond == IntCC::Ne {
+                if fact.a == value && iconst_of(body, fact.b) == Some(k) {
+                    return true;
+                }
+                if fact.b == value && iconst_of(body, fact.a) == Some(k) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn mark_nonzero(&mut self, value: Value) {
         let idx = value.index();
         if idx < self.nonzero.len() && !self.nonzero[idx] {
@@ -2500,6 +2517,31 @@ pub fn run(body: &mut Body) -> bool {
                                             cond: IntCC::Ule,
                                         },
                                     );
+                                    for side in [args[0], args[1]] {
+                                        let base_opt = match def_data(body, side) {
+                                            Some(InstData::Binary {
+                                                op: BinaryOp::Isub,
+                                                args: sub,
+                                            }) if iconst_of(body, sub[1]) == Some(1) => Some(sub[0]),
+                                            Some(InstData::Binary {
+                                                op: BinaryOp::Iadd,
+                                                args: add,
+                                            }) if iconst_of(body, add[1]) == Some(mask) => Some(add[0]),
+                                            _ => None,
+                                        };
+                                        if let Some(base) = base_opt
+                                            && (facts.is_nonzero(base) || facts.eval_range(body, base, 0).lo >= 1)
+                                        {
+                                            facts.push_fact(
+                                                body,
+                                                Fact {
+                                                    a: res,
+                                                    b: base,
+                                                    cond: IntCC::Ult,
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                                 BinaryOp::Isub if iconst_of(body, args[1]) == Some(1) => {
                                     if facts.is_nonzero(args[0]) || facts.eval_range(body, args[0], 0).lo >= 1 {
@@ -2721,6 +2763,48 @@ pub fn run(body: &mut Body) -> bool {
                                     }
                                     if all_same {
                                         body.insts[inst.index()] = InstData::Jump { dest: first };
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if matches!(body.insts[inst.index()], InstData::Switch { .. }) {
+                                let (default_dest, feasible, orig_len) = {
+                                    let data = &body.jump_tables[table.index()];
+                                    let mut keep = Vec::with_capacity(data.cases.len());
+                                    for &(k, dest) in &data.cases {
+                                        let in_r = !r.is_valid() || (k >= r.lo && k <= r.hi);
+                                        if in_r && !facts.ruled_out_const(body, arg, k) {
+                                            keep.push((k, dest));
+                                        }
+                                    }
+                                    (data.default, keep, data.cases.len())
+                                };
+                                if feasible.len() < orig_len {
+                                    if feasible.is_empty() {
+                                        body.insts[inst.index()] = InstData::Jump { dest: default_dest };
+                                        changed = true;
+                                    } else if feasible.len() == 1 {
+                                        let (k, case_dest) = feasible[0];
+                                        let arg_ty = body.value_type(arg);
+                                        let kval = iconst(body, &mut out, arg_ty, k);
+                                        let cmp_inst = body.make_inst(
+                                            InstData::Icmp {
+                                                cond: IntCC::Eq,
+                                                args: [arg, kval],
+                                            },
+                                            &[Type::I8],
+                                        );
+                                        let cmp_val = body.inst_results(cmp_inst)[0];
+                                        out.push(cmp_inst);
+                                        body.insts[inst.index()] = InstData::Brif {
+                                            cond: cmp_val,
+                                            then_dest: case_dest,
+                                            else_dest: default_dest,
+                                        };
+                                        changed = true;
+                                    } else {
+                                        let new_table = body.make_jump_table(feasible, default_dest);
+                                        body.insts[inst.index()] = InstData::Switch { arg, table: new_table };
                                         changed = true;
                                     }
                                 }

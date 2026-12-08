@@ -9,6 +9,7 @@ mod fill;
 mod fold;
 mod gvn;
 mod inline;
+mod ipcp;
 mod licm;
 mod sroa;
 mod unroll;
@@ -460,6 +461,9 @@ fn late(
         cfgopt::repair_invoke_normal_edges(body);
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
+    if branchy(body) && cfgopt::sink_constants(body) {
+        step_ro(module, body, Pass::Compact, observer, noalias, readonly);
+    }
 }
 
 pub fn optimize(module: &mut Module) {
@@ -497,6 +501,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         enter(&module.func(func).name);
         early(module, func, body, &mut Quiet, &noalias, resume, nounwind);
     });
+    ipcp::run(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
     inline::strip_dead_locals(module);
     let late_readonly = alias::compute_readonly(module);
@@ -550,6 +555,7 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
         enter(&module.func(func).name);
         early(module, func, body, observer, &noalias, resume, nounwind);
     });
+    ipcp::run(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
     inline::strip_dead_locals(module);
     let late_readonly = alias::compute_readonly(module);

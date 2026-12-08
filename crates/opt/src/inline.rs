@@ -4,31 +4,36 @@ use nanorust_ir::{
 use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
 
-pub const INLINE_COST_MAX: u32 = 64;
-pub const INLINE_HINT_COST_MAX: u32 = 96;
-pub const INLINE_ALWAYS_COST_MAX: u32 = 280;
+pub const INLINE_COST_MAX: u32 = 60;
+pub const INLINE_HINT_COST_MAX: u32 = 88;
+pub const INLINE_ALWAYS_COST_MAX: u32 = 260;
 pub const INLINE_SITE_COST_FACTOR: u32 = 2;
 pub const INLINE_SLOT_ARG_BONUS: u32 = 16;
-pub const INLINE_CONST_ARG_BONUS: u32 = 6;
+pub const INLINE_CONST_ARG_BONUS: u32 = 8;
 pub const INLINE_FUNC_ARG_BONUS: u32 = 32;
-pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 450;
-pub const INLINE_MULTI_SITE_INSTS_MAX: usize = 144;
-pub const INLINE_MULTI_SITE_HINT_INSTS_MAX: usize = 240;
-pub const INLINE_INVOKE_CALL_PENALTY: u32 = 12;
-pub const INLINE_SCC_COST_MAX: u32 = 75;
-pub const INLINE_SCC_LOOP_COST_MAX: u32 = 110;
+pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 260;
+pub const INLINE_SINGLE_SITE_SLOT_COST_MAX: u32 = 380;
+pub const INLINE_SINGLE_SITE_LOOP_COST_MAX: u32 = 520;
+pub const INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX: u32 = 760;
+pub const INLINE_MULTI_SITE_INSTS_MAX: usize = 96;
+pub const INLINE_MULTI_SITE_HINT_INSTS_MAX: usize = 144;
+pub const INLINE_INVOKE_CALL_PENALTY: u32 = 14;
+pub const INLINE_SCC_COST_MAX: u32 = 64;
+pub const INLINE_SCC_LOOP_COST_MAX: u32 = 100;
 pub const INLINE_SCC_MEMBERS_MAX: usize = 16;
 pub const INLINE_SCC_SITES_MAX: usize = 4;
 pub const INLINE_COLD_INSTS_MAX: usize = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
-pub const CALLER_INSTS_MAX: usize = 6_000;
+pub const CALLER_INSTS_MAX: usize = 3_000;
 pub const CALLER_GROWTH_FACTOR: usize = 3;
-pub const CALLER_GROWTH_SLACK: usize = 800;
+pub const CALLER_GROWTH_SLACK: usize = 500;
 
 fn inst_cost(body: &Body, inst: Inst) -> u32 {
     match body.insts[inst.index()] {
         InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::Jump { .. } => 0,
-        InstData::Call { args, .. } | InstData::Invoke { args, .. } => 2 + args.len() as u32 / 2,
+        InstData::Call { args, .. } | InstData::Invoke { args, .. } => 3 + args.len() as u32 / 2,
+        InstData::Switch { table, .. } => 1 + (body.jump_tables[table.index()].cases.len() as u32) / 2,
+        InstData::Memcpy { .. } | InstData::Memmove { .. } => 3,
         InstData::Return { .. } => 0,
         _ => 1,
     }
@@ -53,10 +58,10 @@ fn block_cost(body: &Body, block: Block) -> u32 {
         let insts = &body.blocks[block.index()].insts;
         if insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Trap | InstData::Unreachable) {
             0
-        } else if raw <= 4 {
+        } else if raw <= 5 {
             raw.min(INLINE_COLD_BLOCK_COST_MAX)
         } else {
-            INLINE_COLD_BLOCK_COST_MAX.saturating_add((raw - 4) / 2)
+            raw
         }
     } else {
         raw
@@ -64,9 +69,13 @@ fn block_cost(body: &Body, block: Block) -> u32 {
 }
 
 pub fn cost(body: &Body) -> u32 {
-    body.layout
+    let insts = body
+        .layout
         .iter()
-        .fold(0u32, |total, block| total.saturating_add(block_cost(body, *block)))
+        .fold(0u32, |total, block| total.saturating_add(block_cost(body, *block)));
+    let sb = slot_bytes(body);
+    let slot_pen = if sb > 64 { (sb - 64) / 16 } else { 0 };
+    insts.saturating_add(slot_pen)
 }
 
 fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
@@ -1481,17 +1490,40 @@ fn should_inline(
         let scc_limit = if in_loop { INLINE_SCC_LOOP_COST_MAX } else { INLINE_SCC_COST_MAX };
         return cost <= scc_limit;
     }
+    let callee_slots = slot_bytes(callee_body);
+    let caller_is_drop =
+        caller_function.name.contains("drop_in_place") || caller_function.name.contains("Dying") || caller_function.name.contains("Drop");
+    let callee_is_drop = callee_function.name.contains("drop_in_place") || callee_function.name.contains("Dying");
+    let slow_cold_helper = callee_function.name.contains("small_sort")
+        || callee_function.name.contains("smallsort")
+        || callee_function.name.contains("driftsort")
+        || callee_function.name.contains("do_reserve_and_handle")
+        || callee_function.name.contains("grow_one")
+        || callee_function.name.contains("grow_amortized")
+        || callee_function.name.contains("invalid_type")
+        || callee_function.name.contains("invalid_length")
+        || callee_function.name.contains("peek_error")
+        || callee_function.name.contains("parse_escape");
+    let slow_drop_or_sort = slow_cold_helper || (callee_is_drop && !caller_is_drop);
+    if slow_drop_or_sort
+        && callee_function.inline != nanorust_ir::InlineHint::Always
+        && !in_loop
+        && total_insts > 24
+        && has_any_call(callee_body)
+    {
+        return false;
+    }
+    if !in_loop
+        && callee_function.inline != nanorust_ir::InlineHint::Always
+        && callee_slots >= 256
+        && slot_bytes(caller_body).saturating_add(callee_slots) > 640
+    {
+        return false;
+    }
     if !single && !in_loop {
-        if callee_function.inline != nanorust_ir::InlineHint::Always
-            && total_insts > 24
-            && callee_function.name.contains("drop_in_place")
-            && has_any_call(callee_body)
-        {
-            return false;
-        }
         let inst_cap = match callee_function.inline {
-            nanorust_ir::InlineHint::None => Some(if sites >= 8 { 96 } else { INLINE_MULTI_SITE_INSTS_MAX }),
-            nanorust_ir::InlineHint::Hint => Some(if sites >= 12 { 160 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
+            nanorust_ir::InlineHint::None => Some(if sites >= 6 { 64 } else { INLINE_MULTI_SITE_INSTS_MAX }),
+            nanorust_ir::InlineHint::Hint => Some(if sites >= 8 { 96 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
             nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
         };
         if let Some(cap) = inst_cap
@@ -1499,10 +1531,7 @@ fn should_inline(
         {
             return false;
         }
-        if !in_loop
-            && slot_bytes(callee_body) >= 128
-            && (graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller))
-        {
+        if callee_slots >= 128 && (graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller)) {
             return false;
         }
     }
@@ -1514,7 +1543,7 @@ fn should_inline(
     };
     let limit = if in_loop {
         base_limit.saturating_mul(2)
-    } else if !single && sites >= 8 && callee_function.inline != nanorust_ir::InlineHint::Always {
+    } else if !single && sites >= 6 && callee_function.inline != nanorust_ir::InlineHint::Always {
         base_limit.saturating_mul(2) / 3
     } else {
         base_limit
@@ -1522,7 +1551,24 @@ fn should_inline(
     if cost <= limit {
         return true;
     }
-    if single && cost <= INLINE_SINGLE_SITE_COST_MAX {
+    let has_slot_arg = args.iter().any(|&a| {
+        matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))
+            || matches!(
+                crate::util::def_data(caller_body, a),
+                Some(InstData::Binary { op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub, args: inner })
+                    if matches!(crate::util::def_data(caller_body, inner[0]), Some(InstData::StackAddr { .. }))
+            )
+    });
+    let single_limit = if in_loop && has_slot_arg {
+        INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX
+    } else if in_loop {
+        INLINE_SINGLE_SITE_LOOP_COST_MAX
+    } else if has_slot_arg {
+        INLINE_SINGLE_SITE_SLOT_COST_MAX
+    } else {
+        INLINE_SINGLE_SITE_COST_MAX
+    };
+    if single && cost <= single_limit {
         return true;
     }
     cost <= limit.saturating_mul(INLINE_SITE_COST_FACTOR)

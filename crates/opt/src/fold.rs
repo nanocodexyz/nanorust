@@ -1217,6 +1217,91 @@ impl Folder<'_> {
                 }
             }
         }
+        if cb.is_none() {
+            match op {
+                BinaryOp::Bor | BinaryOp::Bxor => {
+                    if let (
+                        Some(InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: aa,
+                        }),
+                        Some(InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: bb,
+                        }),
+                    ) = (def_data(body, a), def_data(body, b))
+                    {
+                        let shared = if aa[1] == bb[1] {
+                            Some((aa[0], bb[0], aa[1]))
+                        } else if aa[1] == bb[0] {
+                            Some((aa[0], bb[1], aa[1]))
+                        } else if aa[0] == bb[1] {
+                            Some((aa[1], bb[0], aa[0]))
+                        } else if aa[0] == bb[0] {
+                            Some((aa[1], bb[1], aa[0]))
+                        } else {
+                            None
+                        };
+                        if let Some((x, y, m)) = shared {
+                            let combined = crate::util::new_value(body, out, InstData::Binary { op, args: [x, y] }, ty);
+                            return self.mutate(
+                                body,
+                                inst,
+                                InstData::Binary {
+                                    op: BinaryOp::Band,
+                                    args: [combined, m],
+                                },
+                            );
+                        }
+                    }
+                }
+                BinaryOp::Band => {
+                    if let (
+                        Some(InstData::Binary {
+                            op: BinaryOp::Bor,
+                            args: aa,
+                        }),
+                        Some(InstData::Binary {
+                            op: BinaryOp::Bor,
+                            args: bb,
+                        }),
+                    ) = (def_data(body, a), def_data(body, b))
+                    {
+                        let shared = if aa[1] == bb[1] {
+                            Some((aa[0], bb[0], aa[1]))
+                        } else if aa[1] == bb[0] {
+                            Some((aa[0], bb[1], aa[1]))
+                        } else if aa[0] == bb[1] {
+                            Some((aa[1], bb[0], aa[0]))
+                        } else if aa[0] == bb[0] {
+                            Some((aa[1], bb[1], aa[0]))
+                        } else {
+                            None
+                        };
+                        if let Some((x, y, m)) = shared {
+                            let combined = crate::util::new_value(
+                                body,
+                                out,
+                                InstData::Binary {
+                                    op: BinaryOp::Band,
+                                    args: [x, y],
+                                },
+                                ty,
+                            );
+                            return self.mutate(
+                                body,
+                                inst,
+                                InstData::Binary {
+                                    op: BinaryOp::Bor,
+                                    args: [combined, m],
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if matches!(op, BinaryOp::Bor | BinaryOp::Iadd)
             && cb.is_none()
             && matches!(ty, Type::I32 | Type::I64)
@@ -1551,6 +1636,16 @@ impl Folder<'_> {
                             },
                         );
                     }
+                }
+                if let Some(simplified) = simplify_demanded_bits(body, out, a, ty, c, 0) {
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: [simplified, b],
+                        },
+                    );
                 }
                 Action::Keep
             }
@@ -2286,6 +2381,93 @@ pub fn unsigned_bounds(body: &Body, value: Value, depth: u32) -> (u128, u128) {
             (o, mt.max(mf).min(o))
         }
         _ => (mask, mask),
+    }
+}
+
+fn simplify_demanded_bits(body: &mut Body, out: &mut Vec<Inst>, value: Value, ty: Type, mask_bits: u128, depth: u32) -> Option<Value> {
+    if depth >= 8 || mask_bits == 0 || mask_bits == ty.mask() {
+        return None;
+    }
+    match def_data(body, value)? {
+        InstData::Binary { op: BinaryOp::Bxor, args } => {
+            if let Some(k) = iconst_of(body, args[1])
+                && (k & mask_bits) == 0
+            {
+                return Some(simplify_demanded_bits(body, out, args[0], ty, mask_bits, depth + 1).unwrap_or(args[0]));
+            }
+            if let Some(k) = iconst_of(body, args[0])
+                && (k & mask_bits) == 0
+            {
+                return Some(simplify_demanded_bits(body, out, args[1], ty, mask_bits, depth + 1).unwrap_or(args[1]));
+            }
+            None
+        }
+        InstData::Binary { op: BinaryOp::Bor, args } => {
+            if let Some(k) = iconst_of(body, args[1])
+                && (k & mask_bits) == 0
+            {
+                return Some(simplify_demanded_bits(body, out, args[0], ty, mask_bits, depth + 1).unwrap_or(args[0]));
+            }
+            if let Some(k) = iconst_of(body, args[0])
+                && (k & mask_bits) == 0
+            {
+                return Some(simplify_demanded_bits(body, out, args[1], ty, mask_bits, depth + 1).unwrap_or(args[1]));
+            }
+            let s0 = simplify_demanded_bits(body, out, args[0], ty, mask_bits, depth + 1);
+            let s1 = simplify_demanded_bits(body, out, args[1], ty, mask_bits, depth + 1);
+            if s0.is_some() || s1.is_some() {
+                return Some(crate::util::new_value(
+                    body,
+                    out,
+                    InstData::Binary {
+                        op: BinaryOp::Bor,
+                        args: [s0.unwrap_or(args[0]), s1.unwrap_or(args[1])],
+                    },
+                    ty,
+                ));
+            }
+            None
+        }
+        InstData::Binary { op: BinaryOp::Band, args } => {
+            if let Some(k) = iconst_of(body, args[1])
+                && (!k & ty.mask() & mask_bits) == 0
+            {
+                return Some(simplify_demanded_bits(body, out, args[0], ty, mask_bits, depth + 1).unwrap_or(args[0]));
+            }
+            if let Some(k) = iconst_of(body, args[0])
+                && (!k & ty.mask() & mask_bits) == 0
+            {
+                return Some(simplify_demanded_bits(body, out, args[1], ty, mask_bits, depth + 1).unwrap_or(args[1]));
+            }
+            let sub_mask = iconst_of(body, args[1]).map_or(mask_bits, |k| mask_bits & k);
+            let s0 = simplify_demanded_bits(body, out, args[0], ty, sub_mask, depth + 1);
+            let s1 = simplify_demanded_bits(body, out, args[1], ty, mask_bits, depth + 1);
+            if s0.is_some() || s1.is_some() {
+                return Some(crate::util::new_value(
+                    body,
+                    out,
+                    InstData::Binary {
+                        op: BinaryOp::Band,
+                        args: [s0.unwrap_or(args[0]), s1.unwrap_or(args[1])],
+                    },
+                    ty,
+                ));
+            }
+            None
+        }
+        InstData::Unary { op: UnaryOp::Bnot, arg } => {
+            let inner = simplify_demanded_bits(body, out, arg, ty, mask_bits, depth + 1)?;
+            Some(crate::util::new_value(
+                body,
+                out,
+                InstData::Unary {
+                    op: UnaryOp::Bnot,
+                    arg: inner,
+                },
+                ty,
+            ))
+        }
+        _ => None,
     }
 }
 

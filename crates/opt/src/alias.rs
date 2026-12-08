@@ -893,42 +893,6 @@ pub fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> b
     }
 }
 
-fn reaches_return(body: &Body) -> Vec<bool> {
-    let mut reaches = vec![false; body.blocks.len()];
-    for &block in &body.layout {
-        if let Some(term) = body.terminator(block)
-            && matches!(body.insts[term.index()], InstData::Return { .. })
-        {
-            reaches[block.index()] = true;
-        }
-    }
-    loop {
-        let mut changed = false;
-        for &block in body.layout.iter().rev() {
-            if reaches[block.index()] {
-                continue;
-            }
-            let Some(term) = body.terminator(block) else {
-                continue;
-            };
-            let mut hits = false;
-            crate::cfg::for_each_successor(body, term, |call| {
-                if reaches[body.block_call(call).block.index()] {
-                    hits = true;
-                }
-            });
-            if hits {
-                reaches[block.index()] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    reaches
-}
-
 fn local_slot_of(body: &Body, mut value: Value) -> Option<u32> {
     for _ in 0..ROOT_CHAIN_MAX {
         match def_data(body, value) {
@@ -1042,13 +1006,9 @@ pub fn compute_readonly(module: &Module) -> Vec<bool> {
                 }
             }
         }
-        let ret_reach = reaches_return(body);
         let mut ok = true;
         let start = edges.len();
         'blocks: for &block in &body.layout {
-            if !ret_reach[block.index()] {
-                continue;
-            }
             for &inst in &body.blocks[block.index()].insts {
                 let data = body.insts[inst.index()];
                 match data {

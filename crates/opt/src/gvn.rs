@@ -485,23 +485,17 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                     st.cur_memsets.push(entry);
                 }
             }
-            let join_preds: Option<(Block, Block)> =
-                if cfg.edges_in[block.index()] == 2 && !body.blocks[block.index()].catch && !body.blocks[block.index()].cold {
-                    let preds = cfg.preds(block);
-                    if preds.len() == 2
-                        && preds[0] != preds[1]
-                        && !cfg.dominates(block, preds[0])
-                        && !cfg.dominates(block, preds[1])
-                        && st.exit_avail_start[preds[0].index()] != EMPTY_RANGE
-                        && st.exit_avail_start[preds[1].index()] != EMPTY_RANGE
-                    {
-                        Some((preds[0], preds[1]))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+            let join_preds: bool = {
+                let preds = cfg.preds(block);
+                cfg.edges_in[block.index()] as usize == preds.len()
+                    && preds.len() >= 2
+                    && preds.len() <= MERGE_PREDS_MAX
+                    && !body.blocks[block.index()].catch
+                    && !body.blocks[block.index()].cold
+                    && preds
+                        .iter()
+                        .all(|&p| !cfg.dominates(block, p) && st.exit_avail_start[p.index()] != EMPTY_RANGE)
+            };
             st.block_writes.clear();
             st.dead_stores.clear();
             let mut block_had_call = false;
@@ -569,20 +563,27 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                         let loc_clean = !block_had_unknown
                             && !(block_had_call && memory.call_clobbers(loc))
                             && !st.block_writes.iter().any(|w| memory.may_alias(*w, loc));
-                        if loc_clean
-                            && phis_added < PHI_PROMOTE_MAX
-                            && let Some((p0, p1)) = join_preds
-                        {
-                            let v0 = st.exit_avail(p0).and_then(|list| find_avail(list, loc, ty));
-                            let v1 = st.exit_avail(p1).and_then(|list| find_avail(list, loc, ty));
-                            let promoted = match (v0, v1) {
-                                (Some(a), Some(b)) => Some((repl.get(a), repl.get(b), None)),
-                                (Some(hot_v), None)
-                                    if !block_had_trap
-                                        && body.terminator(p1).is_some_and(|t| {
-                                            matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block)
-                                        }) =>
-                                {
+                        if loc_clean && phis_added < PHI_PROMOTE_MAX && join_preds {
+                            let preds = cfg.preds(block);
+                            let mut pred_vals = [Value(0); MERGE_PREDS_MAX];
+                            let mut missing_idx: Option<usize> = None;
+                            let mut missing_count = 0usize;
+                            for (pi, &p) in preds.iter().enumerate() {
+                                if let Some(v) = st.exit_avail(p).and_then(|list| find_avail(list, loc, ty)) {
+                                    pred_vals[pi] = repl.get(v);
+                                } else {
+                                    missing_idx = Some(pi);
+                                    missing_count += 1;
+                                }
+                            }
+                            let can_promote = if missing_count == 0 {
+                                true
+                            } else if missing_count == 1 && !block_had_trap {
+                                let mi = missing_idx.expect("one missing pred");
+                                let mp = preds[mi];
+                                if body.terminator(mp).is_some_and(
+                                    |t| matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block),
+                                ) {
                                     let ib = inst_block.get_or_insert_with(|| {
                                         let mut map = vec![u32::MAX; body.insts.len()];
                                         for &b in &cfg.rpo {
@@ -592,37 +593,16 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                         }
                                         map
                                     });
-                                    if value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, p1)) {
-                                        Some((repl.get(hot_v), addr, Some(p1)))
-                                    } else {
-                                        None
-                                    }
+                                    value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, mp))
+                                } else {
+                                    false
                                 }
-                                (None, Some(hot_v))
-                                    if !block_had_trap
-                                        && body.terminator(p0).is_some_and(|t| {
-                                            matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block)
-                                        }) =>
-                                {
-                                    let ib = inst_block.get_or_insert_with(|| {
-                                        let mut map = vec![u32::MAX; body.insts.len()];
-                                        for &b in &cfg.rpo {
-                                            for &i in &body.blocks[b.index()].insts {
-                                                map[i.index()] = b.0;
-                                            }
-                                        }
-                                        map
-                                    });
-                                    if value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, p0)) {
-                                        Some((addr, repl.get(hot_v), Some(p0)))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
+                            } else {
+                                false
                             };
-                            if let Some((arg0, arg1, sink_pred)) = promoted {
-                                let (final0, final1) = if let Some(cold_p) = sink_pred {
+                            if can_promote {
+                                if let Some(mi) = missing_idx {
+                                    let cold_p = preds[mi];
                                     let jmp = body.blocks[cold_p.index()].insts.pop().expect("cold jump");
                                     let load_inst = body.append_inst(cold_p, InstData::Load { ty, flags, offset, addr }, &[ty]);
                                     let loaded = body.inst_results(load_inst)[0];
@@ -633,13 +613,12 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                         ib[load_inst.index()] = cold_p.0;
                                     }
                                     body.blocks[cold_p.index()].insts.push(jmp);
-                                    if cold_p == p0 { (loaded, arg1) } else { (arg0, loaded) }
-                                } else {
-                                    (arg0, arg1)
-                                };
+                                    pred_vals[mi] = loaded;
+                                }
                                 let phi = body.append_block_param(block, ty);
-                                append_edge_arg(body, p0, block, final0);
-                                append_edge_arg(body, p1, block, final1);
+                                for (pi, &p) in preds.iter().enumerate() {
+                                    append_edge_arg(body, p, block, pred_vals[pi]);
+                                }
                                 let result = body.inst_results(inst)[0];
                                 repl.set(result, phi);
                                 push_avail(

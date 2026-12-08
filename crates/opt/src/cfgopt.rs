@@ -456,11 +456,11 @@ pub fn thread_pass(body: &mut Body) -> bool {
     run_with(None, body, &[], true)
 }
 
-fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Option<u32>], repair: bool) -> bool {
+fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[Option<u32>], repair: bool) -> bool {
     let mut changed = remove_unreachable(body);
     for _ in 0..ROUNDS_MAX {
         let mut round = false;
-        if if_convert(module, body, noalias) {
+        if if_convert(module, body) {
             round = true;
             remove_unreachable(body);
         }
@@ -719,7 +719,6 @@ fn peel_ptr_offset(body: &Body, mut addr: Value, mut offset: i64) -> Option<(Val
 fn safe_speculate_load(
     module: Option<&nanorust_ir::Module>,
     body: &Body,
-    noalias: &[Option<u32>],
     flags: nanorust_ir::MemFlags,
     addr: Value,
     offset: i64,
@@ -754,20 +753,11 @@ fn safe_speculate_load(
             };
             start >= 0 && start.checked_add(size).is_some_and(|end| (end as u64) <= init.size())
         }
-        _ => {
-            if let ValueDef::Param(block, idx) = body.values[base.index()].def
-                && block == body.entry()
-            {
-                return noalias.get(idx as usize).copied().flatten().is_some_and(|bytes| {
-                    bytes > 0 && total_off >= 0 && total_off.checked_add(size).is_some_and(|end| end <= i64::from(bytes))
-                });
-            }
-            false
-        }
+        _ => false,
     }
 }
 
-fn safe_speculate_inst(module: Option<&nanorust_ir::Module>, body: &Body, noalias: &[Option<u32>], data: InstData) -> Option<bool> {
+fn safe_speculate_inst(module: Option<&nanorust_ir::Module>, body: &Body, data: InstData) -> Option<bool> {
     match data {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
@@ -790,7 +780,7 @@ fn safe_speculate_inst(module: Option<&nanorust_ir::Module>, body: &Body, noalia
             }
         }
         InstData::Load { ty, flags, addr, offset } => {
-            if safe_speculate_load(module, body, noalias, flags, addr, i64::from(offset), ty) {
+            if safe_speculate_load(module, body, flags, addr, i64::from(offset), ty) {
                 Some(true)
             } else {
                 None
@@ -803,7 +793,6 @@ fn safe_speculate_inst(module: Option<&nanorust_ir::Module>, body: &Body, noalia
 fn simple_jump_arm(
     module: Option<&nanorust_ir::Module>,
     body: &Body,
-    noalias: &[Option<u32>],
     edges_in: &[usize],
     used_elsewhere: &[bool],
     block: Block,
@@ -824,7 +813,7 @@ fn simple_jump_arm(
     }
     let mut loads = 0usize;
     for &inst in rest {
-        let is_load = safe_speculate_inst(module, body, noalias, body.insts[inst.index()])?;
+        let is_load = safe_speculate_inst(module, body, body.insts[inst.index()])?;
         if is_load {
             loads += 1;
             if loads > 1 {
@@ -918,7 +907,7 @@ fn is_bool_diff(body: &Body, a: &[Value], b: &[Value]) -> bool {
     a.iter().zip(b).any(|(&va, &vb)| va != vb && body.value_type(va) == Type::I8)
 }
 
-fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
     if body.layout.len() <= 1 {
         return false;
     }
@@ -977,10 +966,10 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[
             continue;
         }
         let t_arm = (!consumed[tb.index()])
-            .then(|| simple_jump_arm(module, body, noalias, &edges_in, &used_elsewhere, tb))
+            .then(|| simple_jump_arm(module, body, &edges_in, &used_elsewhere, tb))
             .flatten();
         let e_arm = (!consumed[eb.index()])
-            .then(|| simple_jump_arm(module, body, noalias, &edges_in, &used_elsewhere, eb))
+            .then(|| simple_jump_arm(module, body, &edges_in, &used_elsewhere, eb))
             .flatten();
         if let Some((t_target, t_args, t_len, t_loads)) = &t_arm
             && *t_target == eb
@@ -1061,8 +1050,12 @@ fn candidate(body: &Body, block: Block) -> bool {
     }
     match body.insts[term.index()] {
         InstData::Jump { .. } => rest.is_empty(),
-        InstData::Brif { cond, .. } => depends_on_param(body, block, cond, 0),
-        InstData::Switch { arg, .. } => depends_on_param(body, block, arg, 0),
+        InstData::Brif { cond, .. } => {
+            depends_on_param(body, block, cond, 0) || rest.iter().all(|inst| crate::util::is_pure(&body.insts[inst.index()]))
+        }
+        InstData::Switch { arg, .. } => {
+            depends_on_param(body, block, arg, 0) || rest.iter().all(|inst| crate::util::is_pure(&body.insts[inst.index()]))
+        }
         _ => false,
     }
 }
@@ -1225,7 +1218,113 @@ fn known_nonzero(body: &Body, cfg: Option<&Cfg>, value: Value, from: Block) -> b
     false
 }
 
-fn incoming(body: &Body, cfg: Option<&Cfg>, block: Block, value: Value, edge_args: &[Value], from: Block, depth: u32) -> Option<Known> {
+fn cond_implies(known: IntCC, query: IntCC) -> Option<bool> {
+    if known == query {
+        return Some(true);
+    }
+    if known == crate::fold::invert_cond(query) {
+        return Some(false);
+    }
+    match (known, query) {
+        (IntCC::Eq, IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge) => Some(true),
+        (IntCC::Eq, IntCC::Ult | IntCC::Ugt | IntCC::Slt | IntCC::Sgt) => Some(false),
+        (IntCC::Ult, IntCC::Ule | IntCC::Ne) => Some(true),
+        (IntCC::Ult, IntCC::Ugt | IntCC::Eq) => Some(false),
+        (IntCC::Ugt, IntCC::Uge | IntCC::Ne) => Some(true),
+        (IntCC::Ugt, IntCC::Ult | IntCC::Eq) => Some(false),
+        (IntCC::Slt, IntCC::Sle | IntCC::Ne) => Some(true),
+        (IntCC::Slt, IntCC::Sgt | IntCC::Eq) => Some(false),
+        (IntCC::Sgt, IntCC::Sge | IntCC::Ne) => Some(true),
+        (IntCC::Sgt, IntCC::Slt | IntCC::Eq) => Some(false),
+        _ => None,
+    }
+}
+
+fn edge_known(body: &Body, from: Block, edge_call: BlockCall, block: Block, value: Value) -> Option<Known> {
+    let term = body.terminator(from)?;
+    match body.insts[term.index()] {
+        InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } => {
+            let is_then = edge_call == then_dest;
+            let is_else = edge_call == else_dest;
+            if is_then == is_else {
+                return None;
+            }
+            if value == cond {
+                return Some(if is_then { Known::NonZero } else { Known::Const(0) });
+            }
+            if let Some(InstData::Icmp { cond: fc, args: fargs }) = crate::util::def_data(body, cond) {
+                let eff = if is_then { fc } else { crate::fold::invert_cond(fc) };
+                if eff == IntCC::Eq {
+                    if fargs[0] == value
+                        && let Some(k) = iconst_of(body, fargs[1])
+                    {
+                        return Some(Known::Const(k));
+                    }
+                    if fargs[1] == value
+                        && let Some(k) = iconst_of(body, fargs[0])
+                    {
+                        return Some(Known::Const(k));
+                    }
+                } else if eff == IntCC::Ne {
+                    if fargs[0] == value && iconst_of(body, fargs[1]) == Some(0) {
+                        return Some(Known::NonZero);
+                    }
+                    if fargs[1] == value && iconst_of(body, fargs[0]) == Some(0) {
+                        return Some(Known::NonZero);
+                    }
+                }
+                if let Some(InstData::Icmp { cond: vc, args: vargs }) = crate::util::def_data(body, value) {
+                    if vargs == fargs
+                        && let Some(res) = cond_implies(eff, vc)
+                    {
+                        return Some(Known::Const(u128::from(res)));
+                    }
+                    if vargs[0] == fargs[1]
+                        && vargs[1] == fargs[0]
+                        && let Some(res) = cond_implies(crate::fold::swap_cond(eff), vc)
+                    {
+                        return Some(Known::Const(u128::from(res)));
+                    }
+                }
+            }
+            None
+        }
+        InstData::Switch { arg, table } => {
+            if value != arg {
+                return None;
+            }
+            let jt = &body.jump_tables[table.index()];
+            if body.block_call(jt.default).block == block {
+                return None;
+            }
+            let mut found: Option<u128> = None;
+            for &(key, call) in &jt.cases {
+                if call == edge_call {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(key);
+                }
+            }
+            found.map(Known::Const)
+        }
+        _ => None,
+    }
+}
+
+fn incoming(
+    body: &Body,
+    cfg: Option<&Cfg>,
+    block: Block,
+    value: Value,
+    edge_args: &[Value],
+    edge: &crate::util::Edge,
+    depth: u32,
+) -> Option<Known> {
     if depth > FACT_DEPTH_MAX {
         return None;
     }
@@ -1237,15 +1336,21 @@ fn incoming(body: &Body, cfg: Option<&Cfg>, block: Block, value: Value, edge_arg
         if let Some(imm) = iconst_of(body, value) {
             return Some(Known::Const(imm));
         }
-        if body.value_type(value).is_int() && known_nonzero(body, cfg, value, from) {
+        if let Some(k) = edge_known(body, edge.from, edge.call, block, value) {
+            return Some(k);
+        }
+        if body.value_type(value).is_int() && known_nonzero(body, cfg, value, edge.from) {
             return Some(Known::NonZero);
         }
         return None;
     }
+    if let Some(k) = edge_known(body, edge.from, edge.call, block, value) {
+        return Some(k);
+    }
     match crate::util::def_data(body, value)? {
         InstData::Icmp { cond, args } => {
-            let a = incoming(body, cfg, block, args[0], edge_args, from, depth + 1)?;
-            let b = incoming(body, cfg, block, args[1], edge_args, from, depth + 1)?;
+            let a = incoming(body, cfg, block, args[0], edge_args, edge, depth + 1)?;
+            let b = incoming(body, cfg, block, args[1], edge_args, edge, depth + 1)?;
             let ty = body.value_type(args[0]);
             match (a, b, cond) {
                 (Known::Const(x), Known::Const(y), _) => Some(Known::Const(u128::from(crate::fold::eval_icmp(ty, cond, x, y)))),
@@ -1255,15 +1360,15 @@ fn incoming(body: &Body, cfg: Option<&Cfg>, block: Block, value: Value, edge_arg
             }
         }
         InstData::Select { args } => {
-            let c = incoming(body, cfg, block, args[0], edge_args, from, depth + 1)?;
+            let c = incoming(body, cfg, block, args[0], edge_args, edge, depth + 1)?;
             match c {
-                Known::Const(k) => incoming(body, cfg, block, if k != 0 { args[1] } else { args[2] }, edge_args, from, depth + 1),
-                Known::NonZero => incoming(body, cfg, block, args[1], edge_args, from, depth + 1),
+                Known::Const(k) => incoming(body, cfg, block, if k != 0 { args[1] } else { args[2] }, edge_args, edge, depth + 1),
+                Known::NonZero => incoming(body, cfg, block, args[1], edge_args, edge, depth + 1),
             }
         }
         InstData::Cast { op, to, arg } => {
             let from_ty = body.value_type(arg);
-            let inner = incoming(body, cfg, block, arg, edge_args, from, depth + 1)?;
+            let inner = incoming(body, cfg, block, arg, edge_args, edge, depth + 1)?;
             match (op, inner) {
                 (CastOp::Zext, Known::Const(v)) => Some(Known::Const(v & to.mask())),
                 (CastOp::Sext, Known::Const(v)) => Some(Known::Const(from_ty.sign_extend(v) as u128 & to.mask())),
@@ -1274,8 +1379,8 @@ fn incoming(body: &Body, cfg: Option<&Cfg>, block: Block, value: Value, edge_arg
             }
         }
         InstData::Binary { op, args } => {
-            let a = incoming(body, cfg, block, args[0], edge_args, from, depth + 1)?;
-            let b = incoming(body, cfg, block, args[1], edge_args, from, depth + 1)?;
+            let a = incoming(body, cfg, block, args[0], edge_args, edge, depth + 1)?;
+            let b = incoming(body, cfg, block, args[1], edge_args, edge, depth + 1)?;
             match (a, b) {
                 (Known::Const(x), Known::Const(y)) => {
                     crate::fold::eval_binary(body.value_type(args[0]), body.value_type(args[1]), op, x, y).map(Known::Const)
@@ -1284,7 +1389,7 @@ fn incoming(body: &Body, cfg: Option<&Cfg>, block: Block, value: Value, edge_arg
                 _ => None,
             }
         }
-        InstData::Unary { op, arg } => match incoming(body, cfg, block, arg, edge_args, from, depth + 1)? {
+        InstData::Unary { op, arg } => match incoming(body, cfg, block, arg, edge_args, edge, depth + 1)? {
             Known::Const(x) => crate::fold::eval_unary(body.value_type(value), op, x).map(Known::Const),
             Known::NonZero => None,
         },
@@ -1328,7 +1433,7 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
                     cond,
                     then_dest,
                     else_dest,
-                } => match incoming(body, cfg.as_deref(), block, cond, &edge_args, edge.from, 0) {
+                } => match incoming(body, cfg.as_deref(), block, cond, &edge_args, edge, 0) {
                     Some(Known::Const(imm)) => Some(if (imm != 0) != armed(Canary::OptThread) {
                         then_dest
                     } else {
@@ -1337,7 +1442,7 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
                     Some(Known::NonZero) => Some(if armed(Canary::OptThread) { else_dest } else { then_dest }),
                     None => None,
                 },
-                InstData::Switch { arg, table } => match incoming(body, cfg.as_deref(), block, arg, &edge_args, edge.from, 0) {
+                InstData::Switch { arg, table } => match incoming(body, cfg.as_deref(), block, arg, &edge_args, edge, 0) {
                     Some(Known::Const(key)) => {
                         let jt = &body.jump_tables[table.index()];
                         Some(match jt.cases.binary_search_by_key(&key, |case| case.0) {
@@ -1671,4 +1776,138 @@ fn forward_params(body: &mut Body) -> bool {
     }
     repl.apply(body);
     changed
+}
+
+struct ConstSinkScratch {
+    val_lca: Vec<u32>,
+    in_loop: Vec<bool>,
+    work: Vec<Block>,
+    moves: Vec<(Block, nanorust_ir::Inst)>,
+    keep: Vec<nanorust_ir::Inst>,
+}
+
+impl ConstSinkScratch {
+    const fn new() -> Self {
+        Self {
+            val_lca: Vec::new(),
+            in_loop: Vec::new(),
+            work: Vec::new(),
+            moves: Vec::new(),
+            keep: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static CONST_SINK_SCRATCH: std::cell::RefCell<ConstSinkScratch> = const { std::cell::RefCell::new(ConstSinkScratch::new()) };
+}
+
+fn dom_lca(cfg: &Cfg, mut a: Block, mut b: Block) -> Block {
+    while a != b {
+        if cfg.order[a.index()] > cfg.order[b.index()] {
+            a = cfg.idom_of(a).unwrap_or(a);
+        } else {
+            b = cfg.idom_of(b).unwrap_or(b);
+        }
+    }
+    a
+}
+
+pub fn sink_constants(body: &mut Body) -> bool {
+    if body.layout.len() <= 1 {
+        return false;
+    }
+    let entry = body.entry();
+    let has_entry_const = body.blocks[entry.index()]
+        .insts
+        .iter()
+        .any(|inst| matches!(body.insts[inst.index()], InstData::Iconst { .. } | InstData::Fconst { .. }));
+    if !has_entry_const {
+        return false;
+    }
+    let cfg = crate::cfg::borrow_cfg(body);
+    CONST_SINK_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let nb = body.blocks.len();
+        let nv = body.values.len();
+        sc.val_lca.clear();
+        sc.val_lca.resize(nv, u32::MAX);
+        sc.in_loop.clear();
+        sc.in_loop.resize(nb, false);
+        sc.work.clear();
+        for &b in &cfg.rpo {
+            let bo = cfg.order[b.index()];
+            if let Some(term) = body.terminator(b) {
+                crate::cfg::for_each_successor(body, term, |call| {
+                    let target = body.block_calls[call.index()].block;
+                    let ti = target.index();
+                    if cfg.reachable(target) && cfg.order[ti] <= bo {
+                        sc.in_loop[ti] = true;
+                        if !sc.in_loop[b.index()] {
+                            sc.in_loop[b.index()] = true;
+                            sc.work.push(b);
+                        }
+                        while let Some(cur) = sc.work.pop() {
+                            if cur == target {
+                                continue;
+                            }
+                            for &pred in cfg.preds(cur) {
+                                let pi = pred.index();
+                                if cfg.reachable(pred) && cfg.order[pi] >= cfg.order[ti] && !sc.in_loop[pi] {
+                                    sc.in_loop[pi] = true;
+                                    sc.work.push(pred);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        for &b in &cfg.rpo {
+            for &inst in &body.blocks[b.index()].insts {
+                body.for_each_arg(inst, |v| {
+                    let vi = v.index();
+                    let cur = sc.val_lca[vi];
+                    sc.val_lca[vi] = if cur == u32::MAX {
+                        b.0
+                    } else if cur == b.0 {
+                        cur
+                    } else {
+                        dom_lca(&cfg, Block(cur), b).0
+                    };
+                });
+            }
+        }
+        sc.moves.clear();
+        sc.keep.clear();
+        let entry_insts = std::mem::take(&mut body.blocks[entry.index()].insts);
+        for inst in entry_insts {
+            if matches!(body.insts[inst.index()], InstData::Iconst { .. } | InstData::Fconst { .. }) {
+                let res = body.inst_results(inst)[0];
+                let target_raw = sc.val_lca[res.index()];
+                if target_raw != u32::MAX && target_raw != entry.0 {
+                    let mut target = Block(target_raw);
+                    while target != entry && (sc.in_loop[target.index()] || body.blocks[target.index()].catch) {
+                        target = cfg.idom_of(target).unwrap_or(entry);
+                    }
+                    if target != entry {
+                        sc.moves.push((target, inst));
+                        continue;
+                    }
+                }
+            }
+            sc.keep.push(inst);
+        }
+        body.blocks[entry.index()].insts = std::mem::take(&mut sc.keep);
+        if sc.moves.is_empty() {
+            return false;
+        }
+        let mut i = sc.moves.len();
+        while i > 0 {
+            i -= 1;
+            let (target, inst) = sc.moves[i];
+            body.blocks[target.index()].insts.insert(0, inst);
+        }
+        true
+    })
 }

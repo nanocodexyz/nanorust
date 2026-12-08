@@ -500,8 +500,6 @@ struct Hoist<'a> {
     module: &'a Module,
     memory: &'a Memory,
     writes: Writes,
-    noalias: &'a [Option<u32>],
-    params: Vec<Value>,
     dom_derefs: Vec<(Loc, u32)>,
 }
 
@@ -529,9 +527,6 @@ impl Hoist<'_> {
             }
         }
         let mut dereferenceable = match root {
-            Root::Value(value) => self.params.iter().zip(self.noalias).any(|(param, facts)| {
-                *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
-            }),
             Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
             Root::Data(data) if readonly_data => {
                 let data_len = match &self.module.datas[data as usize].init {
@@ -561,8 +556,29 @@ impl Hoist<'_> {
     }
 }
 
+struct LicmScratch {
+    defined_in: Vec<u32>,
+    in_loop: Vec<bool>,
+    hoisted: Vec<bool>,
+    ordered_blocks: Vec<Block>,
+}
+
+impl LicmScratch {
+    const fn new() -> Self {
+        Self {
+            defined_in: Vec::new(),
+            in_loop: Vec::new(),
+            hoisted: Vec::new(),
+            ordered_blocks: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static LICM_SCRATCH: std::cell::RefCell<LicmScratch> = const { std::cell::RefCell::new(LicmScratch::new()) };
+}
+
 fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> (bool, bool) {
-    let mut changed = false;
     let cfg = crate::cfg::borrow_cfg(body);
     let loops = find_loops(body, &cfg);
     if loops.is_empty() {
@@ -575,161 +591,160 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             list.push(block);
         }
     });
-    let params = body.blocks[body.entry().index()].params.clone();
-    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
-    for block in &body.layout {
-        for param in &body.blocks[block.index()].params {
-            defined_in[param.index()] = block.0;
-        }
-        for inst in &body.blocks[block.index()].insts {
-            for result in body.inst_results(*inst) {
-                defined_in[result.index()] = block.0;
+
+    LICM_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let LicmScratch {
+            defined_in,
+            in_loop,
+            hoisted,
+            ordered_blocks,
+        } = &mut *sc;
+        defined_in.clear();
+        defined_in.resize(body.values.len(), u32::MAX);
+        for block in &body.layout {
+            for param in &body.blocks[block.index()].params {
+                defined_in[param.index()] = block.0;
             }
-        }
-    }
-    let mut in_loop = vec![false; body.blocks.len()];
-    let mut hoisted = vec![false; body.values.len()];
-    let mut ordered_blocks: Vec<Block> = Vec::new();
-    for lp in &loops {
-        for block in &lp.blocks {
-            in_loop[block.index()] = true;
-        }
-        let reaches = blocks_reaching_loop(body, &cfg, lp);
-        let early_slots: Vec<bool> = escape_blocks
-            .iter()
-            .map(|blocks| blocks.iter().any(|block| reaches[block.index()]))
-            .collect();
-        let memory = Memory::with_loop_scope(early_slots, &reaches, module, body, &cfg, noalias);
-        ordered_blocks.clear();
-        ordered_blocks.extend_from_slice(&lp.blocks);
-        ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);
-        let mut candidates: Vec<(Block, Inst)> = Vec::new();
-        let mut trap_deps: Vec<Option<usize>> = Vec::new();
-        let hoist = Hoist {
-            module,
-            memory: &memory,
-            writes: loop_writes(module, body, lp, readonly),
-            noalias,
-            params: params.clone(),
-            dom_derefs: collect_dom_derefs(body, &cfg, lp, &in_loop),
-        };
-        let mut header_prefix_ok = true;
-        let mut last_header_trap: Option<usize> = None;
-        for block in &ordered_blocks {
             for inst in &body.blocks[block.index()].insts {
-                let data = body.insts[inst.index()];
-                let pure_ok = hoistable(body, &data);
-                let (load_ok, needs_header_order) = if pure_ok {
-                    (false, false)
-                } else {
-                    hoist.load(body, lp.header, *block, header_prefix_ok, data)
-                };
-                if !pure_ok && !load_ok {
-                    if *block == lp.header && can_trap(body, &data) {
-                        header_prefix_ok = false;
-                    }
-                    continue;
-                }
-                let mut invariant = true;
-                body.for_each_arg(*inst, |value| {
-                    let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
-                    let inside = block_of != u32::MAX && in_loop[block_of as usize];
-                    if inside && !hoisted.get(value.index()).copied().unwrap_or(false) {
-                        invariant = false;
-                    }
-                });
-                if !invariant {
-                    if *block == lp.header && can_trap(body, &data) {
-                        header_prefix_ok = false;
-                    }
-                    continue;
-                }
-                let cand_idx = candidates.len();
-                if *block == lp.header && can_trap(body, &data) {
-                    trap_deps.push(if needs_header_order { last_header_trap } else { None });
-                    last_header_trap = Some(cand_idx);
-                } else {
-                    trap_deps.push(None);
-                }
                 for result in body.inst_results(*inst) {
-                    hoisted[result.index()] = true;
+                    defined_in[result.index()] = block.0;
                 }
-                candidates.push((*block, *inst));
             }
         }
-        for &(_, inst) in &candidates {
-            for &result in body.inst_results(inst) {
-                hoisted[result.index()] = false;
+        in_loop.clear();
+        in_loop.resize(body.blocks.len(), false);
+        hoisted.clear();
+        hoisted.resize(body.values.len(), false);
+        ordered_blocks.clear();
+        let mut changed = false;
+        for lp in &loops {
+            for block in &lp.blocks {
+                in_loop[block.index()] = true;
             }
-        }
-        let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.hot_calls, &candidates, &trap_deps);
-        if candidates.is_empty() {
-            if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
-                && (promote(body, &memory, lp, &in_loop, pre, &defined_in, noalias, &params)
-                    || forward_loop_loads(
-                        module,
-                        body,
-                        &cfg,
-                        &memory,
-                        lp,
-                        &in_loop,
-                        pre,
-                        &defined_in,
-                        noalias,
-                        &params,
-                        readonly,
-                    )
-                    || strength_reduce_ivs(body, &cfg, lp, &in_loop, pre))
-            {
+            let reaches = blocks_reaching_loop(body, &cfg, lp);
+            let early_slots: Vec<bool> = escape_blocks
+                .iter()
+                .map(|blocks| blocks.iter().any(|block| reaches[block.index()]))
+                .collect();
+            let memory = Memory::with_loop_scope(early_slots, &reaches, module, body, &cfg, noalias);
+            ordered_blocks.clear();
+            ordered_blocks.extend_from_slice(&lp.blocks);
+            ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);
+            let mut candidates: Vec<(Block, Inst)> = Vec::new();
+            let mut trap_deps: Vec<Option<usize>> = Vec::new();
+            let hoist = Hoist {
+                module,
+                memory: &memory,
+                writes: loop_writes(module, body, lp, readonly),
+                dom_derefs: collect_dom_derefs(body, &cfg, lp, in_loop),
+            };
+            let mut header_prefix_ok = true;
+            let mut last_header_trap: Option<usize> = None;
+            for block in ordered_blocks.iter() {
+                for inst in &body.blocks[block.index()].insts {
+                    let data = body.insts[inst.index()];
+                    let pure_ok = hoistable(body, &data);
+                    let (load_ok, needs_header_order) = if pure_ok {
+                        (false, false)
+                    } else {
+                        hoist.load(body, lp.header, *block, header_prefix_ok, data)
+                    };
+                    if !pure_ok && !load_ok {
+                        if *block == lp.header && can_trap(body, &data) {
+                            header_prefix_ok = false;
+                        }
+                        continue;
+                    }
+                    let mut invariant = true;
+                    body.for_each_arg(*inst, |value| {
+                        let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
+                        let inside = block_of != u32::MAX && in_loop[block_of as usize];
+                        if inside && !hoisted.get(value.index()).copied().unwrap_or(false) {
+                            invariant = false;
+                        }
+                    });
+                    if !invariant {
+                        if *block == lp.header && can_trap(body, &data) {
+                            header_prefix_ok = false;
+                        }
+                        continue;
+                    }
+                    let cand_idx = candidates.len();
+                    if *block == lp.header && can_trap(body, &data) {
+                        trap_deps.push(if needs_header_order { last_header_trap } else { None });
+                        last_header_trap = Some(cand_idx);
+                    } else {
+                        trap_deps.push(None);
+                    }
+                    for result in body.inst_results(*inst) {
+                        hoisted[result.index()] = true;
+                    }
+                    candidates.push((*block, *inst));
+                }
+            }
+            for &(_, inst) in &candidates {
+                for &result in body.inst_results(inst) {
+                    hoisted[result.index()] = false;
+                }
+            }
+            let candidates = select_candidates(body, lp, in_loop, defined_in, hoist.writes.hot_calls, &candidates, &trap_deps);
+            if candidates.is_empty() {
+                if let Some(pre) = existing_preheader(body, &cfg, lp, in_loop)
+                    && (promote(body, &memory, lp, in_loop, pre, defined_in)
+                        || forward_loop_loads(module, body, &cfg, &memory, lp, in_loop, pre, defined_in, readonly)
+                        || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
+                {
+                    for block in &lp.blocks {
+                        in_loop[block.index()] = false;
+                    }
+                    return (true, true);
+                }
                 for block in &lp.blocks {
                     in_loop[block.index()] = false;
                 }
-                return (true, true);
+                continue;
             }
-            for block in &lp.blocks {
-                in_loop[block.index()] = false;
-            }
-            continue;
-        }
-        let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop) else {
-            if make_preheader(body, lp, &in_loop) {
+            let Some(pre) = existing_preheader(body, &cfg, lp, in_loop) else {
+                if make_preheader(body, lp, in_loop) {
+                    for block in &lp.blocks {
+                        in_loop[block.index()] = false;
+                    }
+                    return (true, true);
+                }
                 for block in &lp.blocks {
                     in_loop[block.index()] = false;
                 }
-                return (true, true);
+                continue;
+            };
+            let moved: Vec<Inst> = candidates.iter().map(|(_, inst)| *inst).collect();
+            let mut moved_flag = vec![false; body.insts.len()];
+            let mut touched: Vec<Block> = Vec::new();
+            for (block, inst) in &candidates {
+                if !moved_flag[inst.index()] {
+                    moved_flag[inst.index()] = true;
+                    if !touched.contains(block) {
+                        touched.push(*block);
+                    }
+                }
+                for result in body.inst_results(*inst).to_vec() {
+                    defined_in[result.index()] = pre.0;
+                }
             }
+            for block in touched {
+                body.blocks[block.index()].insts.retain(|candidate| !moved_flag[candidate.index()]);
+            }
+            let insts = &mut body.blocks[pre.index()].insts;
+            let term = insts.pop().expect("preheader has a terminator");
+            insts.extend(moved);
+            insts.push(term);
+            changed = true;
             for block in &lp.blocks {
                 in_loop[block.index()] = false;
             }
-            continue;
-        };
-        let moved: Vec<Inst> = candidates.iter().map(|(_, inst)| *inst).collect();
-        let mut moved_flag = vec![false; body.insts.len()];
-        let mut touched: Vec<Block> = Vec::new();
-        for (block, inst) in &candidates {
-            if !moved_flag[inst.index()] {
-                moved_flag[inst.index()] = true;
-                if !touched.contains(block) {
-                    touched.push(*block);
-                }
-            }
-            for result in body.inst_results(*inst).to_vec() {
-                defined_in[result.index()] = pre.0;
-            }
         }
-        for block in touched {
-            body.blocks[block.index()].insts.retain(|candidate| !moved_flag[candidate.index()]);
-        }
-        let insts = &mut body.blocks[pre.index()].insts;
-        let term = insts.pop().expect("preheader has a terminator");
-        insts.extend(moved);
-        insts.push(term);
-        changed = true;
-        for block in &lp.blocks {
-            in_loop[block.index()] = false;
-        }
-    }
-    (changed, changed)
+        (changed, changed)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -761,16 +776,7 @@ fn blocks_reaching_loop(body: &Body, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn promote(
-    body: &mut Body,
-    memory: &Memory,
-    lp: &Loop,
-    in_loop: &[bool],
-    pre: Block,
-    defined_in: &[u32],
-    noalias: &[Option<u32>],
-    params: &[Value],
-) -> bool {
+fn promote(body: &mut Body, memory: &Memory, lp: &Loop, in_loop: &[bool], pre: Block, defined_in: &[u32]) -> bool {
     let mut accesses: Vec<Access> = Vec::new();
     let mut memops: Vec<(Loc, Option<Loc>)> = Vec::new();
     let mut has_calls = false;
@@ -839,35 +845,25 @@ fn promote(
                     continue;
                 }
             }
-            Root::Value(value) => {
-                if has_calls && memory.call_clobbers(candidate.loc) {
+            Root::Value(_) => {
+                if has_calls {
                     continue;
                 }
-                let deref = params.iter().zip(noalias).any(|(param, facts)| {
-                    *param == value
-                        && facts.is_some_and(|bytes| {
-                            bytes > 0
-                                && candidate.loc.offset >= 0
-                                && candidate.loc.offset + i64::from(candidate.ty.bytes()) <= i64::from(bytes)
-                        })
-                });
-                let header_deref = !deref
-                    && !has_calls
-                    && body.blocks[lp.header.index()]
-                        .insts
-                        .iter()
-                        .take_while(|&&inst| {
-                            !can_trap(body, &body.insts[inst.index()])
-                                || accesses
-                                    .iter()
-                                    .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
-                        })
-                        .any(|&inst| {
-                            accesses
+                let header_deref = body.blocks[lp.header.index()]
+                    .insts
+                    .iter()
+                    .take_while(|&&inst| {
+                        !can_trap(body, &body.insts[inst.index()])
+                            || accesses
                                 .iter()
                                 .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
-                        });
-                if !deref && !header_deref {
+                    })
+                    .any(|&inst| {
+                        accesses
+                            .iter()
+                            .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
+                    });
+                if !header_deref {
                     continue;
                 }
                 needs_dirty = true;
@@ -1114,8 +1110,6 @@ fn forward_loop_loads(
     in_loop: &[bool],
     pre: Block,
     defined_in: &[u32],
-    noalias: &[Option<u32>],
-    params: &[Value],
     readonly: &[bool],
 ) -> bool {
     if body.blocks[lp.header.index()].catch || cfg.edges_in[lp.header.index()] != 2 {
@@ -1247,9 +1241,6 @@ fn forward_loop_loads(
             {
                 let (root, base) = root_of(body, addr, i64::from(offset));
                 let dereferenceable = match root {
-                    Root::Value(value) => params.iter().zip(noalias).any(|(param, facts)| {
-                        *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
-                    }),
                     Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
                     _ => false,
                 };
