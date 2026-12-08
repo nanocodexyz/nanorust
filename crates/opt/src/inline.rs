@@ -249,7 +249,7 @@ fn is_trivial_resume(body: &Body, target: Block, resume: FuncId) -> bool {
     false
 }
 
-fn is_known_nounwind_extern(name: &str) -> bool {
+pub(crate) fn is_known_nounwind_extern(name: &str) -> bool {
     if matches!(
         name,
         "memcpy"

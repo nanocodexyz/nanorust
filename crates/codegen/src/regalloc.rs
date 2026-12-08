@@ -71,7 +71,7 @@ enum Home {
     Spilled { slot: u32 },
 }
 
-const OWNER_TINY: u32 = u32::MAX;
+const OWNER_TINY: u32 = u32::MAX - 1;
 const PREG_NONE: u8 = u8::MAX;
 const DEF_BLOCK_NONE: u32 = u32::MAX;
 const DEF_BLOCK_MULTI: u32 = u32::MAX - 1;
@@ -428,6 +428,7 @@ impl Allocator {
     }
 
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
+        assert!(func.vreg_classes.len() < OWNER_TINY as usize);
         #[cfg(debug_assertions)]
         func.verify_edges_with(&mut self.verify_targets, &mut self.verify_successors);
         for class in REG_CLASSES {
@@ -3232,7 +3233,10 @@ impl Allocator {
                 save_raw = None;
                 self.victims.clear();
                 if self.active_end[p_idx] >= from {
-                    self.victims.push(self.active_owner[p_idx]);
+                    let owner = self.active_owner[p_idx];
+                    if owner != VREG_NONE {
+                        self.victims.push(owner);
+                    }
                 }
             } else {
                 if self.fixed_conflict(preg) {

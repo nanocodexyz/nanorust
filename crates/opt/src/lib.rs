@@ -19,6 +19,26 @@ use nanorust_ir::{Body, FuncId, Module, ParamKind};
 
 pub const LATE_ROUNDS_MAX: u32 = 2;
 
+pub fn preopt_name_flags(name: &str) -> u8 {
+    let mut flags = 0u8;
+    if cfgopt::is_cold_symbol(name) {
+        flags |= 1 << 0;
+    }
+    if inline::is_known_nounwind_extern(name) {
+        flags |= 1 << 1;
+    }
+    if alias::is_readonly_import(name) {
+        flags |= 1 << 2;
+    }
+    if name.contains("drop_in_place") {
+        flags |= 1 << 3;
+    }
+    if name == "_Unwind_Resume" {
+        flags |= 1 << 4;
+    }
+    flags
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Pass {
     Fold,
