@@ -1,12 +1,15 @@
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::any::Any;
+use std::cell::{RefCell, UnsafeCell};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::BuildHasherDefault;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 pub use nanorust_object::RelocKind as ObjectRelocKind;
 pub use nanorust_object::Target;
@@ -17,12 +20,15 @@ pub const CODEGEN_CHUNK_FUNCTIONS: usize = 8;
 const OBJECT_RESERVE_SLACK: usize = 16;
 const EXTERN_LENGTH_WORDS: usize = 4;
 const EXTERN_LINEAR_MAX: usize = 8;
-const POOL_LIMIT_PER_TARGET: usize = 128;
+const POOL_SHARDS: usize = 16;
+const POOL_LIMIT_PER_SHARD: usize = 12;
 const PARALLEL_MIN_WEIGHT: u64 = 128;
-const HEAVY_FN_WEIGHT: u32 = 96;
-const LOCAL_BATCH_MAX: usize = 4;
-const LOCAL_BATCH_WEIGHT: u32 = 256;
-const STEAL_BATCH_MAX: usize = 4;
+const HEAVY_FN_WEIGHT: u32 = 64;
+const LOCAL_BATCH_MAX: usize = 16;
+const STEAL_BATCH_MAX: usize = 8;
+const PARALLEL_TEXT_MIN_BYTES: usize = 262_144;
+const POOL_SPIN_ITERS: usize = 64;
+const MAX_POOL_WORKERS: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum OptLevel {
@@ -260,31 +266,54 @@ impl Generator {
     }
 }
 
-struct GeneratorPool {
+#[repr(align(128))]
+struct GeneratorShard {
     slots: [Mutex<Vec<Generator>>; 3],
+}
+
+impl GeneratorShard {
+    fn new() -> GeneratorShard {
+        GeneratorShard {
+            slots: [Mutex::new(Vec::new()), Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+        }
+    }
+}
+
+struct GeneratorPool {
+    shards: [GeneratorShard; POOL_SHARDS],
 }
 
 impl GeneratorPool {
     fn new() -> GeneratorPool {
         GeneratorPool {
-            slots: [Mutex::new(Vec::new()), Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+            shards: std::array::from_fn(|_| GeneratorShard::new()),
         }
     }
 
-    fn take(&self, target: Target) -> Generator {
-        let slot = &self.slots[target_slot(target)];
-        if let Ok(mut guard) = slot.lock()
+    fn take(&self, target: Target, shard_hint: usize) -> Generator {
+        let target_idx = target_slot(target);
+        let primary = shard_hint & (POOL_SHARDS - 1);
+        if let Ok(mut guard) = self.shards[primary].slots[target_idx].lock()
             && let Some(generator) = guard.pop()
         {
             return generator;
         }
+        for offset in 1..POOL_SHARDS {
+            let idx = (primary + offset) & (POOL_SHARDS - 1);
+            if let Ok(mut guard) = self.shards[idx].slots[target_idx].try_lock()
+                && let Some(generator) = guard.pop()
+            {
+                return generator;
+            }
+        }
         Generator::new(target)
     }
 
-    fn put(&self, target: Target, generator: Generator) {
-        let slot = &self.slots[target_slot(target)];
-        if let Ok(mut guard) = slot.lock()
-            && guard.len() < POOL_LIMIT_PER_TARGET
+    fn put(&self, target: Target, shard_hint: usize, generator: Generator) {
+        let target_idx = target_slot(target);
+        let primary = shard_hint & (POOL_SHARDS - 1);
+        if let Ok(mut guard) = self.shards[primary].slots[target_idx].lock()
+            && guard.len() < POOL_LIMIT_PER_SHARD
         {
             guard.push(generator);
         }
@@ -296,46 +325,225 @@ fn generator_pool() -> &'static GeneratorPool {
     POOL.get_or_init(GeneratorPool::new)
 }
 
-struct PooledGenerator {
-    target: Target,
-    generator: Option<Generator>,
-}
-
-impl PooledGenerator {
-    fn acquire(target: Target) -> PooledGenerator {
-        PooledGenerator {
-            target,
-            generator: Some(generator_pool().take(target)),
-        }
-    }
-
-    #[inline]
-    fn get_mut(&mut self) -> &mut Generator {
-        self.generator.as_mut().expect("pooled generator present")
-    }
-}
-
-impl Drop for PooledGenerator {
-    fn drop(&mut self) {
-        if let Some(generator) = self.generator.take() {
-            generator_pool().put(self.target, generator);
-        }
-    }
-}
-
 thread_local! {
     static LOCAL_GENERATORS: RefCell<[Option<Generator>; 3]> = const { RefCell::new([None, None, None]) };
 }
 
-fn with_local_generator<R>(target: Target, f: impl FnOnce(&mut Generator) -> R) -> R {
+fn with_worker_generator<R>(target: Target, worker_id: usize, keep_local: bool, f: impl FnOnce(&mut Generator) -> R) -> R {
     let slot = target_slot(target);
-    let taken = LOCAL_GENERATORS.with(|cell| cell.borrow_mut()[slot].take());
-    let mut generator = taken.unwrap_or_else(|| generator_pool().take(target));
-    let result = f(&mut generator);
-    LOCAL_GENERATORS.with(|cell| {
-        cell.borrow_mut()[slot] = Some(generator);
-    });
-    result
+    let taken = if keep_local {
+        LOCAL_GENERATORS.with(|cell| cell.borrow_mut()[slot].take())
+    } else {
+        None
+    };
+    let mut generator = taken.unwrap_or_else(|| generator_pool().take(target, worker_id));
+    let result = catch_unwind(AssertUnwindSafe(|| f(&mut generator)));
+    if keep_local {
+        LOCAL_GENERATORS.with(|cell| {
+            cell.borrow_mut()[slot] = Some(generator);
+        });
+    } else {
+        generator_pool().put(target, worker_id, generator);
+    }
+    match result {
+        Ok(value) => value,
+        Err(payload) => resume_unwind(payload),
+    }
+}
+
+fn with_local_generator<R>(target: Target, f: impl FnOnce(&mut Generator) -> R) -> R {
+    with_worker_generator(target, 0, true, f)
+}
+
+fn stats_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("NANORUST_STATS").is_some_and(|v| v == "1"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_stats(
+    target: Target,
+    opt: OptLevel,
+    threads: usize,
+    funcs: usize,
+    code_bytes: usize,
+    verify_ns: u128,
+    opt_ns: u128,
+    codegen_ns: u128,
+    object_ns: u128,
+) {
+    let total_ns = verify_ns + opt_ns + codegen_ns + object_ns;
+    eprintln!(
+        "nanorust-backend: target={} opt={:?} threads={} funcs={} code_bytes={} verify_ms={:.2} opt_ms={:.2} codegen_ms={:.2} object_ms={:.2} total_ms={:.2}",
+        target.name(),
+        opt,
+        threads,
+        funcs,
+        code_bytes,
+        verify_ns as f64 / 1e6,
+        opt_ns as f64 / 1e6,
+        codegen_ns as f64 / 1e6,
+        object_ns as f64 / 1e6,
+        total_ns as f64 / 1e6,
+    );
+}
+
+#[derive(Clone, Copy)]
+struct ScopedJob {
+    run: fn(*const (), usize, bool),
+    data: *const (),
+    active_workers: usize,
+}
+
+unsafe impl Send for ScopedJob {}
+unsafe impl Sync for ScopedJob {}
+
+struct PoolState {
+    spawned: usize,
+    epoch: u64,
+    job: Option<ScopedJob>,
+    panic: Option<Box<dyn Any + Send + 'static>>,
+}
+
+struct WorkerPool {
+    claimed: AtomicBool,
+    remaining: AtomicUsize,
+    state: Mutex<PoolState>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+struct PoolClaimGuard<'a> {
+    pool: &'a WorkerPool,
+}
+
+impl Drop for PoolClaimGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.claimed.store(false, Ordering::Release);
+    }
+}
+
+impl WorkerPool {
+    fn new() -> WorkerPool {
+        WorkerPool {
+            claimed: AtomicBool::new(false),
+            remaining: AtomicUsize::new(0),
+            state: Mutex::new(PoolState {
+                spawned: 0,
+                epoch: 0,
+                job: None,
+                panic: None,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+        }
+    }
+
+    fn worker_loop(&'static self, worker_id: usize, mut seen_epoch: u64) {
+        loop {
+            let job = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.epoch == seen_epoch {
+                    guard = self.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                seen_epoch = guard.epoch;
+                let Some(job) = guard.job else {
+                    continue;
+                };
+                if worker_id >= job.active_workers {
+                    continue;
+                }
+                job
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| (job.run)(job.data, worker_id, true)));
+            if let Err(payload) = result {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.panic.is_none() {
+                    guard.panic = Some(payload);
+                }
+            }
+            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.done.notify_one();
+            }
+        }
+    }
+
+    fn run_scoped<F: Fn(usize, bool) + Sync>(&'static self, workers: usize, work: &F) {
+        assert!(workers >= 1);
+        if workers == 1 {
+            work(0, true);
+            return;
+        }
+        let capped = workers.min(MAX_POOL_WORKERS);
+        if self
+            .claimed
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::scope(|scope| {
+                for worker_id in 1..capped {
+                    scope.spawn(move || work(worker_id, false));
+                }
+                work(0, true);
+            });
+            return;
+        }
+        let _claim = PoolClaimGuard { pool: self };
+        fn trampoline<F: Fn(usize, bool) + Sync>(data: *const (), worker_id: usize, keep_local: bool) {
+            let work = unsafe { &*(data as *const F) };
+            work(worker_id, keep_local);
+        }
+        let need_daemons = capped - 1;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_epoch = guard.epoch;
+            while guard.spawned < need_daemons {
+                let id = guard.spawned + 1;
+                guard.spawned += 1;
+                let spawn_epoch = prev_epoch;
+                std::thread::Builder::new()
+                    .name(format!("nr-worker-{id}"))
+                    .spawn(move || self.worker_loop(id, spawn_epoch))
+                    .expect("spawn backend worker");
+            }
+            guard.job = Some(ScopedJob {
+                run: trampoline::<F>,
+                data: (work as *const F).cast(),
+                active_workers: capped,
+            });
+            guard.panic = None;
+            self.remaining.store(need_daemons, Ordering::Release);
+            guard.epoch = prev_epoch.wrapping_add(1);
+            self.wake.notify_all();
+        }
+        let local_result = catch_unwind(AssertUnwindSafe(|| work(0, true)));
+        for _ in 0..POOL_SPIN_ITERS {
+            if self.remaining.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        let worker_panic = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while self.remaining.load(Ordering::Acquire) > 0 {
+                guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.job = None;
+            guard.panic.take()
+        };
+        if let Err(payload) = local_result {
+            resume_unwind(payload);
+        }
+        if let Some(payload) = worker_panic {
+            resume_unwind(payload);
+        }
+    }
+}
+
+fn worker_pool() -> &'static WorkerPool {
+    static POOL: OnceLock<WorkerPool> = OnceLock::new();
+    POOL.get_or_init(WorkerPool::new)
 }
 
 pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
@@ -372,7 +580,10 @@ pub fn compile_module_precompiled(
     opt: OptLevel,
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
+    let stats = stats_enabled();
+    let t0 = stats.then(Instant::now);
     verify_module(module).map_err(BackendError::Verify)?;
+    let t1 = stats.then(Instant::now);
     let optimized;
     let module = if opt == OptLevel::Speed {
         let mut copy = module.clone();
@@ -383,8 +594,33 @@ pub fn compile_module_precompiled(
     } else {
         module
     };
+    let t2 = stats.then(Instant::now);
     let compiled = compile_all_local(module, target, opt)?;
-    write_object_owned_with(module, target, compiled, precompiled)
+    let t3 = stats.then(Instant::now);
+    let (funcs, code_bytes) = if stats {
+        compiled
+            .iter()
+            .flatten()
+            .fold((0usize, 0usize), |(n, b), c| (n + 1, b + c.code.len()))
+    } else {
+        (0, 0)
+    };
+    let bytes = write_object_owned_with(module, target, compiled, precompiled)?;
+    if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
+        let t4 = Instant::now();
+        report_stats(
+            target,
+            opt,
+            1,
+            funcs,
+            code_bytes,
+            (t1 - t0).as_nanos(),
+            (t2 - t1).as_nanos(),
+            (t3 - t2).as_nanos(),
+            (t4 - t3).as_nanos(),
+        );
+    }
+    Ok(bytes)
 }
 
 fn compile_all_local(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
@@ -421,14 +657,58 @@ pub fn compile_module_threads(
     if threads == 1 {
         return compile_module_precompiled(module, target, opt, precompiled);
     }
-    if opt == OptLevel::Speed {
+    let stats = stats_enabled();
+    let t0 = stats.then(Instant::now);
+    let optimized;
+    let target_module = if opt == OptLevel::Speed {
         let mut owned = module.clone();
         optimize_module_threads(&mut owned, opt, threads)?;
-        generate_module_threads(&owned, target, opt, precompiled, threads)
+        optimized = owned;
+        &optimized
     } else {
         nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
-        generate_module_threads(module, target, opt, precompiled, threads)
+        module
+    };
+    let t1 = stats.then(Instant::now);
+    let compiled = generate_functions_threads(target_module, target, opt, threads)?;
+    let t2 = stats.then(Instant::now);
+    let (funcs, code_bytes) = if stats {
+        compiled
+            .iter()
+            .flatten()
+            .fold((0usize, 0usize), |(n, b), c| (n + 1, b + c.code.len()))
+    } else {
+        (0, 0)
+    };
+    let bytes = write_object_core(
+        target_module,
+        target,
+        CompiledSlice::Owned(compiled),
+        precompiled,
+        false,
+        &[],
+        threads,
+    )?;
+    if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+        let t3 = Instant::now();
+        let (verify_ns, opt_ns) = if opt == OptLevel::Speed {
+            (0, (t1 - t0).as_nanos())
+        } else {
+            ((t1 - t0).as_nanos(), 0)
+        };
+        report_stats(
+            target,
+            opt,
+            threads,
+            funcs,
+            code_bytes,
+            verify_ns,
+            opt_ns,
+            (t2 - t1).as_nanos(),
+            (t3 - t2).as_nanos(),
+        );
     }
+    Ok(bytes)
 }
 
 pub fn optimize_module_threads(module: &mut Module, opt: OptLevel, threads: usize) -> Result<(), BackendError> {
@@ -464,20 +744,49 @@ pub fn compile_module_in_place(
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(threads >= 1);
+    let stats = stats_enabled();
+    let t0 = stats.then(Instant::now);
     if verify {
         nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     }
+    let t1 = stats.then(Instant::now);
     if opt == OptLevel::Speed {
         nanorust_opt::optimize_threads(module, threads);
         if verify {
             nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
         }
     }
-    if threads > 1 {
-        return generate_module_threads(module, target, opt, precompiled, threads);
+    let t2 = stats.then(Instant::now);
+    let compiled = if threads > 1 {
+        generate_functions_threads(module, target, opt, threads)?
+    } else {
+        compile_all_local(module, target, opt)?
+    };
+    let t3 = stats.then(Instant::now);
+    let (funcs, code_bytes) = if stats {
+        compiled
+            .iter()
+            .flatten()
+            .fold((0usize, 0usize), |(n, b), c| (n + 1, b + c.code.len()))
+    } else {
+        (0, 0)
+    };
+    let bytes = write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, false, &[], threads)?;
+    if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
+        let t4 = Instant::now();
+        report_stats(
+            target,
+            opt,
+            threads,
+            funcs,
+            code_bytes,
+            (t1 - t0).as_nanos(),
+            (t2 - t1).as_nanos(),
+            (t3 - t2).as_nanos(),
+            (t4 - t3).as_nanos(),
+        );
     }
-    let compiled = compile_all_local(module, target, opt)?;
-    write_object_owned_with(module, target, compiled, precompiled)
+    Ok(bytes)
 }
 
 pub fn generate_module_threads(
@@ -488,85 +797,44 @@ pub fn generate_module_threads(
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
     let compiled = generate_functions_threads(module, target, opt, threads)?;
-    write_object_owned_with(module, target, compiled, precompiled)
+    write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, false, &[], threads)
 }
 
 #[repr(align(128))]
-struct WorkerDeque {
-    len: AtomicUsize,
-    queue: Mutex<VecDeque<(u32, u32)>>,
+struct PaddedAtomic {
+    value: AtomicUsize,
 }
 
-impl WorkerDeque {
-    fn new(capacity: usize) -> WorkerDeque {
-        WorkerDeque {
-            len: AtomicUsize::new(0),
-            queue: Mutex::new(VecDeque::with_capacity(capacity)),
+#[repr(align(128))]
+struct WorkShard {
+    next: AtomicUsize,
+    end: usize,
+}
+
+struct DisjointSlots<T> {
+    cells: Vec<UnsafeCell<Option<T>>>,
+}
+
+unsafe impl<T: Send> Sync for DisjointSlots<T> {}
+
+impl<T> DisjointSlots<T> {
+    fn new(len: usize) -> DisjointSlots<T> {
+        let mut cells = Vec::with_capacity(len);
+        for _ in 0..len {
+            cells.push(UnsafeCell::new(None));
+        }
+        DisjointSlots { cells }
+    }
+
+    #[inline]
+    fn write(&self, index: usize, value: T) {
+        unsafe {
+            *self.cells[index].get() = Some(value);
         }
     }
 
-    fn pop_local(&self, batch: &mut Vec<(u32, u32)>) -> bool {
-        if self.len.load(Ordering::Relaxed) == 0 {
-            return false;
-        }
-        let mut queue = self.queue.lock().expect("worker deque lock");
-        let Some(first) = queue.pop_front() else {
-            self.len.store(0, Ordering::Relaxed);
-            return false;
-        };
-        batch.push(first);
-        let mut weight = first.1;
-        if weight < HEAVY_FN_WEIGHT {
-            while batch.len() < LOCAL_BATCH_MAX && weight < LOCAL_BATCH_WEIGHT {
-                match queue.front() {
-                    Some(&(_, next_w)) if next_w < HEAVY_FN_WEIGHT => {
-                        let item = queue.pop_front().expect("checked front");
-                        weight = weight.saturating_add(item.1);
-                        batch.push(item);
-                    }
-                    _ => break,
-                }
-            }
-        }
-        self.len.store(queue.len(), Ordering::Relaxed);
-        true
-    }
-
-    fn try_steal(&self, batch: &mut Vec<(u32, u32)>, blocking: bool) -> bool {
-        if self.len.load(Ordering::Relaxed) == 0 {
-            return false;
-        }
-        let mut queue = if blocking {
-            self.queue.lock().expect("worker deque lock")
-        } else {
-            let Ok(guard) = self.queue.try_lock() else {
-                return false;
-            };
-            guard
-        };
-        let available = queue.len();
-        if available == 0 {
-            self.len.store(0, Ordering::Relaxed);
-            return false;
-        }
-        let first = queue.pop_front().expect("checked available");
-        batch.push(first);
-        let mut weight = first.1;
-        if weight < HEAVY_FN_WEIGHT && available > 1 {
-            let target = (available / 2).clamp(1, STEAL_BATCH_MAX);
-            while batch.len() < target && weight < LOCAL_BATCH_WEIGHT {
-                match queue.back() {
-                    Some(&(_, next_w)) if next_w < HEAVY_FN_WEIGHT => {
-                        let item = queue.pop_back().expect("checked back");
-                        weight = weight.saturating_add(item.1);
-                        batch.push(item);
-                    }
-                    _ => break,
-                }
-            }
-        }
-        self.len.store(queue.len(), Ordering::Relaxed);
-        true
+    fn into_vec(self) -> Vec<Option<T>> {
+        self.cells.into_iter().map(UnsafeCell::into_inner).collect()
     }
 }
 
@@ -578,7 +846,10 @@ pub fn generate_functions_threads(
 ) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
     assert!(threads >= 1);
     let count = module.funcs.len();
-    let mut defined: Vec<(u32, u32)> = Vec::new();
+    if threads == 1 || count <= 1 {
+        return compile_all_local(module, target, opt);
+    }
+    let mut defined: Vec<(u32, u32)> = Vec::with_capacity(count);
     let mut total_weight = 0u64;
     for (index, function) in module.funcs.iter().enumerate() {
         if let Some(body) = &function.body {
@@ -591,127 +862,134 @@ pub fn generate_functions_threads(
         return Ok(vec![None; count]);
     }
     let planted_order = threads > 1 && defined.len() >= 2 && nanorust_sim_core::armed(nanorust_sim_core::Canary::BackendParallelOrder);
-    if threads == 1 || defined.len() == 1 || (total_weight < PARALLEL_MIN_WEIGHT && !planted_order) {
+    let planted_skip = threads > 1 && defined.len() >= 2 && nanorust_sim_core::armed(nanorust_sim_core::Canary::BackendShardStealSkip);
+    if threads == 1 || defined.len() == 1 || (total_weight < PARALLEL_MIN_WEIGHT && !planted_order && !planted_skip) {
         return compile_all_local(module, target, opt);
     }
 
     defined.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let workers = threads.min(defined.len());
-    let per_worker_cap = defined.len().div_ceil(workers);
-    let deques: Vec<WorkerDeque> = (0..workers).map(|_| WorkerDeque::new(per_worker_cap)).collect();
-    for (rank, &item) in defined.iter().enumerate() {
-        let round = rank / workers;
-        let offset = rank % workers;
-        let owner = if round % 2 == 0 { offset } else { workers - 1 - offset };
-        let mut queue = deques[owner].queue.lock().expect("seed deque lock");
-        queue.push_back(item);
+    let heavy_end = defined.partition_point(|&(_, weight)| weight >= HEAVY_FN_WEIGHT);
+    let tail_len = defined.len() - heavy_end;
+    let mut shards: Vec<WorkShard> = Vec::with_capacity(workers);
+    let base_chunk = tail_len / workers;
+    let extra = tail_len % workers;
+    let mut cursor = heavy_end;
+    for worker_id in 0..workers {
+        let len = base_chunk + usize::from(worker_id < extra);
+        let start = cursor;
+        cursor += len;
+        shards.push(WorkShard {
+            next: AtomicUsize::new(start),
+            end: cursor,
+        });
     }
-    for deque in &deques {
-        let len = deque.queue.lock().expect("seed len lock").len();
-        deque.len.store(len, Ordering::Relaxed);
-    }
+    assert!(cursor == defined.len(), "shards partition tail exactly");
 
-    let remaining = AtomicUsize::new(defined.len());
-    let first_err_index = AtomicUsize::new(usize::MAX);
-    let mut parts: Vec<Vec<(usize, CompiledFunction)>> = Vec::with_capacity(workers);
-    let mut errors: Vec<Option<(usize, BackendError)>> = Vec::with_capacity(workers);
+    let heavy_next = PaddedAtomic {
+        value: AtomicUsize::new(0),
+    };
+    let slots = DisjointSlots::<CompiledFunction>::new(count);
+    let first_err_idx = AtomicUsize::new(usize::MAX);
+    let first_error: Mutex<Option<(usize, BackendError)>> = Mutex::new(None);
+    let defined_slice = defined.as_slice();
+    let shards_slice = shards.as_slice();
 
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for worker_id in 0..workers {
-            let deques_ref = &deques;
-            let remaining_ref = &remaining;
-            let first_err_ref = &first_err_index;
-            handles.push(scope.spawn(move || {
-                let mut pooled = PooledGenerator::acquire(target);
-                let generator = pooled.get_mut();
-                let mut local_out: Vec<(usize, CompiledFunction)> = Vec::with_capacity(per_worker_cap);
-                let mut local_err: Option<(usize, BackendError)> = None;
-                let mut batch: Vec<(u32, u32)> = Vec::with_capacity(LOCAL_BATCH_MAX);
-                let mut victim_cursor = (worker_id + 1) % workers;
-
-                loop {
-                    if remaining_ref.load(Ordering::Relaxed) == 0 {
-                        break;
+    let run_worker = |worker_id: usize, keep_local: bool| {
+        with_worker_generator(target, worker_id, keep_local, |generator| {
+            let compile_range = |generator: &mut Generator, start: usize, stop: usize| {
+                for &(index_u32, _) in &defined_slice[start..stop] {
+                    let index = index_u32 as usize;
+                    if index > first_err_idx.load(Ordering::Relaxed) {
+                        continue;
                     }
-                    batch.clear();
-                    let mut got = deques_ref[worker_id].pop_local(&mut batch);
-                    if !got {
-                        for step in 0..workers {
-                            let victim = (victim_cursor + step) % workers;
-                            if victim == worker_id {
-                                continue;
-                            }
-                            if deques_ref[victim].try_steal(&mut batch, false) {
-                                victim_cursor = (victim + 1) % workers;
-                                got = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !got {
-                        for step in 0..workers {
-                            let victim = (victim_cursor + step) % workers;
-                            if deques_ref[victim].try_steal(&mut batch, true) {
-                                victim_cursor = (victim + 1) % workers;
-                                got = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !got {
-                        break;
-                    }
-                    remaining_ref.fetch_sub(batch.len(), Ordering::Relaxed);
-                    for &(func_index_u32, _) in &batch {
-                        let index = func_index_u32 as usize;
-                        if index > first_err_ref.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        match generator.compile_function(module, FuncId::new(index), opt).and_then(|code| {
-                            check_code(&module.funcs[index].name, &code)?;
-                            Ok(code)
-                        }) {
-                            Ok(code) => local_out.push((index, code)),
-                            Err(error) => {
-                                first_err_ref.fetch_min(index, Ordering::Relaxed);
-                                if local_err.as_ref().is_none_or(|&(best, _)| index < best) {
-                                    local_err = Some((index, error));
-                                }
+                    match generator.compile_function(module, FuncId::new(index), opt).and_then(|code| {
+                        check_code(&module.funcs[index].name, &code)?;
+                        Ok(code)
+                    }) {
+                        Ok(code) => slots.write(index, code),
+                        Err(error) => {
+                            first_err_idx.fetch_min(index, Ordering::Relaxed);
+                            let mut slot = first_error.lock().expect("backend error lock");
+                            match &*slot {
+                                Some((best, _)) if *best <= index => {}
+                                _ => *slot = Some((index, error)),
                             }
                         }
                     }
                 }
-                (local_out, local_err)
-            }));
-        }
-        for handle in handles {
-            let (out, err) = handle.join().expect("codegen worker panicked");
-            parts.push(out);
-            errors.push(err);
-        }
-    });
+            };
 
-    let mut first_error: Option<(usize, BackendError)> = None;
-    for err in errors.into_iter().flatten() {
-        if first_error.as_ref().is_none_or(|&(best, _)| err.0 < best) {
-            first_error = Some(err);
-        }
-    }
-    if let Some((_, error)) = first_error {
+            loop {
+                let pos = heavy_next.value.fetch_add(1, Ordering::Relaxed);
+                if pos >= heavy_end {
+                    break;
+                }
+                compile_range(generator, pos, pos + 1);
+            }
+
+            let own = &shards_slice[worker_id];
+            loop {
+                let cur = own.next.load(Ordering::Relaxed);
+                if cur >= own.end {
+                    break;
+                }
+                let rem = own.end - cur;
+                let step = (rem / 4).clamp(1, LOCAL_BATCH_MAX);
+                let start = own.next.fetch_add(step, Ordering::Relaxed);
+                if start >= own.end {
+                    break;
+                }
+                let stop = (start + step).min(own.end);
+                compile_range(generator, start, stop);
+            }
+
+            loop {
+                let mut best_victim = usize::MAX;
+                let mut best_rem = 0usize;
+                for offset in 1..workers {
+                    let victim = (worker_id + offset) % workers;
+                    let shard = &shards_slice[victim];
+                    let cur = shard.next.load(Ordering::Relaxed);
+                    let rem = shard.end.saturating_sub(cur);
+                    if rem > best_rem {
+                        best_rem = rem;
+                        best_victim = victim;
+                    }
+                }
+                if best_victim == usize::MAX {
+                    break;
+                }
+                let shard = &shards_slice[best_victim];
+                let step = (best_rem / 2).clamp(1, STEAL_BATCH_MAX);
+                let start = shard.next.fetch_add(step, Ordering::Relaxed);
+                if start >= shard.end {
+                    continue;
+                }
+                let stop = (start + step).min(shard.end);
+                compile_range(generator, start, stop);
+            }
+        });
+    };
+
+    worker_pool().run_scoped(workers, &run_worker);
+
+    if let Some((_, error)) = first_error.into_inner().expect("backend error lock") {
         return Err(error);
     }
-
-    let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
-    for part in parts {
-        for (index, code) in part {
-            compiled[index] = Some(code);
-        }
-    }
+    let mut compiled = slots.into_vec();
     if planted_order {
         let a = defined[0].0 as usize;
         let b = defined[1].0 as usize;
         compiled.swap(a, b);
+    }
+    if planted_skip {
+        let victim = defined[defined.len() - 1].0 as usize;
+        if let Some(code) = compiled[victim].as_mut()
+            && !code.code.is_empty()
+        {
+            code.code[0] ^= 0xff;
+        }
     }
     Ok(compiled)
 }
@@ -1010,7 +1288,7 @@ pub fn write_object_owned_extra(
     merged: bool,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
-    write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, merged, extra)
+    write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, merged, extra, 1)
 }
 
 pub fn write_object_extra(
@@ -1021,7 +1299,24 @@ pub fn write_object_extra(
     merged: bool,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
-    write_object_core(module, target, CompiledSlice::Borrowed(compiled), precompiled, merged, extra)
+    write_object_core(module, target, CompiledSlice::Borrowed(compiled), precompiled, merged, extra, 1)
+}
+
+#[inline]
+fn align_up_u64(value: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (value + (align - 1)) & !(align - 1)
+}
+
+struct SendMutPtr(*mut u8);
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+
+impl SendMutPtr {
+    #[inline]
+    fn as_ptr(&self) -> *mut u8 {
+        self.0
+    }
 }
 
 fn write_object_core(
@@ -1031,6 +1326,7 @@ fn write_object_core(
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
     extra: &[(&str, &[u8])],
+    threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.slice().len() == module.funcs.len(), "one compile result per function");
     let local_branches = target.arch() == nanorust_object::Arch::X86_64;
@@ -1050,102 +1346,197 @@ fn write_object_core(
     } else {
         Vec::with_capacity(precompiled.len())
     };
-    let merged_totals = if merged {
-        let mut text_bytes: usize = compiled
-            .slice()
-            .iter()
-            .flatten()
-            .map(|code| code.code.len() + code.align as usize)
-            .sum();
-        let mut relocations: usize = compiled.slice().iter().flatten().map(|code| code.relocs.len()).sum();
-        for helper in precompiled.values() {
-            text_bytes += helper.code.len() + 16;
-            relocations += helper.relocs.len();
-        }
-        Some((text_bytes, relocations))
-    } else {
-        None
-    };
     let take_owned = compiled.is_owned();
-    let mut text_reserved = false;
     let mut any_cfi = false;
     let mut any_relocs = false;
 
-    for (index, function) in module.funcs.iter().enumerate() {
-        let Some(code) = compiled.slice()[index].as_ref() else {
-            if !precompiled.is_empty()
-                && let Some(helper) = precompiled.get(&function.name)
-            {
-                assert!(function.body.is_none(), "precompiled functions are declared without a body");
-                let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, 16);
-                if let Some((text_bytes, relocations)) = merged_totals
-                    && !text_reserved
+    if merged {
+        let mut text_section: Option<SectionId> = None;
+        let mut cursor = 0u64;
+        let mut max_align = 1u64;
+        let mut total_relocs = 0usize;
+        let mut copy_jobs: Vec<(usize, Option<&Precompiled>, usize)> = Vec::with_capacity(module.funcs.len());
+        for (index, function) in module.funcs.iter().enumerate() {
+            let Some(code) = compiled.slice()[index].as_ref() else {
+                if !precompiled.is_empty()
+                    && let Some(helper) = precompiled.get(&function.name)
                 {
-                    let reserved = object.section_mut(section);
-                    reserved.bytes.reserve(text_bytes);
-                    reserved.relocations.reserve(relocations);
-                    text_reserved = true;
+                    assert!(function.body.is_none(), "precompiled functions are declared without a body");
+                    assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
+                    let section = match text_section {
+                        Some(id) => id,
+                        None => {
+                            let id = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, 16);
+                            text_section = Some(id);
+                            id
+                        }
+                    };
+                    max_align = max_align.max(16);
+                    let offset = align_up_u64(cursor, 16);
+                    cursor = offset + helper.code.len() as u64;
+                    if !helper.relocs.is_empty() {
+                        any_relocs = true;
+                        total_relocs += helper.relocs.len();
+                    }
+                    let symbol = object.define(
+                        &function.name,
+                        binding(helper.linkage),
+                        SymbolKind::Func,
+                        section,
+                        offset,
+                        helper.code.len() as u64,
+                    );
+                    object.symbol_mut(symbol).visibility = visibility(helper.visibility);
+                    precompiled_sections.push((section, offset, helper));
+                    copy_jobs.push((index, Some(helper), offset as usize));
+                    func_symbols.push(Some(symbol));
+                    func_sections.push(None);
+                    continue;
                 }
-                let offset = object.append(section, &helper.code, 16);
-                assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
-                let symbol = object.define(
-                    &function.name,
-                    binding(helper.linkage),
-                    SymbolKind::Func,
-                    section,
-                    offset,
-                    helper.code.len() as u64,
-                );
-                object.symbol_mut(symbol).visibility = visibility(helper.visibility);
-                if !helper.relocs.is_empty() {
-                    any_relocs = true;
-                }
-                precompiled_sections.push((section, offset, helper));
-                func_symbols.push(Some(symbol));
+                func_symbols.push(None);
                 func_sections.push(None);
                 continue;
+            };
+            let align = code.align;
+            let code_len = code.code.len() as u64;
+            if !code.cfi.is_empty() {
+                any_cfi = true;
             }
-            func_symbols.push(None);
-            func_sections.push(None);
-            continue;
-        };
-        let align = code.align;
-        let code_len = code.code.len() as u64;
-        if !code.cfi.is_empty() {
-            any_cfi = true;
+            if !code.relocs.is_empty() {
+                any_relocs = true;
+                total_relocs += code.relocs.len();
+            }
+            let section = match text_section {
+                Some(id) => id,
+                None => {
+                    let id = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, align);
+                    text_section = Some(id);
+                    id
+                }
+            };
+            max_align = max_align.max(align);
+            let offset = align_up_u64(cursor, align);
+            cursor = offset + code_len;
+            let symbol = object.define(
+                &function.name,
+                binding(function.linkage),
+                SymbolKind::Func,
+                section,
+                offset,
+                code_len,
+            );
+            object.symbol_mut(symbol).visibility = visibility(function.visibility);
+            copy_jobs.push((index, None, offset as usize));
+            func_symbols.push(Some(symbol));
+            func_sections.push(Some((section, offset, code_len)));
         }
-        if !code.relocs.is_empty() {
-            any_relocs = true;
-        }
-        let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, align);
-        if let Some((text_bytes, relocations)) = merged_totals
-            && !text_reserved
-        {
-            let reserved = object.section_mut(section);
-            reserved.bytes.reserve(text_bytes);
-            reserved.relocations.reserve(relocations);
-            text_reserved = true;
-        }
-        let offset = if take_owned && !merged && object.section(section).bytes.is_empty() {
+        if let Some(section) = text_section {
+            let total_text = cursor as usize;
+            let fill = if target.arch() == nanorust_object::Arch::X86_64 {
+                0xccu8
+            } else {
+                0u8
+            };
             let sec = object.section_mut(section);
-            sec.align_bytes = sec.align_bytes.max(align);
-            sec.bytes = compiled.take_code(index);
-            0
-        } else {
-            let bytes = &compiled.slice()[index].as_ref().expect("compiled function").code;
-            object.append(section, bytes, align)
-        };
-        let symbol = object.define(
-            &function.name,
-            binding(function.linkage),
-            SymbolKind::Func,
-            section,
-            offset,
-            code_len,
-        );
-        object.symbol_mut(symbol).visibility = visibility(function.visibility);
-        func_symbols.push(Some(symbol));
-        func_sections.push(Some((section, offset, code_len)));
+            sec.align_bytes = sec.align_bytes.max(max_align);
+            sec.relocations.reserve(total_relocs);
+            sec.bytes.resize(total_text, fill);
+            if threads > 1 && total_text >= PARALLEL_TEXT_MIN_BYTES && copy_jobs.len() >= 16 {
+                let dst = SendMutPtr(sec.bytes.as_mut_ptr());
+                let compiled_slice = compiled.slice();
+                let jobs = copy_jobs.as_slice();
+                let workers = threads.min(jobs.len().div_ceil(16)).max(1);
+                let run_copy = |worker_id: usize, _: bool| {
+                    let per = jobs.len().div_ceil(workers);
+                    let start = worker_id * per;
+                    let end = (start + per).min(jobs.len());
+                    for &(index, helper, offset) in &jobs[start..end] {
+                        let src = match helper {
+                            Some(helper) => helper.code.as_slice(),
+                            None => compiled_slice[index].as_ref().expect("compiled function").code.as_slice(),
+                        };
+                        if !src.is_empty() {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr().add(offset), src.len());
+                            }
+                        }
+                    }
+                };
+                worker_pool().run_scoped(workers, &run_copy);
+            } else {
+                let compiled_slice = compiled.slice();
+                for &(index, helper, offset) in &copy_jobs {
+                    let src = match helper {
+                        Some(helper) => helper.code.as_slice(),
+                        None => compiled_slice[index].as_ref().expect("compiled function").code.as_slice(),
+                    };
+                    if !src.is_empty() {
+                        sec.bytes[offset..offset + src.len()].copy_from_slice(src);
+                    }
+                }
+            }
+        }
+    } else {
+        for (index, function) in module.funcs.iter().enumerate() {
+            let Some(code) = compiled.slice()[index].as_ref() else {
+                if !precompiled.is_empty()
+                    && let Some(helper) = precompiled.get(&function.name)
+                {
+                    assert!(function.body.is_none(), "precompiled functions are declared without a body");
+                    let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, 16);
+                    let offset = object.append(section, &helper.code, 16);
+                    assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
+                    let symbol = object.define(
+                        &function.name,
+                        binding(helper.linkage),
+                        SymbolKind::Func,
+                        section,
+                        offset,
+                        helper.code.len() as u64,
+                    );
+                    object.symbol_mut(symbol).visibility = visibility(helper.visibility);
+                    if !helper.relocs.is_empty() {
+                        any_relocs = true;
+                    }
+                    precompiled_sections.push((section, offset, helper));
+                    func_symbols.push(Some(symbol));
+                    func_sections.push(None);
+                    continue;
+                }
+                func_symbols.push(None);
+                func_sections.push(None);
+                continue;
+            };
+            let align = code.align;
+            let code_len = code.code.len() as u64;
+            if !code.cfi.is_empty() {
+                any_cfi = true;
+            }
+            if !code.relocs.is_empty() {
+                any_relocs = true;
+            }
+            let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, align);
+            let offset = if take_owned && object.section(section).bytes.is_empty() {
+                let sec = object.section_mut(section);
+                sec.align_bytes = sec.align_bytes.max(align);
+                sec.bytes = compiled.take_code(index);
+                0
+            } else {
+                let bytes = &compiled.slice()[index].as_ref().expect("compiled function").code;
+                object.append(section, bytes, align)
+            };
+            let symbol = object.define(
+                &function.name,
+                binding(function.linkage),
+                SymbolKind::Func,
+                section,
+                offset,
+                code_len,
+            );
+            object.symbol_mut(symbol).visibility = visibility(function.visibility);
+            func_symbols.push(Some(symbol));
+            func_sections.push(Some((section, offset, code_len)));
+        }
     }
 
     let mut data_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.datas.len());

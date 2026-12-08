@@ -404,6 +404,8 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         }
     }
     check_cross_cgu_icf_spec(seed)?;
+    check_archive_icf_linker_gc(seed)?;
+    check_multicrate_rlib_live_patch(seed)?;
     Ok(())
 }
 
@@ -568,6 +570,249 @@ block0(v0: i64, v1: i64):
                 ref_bytes.len()
             ),
             &own,
+        ));
+    }
+    Ok(())
+}
+
+fn check_archive_icf_linker_gc(seed: u64) -> Result<(), Violation> {
+    let k1 = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x1122_3344_5566_7788) as i64;
+    let k2 = ((seed.wrapping_mul(0xbf58_476d_1ce4_e5b9)) | 1) as i64;
+    let archive_text = format!(
+        r#"data d0 "dead_rodata" local default align 8 const bytes "0908070605040302"
+func f0 "icf_live_a" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k1}
+    v3 = iadd.i64 v0, v2
+    v4 = bxor.i64 v3, v1
+    return v4
+}}
+func f1 "icf_live_b" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k1}
+    v3 = iadd.i64 v0, v2
+    v4 = bxor.i64 v3, v1
+    return v4
+}}
+func f2 "icf_distinct" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k2}
+    v3 = iadd.i64 v0, v2
+    v4 = bxor.i64 v3, v1
+    return v4
+}}
+func f3 "dead_archive_fn" export default c (i64) -> (i64) {{
+block0(v0: i64):
+    v1 = data_addr d0 + 0
+    v2 = load.i64 [v1 + 0] align 8
+    v3 = iadd.i64 v0, v2
+    return v3
+}}
+"#
+    );
+    let app_text = r#"func f0 "icf_live_a" import default c (i64, i64) -> (i64)
+func f1 "icf_live_b" import default c (i64, i64) -> (i64)
+func f2 "icf_distinct" import default c (i64, i64) -> (i64)
+func f3 "archive_entry" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f0(v0, v1)
+    v3 = call f1(v1, v0)
+    v4 = call f2(v0, v1)
+    v5 = iadd.i64 v2, v3
+    v6 = bxor.i64 v5, v4
+    return v6
+}
+"#;
+    let upstream = nanorust_ir::parse_module(&archive_text).expect("valid archive icf upstream");
+    let own = nanorust_ir::parse_module(app_text).expect("valid archive icf app");
+    let none = BTreeMap::new();
+    let exported: BTreeSet<&str> = BTreeSet::from(["archive_entry"]);
+    let always = |_name: &str| false;
+    let keep = |name: &str| exported.contains(name);
+    let context = KeyContext {
+        target: Target::X86_64Linux,
+        opt: OptLevel::Speed,
+        salt: [seed as u8 ^ 0x5a; SALT_BYTES],
+    };
+    let image_src = if nanorust_sim_core::armed(nanorust_sim_core::Canary::ArchiveIcfLinkerGc) {
+        let mut bad = upstream.clone();
+        if let Some(body) = bad.funcs[2].body.as_mut() {
+            for inst in &mut body.insts {
+                if let nanorust_ir::InstData::Iconst { imm, .. } = inst
+                    && *imm == k2 as u128
+                {
+                    *imm = k1 as u128;
+                    break;
+                }
+            }
+        }
+        bad
+    } else {
+        upstream.clone()
+    };
+    let image = summarize(&image_src, &context, &none, &always, THREADS);
+    let decoded =
+        decode_image(&encode_image(&image, 2, THREADS), THREADS).map_err(|error| violation("ArchiveIcfDecode", seed, error, &upstream))?;
+    let store = MemoryStore::default();
+    let (ref_bytes, _) = reference_link_and_generate(ReferenceInput {
+        upstream: upstream.clone(),
+        upstream_precompiled: &none,
+        own: own.clone(),
+        own_precompiled: &none,
+        keep: &keep,
+        context: &context,
+        store: &store,
+        threads: THREADS,
+        identities: true,
+    })
+    .map_err(|error| violation("ArchiveIcfRefCompile", seed, format!("{error}"), &own))?;
+    let (fast_bytes, _) = link_and_generate(&LtoInput {
+        image: &decoded,
+        own: &own,
+        own_precompiled: &none,
+        exported: &exported,
+        always_kept: &always,
+        context: &context,
+        store: &store,
+        threads: THREADS,
+        identities: true,
+        pack: None,
+        upstream: Some(&image_src),
+    })
+    .map_err(|error| violation("ArchiveIcfFastCompile", seed, format!("{error}"), &own))?;
+    if fast_bytes != ref_bytes {
+        return Err(violation(
+            "ArchiveIcfLinkerGcMismatch",
+            seed,
+            format!(
+                "archive ICF/GC object ({} bytes) differs from reference ({} bytes)",
+                fast_bytes.len(),
+                ref_bytes.len()
+            ),
+            &own,
+        ));
+    }
+    Ok(())
+}
+
+fn check_multicrate_rlib_live_patch(seed: u64) -> Result<(), Violation> {
+    let v1_const = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & 0x7fff) as i64 + 101;
+    let v2_const = v1_const + 17;
+    let base_v1_text = format!(
+        r#"func f0 "base_calc" export default c (i64) -> (i64) {{
+block0(v0: i64):
+    v1 = iconst.i64 {v1_const}
+    v2 = iadd.i64 v0, v1
+    return v2
+}}
+"#
+    );
+    let base_v2_text = format!(
+        r#"func f0 "base_calc" export default c (i64) -> (i64) {{
+block0(v0: i64):
+    v1 = iconst.i64 {v2_const}
+    v2 = iadd.i64 v0, v1
+    return v2
+}}
+"#
+    );
+    let mid_text = r#"func f0 "base_calc" import default c (i64) -> (i64)
+func f1 "mid_wrap" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f0(v0)
+    v3 = bxor.i64 v2, v1
+    return v3
+}
+"#;
+    let app_text = r#"func f0 "mid_wrap" import default c (i64, i64) -> (i64)
+func f1 "app_main" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f0(v0, v1)
+    v3 = iconst.i64 3
+    v4 = iadd.i64 v2, v3
+    return v4
+}
+"#;
+    let base_v1 = nanorust_ir::parse_module(&base_v1_text).expect("valid base v1");
+    let base_v2 = nanorust_ir::parse_module(&base_v2_text).expect("valid base v2");
+    let mid = nanorust_ir::parse_module(mid_text).expect("valid mid");
+    let app = nanorust_ir::parse_module(app_text).expect("valid app");
+    let up_v1 = link_modules_owned(vec![base_v1, mid.clone()]).expect("link v1 rlibs");
+    let up_v2 = link_modules_owned(vec![base_v2, mid]).expect("link v2 rlibs");
+    let none = BTreeMap::new();
+    let exported: BTreeSet<&str> = BTreeSet::from(["app_main"]);
+    let always = |_name: &str| false;
+    let context = KeyContext {
+        target: Target::X86_64Linux,
+        opt: OptLevel::Speed,
+        salt: [seed as u8 ^ 0xa5; SALT_BYTES],
+    };
+    let img_v1 = summarize(&up_v1, &context, &none, &always, THREADS);
+    let img_v2 = summarize(&up_v2, &context, &none, &always, THREADS);
+    let dec_v1 =
+        decode_image(&encode_image(&img_v1, 2, THREADS), THREADS).map_err(|error| violation("MultiCrateDecodeV1", seed, error, &up_v1))?;
+    let dec_v2 =
+        decode_image(&encode_image(&img_v2, 2, THREADS), THREADS).map_err(|error| violation("MultiCrateDecodeV2", seed, error, &up_v2))?;
+    let store = MemoryStore::default();
+    let (v1_bytes, _) = link_and_generate(&LtoInput {
+        image: &dec_v1,
+        own: &app,
+        own_precompiled: &none,
+        exported: &exported,
+        always_kept: &always,
+        context: &context,
+        store: &store,
+        threads: THREADS,
+        identities: true,
+        pack: None,
+        upstream: Some(&up_v1),
+    })
+    .map_err(|error| violation("MultiCrateV1Compile", seed, format!("{error}"), &app))?;
+    let (patched_image, patched_up) = if nanorust_sim_core::armed(nanorust_sim_core::Canary::MultiCrateRlibLivePatch) {
+        (&dec_v1, &up_v1)
+    } else {
+        (&dec_v2, &up_v2)
+    };
+    let (v2_patched, _) = link_and_generate(&LtoInput {
+        image: patched_image,
+        own: &app,
+        own_precompiled: &none,
+        exported: &exported,
+        always_kept: &always,
+        context: &context,
+        store: &store,
+        threads: THREADS,
+        identities: true,
+        pack: None,
+        upstream: Some(patched_up),
+    })
+    .map_err(|error| violation("MultiCrateV2PatchedCompile", seed, format!("{error}"), &app))?;
+    let fresh_store = MemoryStore::default();
+    let (v2_clean, _) = link_and_generate(&LtoInput {
+        image: &dec_v2,
+        own: &app,
+        own_precompiled: &none,
+        exported: &exported,
+        always_kept: &always,
+        context: &context,
+        store: &fresh_store,
+        threads: THREADS,
+        identities: true,
+        pack: None,
+        upstream: Some(&up_v2),
+    })
+    .map_err(|error| violation("MultiCrateV2CleanCompile", seed, format!("{error}"), &app))?;
+    if v2_patched != v2_clean || v2_patched == v1_bytes {
+        return Err(violation(
+            "MultiCrateRlibLivePatchMismatch",
+            seed,
+            format!(
+                "live-patched rlib output ({} bytes) failed clean v2 ({} bytes) or matched stale v1 ({} bytes)",
+                v2_patched.len(),
+                v2_clean.len(),
+                v1_bytes.len()
+            ),
+            &app,
         ));
     }
     Ok(())

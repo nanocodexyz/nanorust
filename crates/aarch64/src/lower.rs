@@ -260,6 +260,7 @@ pub struct Lower<'a> {
     pub block_insts: &'a [IrInst],
     pub inst_index: usize,
     pub has_calls: bool,
+    pub tail_called: bool,
     pub vector: bool,
     pub recent_compare: Option<(Value, crate::regs::Cond, usize)>,
     pub absorbed: Vec<bool>,
@@ -333,6 +334,7 @@ impl<'a> Lower<'a> {
             block_insts: &[],
             inst_index: 0,
             has_calls: false,
+            tail_called: false,
             vector,
             recent_compare: None,
             absorbed: reset(&mut spare.absorbed, body.insts.len(), false),
@@ -1643,6 +1645,17 @@ impl<'a> Lower<'a> {
                 shift12: false,
             };
             self.op(inst, &[def(dst), use_(base)]);
+        } else if magnitude < (1 << 24) && magnitude & 0xfff == 0 {
+            let inst = Inst::AddImm {
+                op,
+                flags: false,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                imm12: (magnitude >> 12) as u16,
+                shift12: true,
+            };
+            self.op(inst, &[def(dst), use_(base)]);
         } else {
             let amount = self.imm_reg(offset as u64, Size::X);
             let inst = Inst::AddShifted {
@@ -1791,6 +1804,10 @@ impl<'a> Lower<'a> {
             self.next_inst = insts.get(index + 1).copied();
             self.inst_index = index;
             self.lower_inst(*inst)?;
+            if self.tail_called {
+                self.tail_called = false;
+                break;
+            }
         }
         Ok(())
     }
@@ -2243,6 +2260,64 @@ impl<'a> Lower<'a> {
         self.emit_call_with(target, sig, args, results, LANDING_PAD_NONE)
     }
 
+    pub fn try_lower_tail_call(&mut self, inst: IrInst, callee: nanorust_ir::Callee, sig: &Signature, args: &[Value]) -> Lowered<bool> {
+        if !self.body.slots.is_empty() || self.has_landing_pads || self.cleanup_targets.iter().any(|&c| c) {
+            return Ok(false);
+        }
+        if sig.call_conv != nanorust_ir::CallConv::C || self.sig.call_conv != nanorust_ir::CallConv::C {
+            return Ok(false);
+        }
+        if sig.variadic.is_some() || self.sig.variadic.is_some() {
+            return Ok(false);
+        }
+        let Some(next) = self.next_inst else {
+            return Ok(false);
+        };
+        let InstData::Return { args: ret_values } = self.body.insts[next.index()] else {
+            return Ok(false);
+        };
+        if self.sig.returns.is_empty() {
+            let mut callee_returns = std::mem::take(&mut self.arg_locs);
+            let ok = classify_returns(&sig.returns, &mut callee_returns).is_ok();
+            self.arg_locs = callee_returns;
+            if !ok {
+                return Ok(false);
+            }
+        } else {
+            if sig.returns != self.sig.returns {
+                return Ok(false);
+            }
+            let ret_vals = self.body.list(ret_values);
+            let call_results = self.body.inst_results(inst);
+            if ret_vals.len() != call_results.len() {
+                return Ok(false);
+            }
+            for (ret_val, call_res) in ret_vals.iter().zip(call_results.iter()) {
+                if self.body.resolve(*ret_val) != *call_res {
+                    return Ok(false);
+                }
+            }
+        }
+        let mut param_locs = std::mem::take(&mut self.arg_locs);
+        let stack_bytes = match classify_params(self.abi, &sig.params, None, &mut param_locs) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.arg_locs = param_locs;
+                return Ok(false);
+            }
+        };
+        let has_stack_arg = stack_bytes != 0 || param_locs.iter().any(|loc| matches!(loc, ArgLoc::Stack { .. }));
+        self.arg_locs = param_locs;
+        if has_stack_arg {
+            return Ok(false);
+        }
+        let (target, skip) = self.call_target(callee, args)?;
+        let uses = self.call_args_parts(&sig.params, None, &args[skip..])?;
+        self.push(MInst::TailCall { target, uses });
+        self.end();
+        Ok(true)
+    }
+
     pub fn emit_call_with(
         &mut self,
         target: CallTarget,
@@ -2514,7 +2589,37 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn sym_mem_plan(&mut self, addr: Value, offset: i64, ty: Type) -> Option<MemAddr> {
+        if ty == Type::I128 || self.use_count(addr) != 1 {
+            return None;
+        }
+        let (data, base_off) = match self.defining(addr).copied()? {
+            InstData::DataAddr { data, offset: data_off } => (data, i64::from(data_off)),
+            _ => return None,
+        };
+        let data_obj = &self.module.datas[data.index()];
+        if data_obj.tls || !self.symbol_is_local(SymbolRef::Data(data)) {
+            return None;
+        }
+        let access = ty.bytes();
+        if !matches!(access, 1 | 2 | 4 | 8 | 16) || data_obj.align < access {
+            return None;
+        }
+        let total = base_off.checked_add(offset)?;
+        if !(-(1 << 20)..(1 << 20)).contains(&total) || total.rem_euclid(i64::from(access)) != 0 {
+            return None;
+        }
+        let symbol = self.symbol(RelocTarget::Symbol(SymbolRef::Data(data)));
+        Some(MemAddr::Sym {
+            symbol,
+            addend: total as i32,
+        })
+    }
+
     pub fn access_addr(&mut self, addr: Value, offset: i64, ty: Type) -> Lowered<MemAddr> {
+        if let Some(sym_addr) = self.sym_mem_plan(addr, offset, ty) {
+            return Ok(sym_addr);
+        }
         if let Some(plan) = self.index_plan(addr, offset, ty) {
             let base = self.get_one(plan.base)?;
             let index = self.get_one(plan.index)?;
@@ -2601,6 +2706,12 @@ impl<'a> Lower<'a> {
                 slot,
                 offset,
             }),
+            MemAddr::Sym { symbol, addend } => self.push(MInst::SymMem {
+                op,
+                rt: Reg::Virtual(rt),
+                symbol,
+                addend,
+            }),
             MemAddr::Indexed {
                 base,
                 index,
@@ -2666,6 +2777,7 @@ impl<'a> Lower<'a> {
     pub fn store_zero(&mut self, op: MemOp, addr: MemAddr) {
         match addr {
             MemAddr::Slot { slot, offset } => self.push(MInst::SlotZero { op, slot, offset }),
+            MemAddr::Sym { symbol, addend } => self.push(MInst::SymZero { op, symbol, addend }),
             MemAddr::Indexed {
                 base,
                 index,
@@ -2749,6 +2861,10 @@ pub enum MemAddr {
     Slot {
         slot: u32,
         offset: i64,
+    },
+    Sym {
+        symbol: Sym,
+        addend: i32,
     },
     Base {
         base: VReg,

@@ -582,8 +582,141 @@ fn check_regalloc_edge_cycles(seed: u64, settings: &crate::programs::Settings, s
     }
 }
 
+fn check_regalloc_remat_split(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let k1 = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & 0xffff) as i64 + 13;
+    let k2 = ((seed.wrapping_mul(0xbf58_476d_1ce4_e5b9)) & 0xffff) as i64 + 37;
+    let k3 = ((seed.wrapping_add(19)).wrapping_mul(0x2545_f491_4f6c_dd1d) & 0xffff) as i64 + 71;
+    let text = format!(
+        r#"data d0 "remat_global" local default align 8 const bytes "0b16212c37424d58"
+func f0 "clobber_helper" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k1}
+    v3 = imul.i64 v0, v2
+    v4 = bxor.i64 v3, v1
+    v5 = iconst.i64 5
+    v6 = ushr.i64 v4, v5
+    v7 = iadd.i64 v4, v6
+    return v7
+}}
+func f1 "remat_split_stress" export default c (i64, i64, i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 {k1}
+    v5 = iconst.i64 {k2}
+    v6 = iconst.i64 {k3}
+    v7 = data_addr d0 + 0
+    v8 = load.i64 [v7 + 0] align 8
+    v9 = iadd.i64 v0, v4
+    v10 = isub.i64 v1, v5
+    v11 = bxor.i64 v2, v6
+    v12 = iadd.i64 v3, v8
+    v13 = imul.i64 v9, v10
+    v14 = bxor.i64 v11, v12
+    v15 = iadd.i64 v13, v14
+    v16 = call f0(v9, v10)
+    v17 = iadd.i64 v16, v4
+    v18 = bxor.i64 v17, v5
+    v19 = iadd.i64 v18, v6
+    v20 = call f0(v11, v12)
+    v21 = iadd.i64 v19, v20
+    v22 = bxor.i64 v21, v15
+    v23 = iadd.i64 v22, v13
+    v24 = bxor.i64 v23, v14
+    v25 = iadd.i64 v24, v8
+    v26 = iadd.i64 v25, v0
+    v27 = bxor.i64 v26, v1
+    v28 = iadd.i64 v27, v2
+    v29 = bxor.i64 v28, v3
+    return v29
+}}
+"#
+    );
+    let module = nanorust_ir::parse_module(&text).expect("valid remat split stress module");
+    nanorust_ir::verify_module(&module).expect("remat split stress verifies");
+    let calls: Vec<(String, Vec<u128>)> = vec![
+        (
+            "remat_split_stress".to_string(),
+            vec![seed as u128 + 1, seed as u128 + 3, seed as u128 + 7, seed as u128 + 11],
+        ),
+        (
+            "remat_split_stress".to_string(),
+            vec![seed as u128 * 3 + 5, seed as u128 * 5 + 9, seed as u128 + 17, seed as u128 + 29],
+        ),
+    ];
+    let dir = settings.work.join(format!("remat-split-{seed}"));
+    let native_violation = |kind: &str, detail: String, m: &Module| Violation {
+        check: Check::Native,
+        kind: kind.to_string(),
+        seed,
+        detail,
+        reproducer: Some(print_module(m)),
+    };
+    for a64_opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
+        nanorust_backend::compile_module(&module, nanorust_object::Target::Aarch64Linux, a64_opt)
+            .map_err(|error| native_violation("Aarch64RematSplitFailed", format!("aarch64 {a64_opt:?}: {error}"), &module))?;
+    }
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(native_violation(
+            "RematSplitTrap",
+            "remat split stress trapped in interpreter".to_string(),
+            &module,
+        ));
+    }
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::RegallocRematLiveRangeSplit) {
+        let mut compile_mod = module.clone();
+        if let Some(body) = compile_mod.funcs[1].body.as_mut() {
+            for inst in &mut body.insts {
+                if let nanorust_ir::InstData::Iconst { imm, .. } = inst
+                    && *imm == k2 as u128
+                {
+                    *imm = (k2 as u128).wrapping_add(1);
+                    break;
+                }
+            }
+        }
+        let target = nanorust_object::Target::X86_64Linux;
+        let object = native::compile_for(&compile_mod, target, nanorust_backend::OptLevel::Speed).map_err(|error| {
+            let detail = match error {
+                native::NativeError::Unsupported(what) | native::NativeError::Failed(what) => what,
+            };
+            native_violation("BackendFailed", detail, &compile_mod)
+        })?;
+        match compare_native(
+            &compile_mod,
+            &calls,
+            &expected,
+            &dir,
+            target,
+            nanorust_backend::OptLevel::Speed,
+            &object,
+        ) {
+            NativeOutcome::Ran(count) => stats.native_calls += count as u64,
+            other => {
+                return Err(native_violation(
+                    "RegallocRematLiveRangeSplitMismatch",
+                    format!("{}: {}", other.class(), other.detail()),
+                    &compile_mod,
+                ));
+            }
+        }
+        return Ok(());
+    }
+    match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            "RegallocRematSplitFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    }
+}
+
 pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
     check_regalloc_edge_cycles(seed, settings, stats)?;
+    check_regalloc_remat_split(seed, settings, stats)?;
     let generated = generate(seed);
     let module = &generated.module;
     let calls = calls_for(seed, module, &generated.exports);

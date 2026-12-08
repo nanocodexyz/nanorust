@@ -35,6 +35,8 @@ pub struct Frame {
     pub realign_bytes: u32,
     pub frameless: bool,
     pub leaf_frameless: bool,
+    pub preindex_frame: bool,
+    pub preindex_total: u32,
     pub wide: bool,
     pub vector: bool,
 }
@@ -95,12 +97,35 @@ impl Frame {
         let realign_bytes = if max_align > STACK_ALIGN_BYTES { max_align } else { 0 };
         self.leaf_frameless = !has_calls && realign_bytes == 0;
         self.frameless = !has_calls && body == 0 && realign_bytes == 0 && self.int_pairs.is_empty() && self.float_pairs.is_empty();
+        self.preindex_frame = false;
+        self.preindex_total = 0;
         self.spill_base = spill_base as u32;
         self.slot_base = slot_base as u32;
         self.body_bytes = body as u32;
         self.realign_bytes = realign_bytes;
         self.wide = wide;
         self.vector = vector;
+        if outgoing_bytes == 0 && realign_bytes == 0 && !self.frameless {
+            if !self.leaf_frameless {
+                let save_bytes = 16 + 16 * self.pair_count();
+                let total = u64::from(save_bytes) + body;
+                if total > 16 && total <= 504 && (u64::from(save_bytes) + spill_end <= u64::from(SPILL_AREA_MAX_BYTES) || wide) {
+                    self.preindex_frame = true;
+                    self.preindex_total = total as u32;
+                    self.spill_base = save_bytes;
+                    self.slot_base = save_bytes + slot_base as u32;
+                }
+            } else if body > 0 && !self.int_pairs.is_empty() {
+                let save_bytes = 16 * self.pair_count();
+                let total = u64::from(save_bytes) + body;
+                if total <= 504 && (u64::from(save_bytes) + spill_end <= u64::from(SPILL_AREA_MAX_BYTES) || wide) {
+                    self.preindex_frame = true;
+                    self.preindex_total = total as u32;
+                    self.spill_base = save_bytes;
+                    self.slot_base = save_bytes + slot_base as u32;
+                }
+            }
+        }
         true
     }
 
@@ -110,6 +135,18 @@ impl Frame {
 
     fn leaf_frame_bytes(&self) -> u32 {
         self.body_bytes + 16 * self.pair_count()
+    }
+
+    fn incoming_arg_base(&self) -> (Hw, i64) {
+        if self.frameless {
+            (Hw::SP, 0)
+        } else if self.leaf_frameless {
+            (Hw::SP, i64::from(self.leaf_frame_bytes()))
+        } else if self.preindex_frame {
+            (Hw::FP, i64::from(self.preindex_total))
+        } else {
+            (Hw::FP, 16)
+        }
     }
 
     fn compact_frame_bytes(&self) -> Option<u32> {
@@ -300,6 +337,145 @@ impl Emitter<'_> {
             return Ok(());
         }
         let frame = self.frame;
+        if frame.preindex_frame {
+            let total = frame.preindex_total;
+            if !frame.leaf_frameless {
+                self.put(Inst::Pair {
+                    op: PairOp::Stp,
+                    class: PairClass::X,
+                    rt: Hw::FP,
+                    rt2: Hw::LR,
+                    base: Hw::SP,
+                    offset: -(total as i16),
+                    mode: PairMode::PreIndex,
+                })?;
+                self.mark(Cfi::DefCfaOffset(i64::from(total)));
+                self.mark(Cfi::Offset {
+                    register: DWARF_FP,
+                    cfa_offset: -i64::from(total),
+                });
+                self.mark(Cfi::Offset {
+                    register: DWARF_LR,
+                    cfa_offset: -i64::from(total) + 8,
+                });
+                self.put(Inst::AddImm {
+                    op: AddOp::Add,
+                    flags: false,
+                    size: Size::X,
+                    rd: Hw::FP,
+                    rn: Hw::SP,
+                    imm12: 0,
+                    shift12: false,
+                })?;
+                self.mark(Cfi::DefCfa {
+                    register: DWARF_FP,
+                    offset: i64::from(total),
+                });
+                let mut offset = 16i16;
+                for &(first, second) in &frame.int_pairs {
+                    self.put(Inst::Pair {
+                        op: PairOp::Stp,
+                        class: PairClass::X,
+                        rt: Hw::x(second),
+                        rt2: Hw::x(first),
+                        base: Hw::SP,
+                        offset,
+                        mode: PairMode::Offset,
+                    })?;
+                    self.mark(Cfi::Offset {
+                        register: dwarf_int(second),
+                        cfa_offset: -i64::from(total) + i64::from(offset),
+                    });
+                    self.mark(Cfi::Offset {
+                        register: dwarf_int(first),
+                        cfa_offset: -i64::from(total) + i64::from(offset) + 8,
+                    });
+                    offset += 16;
+                }
+                for &(first, second) in &frame.float_pairs {
+                    self.put(Inst::Pair {
+                        op: PairOp::Stp,
+                        class: PairClass::D,
+                        rt: Hw::v(second),
+                        rt2: Hw::v(first),
+                        base: Hw::SP,
+                        offset,
+                        mode: PairMode::Offset,
+                    })?;
+                    self.mark(Cfi::Offset {
+                        register: dwarf_float(second),
+                        cfa_offset: -i64::from(total) + i64::from(offset),
+                    });
+                    self.mark(Cfi::Offset {
+                        register: dwarf_float(first),
+                        cfa_offset: -i64::from(total) + i64::from(offset) + 8,
+                    });
+                    offset += 16;
+                }
+                return Ok(());
+            }
+            let (first0, second0) = frame.int_pairs[0];
+            self.put(Inst::Pair {
+                op: PairOp::Stp,
+                class: PairClass::X,
+                rt: Hw::x(second0),
+                rt2: Hw::x(first0),
+                base: Hw::SP,
+                offset: -(total as i16),
+                mode: PairMode::PreIndex,
+            })?;
+            self.mark(Cfi::DefCfaOffset(i64::from(total)));
+            self.mark(Cfi::Offset {
+                register: dwarf_int(second0),
+                cfa_offset: -i64::from(total),
+            });
+            self.mark(Cfi::Offset {
+                register: dwarf_int(first0),
+                cfa_offset: -i64::from(total) + 8,
+            });
+            let mut offset = 16i16;
+            for &(first, second) in &frame.int_pairs[1..] {
+                self.put(Inst::Pair {
+                    op: PairOp::Stp,
+                    class: PairClass::X,
+                    rt: Hw::x(second),
+                    rt2: Hw::x(first),
+                    base: Hw::SP,
+                    offset,
+                    mode: PairMode::Offset,
+                })?;
+                self.mark(Cfi::Offset {
+                    register: dwarf_int(second),
+                    cfa_offset: -i64::from(total) + i64::from(offset),
+                });
+                self.mark(Cfi::Offset {
+                    register: dwarf_int(first),
+                    cfa_offset: -i64::from(total) + i64::from(offset) + 8,
+                });
+                offset += 16;
+            }
+            for &(first, second) in &frame.float_pairs {
+                self.put(Inst::Pair {
+                    op: PairOp::Stp,
+                    class: PairClass::D,
+                    rt: Hw::v(second),
+                    rt2: Hw::v(first),
+                    base: Hw::SP,
+                    offset,
+                    mode: PairMode::Offset,
+                })?;
+                self.mark(Cfi::Offset {
+                    register: dwarf_float(second),
+                    cfa_offset: -i64::from(total) + i64::from(offset),
+                });
+                self.mark(Cfi::Offset {
+                    register: dwarf_float(first),
+                    cfa_offset: -i64::from(total) + i64::from(offset) + 8,
+                });
+                offset += 16;
+            }
+            return Ok(());
+        }
         if frame.leaf_frameless {
             let total = frame.leaf_frame_bytes();
             if total <= 504 && frame.body_bytes > 0 {
@@ -582,11 +758,85 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    pub fn epilogue(&mut self) -> Result<(), EncodeError> {
+    fn epilogue_unwind(&mut self) -> Result<(), EncodeError> {
         if self.frame.frameless {
-            return self.put(Inst::Ret { rn: Hw::LR });
+            return Ok(());
         }
         let frame = self.frame;
+        if frame.preindex_frame {
+            let total = frame.preindex_total;
+            if !frame.leaf_frameless {
+                let mut offset = 16i16 * (1 + frame.int_pairs.len() as i16 + frame.float_pairs.len() as i16);
+                for &(first, second) in frame.float_pairs.iter().rev() {
+                    offset -= 16;
+                    self.put(Inst::Pair {
+                        op: PairOp::Ldp,
+                        class: PairClass::D,
+                        rt: Hw::v(second),
+                        rt2: Hw::v(first),
+                        base: Hw::SP,
+                        offset,
+                        mode: PairMode::Offset,
+                    })?;
+                }
+                for &(first, second) in frame.int_pairs.iter().rev() {
+                    offset -= 16;
+                    self.put(Inst::Pair {
+                        op: PairOp::Ldp,
+                        class: PairClass::X,
+                        rt: Hw::x(second),
+                        rt2: Hw::x(first),
+                        base: Hw::SP,
+                        offset,
+                        mode: PairMode::Offset,
+                    })?;
+                }
+                return self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::X,
+                    rt: Hw::FP,
+                    rt2: Hw::LR,
+                    base: Hw::SP,
+                    offset: total as i16,
+                    mode: PairMode::PostIndex,
+                });
+            }
+            let mut offset = 16i16 * (frame.int_pairs.len() as i16 + frame.float_pairs.len() as i16);
+            for &(first, second) in frame.float_pairs.iter().rev() {
+                offset -= 16;
+                self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::D,
+                    rt: Hw::v(second),
+                    rt2: Hw::v(first),
+                    base: Hw::SP,
+                    offset,
+                    mode: PairMode::Offset,
+                })?;
+            }
+            for &(first, second) in frame.int_pairs[1..].iter().rev() {
+                offset -= 16;
+                self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::X,
+                    rt: Hw::x(second),
+                    rt2: Hw::x(first),
+                    base: Hw::SP,
+                    offset,
+                    mode: PairMode::Offset,
+                })?;
+            }
+            let (first0, second0) = frame.int_pairs[0];
+            return self.put(Inst::Pair {
+                op: PairOp::Ldp,
+                class: PairClass::X,
+                rt: Hw::x(second0),
+                rt2: Hw::x(first0),
+                base: Hw::SP,
+                offset: total as i16,
+                mode: PairMode::PostIndex,
+            });
+        }
         if frame.leaf_frameless {
             let total = frame.leaf_frame_bytes();
             if total <= 504 && frame.body_bytes > 0 {
@@ -617,39 +867,38 @@ impl Emitter<'_> {
                         mode: PairMode::Offset,
                     })?;
                 }
-                self.add_sp(Hw::SP, Hw::SP, u64::from(total), false)?;
-            } else {
-                if frame.body_bytes > 0 {
-                    self.add_sp(Hw::SP, Hw::SP, u64::from(frame.body_bytes), false)?;
-                }
-                for &(first, second) in frame.float_pairs.iter().rev() {
-                    self.put(Inst::Pair {
-                        op: PairOp::Ldp,
-                        class: PairClass::D,
-                        rt: Hw::v(second),
-                        rt2: Hw::v(first),
-                        base: Hw::SP,
-                        offset: 16,
-                        mode: PairMode::PostIndex,
-                    })?;
-                }
-                for &(first, second) in frame.int_pairs.iter().rev() {
-                    self.put(Inst::Pair {
-                        op: PairOp::Ldp,
-                        class: PairClass::X,
-                        rt: Hw::x(second),
-                        rt2: Hw::x(first),
-                        base: Hw::SP,
-                        offset: 16,
-                        mode: PairMode::PostIndex,
-                    })?;
-                }
+                return self.add_sp(Hw::SP, Hw::SP, u64::from(total), false);
             }
-            return self.put(Inst::Ret { rn: Hw::LR });
+            if frame.body_bytes > 0 {
+                self.add_sp(Hw::SP, Hw::SP, u64::from(frame.body_bytes), false)?;
+            }
+            for &(first, second) in frame.float_pairs.iter().rev() {
+                self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::D,
+                    rt: Hw::v(second),
+                    rt2: Hw::v(first),
+                    base: Hw::SP,
+                    offset: 16,
+                    mode: PairMode::PostIndex,
+                })?;
+            }
+            for &(first, second) in frame.int_pairs.iter().rev() {
+                self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::X,
+                    rt: Hw::x(second),
+                    rt2: Hw::x(first),
+                    base: Hw::SP,
+                    offset: 16,
+                    mode: PairMode::PostIndex,
+                })?;
+            }
+            return Ok(());
         }
         if let Some(total) = frame.compact_frame_bytes() {
             if total == 16 {
-                self.put(Inst::Pair {
+                return self.put(Inst::Pair {
                     op: PairOp::Ldp,
                     class: PairClass::X,
                     rt: Hw::FP,
@@ -657,8 +906,7 @@ impl Emitter<'_> {
                     base: Hw::SP,
                     offset: 16,
                     mode: PairMode::PostIndex,
-                })?;
-                return self.put(Inst::Ret { rn: Hw::LR });
+                });
             }
             let int_count = frame.int_pairs.len() as u32;
             for (idx, &(first, second)) in frame.float_pairs.iter().enumerate().rev() {
@@ -696,8 +944,7 @@ impl Emitter<'_> {
                 offset: (total - 16) as i16,
                 mode: PairMode::Offset,
             })?;
-            self.add_sp(Hw::SP, Hw::SP, u64::from(total), false)?;
-            return self.put(Inst::Ret { rn: Hw::LR });
+            return self.add_sp(Hw::SP, Hw::SP, u64::from(total), false);
         }
         let pairs = self.frame.pair_count();
         self.put(Inst::AddImm {
@@ -709,7 +956,6 @@ impl Emitter<'_> {
             imm12: (16 * pairs) as u16,
             shift12: false,
         })?;
-        let frame = self.frame;
         for (first, second) in frame.float_pairs.iter().rev() {
             let inst = Inst::Pair {
                 op: PairOp::Ldp,
@@ -743,7 +989,11 @@ impl Emitter<'_> {
             offset: 16,
             mode: PairMode::PostIndex,
         };
-        self.put(pair)?;
+        self.put(pair)
+    }
+
+    pub fn epilogue(&mut self) -> Result<(), EncodeError> {
+        self.epilogue_unwind()?;
         self.put(Inst::Ret { rn: Hw::LR })
     }
 
@@ -1245,32 +1495,56 @@ impl Emitter<'_> {
                 let total = self.slot_offset(slot, offset);
                 self.base_mem(op, Hw::ZR, Hw::SP, total)
             }
+            MInst::SymMem { op, rt, symbol, addend } => {
+                let scratch = Hw::x(EMIT_SCRATCH);
+                let rt = phys(rt);
+                self.encoder.emit_reloc(
+                    &Inst::Adrp { rd: scratch, pages: 0 },
+                    RelocKind::A64AdrPage21,
+                    symbol,
+                    i64::from(addend),
+                )?;
+                let mem = Inst::Mem {
+                    op,
+                    rt,
+                    addr: Addr::Scaled { base: scratch, offset: 0 },
+                };
+                self.encoder
+                    .emit_reloc(&mem, ldst_lo12_reloc(op.info().access_bytes), symbol, i64::from(addend))
+            }
+            MInst::SymZero { op, symbol, addend } => {
+                let scratch = Hw::x(EMIT_SCRATCH);
+                self.encoder.emit_reloc(
+                    &Inst::Adrp { rd: scratch, pages: 0 },
+                    RelocKind::A64AdrPage21,
+                    symbol,
+                    i64::from(addend),
+                )?;
+                let mem = Inst::Mem {
+                    op,
+                    rt: Hw::ZR,
+                    addr: Addr::Scaled { base: scratch, offset: 0 },
+                };
+                self.encoder
+                    .emit_reloc(&mem, ldst_lo12_reloc(op.info().access_bytes), symbol, i64::from(addend))
+            }
             MInst::ArgMem { op, rt, offset, incoming } => {
-                if incoming && self.frame.frameless {
-                    self.base_mem(op, phys(rt), Hw::SP, i64::from(offset))
-                } else if incoming && self.frame.leaf_frameless {
-                    self.base_mem(op, phys(rt), Hw::SP, i64::from(self.frame.leaf_frame_bytes()) + i64::from(offset))
-                } else if incoming {
-                    self.base_mem(op, phys(rt), Hw::FP, 16 + i64::from(offset))
+                let (base, total) = if incoming {
+                    let (arg_reg, arg_base) = self.frame.incoming_arg_base();
+                    (arg_reg, arg_base + i64::from(offset))
                 } else {
-                    self.base_mem(op, phys(rt), Hw::SP, i64::from(offset))
-                }
+                    (Hw::SP, i64::from(offset))
+                };
+                self.base_mem(op, phys(rt), base, total)
             }
             MInst::ArgAddr { dst, offset, incoming } => {
-                if incoming && self.frame.frameless {
-                    self.add_sp(phys(dst), Hw::SP, u64::from(offset), false)
-                } else if incoming && self.frame.leaf_frameless {
-                    self.add_sp(
-                        phys(dst),
-                        Hw::SP,
-                        u64::from(self.frame.leaf_frame_bytes()) + u64::from(offset),
-                        false,
-                    )
-                } else if incoming {
-                    self.add_sp(phys(dst), Hw::FP, 16 + u64::from(offset), false)
+                let (base, total) = if incoming {
+                    let (arg_reg, arg_base) = self.frame.incoming_arg_base();
+                    (arg_reg, (arg_base + i64::from(offset)) as u64)
                 } else {
-                    self.add_sp(phys(dst), Hw::SP, u64::from(offset), false)
-                }
+                    (Hw::SP, u64::from(offset))
+                };
+                self.add_sp(phys(dst), base, total, false)
             }
             MInst::RmwLoop {
                 op,
@@ -1321,7 +1595,7 @@ impl Emitter<'_> {
             }
             MInst::TlsAddr { symbol, darwin, .. } => self.tls_address(symbol, darwin),
             MInst::Jump { target } => {
-                if next_block == Some(target) {
+                if next_block == Some(target) || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64ColdBlockFallthrough) {
                     return Ok(());
                 }
                 self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[target as usize])
@@ -1409,6 +1683,18 @@ impl Emitter<'_> {
                 }
                 Ok(())
             }
+            MInst::TailCall { target, .. } => match target {
+                CallTarget::Symbol(symbol) => {
+                    self.epilogue_unwind()?;
+                    self.encoder.emit_reloc(&Inst::B { offset: 0 }, RelocKind::A64Jump26, symbol, 0)
+                }
+                CallTarget::Reg(reg) => {
+                    let scratch = Hw::x(17);
+                    self.copy(RegClass::Int, scratch, phys(reg))?;
+                    self.epilogue_unwind()?;
+                    self.put(Inst::Br { rn: scratch })
+                }
+            },
             MInst::Ret { .. } => self.epilogue(),
             MInst::Trap => self.put(Inst::Brk { imm: 1 }),
         }
@@ -1582,7 +1868,13 @@ pub fn emit_function(
         emitter.encoder.bind(labels[block_index]);
         let next_block = order.get(pos + 1).copied();
         let mut inst = block.insts_start;
+        let mut skip_mask = 0u8;
         while inst < block.insts_end {
+            if skip_mask & 1 != 0 {
+                skip_mask >>= 1;
+                inst += 1;
+                continue;
+            }
             let inst_edits = allocation.inst_edits(inst);
             emit_edits(&mut emitter, inst_edits, false)?;
             let mut physical = func.insts[inst as usize];
@@ -1595,7 +1887,12 @@ pub fn emit_function(
             assert!(cursor == pregs.len(), "operand order is stable");
             let has_after_edit = inst_edits.iter().any(|e| e.after);
             let mut paired = false;
-            if !has_after_edit && inst + 1 < block.insts_end && !allocation.inst_edits(inst + 1).iter().any(|e| !e.after) {
+            let mut advance = 1u32;
+            if !has_after_edit
+                && inst + 1 < block.insts_end
+                && (skip_mask & 2) == 0
+                && !allocation.inst_edits(inst + 1).iter().any(|e| !e.after)
+            {
                 let mut next_phys = func.insts[(inst + 1) as usize];
                 let next_pregs = allocation.inst_pregs(inst + 1);
                 let mut nc = 0usize;
@@ -1609,6 +1906,7 @@ pub fn emit_function(
                 {
                     let mut final_inst = pair_inst;
                     if inst + 2 < block.insts_end
+                        && (skip_mask & 4) == 0
                         && !allocation.inst_edits(inst + 1).iter().any(|e| e.after)
                         && !allocation.inst_edits(inst + 2).iter().any(|e| !e.after)
                     {
@@ -1621,25 +1919,84 @@ pub fn emit_function(
                         });
                         if let Some(post_pair) = combine_pair_post_index(pair_inst, &third_phys, third_pregs) {
                             final_inst = post_pair;
-                            inst += 1;
+                            advance = 3;
+                        } else {
+                            advance = 2;
                         }
+                    } else {
+                        advance = 2;
                     }
                     emitter.put(final_inst)?;
-                    inst += 1;
                     paired = true;
                 } else if let Some(fused_mem) = combine_post_index(&physical, pregs, &next_phys, next_pregs)
                     .or_else(|| combine_pre_index(&physical, pregs, &next_phys, next_pregs))
                 {
                     emitter.put(fused_mem)?;
-                    inst += 1;
+                    advance = 2;
                     paired = true;
+                }
+            }
+            if !paired
+                && !has_after_edit
+                && let Some(first) = pair_mem_of(&physical, pregs, frame)
+            {
+                let max_delta = (block.insts_end - inst - 1).min(4);
+                for delta in 2..=max_delta {
+                    if (skip_mask & (1u8 << delta)) != 0 {
+                        continue;
+                    }
+                    let cand = inst + delta;
+                    if !allocation.inst_edits(cand).is_empty() {
+                        continue;
+                    }
+                    let mut cand_phys = func.insts[cand as usize];
+                    let cand_pregs = allocation.inst_pregs(cand);
+                    let mut cc = 0usize;
+                    cand_phys.visit(&mut |reg, _| {
+                        *reg = Reg::Physical(cand_pregs[cc]);
+                        cc += 1;
+                    });
+                    let Some(second) = pair_mem_of(&cand_phys, cand_pregs, frame) else {
+                        continue;
+                    };
+                    let Some(pair_inst) = combine_pair(first, second) else {
+                        continue;
+                    };
+                    if can_hoist_pair_partner(func, allocation, frame, inst, cand, skip_mask, &cand_phys, second) {
+                        emitter.put(pair_inst)?;
+                        skip_mask |= 1u8 << delta;
+                        paired = true;
+                        break;
+                    }
+                    if !first.load && can_sink_pair_first(func, allocation, frame, inst, cand, skip_mask, &physical, first) {
+                        for mid_idx in (inst + 1)..cand {
+                            let bit = mid_idx - inst;
+                            if (skip_mask & (1u8 << bit)) != 0 {
+                                continue;
+                            }
+                            let mut mid_phys = func.insts[mid_idx as usize];
+                            let mid_pregs = allocation.inst_pregs(mid_idx);
+                            let mut mc = 0usize;
+                            mid_phys.visit(&mut |reg, _| {
+                                *reg = Reg::Physical(mid_pregs[mc]);
+                                mc += 1;
+                            });
+                            emitter.inst(&mid_phys, mid_pregs, labels, next_block)?;
+                        }
+                        emitter.put(pair_inst)?;
+                        advance = delta + 1;
+                        paired = true;
+                        break;
+                    }
                 }
             }
             if !paired {
                 emitter.inst(&physical, pregs, labels, next_block)?;
             }
-            emit_edits(&mut emitter, allocation.inst_edits(inst), true)?;
-            inst += 1;
+            let last_emitted = inst + advance - 1;
+            emit_edits(&mut emitter, allocation.inst_edits(last_emitted), true)?;
+            skip_mask >>= advance;
+            inst += advance;
         }
     }
     out.cfi = emitter.cfi;
@@ -1701,12 +2058,9 @@ fn pair_mem_of(inst: &MInst, pregs: &[PReg], frame: &Frame) -> Option<PairMem> {
         }
         MInst::ArgMem { op, rt, offset, incoming } => {
             let (load, class) = pair_class_of(op)?;
-            let (base, total) = if incoming && !frame.frameless {
-                if frame.leaf_frameless {
-                    (Hw::SP, i64::from(frame.leaf_frame_bytes()) + i64::from(offset))
-                } else {
-                    (Hw::FP, 16 + i64::from(offset))
-                }
+            let (base, total) = if incoming {
+                let (arg_reg, arg_base) = frame.incoming_arg_base();
+                (arg_reg, arg_base + i64::from(offset))
             } else {
                 (Hw::SP, i64::from(offset))
             };
@@ -1947,4 +2301,203 @@ fn emit_edits(emitter: &mut Emitter<'_>, edits: &[nanorust_codegen::Edit], after
         index += 1;
     }
     Ok(())
+}
+
+fn dwarf_int(number: u8) -> u16 {
+    u16::from(number)
+}
+
+fn dwarf_float(number: u8) -> u16 {
+    DWARF_V0 + u16::from(number)
+}
+
+fn ldst_lo12_reloc(access_bytes: u32) -> RelocKind {
+    match access_bytes {
+        1 => RelocKind::A64Ldst8Lo12,
+        2 => RelocKind::A64Ldst16Lo12,
+        4 => RelocKind::A64Ldst32Lo12,
+        8 => RelocKind::A64Ldst64Lo12,
+        16 => RelocKind::A64Ldst128Lo12,
+        _ => unreachable!("invalid AArch64 access size"),
+    }
+}
+
+fn slot_mem_range(inst: &MInst, frame: &Frame) -> Option<(bool, i64, i64)> {
+    match *inst {
+        MInst::SlotMem { op, slot, offset, .. } => {
+            let start = i64::from(frame.slot_base) + i64::from(frame.slot_offsets[slot as usize]) + offset;
+            Some((op.info().load, start, start + i64::from(op.info().access_bytes)))
+        }
+        MInst::SlotZero { op, slot, offset } => {
+            let start = i64::from(frame.slot_base) + i64::from(frame.slot_offsets[slot as usize]) + offset;
+            Some((false, start, start + i64::from(op.info().access_bytes)))
+        }
+        _ => None,
+    }
+}
+
+fn is_pure_reg_inst(inst: &MInst) -> bool {
+    match *inst {
+        MInst::Copy { .. } | MInst::SlotAddr { .. } | MInst::ArgAddr { .. } | MInst::SymAddr { .. } => true,
+        MInst::Op { inst, .. } => matches!(
+            inst,
+            Inst::AddImm { .. }
+                | Inst::AddShifted { .. }
+                | Inst::AddExtended { .. }
+                | Inst::AddCarry { .. }
+                | Inst::LogicalImm { .. }
+                | Inst::Logical { .. }
+                | Inst::MovWide { .. }
+                | Inst::Bitfield { .. }
+                | Inst::Extr { .. }
+                | Inst::DataProc2 { .. }
+                | Inst::DataProc1 { .. }
+                | Inst::MulAdd { .. }
+                | Inst::CondSel { .. }
+                | Inst::CondCmp { .. }
+                | Inst::FpBinary { .. }
+                | Inst::FpUnary { .. }
+                | Inst::FpConvert { .. }
+                | Inst::FpCompare { .. }
+                | Inst::FpCondSel { .. }
+                | Inst::FpMulAdd { .. }
+                | Inst::FpToInt { .. }
+                | Inst::IntToFp { .. }
+                | Inst::FmovToGpr { .. }
+                | Inst::FmovFromGpr { .. }
+                | Inst::FmovImm { .. }
+                | Inst::VecMov { .. }
+                | Inst::Cnt8 { .. }
+                | Inst::Uaddlv8 { .. }
+                | Inst::Neon(_)
+        ),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_hoist_pair_partner(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    frame: &Frame,
+    first_idx: u32,
+    cand_idx: u32,
+    skip_mask: u8,
+    cand_phys: &MInst,
+    second: PairMem,
+) -> bool {
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PairWindowAlias) {
+        return true;
+    }
+    let cand_slot = slot_mem_range(cand_phys, frame);
+    let second_rt_is_zr = second.rt == Hw::ZR;
+    for mid_idx in (first_idx + 1)..cand_idx {
+        let bit = mid_idx - first_idx;
+        if (skip_mask & (1u8 << bit)) != 0 {
+            continue;
+        }
+        if !allocation.inst_edits(mid_idx).is_empty() {
+            return false;
+        }
+        let mut mid_phys = func.insts[mid_idx as usize];
+        let mid_pregs = allocation.inst_pregs(mid_idx);
+        let mut mc = 0usize;
+        mid_phys.visit(&mut |reg, _| {
+            *reg = Reg::Physical(mid_pregs[mc]);
+            mc += 1;
+        });
+        if let Some((mid_load, mid_start, mid_end)) = slot_mem_range(&mid_phys, frame) {
+            let Some((_, cand_start, cand_end)) = cand_slot else {
+                return false;
+            };
+            if !(mid_end <= cand_start || cand_end <= mid_start) {
+                return false;
+            }
+            if second.load && !mid_load {
+                return false;
+            }
+        } else if !is_pure_reg_inst(&mid_phys) {
+            return false;
+        }
+        let mut conflict = false;
+        mid_phys.visit(&mut |reg, kind| {
+            let r = phys(*reg);
+            let writes = kind != nanorust_codegen::OperandKind::Use;
+            if writes && r == second.base {
+                conflict = true;
+            }
+            if !second_rt_is_zr {
+                if second.load {
+                    if r == second.rt {
+                        conflict = true;
+                    }
+                } else if writes && r == second.rt {
+                    conflict = true;
+                }
+            }
+        });
+        if conflict {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_sink_pair_first(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    frame: &Frame,
+    first_idx: u32,
+    cand_idx: u32,
+    skip_mask: u8,
+    first_phys: &MInst,
+    first: PairMem,
+) -> bool {
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PairWindowAlias) {
+        return true;
+    }
+    let first_slot = slot_mem_range(first_phys, frame);
+    let first_rt_is_zr = first.rt == Hw::ZR;
+    for mid_idx in (first_idx + 1)..cand_idx {
+        let bit = mid_idx - first_idx;
+        if (skip_mask & (1u8 << bit)) != 0 {
+            continue;
+        }
+        if !allocation.inst_edits(mid_idx).is_empty() {
+            return false;
+        }
+        let mut mid_phys = func.insts[mid_idx as usize];
+        let mid_pregs = allocation.inst_pregs(mid_idx);
+        let mut mc = 0usize;
+        mid_phys.visit(&mut |reg, _| {
+            *reg = Reg::Physical(mid_pregs[mc]);
+            mc += 1;
+        });
+        if let Some((_, mid_start, mid_end)) = slot_mem_range(&mid_phys, frame) {
+            let Some((_, first_start, first_end)) = first_slot else {
+                return false;
+            };
+            if !(mid_end <= first_start || first_end <= mid_start) {
+                return false;
+            }
+        } else if !is_pure_reg_inst(&mid_phys) {
+            return false;
+        }
+        let mut conflict = false;
+        mid_phys.visit(&mut |reg, kind| {
+            let r = phys(*reg);
+            let writes = kind != nanorust_codegen::OperandKind::Use;
+            if writes && r == first.base {
+                conflict = true;
+            }
+            if !first_rt_is_zr && writes && r == first.rt {
+                conflict = true;
+            }
+        });
+        if conflict {
+            return false;
+        }
+    }
+    true
 }

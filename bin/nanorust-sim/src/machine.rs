@@ -265,9 +265,201 @@ pub fn check_objects(seed: u64, tools: &Tools, work: &Path, stats: &mut Stats) -
     stats.object_bytes += bytes as u64;
     let dir = work.join(format!("objects-{seed}"));
     std::fs::create_dir_all(&dir).map_err(|error| violation(Check::Objects, "Harness", seed, format!("mkdir: {error}")))?;
-    let result = check_with_readers(seed, tools, &dir);
+    let result = check_with_readers(seed, tools, &dir).and_then(|()| check_aarch64_codegen_invariants(seed, tools, &dir));
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+fn check_aarch64_codegen_invariants(seed: u64, tools: &Tools, dir: &Path) -> Result<(), Violation> {
+    let k1 = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & 0x7fff) as i64 + 17;
+    let k2 = ((seed.wrapping_mul(0xbf58_476d_1ce4_e5b9)) & 0x7fff) as i64 + 29;
+    let text = format!(
+        r#"data d0 "a64_const_val" local default align 8 const bytes "0102030405060708"
+func f0 "a64_pair_safe" export default c (i64, i64, i64, i64) -> (i64) {{
+    ss0 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = stack_addr ss0 + 0
+    store.i64 v0, [v4 + 0] align 8
+    store.i64 v2, [v4 + 16] align 8
+    v5 = iconst.i64 {k1}
+    v6 = iadd.i64 v1, v5
+    store.i64 v6, [v4 + 8] align 8
+    v7 = iconst.i64 {k2}
+    v8 = bxor.i64 v3, v7
+    store.i64 v8, [v4 + 24] align 8
+    v9 = load.i64 [v4 + 0] align 8
+    v10 = load.i64 [v4 + 8] align 8
+    v11 = load.i64 [v4 + 16] align 8
+    v12 = load.i64 [v4 + 24] align 8
+    v13 = iadd.i64 v9, v10
+    v14 = iadd.i64 v11, v12
+    v15 = bxor.i64 v13, v14
+    return v15
+}}
+func f1 "a64_pair_alias" export default c (i64, i64) -> (i64) {{
+    ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store.i64 v0, [v2 + 0] align 8
+    v3 = load.i64 [v2 + 0] align 8
+    v4 = iadd.i64 v3, v1
+    store.i64 v4, [v2 + 8] align 8
+    v5 = load.i64 [v2 + 8] align 8
+    return v5
+}}
+func f2 "a64_cold_outline" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+block1:
+    v4 = iconst.i64 {k1}
+    v5 = iadd.i64 v1, v4
+    jump block3(v5)
+block2:
+    trap
+block3(v6: i64):
+    v7 = iconst.i64 {k2}
+    v8 = bxor.i64 v6, v7
+    return v8
+}}
+func f3 "a64_sym_tail" export default c (i64) -> (i64) {{
+block0(v0: i64):
+    v1 = data_addr d0 + 0
+    v2 = load.i64 [v1 + 0] align 8
+    v3 = iadd.i64 v0, v2
+    v4 = call f2(v0, v3)
+    return v4
+}}
+"#
+    );
+    let module =
+        nanorust_ir::parse_module(&text).map_err(|error| violation(Check::Objects, "Aarch64StressParse", seed, format!("{error}")))?;
+    nanorust_ir::verify_module(&module).map_err(|error| violation(Check::Objects, "Aarch64StressVerify", seed, format!("{error}")))?;
+    let compiled = nanorust_backend::generate_functions_threads(&module, Target::Aarch64Linux, nanorust_backend::OptLevel::None, 1)
+        .map_err(|error| violation(Check::Objects, "Aarch64Codegen", seed, format!("{error}")))?;
+
+    let alias_code = &compiled[1]
+        .as_ref()
+        .ok_or_else(|| violation(Check::Objects, "Aarch64MissingAliasFn", seed, "missing a64_pair_alias".to_string()))?
+        .code;
+    let mut saw_load = false;
+    for &chunk in alias_code.as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(chunk);
+        let is_ldr_x_unsigned = (word & 0xffc0_0000) == 0xf940_0000;
+        let is_stp_x_signed = (word & 0xffc0_0000) == 0xa900_0000;
+        if is_ldr_x_unsigned {
+            saw_load = true;
+        }
+        if is_stp_x_signed && !saw_load {
+            return Err(violation(
+                Check::Objects,
+                "Aarch64PairWindowAlias",
+                seed,
+                "STP emitted before intervening dependent load on aliasing stack slot".to_string(),
+            ));
+        }
+    }
+
+    let cold_code = &compiled[2]
+        .as_ref()
+        .ok_or_else(|| violation(Check::Objects, "Aarch64MissingColdFn", seed, "missing a64_cold_outline".to_string()))?
+        .code;
+    let has_branch_over_cold = cold_code.as_chunks::<4>().0.iter().any(|&chunk| {
+        let word = u32::from_le_bytes(chunk);
+        let is_uncond_b = (word & 0xfc00_0000) == 0x1400_0000;
+        let is_cbz_cbnz = (word & 0x7e00_0000) == 0x3400_0000;
+        let is_bcond = (word & 0xff00_0010) == 0x5400_0000;
+        is_uncond_b || is_cbz_cbnz || is_bcond
+    });
+    let mut uncond_b_count = 0usize;
+    let mut brk_count = 0usize;
+    for &chunk in cold_code.as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(chunk);
+        if (word & 0xfc00_0000) == 0x1400_0000 {
+            uncond_b_count += 1;
+        }
+        if (word & 0xffe0_001f) == 0xd420_0000 {
+            brk_count += 1;
+        }
+    }
+    if !has_branch_over_cold || brk_count == 0 {
+        return Err(violation(
+            Check::Objects,
+            "Aarch64ColdBlockOutlineMissing",
+            seed,
+            format!("cold block check failed: branch={has_branch_over_cold} brk={brk_count}"),
+        ));
+    }
+    let diamond_text = format!(
+        r#"func f0 "a64_diamond_jump" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+block1:
+    v4 = iconst.i64 {k1}
+    v5 = iadd.i64 v1, v4
+    jump block3(v5)
+block2:
+    v6 = iconst.i64 {k2}
+    v7 = isub.i64 v1, v6
+    jump block3(v7)
+block3(v8: i64):
+    return v8
+}}
+"#
+    );
+    let diamond = nanorust_ir::parse_module(&diamond_text)
+        .map_err(|error| violation(Check::Objects, "Aarch64DiamondParse", seed, format!("{error}")))?;
+    let diamond_compiled =
+        nanorust_backend::generate_functions_threads(&diamond, Target::Aarch64Linux, nanorust_backend::OptLevel::None, 1)
+            .map_err(|error| violation(Check::Objects, "Aarch64DiamondCodegen", seed, format!("{error}")))?;
+    let diamond_code = &diamond_compiled[0]
+        .as_ref()
+        .ok_or_else(|| violation(Check::Objects, "Aarch64MissingDiamondFn", seed, "missing diamond".to_string()))?
+        .code;
+    let diamond_b_count = diamond_code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&chunk| {
+            let word = u32::from_le_bytes(chunk);
+            (word & 0xfc00_0000) == 0x1400_0000
+        })
+        .count();
+    if diamond_b_count == 0 && uncond_b_count == 0 {
+        return Err(violation(
+            Check::Objects,
+            "Aarch64ColdBlockFallthrough",
+            seed,
+            "missing unconditional branch at non-fallthrough block end".to_string(),
+        ));
+    }
+
+    for target in [Target::Aarch64Linux, Target::Aarch64Darwin] {
+        let obj = nanorust_backend::compile_module(&module, target, nanorust_backend::OptLevel::Speed)
+            .map_err(|error| violation(Check::Objects, "Aarch64ObjectCompile", seed, format!("{}: {error}", target.name())))?;
+        let path = dir.join(format!("a64-stress-{}.o", target.name()));
+        std::fs::write(&path, &obj).map_err(|error| violation(Check::Objects, "Harness", seed, format!("write: {error}")))?;
+        if let Some(readelf) = &tools.readelf
+            && target == Target::Aarch64Linux
+        {
+            let mut command = Command::new(readelf);
+            command.args(["-a", "-W"]).arg(&path);
+            let outcome = run_command(&mut command, Duration::from_secs(TOOL_TIMEOUT_SECONDS))
+                .map_err(|error| violation(Check::Objects, "Harness", seed, error))?;
+            if outcome.status != "exit 0" {
+                return Err(violation(
+                    Check::Objects,
+                    "Aarch64ReadelfRejects",
+                    seed,
+                    format!("{}: {}", outcome.status, outcome.stderr),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_with_readers(seed: u64, tools: &Tools, dir: &Path) -> Result<(), Violation> {

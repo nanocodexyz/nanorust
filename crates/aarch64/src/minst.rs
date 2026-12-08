@@ -129,6 +129,17 @@ pub enum MInst {
         slot: u32,
         offset: i64,
     },
+    SymMem {
+        op: MemOp,
+        rt: Reg,
+        symbol: Sym,
+        addend: i32,
+    },
+    SymZero {
+        op: MemOp,
+        symbol: Sym,
+        addend: i32,
+    },
     ArgMem {
         op: MemOp,
         rt: Reg,
@@ -173,6 +184,10 @@ pub enum MInst {
         defs: PRegSet,
         clobbers: PRegSet,
         landing_pad: u32,
+    },
+    TailCall {
+        target: CallTarget,
+        uses: PRegSet,
     },
     TlsAddr {
         symbol: Sym,
@@ -229,8 +244,10 @@ impl MInst {
                 f(src, Use);
             }
             MInst::SymAddr { dst, .. } | MInst::SlotAddr { dst, .. } | MInst::ArgAddr { dst, .. } => f(dst, Def),
-            MInst::SlotMem { op, rt, .. } | MInst::ArgMem { op, rt, .. } => f(rt, if op.info().load { Def } else { Use }),
-            MInst::SlotZero { .. } => {}
+            MInst::SlotMem { op, rt, .. } | MInst::ArgMem { op, rt, .. } | MInst::SymMem { op, rt, .. } => {
+                f(rt, if op.info().load { Def } else { Use })
+            }
+            MInst::SlotZero { .. } | MInst::SymZero { .. } => {}
             MInst::RmwLoop {
                 old,
                 temp,
@@ -270,6 +287,12 @@ impl MInst {
                 }
                 set_operands(f, *uses, Use);
                 set_operands(f, *defs, Def);
+            }
+            MInst::TailCall { target, uses } => {
+                if let CallTarget::Reg(reg) = target {
+                    f(reg, Use);
+                }
+                set_operands(f, *uses, Use);
             }
             MInst::Ret { uses } => set_operands(f, *uses, Use),
             MInst::TlsAddr { .. } => {
@@ -319,7 +342,13 @@ impl MachInst for MInst {
     fn is_terminator(&self) -> bool {
         matches!(
             self,
-            MInst::Jump { .. } | MInst::CondJump { .. } | MInst::CbzJump { .. } | MInst::TbzJump { .. } | MInst::Ret { .. } | MInst::Trap
+            MInst::Jump { .. }
+                | MInst::CondJump { .. }
+                | MInst::CbzJump { .. }
+                | MInst::TbzJump { .. }
+                | MInst::TailCall { .. }
+                | MInst::Ret { .. }
+                | MInst::Trap
         )
     }
 }

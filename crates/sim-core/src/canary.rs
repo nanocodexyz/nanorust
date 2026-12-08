@@ -137,6 +137,13 @@ pub enum Canary {
     LtoCrossCguIcfSpec,
     RegallocEdgeMoveCycle,
     IncrMultiCrateDepGraph,
+    Aarch64PairWindowAlias,
+    Aarch64ColdBlockFallthrough,
+    BackendShardStealSkip,
+    OptLoopUnrollVectorThread,
+    RegallocRematLiveRangeSplit,
+    ArchiveIcfLinkerGc,
+    MultiCrateRlibLivePatch,
 }
 
 impl Check {
@@ -299,6 +306,13 @@ impl Canary {
         Canary::LtoCrossCguIcfSpec,
         Canary::RegallocEdgeMoveCycle,
         Canary::IncrMultiCrateDepGraph,
+        Canary::Aarch64PairWindowAlias,
+        Canary::Aarch64ColdBlockFallthrough,
+        Canary::BackendShardStealSkip,
+        Canary::OptLoopUnrollVectorThread,
+        Canary::RegallocRematLiveRangeSplit,
+        Canary::ArchiveIcfLinkerGc,
+        Canary::MultiCrateRlibLivePatch,
     ];
 
     pub fn name(self) -> &'static str {
@@ -420,6 +434,13 @@ impl Canary {
             Canary::LtoCrossCguIcfSpec => "lto-cross-cgu-icf-spec",
             Canary::RegallocEdgeMoveCycle => "regalloc-edge-move-cycle",
             Canary::IncrMultiCrateDepGraph => "incr-multi-crate-dep-graph",
+            Canary::Aarch64PairWindowAlias => "aarch64-pair-window-alias",
+            Canary::Aarch64ColdBlockFallthrough => "aarch64-cold-block-fallthrough",
+            Canary::BackendShardStealSkip => "backend-shard-steal-skip",
+            Canary::OptLoopUnrollVectorThread => "opt-loop-unroll-vector-thread",
+            Canary::RegallocRematLiveRangeSplit => "regalloc-remat-live-range-split",
+            Canary::ArchiveIcfLinkerGc => "archive-icf-linker-gc",
+            Canary::MultiCrateRlibLivePatch => "multi-crate-rlib-live-patch",
         }
     }
 
@@ -476,7 +497,8 @@ impl Canary {
             | Canary::OptSroaCopy
             | Canary::OptNoAlias
             | Canary::OptFill
-            | Canary::OptSroaAliasBounds => Check::Opt,
+            | Canary::OptSroaAliasBounds
+            | Canary::OptLoopUnrollVectorThread => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv
@@ -489,7 +511,7 @@ impl Canary {
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
             Canary::MergedBranchSkipsAddend => Check::Native,
-            Canary::ObjectElfSymbolValue => Check::Objects,
+            Canary::ObjectElfSymbolValue | Canary::Aarch64PairWindowAlias | Canary::Aarch64ColdBlockFallthrough => Check::Objects,
             Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
             | Canary::FnidIgnoresNames
@@ -498,7 +520,10 @@ impl Canary {
             | Canary::LtoMiniDropsDataDefinitions
             | Canary::LtoRootsSkipHelperRelocs
             | Canary::BackendParallelOrder
-            | Canary::LtoCrossCguIcfSpec => Check::FunctionCache,
+            | Canary::LtoCrossCguIcfSpec
+            | Canary::BackendShardStealSkip
+            | Canary::ArchiveIcfLinkerGc
+            | Canary::MultiCrateRlibLivePatch => Check::FunctionCache,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase
             | Canary::X86StencilHoleOffset
@@ -527,7 +552,8 @@ impl Canary {
             | Canary::LocalInheritsAnyBlock
             | Canary::LocalPinsClobbered
             | Canary::Aarch64AbsorbsSharedAdd
-            | Canary::RegallocEdgeMoveCycle => Check::Native,
+            | Canary::RegallocEdgeMoveCycle
+            | Canary::RegallocRematLiveRangeSplit => Check::Native,
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses

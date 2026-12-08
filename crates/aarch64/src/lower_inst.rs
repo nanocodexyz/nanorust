@@ -760,6 +760,10 @@ impl Lower<'_> {
                 let body = self.body;
                 let args = body.list(args);
                 let sig = self.callee_signature(callee);
+                if self.try_lower_tail_call(inst, callee, sig, args)? {
+                    self.tail_called = true;
+                    return Ok(());
+                }
                 let (target, skip) = self.call_target(callee, args)?;
                 self.emit_call(target, sig, &args[skip..], Some(inst))
             }
@@ -1092,7 +1096,7 @@ impl Lower<'_> {
         }
     }
 
-    fn call_target(&mut self, callee: Callee, args: &[Value]) -> Lowered<(CallTarget, usize)> {
+    pub(crate) fn call_target(&mut self, callee: Callee, args: &[Value]) -> Lowered<(CallTarget, usize)> {
         match callee {
             Callee::Direct(func) => {
                 let symbol = self.symbol(RelocTarget::Symbol(SymbolRef::Func(func)));
@@ -3587,6 +3591,8 @@ fn shifted(address: MemAddr, by: i64) -> MemAddr {
     match address {
         MemAddr::Slot { slot, offset } => MemAddr::Slot { slot, offset: offset + by },
         MemAddr::Base { base, offset } => MemAddr::Base { base, offset: offset + by },
-        MemAddr::Indexed { .. } => unreachable!("indexed addresses are only planned for single-register accesses"),
+        MemAddr::Indexed { .. } | MemAddr::Sym { .. } => {
+            unreachable!("indexed or symbol addresses are only planned for single-register accesses")
+        }
     }
 }

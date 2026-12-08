@@ -151,6 +151,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         ));
     }
     check_sroa_alias_bounds(seed, stats)?;
+    check_loop_unroll_vector_thread(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -357,6 +358,97 @@ fn check_sroa_alias_bounds(seed: u64, stats: &mut Stats) -> Result<(), Violation
         plant_sroa_alias_drop(&mut optimized);
     }
     compare(seed, "sroa-alias-bounds", &module, &optimized, &calls, &expected)?;
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+fn check_loop_unroll_vector_thread(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let k1 = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & 0x7fff) as i64 + 3;
+    let k2 = ((seed.wrapping_mul(0xbf58_476d_1ce4_e5b9)) & 0x7fff) as i64 + 7;
+    let text = format!(
+        r#"func f0 "unroll_vec_acc" export default c (i64, i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 0
+    v4 = iconst.i64 {k1}
+    v5 = iconst.i64 {k2}
+    jump block1(v3, v1, v2, v4, v5)
+block1(v6: i64, v7: i64, v8: i64, v9: i64, v10: i64):
+    v11 = icmp slt v6, v0
+    brif v11, block2, block3
+block2:
+    v12 = iadd.i64 v7, v6
+    v13 = iadd.i64 v8, v12
+    v14 = bxor.i64 v9, v13
+    v15 = imul.i64 v10, v4
+    v16 = iadd.i64 v15, v14
+    v17 = iconst.i64 1
+    v18 = iadd.i64 v6, v17
+    jump block1(v18, v12, v13, v14, v16)
+block3:
+    v19 = iadd.i64 v7, v8
+    v20 = bxor.i64 v19, v9
+    v21 = iadd.i64 v20, v10
+    return v21
+}}
+func f1 "jump_thread_correl" export default c (i64, i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 0
+    v4 = icmp eq v0, v3
+    brif v4, block1, block2
+block1:
+    v5 = iadd.i64 v1, v2
+    jump block3(v5)
+block2:
+    v6 = isub.i64 v1, v2
+    jump block3(v6)
+block3(v7: i64):
+    v8 = iconst.i64 0
+    v9 = icmp eq v0, v8
+    brif v9, block4, block5
+block4:
+    v10 = iconst.i64 {k1}
+    v11 = iadd.i64 v7, v10
+    return v11
+block5:
+    v12 = iconst.i64 {k2}
+    v13 = bxor.i64 v7, v12
+    return v13
+}}
+"#
+    );
+    let module = parse_module(&text).expect("valid loop unroll vector thread module");
+    verify_module(&module).expect("loop unroll stress verifies");
+    let calls: Vec<(String, Vec<u128>)> = vec![
+        ("unroll_vec_acc".to_string(), vec![0, seed as u128 + 1, seed as u128 + 5]),
+        ("unroll_vec_acc".to_string(), vec![4, seed as u128 + 2, seed as u128 + 9]),
+        ("unroll_vec_acc".to_string(), vec![13, seed as u128 + 3, seed as u128 + 17]),
+        ("jump_thread_correl".to_string(), vec![0, seed as u128 + 11, seed as u128 + 23]),
+        ("jump_thread_correl".to_string(), vec![1, seed as u128 + 19, seed as u128 + 31]),
+    ];
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation(
+            "LoopUnrollStressTrap",
+            seed,
+            "loop unroll vector thread stress trapped".to_string(),
+            &module,
+        ));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    if nanorust_sim_core::armed(Canary::OptLoopUnrollVectorThread)
+        && let Some(body) = optimized.funcs[1].body.as_mut()
+    {
+        for inst in &mut body.insts {
+            if let InstData::Iconst { imm, .. } = inst
+                && *imm == k1 as u128
+            {
+                *imm = (k1 as u128).wrapping_add(1);
+                break;
+            }
+        }
+    }
+    compare(seed, "loop-unroll-vector-thread", &module, &optimized, &calls, &expected)?;
     stats.ir_calls += expected.len() as u64;
     Ok(())
 }
