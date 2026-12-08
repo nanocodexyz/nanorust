@@ -49,6 +49,69 @@ impl Amode {
             }
         }
     }
+
+    #[inline(always)]
+    fn instantiate_amode(&mut self, pregs: &[PReg], cursor: &mut usize) {
+        match self {
+            Amode::Base { base, index, .. } => {
+                *base = Reg::Physical(pregs[*cursor]);
+                *cursor += 1;
+                if let Some((index, _)) = index {
+                    *index = Reg::Physical(pregs[*cursor]);
+                    *cursor += 1;
+                }
+            }
+            Amode::SlotIndexed { index, .. } => {
+                *index = Reg::Physical(pregs[*cursor]);
+                *cursor += 1;
+            }
+            Amode::Slot { .. } | Amode::Incoming { .. } | Amode::Outgoing { .. } | Amode::Symbol { .. } | Amode::Label { .. } => {}
+        }
+    }
+
+    #[inline(always)]
+    fn gpr_use_mask(&self, pregs: &[PReg], cursor: &mut usize) -> u16 {
+        let mut used = 0u16;
+        match self {
+            Amode::Base { index, .. } => {
+                let p = pregs[*cursor];
+                *cursor += 1;
+                if p.class() == RegClass::Int {
+                    used |= 1u16 << p.index();
+                }
+                if index.is_some() {
+                    let p = pregs[*cursor];
+                    *cursor += 1;
+                    if p.class() == RegClass::Int {
+                        used |= 1u16 << p.index();
+                    }
+                }
+            }
+            Amode::SlotIndexed { .. } => {
+                let p = pregs[*cursor];
+                *cursor += 1;
+                if p.class() == RegClass::Int {
+                    used |= 1u16 << p.index();
+                }
+            }
+            Amode::Slot { .. } | Amode::Incoming { .. } | Amode::Outgoing { .. } | Amode::Symbol { .. } | Amode::Label { .. } => {}
+        }
+        used
+    }
+
+    #[inline(always)]
+    fn push_operands(&self, operands: &mut Vec<Operand>) {
+        match *self {
+            Amode::Base { base, index, .. } => {
+                operands.push(Operand::use_of(base));
+                if let Some((index, _)) = index {
+                    operands.push(Operand::use_of(index));
+                }
+            }
+            Amode::SlotIndexed { index, .. } => operands.push(Operand::use_of(index)),
+            Amode::Slot { .. } | Amode::Incoming { .. } | Amode::Outgoing { .. } | Amode::Symbol { .. } | Amode::Label { .. } => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -663,10 +726,399 @@ impl MInst {
     }
 }
 
+#[inline(always)]
+fn push_set_operands(operands: &mut Vec<Operand>, set: PRegSet, kind: OperandKind) {
+    let mut bits = set.0;
+    while bits != 0 {
+        let idx = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        operands.push(Operand {
+            reg: Reg::Physical(PReg::from_index(idx)),
+            kind,
+        });
+    }
+}
+
+#[inline(always)]
+fn gpr_bit(p: PReg) -> u16 {
+    if p.class() == RegClass::Int { 1u16 << p.index() } else { 0 }
+}
+
+impl MInst {
+    #[inline]
+    pub fn instantiate(&mut self, pregs: &[PReg]) {
+        if pregs.is_empty() {
+            return;
+        }
+        match self {
+            MInst::Alu { dst, src, .. }
+            | MInst::Imul { dst, src, .. }
+            | MInst::Cmov { dst, src, .. }
+            | MInst::Sse { dst, src, .. }
+            | MInst::Logic { dst, src, .. }
+            | MInst::CmpScalar { dst, src, .. }
+            | MInst::DoubleShift { dst, src, .. }
+            | MInst::Punpcklqdq { dst, src }
+            | MInst::Movhlps { dst, src }
+            | MInst::Pinsrw { dst, src, .. }
+            | MInst::Crc32 { dst, src, .. } => {
+                *dst = Reg::Physical(pregs[0]);
+                *src = Reg::Physical(pregs[1]);
+            }
+            MInst::AluImm { dst, .. }
+            | MInst::MovImm { dst, .. }
+            | MInst::Shift { dst, .. }
+            | MInst::Unary { dst, .. }
+            | MInst::Bswap { dst, .. }
+            | MInst::BitImm { dst, .. }
+            | MInst::Setcc { dst, .. }
+            | MInst::FloatZero { dst }
+            | MInst::PackedShiftImm { dst, .. } => {
+                *dst = Reg::Physical(pregs[0]);
+            }
+            MInst::Copy { dst, src, .. }
+            | MInst::Extend { dst, src, .. }
+            | MInst::MovToXmm { dst, src, .. }
+            | MInst::MovFromXmm { dst, src, .. }
+            | MInst::CvtIntToFloat { dst, src, .. }
+            | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::ImulImm { dst, src, .. }
+            | MInst::BitScan { dst, src, .. }
+            | MInst::Pextrw { dst, src, .. }
+            | MInst::Movmsk { dst, src, .. }
+            | MInst::PackedImm { dst, src, .. } => {
+                *src = Reg::Physical(pregs[0]);
+                *dst = Reg::Physical(pregs[1]);
+            }
+            MInst::Load { dst, src, .. }
+            | MInst::FloatLoad { dst, src, .. }
+            | MInst::Lea { dst, src }
+            | MInst::Lea32 { dst, src }
+            | MInst::VectorLoad { dst, src }
+            | MInst::ImulMemImm { dst, src, .. } => {
+                let mut cursor = 0usize;
+                src.instantiate_amode(pregs, &mut cursor);
+                *dst = Reg::Physical(pregs[cursor]);
+            }
+            MInst::Store { src, dst, .. }
+            | MInst::FloatStore { src, dst, .. }
+            | MInst::VectorStore { src, dst }
+            | MInst::AluMemReg { dst, src, .. }
+            | MInst::LockAlu { src, dst, .. } => {
+                *src = Reg::Physical(pregs[0]);
+                let mut cursor = 1usize;
+                dst.instantiate_amode(pregs, &mut cursor);
+            }
+            MInst::StoreImm { dst, .. } | MInst::CmpMemImm { dst, .. } | MInst::AluMemImm { dst, .. } | MInst::TestMemImm { dst, .. } => {
+                let mut cursor = 0usize;
+                dst.instantiate_amode(pregs, &mut cursor);
+            }
+            MInst::AluMem { dst, src, .. }
+            | MInst::ImulMem { dst, src, .. }
+            | MInst::CmovMem { dst, src, .. }
+            | MInst::SseMem { dst, src, .. } => {
+                *dst = Reg::Physical(pregs[0]);
+                let mut cursor = 1usize;
+                src.instantiate_amode(pregs, &mut cursor);
+            }
+            MInst::Test { left, right, .. } | MInst::Bt { left, bit: right, .. } | MInst::Ucomi { left, right, .. } => {
+                *left = Reg::Physical(pregs[0]);
+                *right = Reg::Physical(pregs[1]);
+            }
+            MInst::TestImm { left, .. } | MInst::BtImm { left, .. } => {
+                *left = Reg::Physical(pregs[0]);
+            }
+            MInst::JumpTable { target, .. } => {
+                *target = Reg::Physical(pregs[0]);
+            }
+            _ => {
+                let mut cursor = 0usize;
+                self.visit(&mut |reg, _| {
+                    *reg = Reg::Physical(pregs[cursor]);
+                    cursor += 1;
+                });
+                assert!(cursor == pregs.len(), "operand order is stable");
+            }
+        }
+    }
+
+    #[inline]
+    pub fn gpr_use_def(&self, pregs: &[PReg]) -> (u16, u16) {
+        if pregs.is_empty() {
+            return (0, 0);
+        }
+        match *self {
+            MInst::Alu { op, .. } => {
+                let b0 = gpr_bit(pregs[0]);
+                let b1 = gpr_bit(pregs[1]);
+                let _ = op;
+                (b0 | b1, 0)
+            }
+            MInst::AluImm { .. }
+            | MInst::Shift { .. }
+            | MInst::Unary { .. }
+            | MInst::Bswap { .. }
+            | MInst::BitImm { .. }
+            | MInst::TestImm { .. }
+            | MInst::BtImm { .. }
+            | MInst::PackedShiftImm { .. } => (gpr_bit(pregs[0]), 0),
+            MInst::MovImm { .. } | MInst::Setcc { .. } | MInst::FloatZero { .. } => (0, gpr_bit(pregs[0])),
+            MInst::Copy { .. }
+            | MInst::Extend { .. }
+            | MInst::MovToXmm { .. }
+            | MInst::MovFromXmm { .. }
+            | MInst::CvtIntToFloat { .. }
+            | MInst::CvtFloatToInt { .. }
+            | MInst::CvtFloatToFloat { .. }
+            | MInst::ImulImm { .. }
+            | MInst::BitScan { .. }
+            | MInst::Pextrw { .. }
+            | MInst::Movmsk { .. } => (gpr_bit(pregs[0]), gpr_bit(pregs[1])),
+            MInst::Load { ref src, .. }
+            | MInst::FloatLoad { ref src, .. }
+            | MInst::Lea { ref src, .. }
+            | MInst::Lea32 { ref src, .. }
+            | MInst::VectorLoad { ref src, .. }
+            | MInst::ImulMemImm { ref src, .. } => {
+                let mut cursor = 0usize;
+                let used = src.gpr_use_mask(pregs, &mut cursor);
+                (used, gpr_bit(pregs[cursor]))
+            }
+            MInst::Store { ref dst, .. }
+            | MInst::FloatStore { ref dst, .. }
+            | MInst::VectorStore { ref dst, .. }
+            | MInst::AluMemReg { ref dst, .. }
+            | MInst::LockAlu { ref dst, .. } => {
+                let mut cursor = 1usize;
+                let used = gpr_bit(pregs[0]) | dst.gpr_use_mask(pregs, &mut cursor);
+                (used, 0)
+            }
+            MInst::StoreImm { ref dst, .. }
+            | MInst::CmpMemImm { ref dst, .. }
+            | MInst::AluMemImm { ref dst, .. }
+            | MInst::TestMemImm { ref dst, .. } => {
+                let mut cursor = 0usize;
+                (dst.gpr_use_mask(pregs, &mut cursor), 0)
+            }
+            MInst::AluMem { ref src, .. }
+            | MInst::ImulMem { ref src, .. }
+            | MInst::CmovMem { ref src, .. }
+            | MInst::SseMem { ref src, .. } => {
+                let mut cursor = 1usize;
+                let used = gpr_bit(pregs[0]) | src.gpr_use_mask(pregs, &mut cursor);
+                (used, 0)
+            }
+            MInst::Test { .. }
+            | MInst::Bt { .. }
+            | MInst::Ucomi { .. }
+            | MInst::Imul { .. }
+            | MInst::Cmov { .. }
+            | MInst::Sse { .. }
+            | MInst::Logic { .. }
+            | MInst::CmpScalar { .. }
+            | MInst::DoubleShift { .. }
+            | MInst::Punpcklqdq { .. }
+            | MInst::Movhlps { .. }
+            | MInst::Pinsrw { .. }
+            | MInst::Crc32 { .. } => (gpr_bit(pregs[0]) | gpr_bit(pregs[1]), 0),
+            _ => {
+                let mut cursor = 0usize;
+                let mut used = 0u16;
+                let mut defined = 0u16;
+                let mut copy = *self;
+                copy.visit(&mut |_, role| {
+                    let bit = gpr_bit(pregs[cursor]);
+                    cursor += 1;
+                    match role {
+                        OperandKind::Use | OperandKind::Mod => used |= bit,
+                        OperandKind::Def => defined |= bit,
+                    }
+                });
+                (used, defined)
+            }
+        }
+    }
+}
+
 impl MachInst for MInst {
+    #[inline]
     fn collect_operands(&self, operands: &mut Vec<Operand>) {
-        let mut copy = *self;
-        copy.visit(&mut |reg, kind| operands.push(Operand { reg: *reg, kind }));
+        use OperandKind::{Def, Mod, Use};
+        match *self {
+            MInst::Alu { op, dst, src, .. } => {
+                operands.push(Operand {
+                    reg: dst,
+                    kind: alu_dst_kind(op),
+                });
+                operands.push(Operand::use_of(src));
+            }
+            MInst::AluImm { op, dst, .. } => operands.push(Operand {
+                reg: dst,
+                kind: alu_dst_kind(op),
+            }),
+            MInst::Copy { dst, src, .. }
+            | MInst::Extend { dst, src, .. }
+            | MInst::MovToXmm { dst, src, .. }
+            | MInst::MovFromXmm { dst, src, .. }
+            | MInst::CvtIntToFloat { dst, src, .. }
+            | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::ImulImm { dst, src, .. }
+            | MInst::BitScan { dst, src, .. }
+            | MInst::Pextrw { dst, src, .. }
+            | MInst::Movmsk { dst, src, .. } => {
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::MovImm { dst, .. } | MInst::Setcc { dst, .. } | MInst::FloatZero { dst } => {
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::Load { dst, ref src, .. }
+            | MInst::FloatLoad { dst, ref src, .. }
+            | MInst::Lea { dst, ref src }
+            | MInst::Lea32 { dst, ref src }
+            | MInst::VectorLoad { dst, ref src }
+            | MInst::ImulMemImm { dst, ref src, .. } => {
+                src.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::Store { src, ref dst, .. }
+            | MInst::FloatStore { src, ref dst, .. }
+            | MInst::VectorStore { src, ref dst }
+            | MInst::AluMemReg { ref dst, src, .. }
+            | MInst::LockAlu { src, ref dst, .. } => {
+                operands.push(Operand::use_of(src));
+                dst.push_operands(operands);
+            }
+            MInst::StoreImm { ref dst, .. }
+            | MInst::CmpMemImm { ref dst, .. }
+            | MInst::AluMemImm { ref dst, .. }
+            | MInst::TestMemImm { ref dst, .. } => dst.push_operands(operands),
+            MInst::AluMem { op, dst, ref src, .. } => {
+                operands.push(Operand {
+                    reg: dst,
+                    kind: alu_dst_kind(op),
+                });
+                src.push_operands(operands);
+            }
+            MInst::Test { left, right, .. } | MInst::Bt { left, bit: right, .. } | MInst::Ucomi { left, right, .. } => {
+                operands.push(Operand::use_of(left));
+                operands.push(Operand::use_of(right));
+            }
+            MInst::TestImm { left, .. } | MInst::BtImm { left, .. } => operands.push(Operand::use_of(left)),
+            MInst::Shift { dst, .. }
+            | MInst::Unary { dst, .. }
+            | MInst::Bswap { dst, .. }
+            | MInst::BitImm { dst, .. }
+            | MInst::PackedShiftImm { dst, .. } => operands.push(Operand::mod_of(dst)),
+            MInst::Imul { dst, src, .. }
+            | MInst::Cmov { dst, src, .. }
+            | MInst::Sse { dst, src, .. }
+            | MInst::Logic { dst, src, .. }
+            | MInst::CmpScalar { dst, src, .. }
+            | MInst::DoubleShift { dst, src, .. }
+            | MInst::Punpcklqdq { dst, src }
+            | MInst::Movhlps { dst, src }
+            | MInst::Pinsrw { dst, src, .. }
+            | MInst::Crc32 { dst, src, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src));
+            }
+            MInst::ImulMem { dst, ref src, .. } | MInst::CmovMem { dst, ref src, .. } | MInst::SseMem { dst, ref src, .. } => {
+                operands.push(Operand::mod_of(dst));
+                src.push_operands(operands);
+            }
+            MInst::UcomiMem { left, ref right, .. } => {
+                operands.push(Operand::use_of(left));
+                right.push_operands(operands);
+            }
+            MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Mfence | MInst::Trap | MInst::Unreachable | MInst::Std | MInst::Cld => {}
+            MInst::JumpTable { target, .. } => operands.push(Operand::use_of(target)),
+            MInst::Call { target, uses, defs, .. } => {
+                if let CallTarget::Reg(reg) = target {
+                    operands.push(Operand::use_of(reg));
+                }
+                push_set_operands(operands, uses, Use);
+                push_set_operands(operands, defs, Def);
+            }
+            MInst::TailCall { uses, .. } | MInst::Ret { uses } => push_set_operands(operands, uses, Use),
+            MInst::ShiftCl { dst, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(gpr_reg(Gpr::Rcx)));
+            }
+            MInst::DoubleShiftCl { dst, src, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::use_of(gpr_reg(Gpr::Rcx)));
+            }
+            MInst::MulDiv { op, src, width } => {
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rax)));
+                let divides = matches!(op, UnaryOp::Div | UnaryOp::Idiv);
+                if width != Width::W8 {
+                    operands.push(Operand {
+                        reg: gpr_reg(Gpr::Rdx),
+                        kind: if divides { Mod } else { Def },
+                    });
+                }
+            }
+            MInst::SignExtendAccumulator { width } => {
+                if width == Width::W8 {
+                    operands.push(Operand::mod_of(gpr_reg(Gpr::Rax)));
+                } else {
+                    operands.push(Operand::use_of(gpr_reg(Gpr::Rax)));
+                    operands.push(Operand::def_of(gpr_reg(Gpr::Rdx)));
+                }
+            }
+            MInst::Xchg { src, ref dst, .. } | MInst::LockXadd { src, ref dst, .. } => {
+                operands.push(Operand::mod_of(src));
+                dst.push_operands(operands);
+            }
+            MInst::LockCmpxchg { src, ref dst, .. } => {
+                operands.push(Operand::use_of(src));
+                dst.push_operands(operands);
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rax)));
+            }
+            MInst::Packed { op, dst, src } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src));
+                if op.implicit_xmm0() {
+                    operands.push(Operand::use_of(xmm_reg(0)));
+                }
+            }
+            MInst::PackedImm { op, dst, src, .. } => {
+                use crate::packed::PackedImmOp;
+                let kind = if matches!(op, PackedImmOp::Pshufd | PackedImmOp::Pshuflw | PackedImmOp::Pshufhw) {
+                    Def
+                } else {
+                    Mod
+                };
+                operands.push(Operand::use_of(src));
+                operands.push(Operand { reg: dst, kind });
+            }
+            MInst::LockCmpxchg16b { ref dst } => {
+                dst.push_operands(operands);
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rax)));
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rdx)));
+                operands.push(Operand::use_of(gpr_reg(Gpr::Rbx)));
+                operands.push(Operand::use_of(gpr_reg(Gpr::Rcx)));
+            }
+            MInst::TlsGetAddr { .. } => {
+                operands.push(Operand::def_of(gpr_reg(Gpr::Rdi)));
+                operands.push(Operand::def_of(gpr_reg(Gpr::Rax)));
+            }
+            MInst::RepMovsb => {
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rdi)));
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rsi)));
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rcx)));
+            }
+            MInst::RepStosb => {
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rdi)));
+                operands.push(Operand::mod_of(gpr_reg(Gpr::Rcx)));
+                operands.push(Operand::use_of(gpr_reg(Gpr::Rax)));
+            }
+        }
     }
 
     fn clobbers(&self) -> PRegSet {

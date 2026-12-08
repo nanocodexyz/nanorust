@@ -302,6 +302,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME => Some(ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME),
                     ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY => Some(ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY),
                     ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY => Some(ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY),
+                    ir::fncache::BACKEND_ARENA_REUSE_STATE_LEAK_CANARY => Some(ir::fncache::BACKEND_ARENA_REUSE_STATE_LEAK_CANARY),
+                    ir::fncache::FNCACHE_PARALLEL_DUP_REMAP_DRIFT_CANARY => Some(ir::fncache::FNCACHE_PARALLEL_DUP_REMAP_DRIFT_CANARY),
+                    front::FRONT_CLOSURE_DROP_ORDER_DRIFT_CANARY => Some(front::FRONT_CLOSURE_DROP_ORDER_DRIFT_CANARY),
                     link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY => Some(link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY),
                     link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY => Some(link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY),
                     _ => None,
@@ -719,6 +722,9 @@ fn run_canaries(jobs: usize) -> ExitCode {
     specs.push((ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME, Check::Opt));
     specs.push((ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY, Check::FunctionCache));
     specs.push((ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY, Check::FunctionCache));
+    specs.push((ir::fncache::BACKEND_ARENA_REUSE_STATE_LEAK_CANARY, Check::FunctionCache));
+    specs.push((ir::fncache::FNCACHE_PARALLEL_DUP_REMAP_DRIFT_CANARY, Check::FunctionCache));
+    specs.push((front::FRONT_CLOSURE_DROP_ORDER_DRIFT_CANARY, Check::Front));
     specs.push((link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY, Check::Objects));
     specs.push((link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY, Check::Objects));
     let total = specs.len();
@@ -834,6 +840,15 @@ fn main() -> ExitCode {
             ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY => ir::fncache::arm_preopt_strip_drops_callee(true),
             ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY => {
                 ir::fncache::arm_fncache_local_dedup_stubs_exported(true);
+            }
+            ir::fncache::BACKEND_ARENA_REUSE_STATE_LEAK_CANARY => {
+                ir::fncache::arm_backend_arena_reuse_state_leak(true);
+            }
+            ir::fncache::FNCACHE_PARALLEL_DUP_REMAP_DRIFT_CANARY => {
+                ir::fncache::arm_fncache_parallel_dup_remap_drift(true);
+            }
+            front::FRONT_CLOSURE_DROP_ORDER_DRIFT_CANARY => {
+                front::arm_front_closure_drop_order_drift(true);
             }
             link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY => link_gc::arm_gc_drops_live(true),
             link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY => link_gc::arm_icf_merges_distinct_relocs(true),

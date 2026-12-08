@@ -106,6 +106,7 @@ pub struct Encoder {
     aligns: Vec<AlignPoint>,
     added_through: Vec<u32>,
     finished: bool,
+    pub fast: bool,
     canary_rex_base: bool,
     scratch: Vec<u8>,
 }
@@ -218,6 +219,7 @@ impl Encoder {
         self.aligns.clear();
         self.added_through.clear();
         self.finished = false;
+        self.fast = false;
         self.canary_rex_base = nanorust_sim_core::armed(nanorust_sim_core::Canary::X86EncodeRexBase);
     }
 
@@ -258,6 +260,14 @@ impl Encoder {
             return;
         }
         let at = self.offset();
+        if self.fast {
+            let rem = at & (align_bytes - 1);
+            let pad = if rem == 0 { 0 } else { align_bytes - rem };
+            if pad > 0 && pad <= max_pad {
+                put_fill(&mut self.bytes, fill, pad);
+            }
+            return;
+        }
         if let Some(last) = self.aligns.last_mut()
             && last.at == at
         {
@@ -309,6 +319,9 @@ impl Encoder {
 
     pub fn final_offset(&self, offset: u32) -> u32 {
         assert!(self.finished);
+        if self.fast {
+            return offset;
+        }
         self.moved(offset)
     }
 
@@ -1277,6 +1290,36 @@ impl Encoder {
 
     pub fn finish(&mut self) -> Result<(), EncodeError> {
         self.finish_with_branch_opt(false)
+    }
+
+    pub fn finish_fast(&mut self) -> Result<(), EncodeError> {
+        assert!(!self.finished);
+        assert!(self.fast && self.aligns.is_empty());
+        if self.bytes.len() > CODE_BYTES_MAX as usize {
+            return Err(EncodeError::CodeTooLarge {
+                bytes: self.bytes.len() as u64,
+                bytes_max: CODE_BYTES_MAX,
+            });
+        }
+        for index in 0..self.branches.len() {
+            let branch = self.branches[index];
+            let target = self.target_offset(branch.label) as i64;
+            let end = branch.start + branch.long_bytes();
+            let rel = target - end as i64;
+            assert!(fits_i32(rel));
+            let at = (end - 4) as usize;
+            self.bytes[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+        for index in 0..self.fixups.len() {
+            let fixup = self.fixups[index];
+            let target = self.target_offset(fixup.label) as i64;
+            let rel = target + fixup.addend as i64 - fixup.end as i64;
+            assert!(fits_i32(rel));
+            let at = fixup.at as usize;
+            self.bytes[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+        self.finished = true;
+        Ok(())
     }
 
     pub fn finish_optimized(&mut self) -> Result<(), EncodeError> {

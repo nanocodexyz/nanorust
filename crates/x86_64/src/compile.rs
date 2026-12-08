@@ -355,13 +355,16 @@ impl Compiler {
             func_csr,
             &mut self.emit_scratch,
         ) {
+            self.scratch.reclaim(lowered);
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
         }
         if let Some(markers) = slot_markers {
             if !lowered.constants.is_empty() {
+                self.scratch.reclaim(lowered);
                 return unsupported("stencil needs a vector constant pool");
             }
             if self.allocation.spill_slots > 0 || !self.frame.saved.is_empty() || lowered.outgoing_bytes > 0 || self.frame.frame_pointer {
+                self.scratch.reclaim(lowered);
                 return unsupported("stencil needs spill slots, callee-saved registers or stack arguments");
             }
             assert!(markers.len() == self.frame.slot_offsets.len(), "one marker per stencil slot");
@@ -372,6 +375,15 @@ impl Compiler {
         self.emit_scratch.fold_spills = !use_local && slot_markers.is_none();
         self.emit_scratch.fast = use_local;
         self.encoder.clear();
+        self.encoder.fast = use_local && slot_markers.is_none();
+        self.encoder.reserve_bytes(
+            lowered
+                .func
+                .insts
+                .len()
+                .saturating_mul(6)
+                .saturating_add(self.allocation.edits.len().saturating_mul(5)),
+        );
         let cfi_cap = if slot_markers.is_none() && (self.frame.frame_pointer || self.frame.frame_bytes > 0 || !self.frame.saved.is_empty())
         {
             3 + self.frame.saved.len() * 2
@@ -387,12 +399,15 @@ impl Compiler {
             &mut cfi,
             &mut self.emit_scratch,
         );
-        let enc_result = if use_local {
+        let enc_result = if self.encoder.fast {
+            self.encoder.finish_fast()
+        } else if use_local {
             self.encoder.finish()
         } else {
             self.encoder.finish_optimized()
         };
         if enc_result.is_err() {
+            self.scratch.reclaim(lowered);
             return unsupported("function code larger than CODE_BYTES_MAX");
         }
         for entry in &mut cfi {

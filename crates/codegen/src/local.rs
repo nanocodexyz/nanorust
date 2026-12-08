@@ -659,7 +659,7 @@ impl LocalAllocator {
                         continue;
                     }
                     let class = func.vreg_classes[vreg.index()];
-                    let preg = match self.load_hint(func, env, inst, vreg.0) {
+                    let preg = match if has_phys { self.load_hint(func, env, inst, vreg.0) } else { None } {
                         Some(preg) => preg,
                         None => self.choose(class, env, locked, inst, out),
                     };
@@ -683,8 +683,12 @@ impl LocalAllocator {
                     locked.insert(preg);
                 }
             }
-            self.dying.clear();
-            self.stolen.clear();
+            let mut dying_buf = [0u32; 8];
+            let mut dying_len = 0usize;
+            let mut dying_overflow = false;
+            if !self.stolen.is_empty() {
+                self.stolen.clear();
+            }
             let mut def_blocked = PRegSet(locked.0 | written.0);
             for position in first..last {
                 let operand = self.operands[position];
@@ -692,22 +696,38 @@ impl LocalAllocator {
                     && operand.kind == OperandKind::Use
                 {
                     let v = &self.vregs[vreg.index()];
-                    if v.block_of != BLOCK_MANY
-                        && v.last_use == inst
-                        && !self.operands[first..last]
-                            .iter()
-                            .any(|other| other.reg == operand.reg && other.kind != OperandKind::Use)
-                        && !self.dying.contains(&vreg.0)
-                    {
-                        self.dying.push(vreg.0);
-                        let home = v.home;
-                        if home != HOME_NONE {
-                            let bit = 1u64 << home;
-                            if (written.0 & bit) == 0 {
-                                def_blocked.0 &= !bit;
+                    if v.block_of != BLOCK_MANY && v.last_use == inst {
+                        let mut also_written = false;
+                        for &other in &self.operands[first..last] {
+                            if other.reg == operand.reg && other.kind != OperandKind::Use {
+                                also_written = true;
+                                break;
                             }
-                            self.occupant[home as usize] = NONE;
-                            self.occupied.0 &= !bit;
+                        }
+                        if also_written {
+                            continue;
+                        }
+                        let dup = dying_buf[..dying_len].contains(&vreg.0) || (dying_overflow && self.dying.contains(&vreg.0));
+                        if !dup {
+                            if dying_len < dying_buf.len() {
+                                dying_buf[dying_len] = vreg.0;
+                                dying_len += 1;
+                            } else {
+                                if !dying_overflow {
+                                    self.dying.clear();
+                                    dying_overflow = true;
+                                }
+                                self.dying.push(vreg.0);
+                            }
+                            let home = v.home;
+                            if home != HOME_NONE {
+                                let bit = 1u64 << home;
+                                if (written.0 & bit) == 0 {
+                                    def_blocked.0 &= !bit;
+                                }
+                                self.occupant[home as usize] = NONE;
+                                self.occupied.0 &= !bit;
+                            }
                         }
                     }
                 }
@@ -731,7 +751,8 @@ impl LocalAllocator {
                 let class = func.vreg_classes[vi];
                 let hint = match self.copy_hint(func, env, block, inst, vreg.0, def_blocked) {
                     Some(preg) => Some(preg),
-                    None => self.use_hint(func, env, inst, vreg.0, def_blocked),
+                    None if has_phys => self.use_hint(func, env, inst, vreg.0, def_blocked),
+                    None => None,
                 };
                 let preg = match hint {
                     Some(preg) => preg,
@@ -757,10 +778,12 @@ impl LocalAllocator {
                 out.operand_pregs.push(preg);
             }
             self.used_mask = used_mask;
-            for &vreg in &self.stolen {
-                self.vregs[vreg as usize].home = HOME_NONE;
+            if !self.stolen.is_empty() {
+                for &vreg in &self.stolen {
+                    self.vregs[vreg as usize].home = HOME_NONE;
+                }
             }
-            for &vreg in &self.dying {
+            for &vreg in &dying_buf[..dying_len] {
                 let v = &mut self.vregs[vreg as usize];
                 v.home = HOME_NONE;
                 if v.slot != NONE {
@@ -768,18 +791,35 @@ impl LocalAllocator {
                     v.slot = NONE;
                 }
             }
+            if dying_overflow {
+                for &vreg in &self.dying {
+                    let v = &mut self.vregs[vreg as usize];
+                    v.home = HOME_NONE;
+                    if v.slot != NONE {
+                        self.free_slots.push(v.slot);
+                        v.slot = NONE;
+                    }
+                }
+            }
             for position in first..last {
                 let operand = self.operands[position];
                 let Reg::Virtual(vreg) = operand.reg else {
                     continue;
                 };
-                if operand.kind == OperandKind::Use
-                    || position > first
-                        && self.operands[first..position]
-                            .iter()
-                            .any(|other| other.reg == operand.reg && other.kind != OperandKind::Use)
-                {
+                if operand.kind == OperandKind::Use {
                     continue;
+                }
+                if position > first {
+                    let mut dup = false;
+                    for &other in &self.operands[first..position] {
+                        if other.reg == operand.reg && other.kind != OperandKind::Use {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if dup {
+                        continue;
+                    }
                 }
                 let vi = vreg.index();
                 if self.vregs[vi].pin != HOME_NONE {

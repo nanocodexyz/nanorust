@@ -1836,32 +1836,34 @@ impl<'a> Lower<'a> {
         self.s.coalesced_stores.clear();
         self.s.coalesced_copies.clear();
         self.s.coalesced_zero_fills.clear();
-        let mut store_count = 0u32;
-        let mut load_count = 0u32;
-        let mut last_store_pos = 0usize;
-        for (idx, &i) in insts.iter().enumerate() {
-            match self.body.insts[i.index()] {
-                InstData::Store { .. } => {
-                    store_count += 1;
-                    last_store_pos = idx;
+        if !self.fast {
+            let mut store_count = 0u32;
+            let mut load_count = 0u32;
+            let mut last_store_pos = 0usize;
+            for (idx, &i) in insts.iter().enumerate() {
+                match self.body.insts[i.index()] {
+                    InstData::Store { .. } => {
+                        store_count += 1;
+                        last_store_pos = idx;
+                    }
+                    InstData::Load { .. } => load_count += 1,
+                    _ => {}
                 }
-                InstData::Load { .. } => load_count += 1,
-                _ => {}
             }
-        }
-        if !self.fast && store_count > 0 {
-            let store_slice = &insts[..=last_store_pos];
-            if load_count > 0 {
-                self.detect_rmw_stores(store_slice);
-            }
-            if store_count >= 4 {
-                self.detect_coalesced_zero_fills(store_slice);
-            }
-            if store_count >= 2 {
-                self.detect_coalesced_stores(store_slice);
-            }
-            if store_count >= 2 && load_count >= 2 {
-                self.detect_coalesced_copies(store_slice);
+            if store_count > 0 {
+                let store_slice = &insts[..=last_store_pos];
+                if load_count > 0 {
+                    self.detect_rmw_stores(store_slice);
+                }
+                if store_count >= 4 {
+                    self.detect_coalesced_zero_fills(store_slice);
+                }
+                if store_count >= 2 {
+                    self.detect_coalesced_stores(store_slice);
+                }
+                if store_count >= 2 && load_count >= 2 {
+                    self.detect_coalesced_copies(store_slice);
+                }
             }
         }
         for (index, inst) in insts.iter().enumerate() {
@@ -1884,7 +1886,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 sunk.clear();
-            } else if self.sinks_to_terminator(*inst, insts[insts.len() - 1]) {
+            } else if !self.fast && self.sinks_to_terminator(*inst, insts[insts.len() - 1]) {
                 sunk.push(*inst);
                 continue;
             }

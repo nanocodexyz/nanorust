@@ -438,6 +438,8 @@ pub struct Object {
     imports: HashMap<u64, SymbolId, BuildHasherDefault<FastHasher>>,
     collided_imports: HashMap<String, SymbolId, BuildHasherDefault<FastHasher>>,
     section_pool: Vec<Section>,
+    symbol_pool: Vec<Symbol>,
+    frame_pool: Vec<unwind::Frame>,
 }
 
 impl PartialEq for Object {
@@ -477,12 +479,14 @@ impl Object {
             imports: HashMap::default(),
             collided_imports: HashMap::default(),
             section_pool: Vec::new(),
+            symbol_pool: Vec::new(),
+            frame_pool: Vec::new(),
         }
     }
 
     pub fn clear_for_target(&mut self, target: Target) {
         self.target = target;
-        const POOL_MAX: usize = 128;
+        const POOL_MAX: usize = 4096;
         const BUF_MAX: usize = 16 * 1024 * 1024;
         for mut sec in self.sections.drain(..) {
             if self.section_pool.len() < POOL_MAX && sec.bytes.capacity() <= BUF_MAX {
@@ -495,9 +499,21 @@ impl Object {
                 self.section_pool.push(sec);
             }
         }
-        self.symbols.clear();
+        for mut sym in self.symbols.drain(..) {
+            if self.symbol_pool.len() < POOL_MAX && sym.name.capacity() <= 4096 {
+                sym.name.clear();
+                self.symbol_pool.push(sym);
+            }
+        }
         self.groups.clear();
-        self.frames.clear();
+        for mut frame in self.frames.drain(..) {
+            if self.frame_pool.len() < POOL_MAX && frame.cfi.capacity() <= 4096 {
+                frame.cfi.clear();
+                frame.personality = None;
+                frame.lsda = None;
+                self.frame_pool.push(frame);
+            }
+        }
         self.darwin_min_version = DarwinVersion {
             major: 11,
             minor: 0,
@@ -523,7 +539,62 @@ impl Object {
     }
 
     pub fn add_section(&mut self, name: &str, kind: SectionKind, align_bytes: u64) -> SectionId {
-        self.add_section_owned(name.to_string(), kind, align_bytes)
+        assert!(self.sections.len() < SECTION_COUNT_MAX);
+        assert!(align_bytes.is_power_of_two() && align_bytes <= SECTION_ALIGN_MAX_BYTES);
+        let id = SectionId(self.sections.len() as u32);
+        let sec = if let Some(mut recycled) = self.section_pool.pop() {
+            recycled.name.clear();
+            recycled.name.push_str(name);
+            recycled.kind = kind;
+            recycled.align_bytes = align_bytes;
+            recycled
+        } else {
+            Section {
+                name: name.to_string(),
+                kind,
+                align_bytes,
+                bytes: Vec::new(),
+                zero_fill_bytes: 0,
+                relocations: Vec::new(),
+                group: None,
+                retain: false,
+            }
+        };
+        self.sections.push(sec);
+        id
+    }
+
+    pub fn add_section_prefixed(&mut self, prefix: &str, suffix: &str, kind: SectionKind, align_bytes: u64) -> SectionId {
+        assert!(self.sections.len() < SECTION_COUNT_MAX);
+        assert!(align_bytes.is_power_of_two() && align_bytes <= SECTION_ALIGN_MAX_BYTES);
+        let id = SectionId(self.sections.len() as u32);
+        let sec = if let Some(mut recycled) = self.section_pool.pop() {
+            recycled.name.clear();
+            recycled.name.reserve(prefix.len() + 1 + suffix.len());
+            recycled.name.push_str(prefix);
+            recycled.name.push('.');
+            recycled.name.push_str(suffix);
+            recycled.kind = kind;
+            recycled.align_bytes = align_bytes;
+            recycled
+        } else {
+            let mut name = String::with_capacity(prefix.len() + 1 + suffix.len());
+            name.push_str(prefix);
+            name.push('.');
+            name.push_str(suffix);
+            Section {
+                name,
+                kind,
+                align_bytes,
+                bytes: Vec::new(),
+                zero_fill_bytes: 0,
+                relocations: Vec::new(),
+                group: None,
+                retain: false,
+            }
+        };
+        self.sections.push(sec);
+        id
     }
 
     pub fn add_section_owned(&mut self, name: String, kind: SectionKind, align_bytes: u64) -> SectionId {
@@ -633,17 +704,32 @@ impl Object {
         self.collided_imports.get(name).copied()
     }
 
+    fn take_symbol(&mut self, name: &str, binding: Binding, kind: SymbolKind, definition: Definition) -> Symbol {
+        if let Some(mut sym) = self.symbol_pool.pop() {
+            sym.name.clear();
+            sym.name.push_str(name);
+            sym.binding = binding;
+            sym.visibility = Visibility::Default;
+            sym.kind = kind;
+            sym.definition = definition;
+            sym
+        } else {
+            Symbol {
+                name: name.to_string(),
+                binding,
+                visibility: Visibility::Default,
+                kind,
+                definition,
+            }
+        }
+    }
+
     pub fn import(&mut self, name: &str, kind: SymbolKind) -> SymbolId {
         if let Some(id) = self.find_import(name) {
             return id;
         }
-        self.add_symbol(Symbol {
-            name: name.to_string(),
-            binding: Binding::Global,
-            visibility: Visibility::Default,
-            kind,
-            definition: Definition::Undefined,
-        })
+        let sym = self.take_symbol(name, Binding::Global, kind, Definition::Undefined);
+        self.add_symbol(sym)
     }
 
     pub fn define(
@@ -655,7 +741,17 @@ impl Object {
         offset_bytes: u64,
         size_bytes: u64,
     ) -> SymbolId {
-        self.define_owned(name.to_string(), binding, kind, section, offset_bytes, size_bytes)
+        let sym = self.take_symbol(
+            name,
+            binding,
+            kind,
+            Definition::Defined {
+                section,
+                offset_bytes,
+                size_bytes,
+            },
+        );
+        self.add_symbol(sym)
     }
 
     pub fn define_owned(
@@ -701,6 +797,35 @@ impl Object {
 
     pub fn add_frame(&mut self, frame: unwind::Frame) {
         assert!(frame.function.index() < self.symbols.len());
+        self.frames.push(frame);
+    }
+
+    pub fn add_frame_slice(
+        &mut self,
+        function: SymbolId,
+        size_bytes: u64,
+        cfi: &[(u32, unwind::Cfi)],
+        personality: Option<SymbolId>,
+        lsda: Option<SymbolId>,
+    ) {
+        assert!(function.index() < self.symbols.len());
+        let frame = if let Some(mut recycled) = self.frame_pool.pop() {
+            recycled.function = function;
+            recycled.size_bytes = size_bytes;
+            recycled.cfi.clear();
+            recycled.cfi.extend_from_slice(cfi);
+            recycled.personality = personality;
+            recycled.lsda = lsda;
+            recycled
+        } else {
+            unwind::Frame {
+                function,
+                size_bytes,
+                cfi: cfi.to_vec(),
+                personality,
+                lsda,
+            }
+        };
         self.frames.push(frame);
     }
 

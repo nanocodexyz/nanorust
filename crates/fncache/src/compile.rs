@@ -161,90 +161,120 @@ struct KeyedBatch {
     dups: Vec<usize>,
 }
 
+std::thread_local! {
+    static LOCAL_KEYER: std::cell::RefCell<Keyer> = std::cell::RefCell::new(Keyer::new());
+    static LOCAL_WORKER_SCRATCH: std::cell::RefCell<(RefLookup, Vec<u8>)> = std::cell::RefCell::new((RefLookup::new(), Vec::new()));
+}
+
+fn with_thread_keyer<R>(keep_local: bool, f: impl FnOnce(&mut Keyer) -> R) -> R {
+    if keep_local {
+        LOCAL_KEYER.with(|cell| {
+            let mut keyer = cell.borrow_mut();
+            f(&mut keyer)
+        })
+    } else {
+        let mut keyer = Keyer::new();
+        f(&mut keyer)
+    }
+}
+
 fn key_and_group(module: &Module, context: &KeyContext, threads: usize) -> KeyedBatch {
     let count = module.funcs.len();
     let mut entries: Vec<KeyedEntry>;
     let mut refs_pool: Vec<SymbolRef>;
 
     if threads <= 1 || count <= CHUNK_FUNCTIONS * 4 {
-        let mut keyer = Keyer::new();
         entries = Vec::with_capacity(count);
         refs_pool = Vec::with_capacity(count * 4);
-        for (index, function) in module.funcs.iter().enumerate() {
-            if function.body.is_none() {
-                continue;
+        with_thread_keyer(true, |keyer| {
+            for (index, function) in module.funcs.iter().enumerate() {
+                if function.body.is_none() {
+                    continue;
+                }
+                let key = keyer.key(module, FuncId::new(index), context);
+                let refs = keyer.refs();
+                let start = refs_pool.len() as u32;
+                refs_pool.extend_from_slice(refs);
+                let end = refs_pool.len() as u32;
+                entries.push(KeyedEntry {
+                    func: index,
+                    key,
+                    refs_start: start,
+                    refs_end: end,
+                });
             }
-            let key = keyer.key(module, FuncId::new(index), context);
-            let refs = keyer.refs();
-            let start = refs_pool.len() as u32;
-            refs_pool.extend_from_slice(refs);
-            let end = refs_pool.len() as u32;
-            entries.push(KeyedEntry {
-                func: index,
-                key,
-                refs_start: start,
-                refs_end: end,
-            });
-        }
+        });
     } else {
         let chunk_size = (count / (threads * 4)).max(32);
         let chunks = count.div_ceil(chunk_size);
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut part_results: Vec<Option<(Vec<KeyedEntry>, Vec<SymbolRef>)>> = (0..chunks).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.min(chunks))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut keyer = Keyer::new();
-                        let mut done: Vec<(usize, Vec<KeyedEntry>, Vec<SymbolRef>)> = Vec::new();
-                        loop {
-                            let cid = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if cid >= chunks {
-                                break;
-                            }
-                            let start_idx = cid * chunk_size;
-                            let end_idx = (start_idx + chunk_size).min(count);
-                            let mut local_entries = Vec::with_capacity(end_idx - start_idx);
-                            let mut local_refs = Vec::with_capacity((end_idx - start_idx) * 4);
-                            for index in start_idx..end_idx {
-                                if module.funcs[index].body.is_none() {
-                                    continue;
-                                }
-                                let key = keyer.key(module, FuncId::new(index), context);
-                                let refs = keyer.refs();
-                                let r_start = local_refs.len() as u32;
-                                local_refs.extend_from_slice(refs);
-                                let r_end = local_refs.len() as u32;
-                                local_entries.push(KeyedEntry {
-                                    func: index,
-                                    key,
-                                    refs_start: r_start,
-                                    refs_end: r_end,
-                                });
-                            }
-                            done.push((cid, local_entries, local_refs));
+        let worker_count = threads.min(chunks);
+        type KeyWorkerPart = (Vec<(usize, usize, usize)>, Vec<KeyedEntry>, Vec<SymbolRef>);
+        let worker_parts: Vec<std::sync::Mutex<KeyWorkerPart>> = (0..worker_count)
+            .map(|_| std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new())))
+            .collect();
+        nanorust_backend::run_scoped_workers(worker_count, &|worker_id, keep_local| {
+            let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+            let mut local_entries: Vec<KeyedEntry> = Vec::new();
+            let mut local_refs: Vec<SymbolRef> = Vec::new();
+            with_thread_keyer(keep_local, |keyer| {
+                loop {
+                    let cid = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if cid >= chunks {
+                        break;
+                    }
+                    let start_idx = cid * chunk_size;
+                    let end_idx = (start_idx + chunk_size).min(count);
+                    let entry_start = local_entries.len();
+                    for index in start_idx..end_idx {
+                        if module.funcs[index].body.is_none() {
+                            continue;
                         }
-                        done
-                    })
-                })
-                .collect();
-            for w in workers {
-                for (cid, le, lr) in w.join().expect("key worker panicked") {
-                    part_results[cid] = Some((le, lr));
+                        let key = keyer.key(module, FuncId::new(index), context);
+                        let refs = keyer.refs();
+                        let r_start = local_refs.len() as u32;
+                        local_refs.extend_from_slice(refs);
+                        let r_end = local_refs.len() as u32;
+                        local_entries.push(KeyedEntry {
+                            func: index,
+                            key,
+                            refs_start: r_start,
+                            refs_end: r_end,
+                        });
+                    }
+                    spans.push((cid, entry_start, local_entries.len()));
                 }
-            }
+            });
+            *worker_parts[worker_id].lock().expect("key worker part lock") = (spans, local_entries, local_refs);
         });
-        let total_entries: usize = part_results.iter().filter_map(|p| p.as_ref()).map(|(e, _)| e.len()).sum();
-        let total_refs: usize = part_results.iter().filter_map(|p| p.as_ref()).map(|(_, r)| r.len()).sum();
+        let owned: Vec<KeyWorkerPart> = worker_parts
+            .into_iter()
+            .map(|m| m.into_inner().expect("key worker part unlock"))
+            .collect();
+        let total_entries: usize = owned.iter().map(|(_, e, _)| e.len()).sum();
+        let total_refs: usize = owned.iter().map(|(_, _, r)| r.len()).sum();
         entries = Vec::with_capacity(total_entries);
         refs_pool = Vec::with_capacity(total_refs);
-        for part in part_results.into_iter().flatten() {
+        let mut all_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(chunks);
+        let mut ref_bases: Vec<u32> = Vec::with_capacity(owned.len());
+        for (wid, (spans, _, local_refs)) in owned.iter().enumerate() {
             let base = refs_pool.len() as u32;
-            refs_pool.extend_from_slice(&part.1);
-            for mut e in part.0 {
-                e.refs_start += base;
-                e.refs_end += base;
-                entries.push(e);
+            ref_bases.push(base);
+            refs_pool.extend_from_slice(local_refs);
+            for &(cid, es, ee) in spans {
+                all_spans.push((cid, wid, es, ee));
+            }
+        }
+        all_spans.sort_unstable_by_key(|&(cid, _, _, _)| cid);
+        for (_, wid, es, ee) in all_spans {
+            let base = ref_bases[wid];
+            for e in &owned[wid].1[es..ee] {
+                entries.push(KeyedEntry {
+                    func: e.func,
+                    key: e.key,
+                    refs_start: e.refs_start + base,
+                    refs_end: e.refs_end + base,
+                });
             }
         }
     }
@@ -341,201 +371,185 @@ pub fn compile_module(
         }
     }
 
-    let mut generator: Option<Box<dyn CodeGenerator>> = None;
-    let mut ref_lookup = RefLookup::new();
-    let mut record: Vec<u8> = Vec::with_capacity(4096);
     let mut compiled: Vec<Option<CompiledFunction>> = vec![None; module.funcs.len()];
+    nanorust_backend::with_pooled_generator(target, 0, true, |gen_ref| {
+        LOCAL_WORKER_SCRATCH.with(|cell| -> Result<(), BackendError> {
+            let mut scratch = cell.borrow_mut();
+            let (ref_lookup, record) = &mut *scratch;
+            for group in &batch.groups {
+                let primary = &batch.entries[group.primary];
+                let primary_refs = &batch.refs_pool[primary.refs_start as usize..primary.refs_end as usize];
+                let dups = &batch.dups[group.dups_start as usize..group.dups_end as usize];
+                let group_len = 1 + dups.len() as u32;
+                stats.functions += group_len;
 
-    for group in &batch.groups {
-        let primary = &batch.entries[group.primary];
-        let primary_refs = &batch.refs_pool[primary.refs_start as usize..primary.refs_end as usize];
-        let dups = &batch.dups[group.dups_start as usize..group.dups_end as usize];
-        let group_len = 1 + dups.len() as u32;
-        stats.functions += group_len;
-
-        if store.get(group.key, &mut record) {
-            match decode_view(group.key, &record).and_then(|view| {
-                let code = view.materialize(primary_refs)?;
-                Ok((view, code))
-            }) {
-                Ok((view, code)) => {
-                    check(&module.funcs[primary.func].name, &code)?;
-                    for &dup_idx in dups {
-                        let dup = &batch.entries[dup_idx];
-                        let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
-                        let dup_code = view.materialize(dup_refs).expect("validated record decodes for dup");
-                        check(&module.funcs[dup.func].name, &dup_code)?;
-                        compiled[dup.func] = Some(dup_code);
+                if store.get(group.key, record) {
+                    match decode_view(group.key, record).and_then(|view| {
+                        let code = view.materialize(primary_refs)?;
+                        Ok((view, code))
+                    }) {
+                        Ok((view, code)) => {
+                            check(&module.funcs[primary.func].name, &code)?;
+                            for &dup_idx in dups {
+                                let dup = &batch.entries[dup_idx];
+                                let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
+                                let dup_code = view.materialize(dup_refs).expect("validated record decodes for dup");
+                                check(&module.funcs[dup.func].name, &dup_code)?;
+                                compiled[dup.func] = Some(dup_code);
+                            }
+                            stats.hits += group_len;
+                            compiled[primary.func] = Some(code);
+                            continue;
+                        }
+                        Err(_) => stats.rejected += 1,
                     }
-                    stats.hits += group_len;
-                    compiled[primary.func] = Some(code);
-                    continue;
                 }
-                Err(_) => stats.rejected += 1,
-            }
-        }
 
-        stats.misses += group_len;
-        store.missed(group.key, &module.funcs[primary.func].name);
-        if context.opt == OptLevel::None {
-            verify_function(module, FuncId::new(primary.func)).map_err(BackendError::Verify)?;
-            for &dup_idx in dups {
-                verify_function(module, FuncId::new(batch.entries[dup_idx].func)).map_err(BackendError::Verify)?;
+                stats.misses += group_len;
+                store.missed(group.key, &module.funcs[primary.func].name);
+                if context.opt == OptLevel::None {
+                    verify_function(module, FuncId::new(primary.func)).map_err(BackendError::Verify)?;
+                    for &dup_idx in dups {
+                        verify_function(module, FuncId::new(batch.entries[dup_idx].func)).map_err(BackendError::Verify)?;
+                    }
+                }
+                let code = gen_ref.compile_function(module, FuncId::new(primary.func), context.opt)?;
+                check(&module.funcs[primary.func].name, &code)?;
+                let encoded_ok = if primary_refs.len() <= 24 {
+                    encode(
+                        group.key,
+                        &code,
+                        |symbol| primary_refs.iter().position(|&r| r == symbol).map(|i| i as u32),
+                        record,
+                    )
+                } else {
+                    ref_lookup.populate(primary_refs);
+                    encode(group.key, &code, |symbol| ref_lookup.lookup(symbol), record)
+                };
+                if encoded_ok {
+                    store.put(group.key, record);
+                } else {
+                    stats.unencodable += group_len;
+                }
+                for &dup_idx in dups {
+                    let dup = &batch.entries[dup_idx];
+                    let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
+                    let dup_code = if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
+                        remapped
+                    } else {
+                        gen_ref.compile_function(module, FuncId::new(dup.func), context.opt)?
+                    };
+                    check(&module.funcs[dup.func].name, &dup_code)?;
+                    compiled[dup.func] = Some(dup_code);
+                }
+                compiled[primary.func] = Some(code);
             }
-        }
-        let gen_ref = generator.get_or_insert_with(|| nanorust_backend::code_generator(target));
-        let code = gen_ref.compile_function(module, FuncId::new(primary.func), context.opt)?;
-        check(&module.funcs[primary.func].name, &code)?;
-        let encoded_ok = if primary_refs.len() <= 24 {
-            encode(
-                group.key,
-                &code,
-                |symbol| primary_refs.iter().position(|&r| r == symbol).map(|i| i as u32),
-                &mut record,
-            )
-        } else {
-            ref_lookup.populate(primary_refs);
-            encode(group.key, &code, |symbol| ref_lookup.lookup(symbol), &mut record)
-        };
-        if encoded_ok {
-            store.put(group.key, &record);
-        } else {
-            stats.unencodable += group_len;
-        }
-        for &dup_idx in dups {
-            let dup = &batch.entries[dup_idx];
-            let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
-            let dup_code = if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
-                remapped
-            } else {
-                gen_ref.compile_function(module, FuncId::new(dup.func), context.opt)?
-            };
-            check(&module.funcs[dup.func].name, &dup_code)?;
-            compiled[dup.func] = Some(dup_code);
-        }
-        compiled[primary.func] = Some(code);
-    }
+            Ok(())
+        })
+    })?;
 
     if !identities {
-        return nanorust_backend::write_object_with(module, target, &compiled, precompiled);
+        return nanorust_backend::write_object_owned_with(module, target, compiled, precompiled);
     }
     encode_fnids(module, &mut ids, &mut scratch);
-    nanorust_backend::write_object_extra(module, target, &compiled, precompiled, false, &[(FNID_SECTION, &scratch)])
+    nanorust_backend::write_object_owned_extra(module, target, compiled, precompiled, false, &[(FNID_SECTION, &scratch)])
 }
 
 pub const CHUNK_FUNCTIONS: usize = 8;
 
 type Generated = (usize, Result<CompiledFunction, BackendError>);
 
-struct Worker {
-    ref_lookup: RefLookup,
-    record: Vec<u8>,
-    generator: Option<Box<dyn CodeGenerator>>,
-    stats: Stats,
-}
+#[allow(clippy::too_many_arguments)]
+fn generate_group(
+    module: &Module,
+    batch: &KeyedBatch,
+    group: &KeyGroup,
+    context: &KeyContext,
+    store: &dyn RecordStore,
+    gen_ref: &mut dyn CodeGenerator,
+    ref_lookup: &mut RefLookup,
+    record: &mut Vec<u8>,
+    stats: &mut Stats,
+    done: &mut Vec<Generated>,
+) {
+    let primary = &batch.entries[group.primary];
+    let primary_refs = &batch.refs_pool[primary.refs_start as usize..primary.refs_end as usize];
+    let dups = &batch.dups[group.dups_start as usize..group.dups_end as usize];
+    let group_len = 1 + dups.len() as u32;
+    stats.functions += group_len;
 
-impl Worker {
-    fn new() -> Worker {
-        Worker {
-            ref_lookup: RefLookup::new(),
-            record: Vec::with_capacity(4096),
-            generator: None,
-            stats: Stats::default(),
+    if store.get(group.key, record) {
+        match decode_view(group.key, record).and_then(|view| {
+            let code = view.materialize(primary_refs)?;
+            Ok((view, code))
+        }) {
+            Ok((view, code)) => {
+                if let Err(err) = check(&module.funcs[primary.func].name, &code) {
+                    done.push((primary.func, Err(err)));
+                    return;
+                }
+                stats.hits += group_len;
+                for &dup_idx in dups {
+                    let dup = &batch.entries[dup_idx];
+                    let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
+                    let dup_code = view.materialize(dup_refs).expect("validated record decodes for dup");
+                    let res = check(&module.funcs[dup.func].name, &dup_code).map(|()| dup_code);
+                    done.push((dup.func, res));
+                }
+                done.push((primary.func, Ok(code)));
+                return;
+            }
+            Err(_) => stats.rejected += 1,
         }
     }
 
-    fn generate_group(
-        &mut self,
-        module: &Module,
-        batch: &KeyedBatch,
-        group: &KeyGroup,
-        context: &KeyContext,
-        store: &dyn RecordStore,
-        done: &mut Vec<Generated>,
-    ) {
-        let primary = &batch.entries[group.primary];
-        let primary_refs = &batch.refs_pool[primary.refs_start as usize..primary.refs_end as usize];
-        let dups = &batch.dups[group.dups_start as usize..group.dups_end as usize];
-        let group_len = 1 + dups.len() as u32;
-        self.stats.functions += group_len;
-
-        if store.get(group.key, &mut self.record) {
-            match decode_view(group.key, &self.record).and_then(|view| {
-                let code = view.materialize(primary_refs)?;
-                Ok((view, code))
-            }) {
-                Ok((view, code)) => {
-                    if let Err(err) = check(&module.funcs[primary.func].name, &code) {
-                        done.push((primary.func, Err(err)));
-                        return;
-                    }
-                    self.stats.hits += group_len;
-                    for &dup_idx in dups {
-                        let dup = &batch.entries[dup_idx];
-                        let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
-                        let dup_code = view.materialize(dup_refs).expect("validated record decodes for dup");
-                        let res = check(&module.funcs[dup.func].name, &dup_code).map(|()| dup_code);
-                        done.push((dup.func, res));
-                    }
-                    done.push((primary.func, Ok(code)));
-                    return;
-                }
-                Err(_) => self.stats.rejected += 1,
-            }
-        }
-
-        self.stats.misses += group_len;
-        store.missed(group.key, &module.funcs[primary.func].name);
-        let gen_ref = self
-            .generator
-            .get_or_insert_with(|| nanorust_backend::code_generator(context.target));
-        let code = match gen_ref.compile_function(module, FuncId::new(primary.func), context.opt) {
-            Ok(code) => code,
-            Err(err) => {
-                done.push((primary.func, Err(err)));
-                return;
-            }
-        };
-        if let Err(err) = check(&module.funcs[primary.func].name, &code) {
+    stats.misses += group_len;
+    store.missed(group.key, &module.funcs[primary.func].name);
+    let code = match gen_ref.compile_function(module, FuncId::new(primary.func), context.opt) {
+        Ok(code) => code,
+        Err(err) => {
             done.push((primary.func, Err(err)));
             return;
         }
-        let encoded_ok = if primary_refs.len() <= 24 {
-            encode(
-                group.key,
-                &code,
-                |symbol| primary_refs.iter().position(|&r| r == symbol).map(|i| i as u32),
-                &mut self.record,
-            )
-        } else {
-            self.ref_lookup.populate(primary_refs);
-            let ref_lookup = &self.ref_lookup;
-            encode(group.key, &code, |symbol| ref_lookup.lookup(symbol), &mut self.record)
-        };
-        if encoded_ok {
-            store.put(group.key, &self.record);
-        } else {
-            self.stats.unencodable += group_len;
-        }
-        for &dup_idx in dups {
-            let dup = &batch.entries[dup_idx];
-            let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
-            let dup_code = if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
-                remapped
-            } else {
-                match gen_ref.compile_function(module, FuncId::new(dup.func), context.opt) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        done.push((dup.func, Err(err)));
-                        continue;
-                    }
-                }
-            };
-            let res = check(&module.funcs[dup.func].name, &dup_code).map(|()| dup_code);
-            done.push((dup.func, res));
-        }
-        done.push((primary.func, Ok(code)));
+    };
+    if let Err(err) = check(&module.funcs[primary.func].name, &code) {
+        done.push((primary.func, Err(err)));
+        return;
     }
+    let encoded_ok = if primary_refs.len() <= 24 {
+        encode(
+            group.key,
+            &code,
+            |symbol| primary_refs.iter().position(|&r| r == symbol).map(|i| i as u32),
+            record,
+        )
+    } else {
+        ref_lookup.populate(primary_refs);
+        encode(group.key, &code, |symbol| ref_lookup.lookup(symbol), record)
+    };
+    if encoded_ok {
+        store.put(group.key, record);
+    } else {
+        stats.unencodable += group_len;
+    }
+    for &dup_idx in dups {
+        let dup = &batch.entries[dup_idx];
+        let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
+        let dup_code = if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
+            remapped
+        } else {
+            match gen_ref.compile_function(module, FuncId::new(dup.func), context.opt) {
+                Ok(c) => c,
+                Err(err) => {
+                    done.push((dup.func, Err(err)));
+                    continue;
+                }
+            }
+        };
+        let res = check(&module.funcs[dup.func].name, &dup_code).map(|()| dup_code);
+        done.push((dup.func, res));
+    }
+    done.push((primary.func, Ok(code)));
 }
 
 pub fn generate_functions_threads(
@@ -551,38 +565,89 @@ pub fn generate_functions_threads(
     let group_count = batch.groups.len();
     let mut parts: Vec<(Vec<Generated>, Stats)> = Vec::new();
     if threads == 1 || group_count <= CHUNK_FUNCTIONS {
-        let mut worker = Worker::new();
+        let mut local_stats = Stats::default();
         let mut done: Vec<Generated> = Vec::with_capacity(batch.entries.len());
-        for gid in 0..group_count {
-            worker.generate_group(module, &batch, &batch.groups[gid], context, store, &mut done);
-        }
-        parts.push((done, worker.stats));
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let worker_count = threads.min(group_count.div_ceil(CHUNK_FUNCTIONS));
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..worker_count)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut worker = Worker::new();
-                        let mut done: Vec<Generated> = Vec::new();
-                        loop {
-                            let start = next.fetch_add(CHUNK_FUNCTIONS, std::sync::atomic::Ordering::Relaxed);
-                            if start >= group_count {
-                                break;
-                            }
-                            for gid in start..(start + CHUNK_FUNCTIONS).min(group_count) {
-                                worker.generate_group(module, &batch, &batch.groups[gid], context, store, &mut done);
-                            }
-                        }
-                        (done, worker.stats)
-                    })
-                })
-                .collect();
-            for worker in workers {
-                parts.push(worker.join().expect("codegen worker panicked"));
-            }
+        nanorust_backend::with_pooled_generator(context.target, 0, true, |gen_ref| {
+            LOCAL_WORKER_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let (ref_lookup, record) = &mut *scratch;
+                for gid in 0..group_count {
+                    generate_group(
+                        module,
+                        &batch,
+                        &batch.groups[gid],
+                        context,
+                        store,
+                        gen_ref,
+                        ref_lookup,
+                        record,
+                        &mut local_stats,
+                        &mut done,
+                    );
+                }
+            });
         });
+        parts.push((done, local_stats));
+    } else {
+        let mut order: Vec<usize> = (0..group_count).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let fa = batch.entries[batch.groups[a].primary].func;
+            let fb = batch.entries[batch.groups[b].primary].func;
+            let wa = module.funcs[fa]
+                .body
+                .as_ref()
+                .map_or(0, |body| body.insts.len() + body.blocks.len() * 4);
+            let wb = module.funcs[fb]
+                .body
+                .as_ref()
+                .map_or(0, |body| body.insts.len() + body.blocks.len() * 4);
+            wb.cmp(&wa).then_with(|| a.cmp(&b))
+        });
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worker_count = threads.min(group_count);
+        let worker_parts: Vec<std::sync::Mutex<(Vec<Generated>, Stats)>> = (0..worker_count)
+            .map(|_| std::sync::Mutex::new((Vec::new(), Stats::default())))
+            .collect();
+        nanorust_backend::run_scoped_workers(worker_count, &|worker_id, keep_local| {
+            let mut local_stats = Stats::default();
+            let mut done: Vec<Generated> = Vec::new();
+            nanorust_backend::with_pooled_generator(context.target, worker_id, keep_local, |gen_ref| {
+                let mut run_loop = |ref_lookup: &mut RefLookup, record: &mut Vec<u8>| loop {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= group_count {
+                        break;
+                    }
+                    let gid = order[pos];
+                    generate_group(
+                        module,
+                        &batch,
+                        &batch.groups[gid],
+                        context,
+                        store,
+                        gen_ref,
+                        ref_lookup,
+                        record,
+                        &mut local_stats,
+                        &mut done,
+                    );
+                };
+                if keep_local {
+                    LOCAL_WORKER_SCRATCH.with(|cell| {
+                        let mut scratch = cell.borrow_mut();
+                        let (ref_lookup, record) = &mut *scratch;
+                        run_loop(ref_lookup, record);
+                    });
+                } else {
+                    let mut ref_lookup = RefLookup::new();
+                    let mut record = Vec::new();
+                    run_loop(&mut ref_lookup, &mut record);
+                }
+            });
+            *worker_parts[worker_id].lock().expect("codegen worker result lock") = (done, local_stats);
+        });
+        for slot in worker_parts {
+            parts.push(slot.into_inner().expect("codegen worker result unlock"));
+        }
     }
     let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
     let mut first_error: Option<(usize, BackendError)> = None;

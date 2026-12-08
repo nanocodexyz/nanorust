@@ -1117,14 +1117,9 @@ struct BlockLiveness {
 const FL_DEAD: u8 = 1;
 const FL_NO_CF: u8 = 2;
 
+#[inline(always)]
 fn preg_set_gpr_mask(set: nanorust_codegen::PRegSet) -> u16 {
-    let mut mask = 0u16;
-    for reg in 0..16u8 {
-        if set.contains(PReg::new(RegClass::Int, reg)) {
-            mask |= 1u16 << reg;
-        }
-    }
-    mask
+    (set.0 & 0xffff) as u16
 }
 
 impl BlockLiveness {
@@ -1207,22 +1202,7 @@ impl BlockLiveness {
                     }
                 }
                 _ => {
-                    let pregs = allocation.inst_pregs(i);
-                    let mut cursor = 0usize;
-                    let mut used = 0u16;
-                    let mut defined = 0u16;
-                    let mut copy = insts[i as usize];
-                    copy.visit(&mut |_, role| {
-                        let p = pregs[cursor];
-                        cursor += 1;
-                        if p.class() == RegClass::Int {
-                            let bit = 1u16 << p.index();
-                            match role {
-                                nanorust_codegen::OperandKind::Use | nanorust_codegen::OperandKind::Mod => used |= bit,
-                                nanorust_codegen::OperandKind::Def => defined |= bit,
-                            }
-                        }
-                    });
+                    let (used, defined) = insts[i as usize].gpr_use_def(allocation.inst_pregs(i));
                     live_gpr = (live_gpr & !defined) | used;
                 }
             }
@@ -3037,15 +3017,7 @@ fn emit_insts(
             return;
         }
         let mut physical = code.func.insts[inst as usize];
-        let pregs = allocation.inst_pregs(inst);
-        if !pregs.is_empty() {
-            let mut cursor = 0usize;
-            physical.visit(&mut |reg, _| {
-                *reg = Reg::Physical(pregs[cursor]);
-                cursor += 1;
-            });
-            assert!(cursor == pregs.len(), "operand order is stable");
-        }
+        physical.instantiate(allocation.inst_pregs(inst));
         let jcc_cond_override = override_jcc.take();
         match &mut physical {
             MInst::Jmp { target } => *target = code.forward[*target as usize],
@@ -7405,12 +7377,7 @@ fn inst_est_bytes(inst: &MInst) -> u32 {
 
 fn phys_inst_resolved(func: &MachFunction<MInst>, allocation: &Allocation, forward: &[u32], inst: u32) -> MInst {
     let mut physical = func.insts[inst as usize];
-    let pregs = allocation.inst_pregs(inst);
-    let mut cursor = 0usize;
-    physical.visit(&mut |reg, _| {
-        *reg = Reg::Physical(pregs[cursor]);
-        cursor += 1;
-    });
+    physical.instantiate(allocation.inst_pregs(inst));
     match &mut physical {
         MInst::Jmp { target } => *target = forward[*target as usize],
         MInst::Jcc { taken, not_taken, .. } => {
@@ -8164,6 +8131,70 @@ pub fn emit_function(
         bare_ret: false,
         jcc_remap: None,
     };
+    if scratch.fast && !scratch.stencil && !armed(Canary::X86LayoutFallthrough) && !armed(Canary::X86MirrorKeepsDefs) {
+        scratch.elide_forwarded = false;
+        let block_count = func.blocks.len();
+        emitter.epilogue_label = None;
+        emitter
+            .encoder
+            .labels_reserve(block_count as u32 + tables.len() as u32 + constants.len() as u32);
+        emitter.prologue(cfi);
+        let edits = &allocation.edits;
+        let mut edit_cursor = 0usize;
+        for block_index in 0..block_count {
+            emitter.encoder.bind(Label(block_index as u32));
+            let block = func.blocks[block_index];
+            let next_block = if block_index + 1 < block_count {
+                Some(block_index as u32 + 1)
+            } else {
+                None
+            };
+            for inst in block.insts_start..block.insts_end {
+                let edit_start = edit_cursor;
+                while edit_cursor < edits.len() && edits[edit_cursor].inst == inst {
+                    edit_cursor += 1;
+                }
+                let inst_edits = &edits[edit_start..edit_cursor];
+                let raw = func.insts[inst as usize];
+                if !inst_edits.is_empty() && !matches!(raw, MInst::Trap | MInst::Unreachable) {
+                    for edit in inst_edits {
+                        if !edit.after && edit.from != edit.to {
+                            emitter.location_move(edit.class, edit.from, edit.to);
+                        }
+                    }
+                }
+                let mut physical = raw;
+                physical.instantiate(allocation.inst_pregs(inst));
+                emitter.inst(&physical, next_block);
+                if !inst_edits.is_empty() {
+                    for edit in inst_edits {
+                        if edit.after && edit.from != edit.to {
+                            emitter.location_move(edit.class, edit.from, edit.to);
+                        }
+                    }
+                }
+            }
+        }
+        for (index, table) in tables.iter().enumerate() {
+            emitter.encoder.pad_to(JUMP_TABLE_ALIGN_BYTES);
+            let base = emitter.encoder.offset();
+            emitter.encoder.bind(Label(block_count as u32 + index as u32));
+            for &target in table {
+                emitter.encoder.put_label_delta(Label(target), base);
+            }
+        }
+        if !constants.is_empty() {
+            emitter.encoder.pad_to(VECTOR_CONSTANT_ALIGN_BYTES);
+        }
+        let drop_high = armed(Canary::X86VectorConstantHalves);
+        for (index, &constant) in constants.iter().enumerate() {
+            emitter.encoder.bind(Label(block_count as u32 + tables.len() as u32 + index as u32));
+            let constant = if drop_high { constant & u128::from(u64::MAX) } else { constant };
+            emitter.encoder.put_data(&constant.to_le_bytes());
+        }
+        scratch.calls = calls;
+        return;
+    }
     if func.blocks.len() == 1 {
         emitter.encoder.labels_reserve(base_extra_labels);
         if !scratch.stencil {

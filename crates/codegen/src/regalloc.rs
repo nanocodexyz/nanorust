@@ -711,6 +711,17 @@ impl Allocator {
         out.used.0 = used_mask;
     }
 
+    fn clear_dyn_hints(&mut self) {
+        for &dirty in &self.dyn_hint_dirty {
+            let idx = dirty as usize;
+            self.dyn_hint[idx] = PREG_NONE;
+            if idx < self.dyn_hint_weight.len() {
+                self.dyn_hint_weight[idx] = 0;
+            }
+        }
+        self.dyn_hint_dirty.clear();
+    }
+
     fn try_allocate_single_block<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) -> bool {
         if !self.clobber_touched.is_empty()
             || nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorIgnoresClobbers)
@@ -729,14 +740,7 @@ impl Allocator {
             if self.dyn_hint.len() < vreg_count {
                 self.dyn_hint.resize(vreg_count, PREG_NONE);
             }
-            for &v in &self.dyn_hint_dirty {
-                let idx = v as usize;
-                self.dyn_hint[idx] = PREG_NONE;
-                if idx < self.dyn_hint_weight.len() {
-                    self.dyn_hint_weight[idx] = 0;
-                }
-            }
-            self.dyn_hint_dirty.clear();
+            self.clear_dyn_hints();
             if self.hints.len() < vreg_count {
                 self.hints.resize(vreg_count, VRegHint::EMPTY);
             }
@@ -996,10 +1000,9 @@ impl Allocator {
                 false
             };
             if has_cold && crosses_call {
-                for &dirty in &self.dyn_hint_dirty {
-                    self.dyn_hint[dirty as usize] = PREG_NONE;
+                if has_copies {
+                    self.clear_dyn_hints();
                 }
-                self.dyn_hint_dirty.clear();
                 return false;
             }
             let mut chosen = None;
@@ -1131,10 +1134,9 @@ impl Allocator {
                 }
             }
             let Some(preg) = chosen else {
-                for &dirty in &self.dyn_hint_dirty {
-                    self.dyn_hint[dirty as usize] = PREG_NONE;
+                if has_copies {
+                    self.clear_dyn_hints();
                 }
-                self.dyn_hint_dirty.clear();
                 return false;
             };
             self.homes[v_idx] = Home::Reg(preg);
@@ -1161,10 +1163,9 @@ impl Allocator {
             };
             out.operand_pregs.push(preg);
         }
-        for &dirty in &self.dyn_hint_dirty {
-            self.dyn_hint[dirty as usize] = PREG_NONE;
+        if has_copies {
+            self.clear_dyn_hints();
         }
-        self.dyn_hint_dirty.clear();
         std::mem::swap(&mut out.operand_starts, &mut self.operand_starts);
         if has_edge_args {
             self.slot_ends.clear();

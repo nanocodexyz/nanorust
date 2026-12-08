@@ -171,6 +171,37 @@ impl Knobs {
         for extra in &self.extras {
             let _ = writeln!(out, "pub fn knob_extra_{extra}() -> u64 {{ {extra} }}");
         }
+        out.push_str(
+            "#[macro_export]
+macro_rules! knob_mix {
+    ($a:expr, $b:expr) => { ($a as u64).wrapping_mul(33) ^ ($b as u64) };
+}
+pub trait KnobMetric {
+    fn metric(&self) -> u64;
+}
+#[derive(Clone, Copy)]
+pub enum KnobTag {
+    Base(u64),
+    Pair(u32, u32),
+}
+impl KnobMetric for KnobTag {
+    fn metric(&self) -> u64 {
+        match *self {
+            KnobTag::Base(v) => v,
+            KnobTag::Pair(a, b) => ((a as u64) << 16) ^ (b as u64),
+        }
+    }
+}
+pub fn knob_fold_slice<T: KnobMetric>(items: &[T], bias: u64) -> u64 {
+    let apply = |acc: u64, item: &T| knob_mix!(acc, item.metric().wrapping_add(bias));
+    let mut acc = bias;
+    for item in items {
+        acc = apply(acc, item);
+    }
+    acc
+}
+",
+        );
         if !self.moved_in_genlib {
             let _ = writeln!(out, "pub fn moved_value() -> u64 {{ {} }}", self.moved_value);
         }
@@ -197,7 +228,9 @@ fn sim_block(knobs: &Knobs) -> String {
         "pub use knobs::moved_value;\n".to_string()
     };
     format!(
-        "{SIM_BLOCK_START}{moved}#[cfg(sim_flag)]\npub const SIM_CFG: u64 = 3;\n#[cfg(not(sim_flag))]\npub const SIM_CFG: u64 = 4;\n#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\npub fn sim_knob() -> u64 {{ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ knobs::BUILT.rotate_left(32) ^ knobs::knob_version().rotate_left(40) ^ pm::sim_const!().rotate_left(44) ^ moved_value().rotate_left(50) ^ SIM_CFG.rotate_left(56) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
+        "{SIM_BLOCK_START}{moved}#[cfg(sim_flag)]\npub const SIM_CFG: u64 = 3;\n#[cfg(not(sim_flag))]\npub const SIM_CFG: u64 = 4;\n#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\nstruct SimDrop<'a>(&'a mut u64, u64);
+impl Drop for SimDrop<'_> {{ fn drop(&mut self) {{ *self.0 ^= self.1; }} }}
+pub fn sim_knob() -> u64 {{ let tags = [knobs::KnobTag::Base(knobs::knob()), knobs::KnobTag::Pair(SIM_FLIP as u32, SIM_CFG as u32)]; let mut acc = knobs::knob_fold_slice(&tags, knobs::knob_inline()); {{ let _d = SimDrop(&mut acc, knobs::knob_mix!(knobs::BUILT, knobs::knob_version())); }} acc ^ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ knobs::BUILT.rotate_left(32) ^ knobs::knob_version().rotate_left(40) ^ pm::sim_const!().rotate_left(44) ^ moved_value().rotate_left(50) ^ SIM_CFG.rotate_left(56) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
         knobs.sig_call()
     )
 }

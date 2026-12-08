@@ -125,26 +125,18 @@ fn target_slot(target: Target) -> usize {
 
 struct X86Generator {
     compiler: nanorust_x86_64::Compiler,
-    dirty_speed: bool,
 }
 
 impl X86Generator {
     fn new() -> X86Generator {
         X86Generator {
             compiler: nanorust_x86_64::Compiler::new(),
-            dirty_speed: false,
         }
     }
 
     #[inline]
     fn compile(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
         let is_local = matches!(opt, OptLevel::None | OptLevel::Template);
-        if !is_local {
-            if self.dirty_speed {
-                self.compiler = nanorust_x86_64::Compiler::new();
-            }
-            self.dirty_speed = true;
-        }
         self.compiler.local = is_local;
         let templated = if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
             nanorust_template::compile_function(module, func).ok()
@@ -274,6 +266,12 @@ impl Generator {
             Generator::X86(generator) => generator.compile(module, func, opt),
             Generator::Aarch64(generator) => generator.compile(module, func, opt),
         }
+    }
+}
+
+impl CodeGenerator for Generator {
+    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        Generator::compile_function(self, module, func, opt)
     }
 }
 
@@ -555,6 +553,14 @@ impl WorkerPool {
 fn worker_pool() -> &'static WorkerPool {
     static POOL: OnceLock<WorkerPool> = OnceLock::new();
     POOL.get_or_init(WorkerPool::new)
+}
+
+pub fn run_scoped_workers<F: Fn(usize, bool) + Sync>(workers: usize, work: &F) {
+    worker_pool().run_scoped(workers, work);
+}
+
+pub fn with_pooled_generator<R>(target: Target, worker_id: usize, keep_local: bool, f: impl FnOnce(&mut dyn CodeGenerator) -> R) -> R {
+    with_worker_generator(target, worker_id, keep_local, |generator| f(generator))
 }
 
 pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
@@ -1082,14 +1088,6 @@ pub fn write_object_with(
     write_object_sections(module, target, compiled, precompiled, false)
 }
 
-fn dotted(prefix: &str, name: &str) -> String {
-    let mut out = String::with_capacity(prefix.len() + 1 + name.len());
-    out.push_str(prefix);
-    out.push('.');
-    out.push_str(name);
-    out
-}
-
 fn resolve(
     object: &mut Object,
     module: &Module,
@@ -1152,17 +1150,29 @@ impl<'a> Sections<'a> {
         }
     }
 
-    fn get(
+    fn get_prefixed(
         &mut self,
         object: &mut Object,
         merged_name: &'a str,
-        own_name: impl FnOnce() -> String,
+        prefix: &str,
+        suffix: &str,
         kind: SectionKind,
         align: u64,
     ) -> SectionId {
         if !self.merged {
-            return object.add_section_owned(own_name(), kind, align);
+            return object.add_section_prefixed(prefix, suffix, kind, align);
         }
+        self.get_merged(object, merged_name, kind, align)
+    }
+
+    fn get_named(&mut self, object: &mut Object, name: &'a str, kind: SectionKind, align: u64) -> SectionId {
+        if !self.merged {
+            return object.add_section(name, kind, align);
+        }
+        self.get_merged(object, name, kind, align)
+    }
+
+    fn get_merged(&mut self, object: &mut Object, merged_name: &'a str, kind: SectionKind, align: u64) -> SectionId {
         if let Some(slot) = self.slot_mut(merged_name) {
             if let Some(id) = *slot {
                 let section = object.section_mut(id);
@@ -2008,13 +2018,7 @@ fn write_object_with_scratch(
                 let section = match text_section {
                     Some(id) => id,
                     None => {
-                        let id = sections.get(
-                            &mut object,
-                            ".text",
-                            || dotted(".text", &function.name),
-                            SectionKind::Text,
-                            stub_align,
-                        );
+                        let id = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, stub_align);
                         text_section = Some(id);
                         id
                     }
@@ -2045,7 +2049,7 @@ fn write_object_with_scratch(
                     let section = match text_section {
                         Some(id) => id,
                         None => {
-                            let id = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, 16);
+                            let id = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, 16);
                             text_section = Some(id);
                             id
                         }
@@ -2089,7 +2093,7 @@ fn write_object_with_scratch(
             let section = match text_section {
                 Some(id) => id,
                 None => {
-                    let id = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, align);
+                    let id = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, align);
                     text_section = Some(id);
                     id
                 }
@@ -2169,13 +2173,7 @@ fn write_object_with_scratch(
             if scratch.icf.func_stub[index] != ICF_EMPTY {
                 let code_len = stub_bytes.len() as u64;
                 any_relocs = true;
-                let section = sections.get(
-                    &mut object,
-                    ".text",
-                    || dotted(".text", &function.name),
-                    SectionKind::Text,
-                    stub_align,
-                );
+                let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, stub_align);
                 let offset = object.append(section, stub_bytes, stub_align);
                 let symbol = object.define(
                     &function.name,
@@ -2195,7 +2193,7 @@ fn write_object_with_scratch(
                     && let Some(helper) = precompiled.get(&function.name)
                 {
                     assert!(function.body.is_none(), "precompiled functions are declared without a body");
-                    let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, 16);
+                    let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, 16);
                     let offset = object.append(section, &helper.code, 16);
                     assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
                     let symbol = object.define(
@@ -2227,7 +2225,7 @@ fn write_object_with_scratch(
             if !code.relocs.is_empty() {
                 any_relocs = true;
             }
-            let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, align);
+            let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, align);
             let offset = if take_owned && object.section(section).bytes.is_empty() {
                 let sec = object.section_mut(section);
                 sec.align_bytes = sec.align_bytes.max(align);
@@ -2292,17 +2290,10 @@ fn write_object_with_scratch(
             }
             Some(_) => section_kind,
         };
-        let merged_name = custom.unwrap_or(prefix);
-        let section = sections.get(
-            &mut object,
-            merged_name,
-            || match custom {
-                None => dotted(prefix, &data.name),
-                Some(name) => name.to_string(),
-            },
-            section_kind,
-            align,
-        );
+        let section = match custom {
+            None => sections.get_prefixed(&mut object, prefix, prefix, &data.name, section_kind, align),
+            Some(name) => sections.get_named(&mut object, name, section_kind, align),
+        };
         let offset = match init {
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
             DataInit::Zeros(size) => object.append_zeros(section, *size, align),
@@ -2606,10 +2597,11 @@ fn write_object_with_scratch(
                 None
             } else {
                 let name = &module.funcs[index].name;
-                let section = sections.get(
+                let section = sections.get_prefixed(
                     &mut object,
                     ".gcc_except_table",
-                    || dotted(".gcc_except_table", name),
+                    ".gcc_except_table",
+                    name,
                     SectionKind::ReadOnly,
                     4,
                 );
@@ -2626,13 +2618,19 @@ fn write_object_with_scratch(
                     size_bytes,
                 ))
             };
-            object.add_frame(Frame {
-                function: scratch.func_symbols[index].expect("compiled functions are defined"),
-                size_bytes: code_len,
-                cfi: compiled.take_cfi(index),
-                personality,
-                lsda,
-            });
+            let function_sym = scratch.func_symbols[index].expect("compiled functions are defined");
+            if take_owned {
+                object.add_frame(Frame {
+                    function: function_sym,
+                    size_bytes: code_len,
+                    cfi: compiled.take_cfi(index),
+                    personality,
+                    lsda,
+                });
+            } else {
+                let cfi_slice = &compiled.slice()[index].as_ref().expect("compiled").cfi;
+                object.add_frame_slice(function_sym, code_len, cfi_slice, personality, lsda);
+            }
         }
     }
 

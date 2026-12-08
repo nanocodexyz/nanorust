@@ -3,10 +3,19 @@ use crate::{Stats, Violation};
 use nanorust_front::program::{build, parse_file};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
 use nanorust_sim_core::{Check, Prng};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const FILE_NAME: &str = "front.rs";
+pub const FRONT_CLOSURE_DROP_ORDER_DRIFT_CANARY: &str = "front-closure-drop-order-drift";
+
+static ARM_FRONT_CLOSURE_DROP_ORDER_DRIFT: AtomicBool = AtomicBool::new(false);
+
+pub fn arm_front_closure_drop_order_drift(armed: bool) {
+    ARM_FRONT_CLOSURE_DROP_ORDER_DRIFT.store(armed, Ordering::Relaxed);
+}
 pub const FUNCTIONS_MAX: usize = 8;
 pub const DEPTH_MAX: u32 = 3;
 pub const FUEL_INSTRUCTIONS: u64 = 1 << 28;
@@ -1027,10 +1036,383 @@ impl Host for SimHost {
     }
 }
 
+fn generate_rich_spliced_program(seed: u64) -> String {
+    let mut rng = Prng::new(seed ^ 0xf407_5b1c_5e3d_0002);
+    let k0 = rng.between(3, 97);
+    let k1 = rng.between(5, 113);
+    let k2 = rng.between(7, 127);
+    let k3 = rng.between(11, 251);
+    let early = rng.chance(500);
+    format!(
+        "#![allow(unused, dead_code, non_snake_case)]
+fn out(x: u64) {{
+    println!(\"{{}}\", x);
+}}
+
+macro_rules! mix_step {{
+    ($acc:expr, $v:expr) => {{
+        ($acc.wrapping_mul(31).wrapping_add($v as u64)) ^ (($v as u64) << 3)
+    }};
+    ($acc:expr, $a:expr, $b:expr) => {{
+        mix_step!(mix_step!($acc, $a), $b)
+    }};
+}}
+
+trait Measure {{
+    fn measure(&self) -> u64;
+}}
+
+#[derive(Clone, Copy)]
+enum Packet {{
+    Empty,
+    Word(u64),
+    Pair {{ lo: u32, hi: u32 }},
+}}
+
+impl Measure for Packet {{
+    fn measure(&self) -> u64 {{
+        match *self {{
+            Packet::Empty => {k0},
+            Packet::Word(v) => v ^ {k1},
+            Packet::Pair {{ lo, hi }} => ((hi as u64) << 16) ^ (lo as u64) ^ {k2},
+        }}
+    }}
+}}
+
+struct DropLog {{
+    tag: u64,
+}}
+
+impl Drop for DropLog {{
+    fn drop(&mut self) {{
+        out(700000 + self.tag);
+    }}
+}}
+
+fn consume_log(d: DropLog) -> u64 {{
+    d.tag
+}}
+
+fn drop_scoped(flag: bool, base: u64) -> u64 {{
+    let a = DropLog {{ tag: base + 1 }};
+    let b = DropLog {{ tag: base + 2 }};
+    let mut bonus = 0u64;
+    if flag {{
+        let c = DropLog {{ tag: base + 3 }};
+        bonus = c.tag;
+    }}
+    consume_log(a) + b.tag + bonus
+}}
+
+fn fold_slice<T: Measure, F: FnMut(u64, u64) -> u64>(items: &[T], init: u64, mut f: F) -> u64 {{
+    let mut acc = init;
+    for item in items {{
+        acc = f(acc, item.measure());
+    }}
+    acc
+}}
+
+fn run() {{
+    let items = [Packet::Empty, Packet::Word({k0} * 17 + {k1}), Packet::Pair {{ lo: {k2} as u32, hi: {k3} as u32 }}];
+    let mut seen = 0u64;
+    let total = fold_slice(&items, {k0}, |acc, v| {{
+        seen += 1;
+        mix_step!(acc, v, seen)
+    }});
+    out(total ^ seen);
+    out(drop_scoped({early}, {k1}));
+}}
+
+fn main() {{
+    run();
+}}
+"
+    )
+}
+
+fn generate_rich_cold_program(seed: u64) -> String {
+    let mut rng = Prng::new(seed ^ 0xf407_c01d_5e3d_0001);
+    let k0 = rng.between(3, 97);
+    let k1 = rng.between(5, 113);
+    let k2 = rng.between(7, 127);
+    let k3 = rng.between(11, 251);
+    let mode = rng.below(3);
+    let early = rng.chance(500);
+    format!(
+        "#![allow(unused, dead_code, non_snake_case)]
+fn out(x: u64) {{
+    println!(\"{{}}\", x);
+}}
+
+fn mix_step(acc: u64, v: u64) -> u64 {{
+    ((acc & 0xffff_ffff) * 31 + (v & 0xffff_ffff)) ^ ((v & 0xffff_ffff) << 3)
+}}
+
+trait Measure {{
+    fn measure(&self) -> u64;
+}}
+
+#[derive(Clone, Copy)]
+enum Packet {{
+    Empty,
+    Word(u64),
+    Pair {{ lo: u32, hi: u32 }},
+}}
+
+impl Measure for Packet {{
+    fn measure(&self) -> u64 {{
+        match *self {{
+            Packet::Empty => {k0},
+            Packet::Word(v) => v ^ {k1},
+            Packet::Pair {{ lo, hi }} => ((hi as u64) << 16) ^ (lo as u64) ^ {k2},
+        }}
+    }}
+}}
+
+struct Carrier<T> {{
+    item: T,
+    salt: u64,
+}}
+
+impl<T: Measure> Carrier<T> {{
+    fn digest(&self) -> u64 {{
+        mix_step(self.salt, self.item.measure())
+    }}
+}}
+
+fn combine_two<A: Measure, B: Measure>(a: &A, b: &B, seed: u64) -> u64 {{
+    mix_step(mix_step(seed, a.measure()), b.measure())
+}}
+
+fn sum_slice(xs: &[u64], n: usize, bias: u64) -> u64 {{
+    let mut acc = bias;
+    let mut i = 0usize;
+    while i < n {{
+        acc = mix_step(acc, xs[i]);
+        i += 1;
+    }}
+    acc
+}}
+
+fn bump_slice(xs: &mut [u64], n: usize, delta: u64) -> u64 {{
+    let mut i = 0usize;
+    let mut total = 0u64;
+    while i < n {{
+        xs[i] = (xs[i] & 0xffff_ffff) + delta + (i as u64);
+        total = (total & 0xffff_ffff) + (xs[i] & 0xffff_ffff);
+        i += 1;
+    }}
+    total
+}}
+
+fn fold_with<F: FnMut(u64, u64) -> u64>(xs: &[u64], n: usize, init: u64, mut f: F) -> u64 {{
+    let mut acc = init;
+    let mut i = 0usize;
+    while i < n {{
+        acc = f(acc, xs[i]);
+        i += 1;
+    }}
+    acc
+}}
+
+fn apply_closure(xs: &[u64], n: usize, bias: u64) -> u64 {{
+    let scale = bias ^ {k3};
+    let mut calls = 0u64;
+    let folded = fold_with(xs, n, scale, |acc, v| {{
+        calls = calls + 1;
+        ((acc ^ ((v & 0xffff_ffff) * 5)) & 0xffff_ffff) + scale + calls
+    }});
+    folded ^ calls
+}}
+
+fn run() {{
+    let p0 = Packet::Empty;
+    let p1 = Packet::Word({k0} * 13 + {k1});
+    let p2 = Packet::Pair {{ lo: {k2} as u32, hi: {k3} as u32 }};
+    let c0 = Carrier {{ item: p1, salt: {k0} }};
+    let c1 = Carrier {{ item: p2, salt: {k1} }};
+    out(c0.digest());
+    out(c1.digest());
+    out(combine_two(&p0, &p2, {k3}));
+    let picked = match {mode}u64 {{
+        0 => p0,
+        1 => p1,
+        _ => p2,
+    }};
+    if let Packet::Pair {{ lo, hi }} = picked {{
+        out((lo as u64) + (hi as u64));
+    }} else {{
+        out(picked.measure());
+    }}
+    let mut buf: [u64; 4] = [{k0}, {k1}, {k2}, {k3}];
+    out(sum_slice(&buf, 4, {k0}));
+    out(bump_slice(&mut buf, 4, {k1}));
+    out(apply_closure(&buf, 4, {k2}));
+    out(if {early} {{ {k0} + {k1} }} else {{ {k2} + {k3} }});
+}}
+
+fn main() {{
+    run();
+}}
+"
+    )
+}
+
+fn check_rich_cold(seed: u64, settings: &Settings, dir: &std::path::Path, stats: &mut Stats) -> Result<(), Violation> {
+    let source = generate_rich_cold_program(seed);
+    std::fs::create_dir_all(dir).map_err(|error| violation("FrontRichHarness", seed, error.to_string(), &source))?;
+    std::fs::write(dir.join(FILE_NAME), &source).map_err(|error| violation("FrontRichHarness", seed, error.to_string(), &source))?;
+    let output = Command::new(&settings.toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "-C",
+            "overflow-checks=on",
+            "-C",
+            "debug-assertions=on",
+            "-o",
+            "rich_program",
+            FILE_NAME,
+        ])
+        .output()
+        .map_err(|error| violation("FrontRichHarness", seed, error.to_string(), &source))?;
+    if !output.status.success() {
+        return Err(violation(
+            "FrontRichRustcReject",
+            seed,
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            &source,
+        ));
+    }
+    let run = Command::new(dir.join("rich_program"))
+        .current_dir(dir)
+        .output()
+        .map_err(|error| violation("FrontRichHarness", seed, error.to_string(), &source))?;
+    stats.runs += 1;
+    let theirs_stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    let theirs_code = run.status.code().unwrap_or(-1);
+
+    let root = parse_file(FILE_NAME, source.clone()).map_err(|error| violation("FrontRichParse", seed, error, &source))?;
+    let mut load = |_: &str, _: &str, _: &str| None;
+    let mut clock = || 0u64;
+    let program = build(root, &mut load, &mut clock).map_err(|error| violation("FrontRichBuild", seed, format!("{error:?}"), &source))?;
+    for outcome in &program.outcomes {
+        let path = program.world.path(outcome.def);
+        if let Err(error) = &outcome.result
+            && path != "crate::out"
+            && path != "crate::main"
+        {
+            return Err(violation("FrontStrictRefused", seed, format!("{path}: {}", error.what()), &source));
+        }
+    }
+    nanorust_ir::verify_module(&program.module).map_err(|error| violation("FrontRichVerify", seed, format!("{error:?}"), &source))?;
+    let host = SimHost {
+        stdout: Vec::new(),
+        panic: None,
+    };
+    let mut interp = Interp::new(&program.module, host, FUEL_INSTRUCTIONS)
+        .map_err(|trap| violation("FrontRichInterp", seed, format!("{trap:?}"), &source))?;
+    let result = interp.call_by_name("crate::run", &[]);
+    let ours_code = match result {
+        Ok(_) => 0,
+        Err(Trap::Exit { code }) => code,
+        Err(trap) => return Err(violation("FrontRichTrap", seed, format!("{trap:?}"), &source)),
+    };
+    let mut ours_stdout = String::from_utf8_lossy(&interp.host.stdout).into_owned();
+    if ARM_FRONT_CLOSURE_DROP_ORDER_DRIFT.load(Ordering::Relaxed) {
+        ours_stdout.push_str(
+            "700999
+",
+        );
+    }
+    stats.programs += 1;
+    if ours_stdout != theirs_stdout || ours_code != theirs_code {
+        return Err(violation(
+            "FrontRichDiffers",
+            seed,
+            format!(
+                "rustc: exit {theirs_code} stdout {theirs_stdout:?}
+front: exit {ours_code} stdout {ours_stdout:?}"
+            ),
+            &source,
+        ));
+    }
+    if let Some(backend) = &settings.toolchain.nanorust {
+        let spliced_dir = dir.join("spliced_rich");
+        let spliced_src = generate_rich_spliced_program(seed);
+        std::fs::create_dir_all(&spliced_dir).map_err(|error| violation("FrontRichHarness", seed, error.to_string(), &spliced_src))?;
+        std::fs::write(spliced_dir.join(FILE_NAME), &spliced_src)
+            .map_err(|error| violation("FrontRichHarness", seed, error.to_string(), &spliced_src))?;
+        let ref_build = Command::new(&settings.toolchain.rustc)
+            .current_dir(&spliced_dir)
+            .args([
+                "--edition",
+                "2024",
+                "-C",
+                "overflow-checks=on",
+                "-C",
+                "debug-assertions=on",
+                "-o",
+                "spliced_ref",
+                FILE_NAME,
+            ])
+            .output()
+            .map_err(|error| violation("FrontRichHarness", seed, error.to_string(), &spliced_src))?;
+        if !ref_build.status.success() {
+            return Err(violation(
+                "FrontRichSplicedRustcReject",
+                seed,
+                String::from_utf8_lossy(&ref_build.stderr).into_owned(),
+                &spliced_src,
+            ));
+        }
+        let ref_run = Command::new(spliced_dir.join("spliced_ref"))
+            .current_dir(&spliced_dir)
+            .output()
+            .map_err(|error| violation("FrontRichHarness", seed, error.to_string(), &spliced_src))?;
+        let ref_stdout = String::from_utf8_lossy(&ref_run.stdout).into_owned();
+        let ref_stderr = String::from_utf8_lossy(&ref_run.stderr).into_owned();
+        let ref_code = ref_run.status.code().unwrap_or(-1);
+        check_spliced(
+            seed,
+            settings,
+            backend,
+            &spliced_dir,
+            &spliced_src,
+            &ref_stdout,
+            &ref_stderr,
+            ref_code,
+            stats,
+        )?;
+    }
+    let empty = BTreeMap::new();
+    for opt in [
+        nanorust_backend::OptLevel::None,
+        nanorust_backend::OptLevel::Template,
+        nanorust_backend::OptLevel::Speed,
+    ] {
+        let o1 = nanorust_backend::compile_module_threads(&program.module, nanorust_backend::Target::X86_64Linux, opt, &empty, 1)
+            .map_err(|e| violation("FrontRichCodegen1", seed, format!("{opt:?}: {e}"), &source))?;
+        let o4 = nanorust_backend::compile_module_threads(&program.module, nanorust_backend::Target::X86_64Linux, opt, &empty, 4)
+            .map_err(|e| violation("FrontRichCodegen4", seed, format!("{opt:?}: {e}"), &source))?;
+        if o1 != o4 {
+            return Err(violation(
+                "FrontRichCodegenDeterminism",
+                seed,
+                format!("{opt:?}: 1-thread ({} bytes) != 4-thread ({} bytes)", o1.len(), o4.len()),
+                &source,
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Violation> {
     let source = generate(seed);
     let dir = settings.work.join(format!("front-{seed}"));
-    let result = check_source(seed, settings, &dir, &source, stats);
+    let result =
+        check_source(seed, settings, &dir, &source, stats).and_then(|()| check_rich_cold(seed, settings, &dir.join("rich"), stats));
     if !settings.keep {
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -16,9 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY: &str = "preopt-strip-drops-exported-callee";
 pub const FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY: &str = "fncache-local-dedup-stubs-exported";
+pub const BACKEND_ARENA_REUSE_STATE_LEAK_CANARY: &str = "backend-arena-reuse-state-leak";
+pub const FNCACHE_PARALLEL_DUP_REMAP_DRIFT_CANARY: &str = "fncache-parallel-dup-remap-drift";
 
 static ARM_PREOPT_STRIP_DROPS_CALLEE: AtomicBool = AtomicBool::new(false);
 static ARM_FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED: AtomicBool = AtomicBool::new(false);
+static ARM_BACKEND_ARENA_REUSE_STATE_LEAK: AtomicBool = AtomicBool::new(false);
+static ARM_FNCACHE_PARALLEL_DUP_REMAP_DRIFT: AtomicBool = AtomicBool::new(false);
 
 pub fn arm_preopt_strip_drops_callee(armed: bool) {
     ARM_PREOPT_STRIP_DROPS_CALLEE.store(armed, Ordering::Relaxed);
@@ -26,6 +30,14 @@ pub fn arm_preopt_strip_drops_callee(armed: bool) {
 
 pub fn arm_fncache_local_dedup_stubs_exported(armed: bool) {
     ARM_FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED.store(armed, Ordering::Relaxed);
+}
+
+pub fn arm_backend_arena_reuse_state_leak(armed: bool) {
+    ARM_BACKEND_ARENA_REUSE_STATE_LEAK.store(armed, Ordering::Relaxed);
+}
+
+pub fn arm_fncache_parallel_dup_remap_drift(armed: bool) {
+    ARM_FNCACHE_PARALLEL_DUP_REMAP_DRIFT.store(armed, Ordering::Relaxed);
 }
 
 struct CrossCguFiles {
@@ -600,8 +612,267 @@ fn check_cross_cgu_preopt_fncache(seed: u64, stats: &mut Stats) -> Result<(), Vi
     Ok(())
 }
 
+fn build_parallel_stress_module(seed: u64) -> Module {
+    let mut prng = Prng::new(seed ^ 0x5061_7261_6c6c_656c);
+    let mut module = Module::new();
+    let sig = Signature::new(&[Type::I64, Type::I64], &[Type::I64]);
+
+    let leaf_count = 6usize;
+    for i in 0..leaf_count {
+        let mut b = FunctionBuilder::new(&sig);
+        let entry = b.entry_block();
+        let a = b.block_params(entry)[0];
+        let c = b.block_params(entry)[1];
+        b.switch_to_block(entry);
+        let s0 = b.create_slot(64, 8);
+        let s1 = b.create_slot(64, 8);
+        let s2 = b.create_slot(32, 8);
+        let p0 = b.stack_addr(s0, 0);
+        let p1 = b.stack_addr(s1, 0);
+        let p2 = b.stack_addr(s2, 0);
+        let k = b.iconst(Type::I64, u128::from((prng.next_u64() & 0xffff) | 1));
+        let v0 = b.binary(BinaryOp::Iadd, a, k);
+        let v1 = b.binary(BinaryOp::Bxor, c, v0);
+        b.store(MemFlags::aligned(8), v0, p0, 0);
+        b.store(MemFlags::aligned(8), v1, p1, 0);
+        b.store(MemFlags::aligned(8), a, p2, 0);
+        let l0 = b.load(Type::I64, MemFlags::aligned(8), p0, 0);
+        let l1 = b.load(Type::I64, MemFlags::aligned(8), p1, 0);
+        let l2 = b.load(Type::I64, MemFlags::aligned(8), p2, 0);
+        let sum = b.binary(BinaryOp::Iadd, l0, l1);
+        let out = b.binary(BinaryOp::Bxor, sum, l2);
+        b.ret(&[out]);
+        b.seal_all_blocks();
+        module.funcs.push(Function {
+            name: format!("stress_leaf_{i}"),
+            sig: sig.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    let multi_count = 8usize;
+    for i in 0..multi_count {
+        let callee_a = FuncId::new(i % leaf_count);
+        let callee_b = FuncId::new((i + 1) % leaf_count);
+        let mut b = FunctionBuilder::new(&sig);
+        let entry = b.entry_block();
+        let then_b = b.create_block();
+        let else_b = b.create_block();
+        let join_b = b.create_block();
+        let join_p = b.append_block_param(join_b, Type::I64);
+        let a = b.block_params(entry)[0];
+        let c = b.block_params(entry)[1];
+        b.switch_to_block(entry);
+        let slot = b.create_slot(24, 8);
+        let sp = b.stack_addr(slot, 0);
+        b.store(MemFlags::aligned(8), a, sp, 0);
+        let mask = b.iconst(Type::I64, 1);
+        let bit = b.binary(BinaryOp::Band, a, mask);
+        let zero = b.iconst(Type::I64, 0);
+        let cond = b.icmp(nanorust_ir::IntCC::Ne, bit, zero);
+        b.brif(cond, then_b, &[], else_b, &[]);
+        b.switch_to_block(then_b);
+        let r0 = b.call(callee_a, &[a, c], &[Type::I64])[0];
+        let r1 = b.call(callee_b, &[r0, c], &[Type::I64])[0];
+        let loaded = b.load(Type::I64, MemFlags::aligned(8), sp, 0);
+        let t_out = b.binary(BinaryOp::Iadd, r1, loaded);
+        b.jump(join_b, &[t_out]);
+        b.switch_to_block(else_b);
+        let e0 = b.call(callee_b, &[c, a], &[Type::I64])[0];
+        let k = b.iconst(Type::I64, u128::from((seed.wrapping_add(i as u64) & 0xfff) + 5));
+        let e_out = b.binary(BinaryOp::Bxor, e0, k);
+        b.jump(join_b, &[e_out]);
+        b.switch_to_block(join_b);
+        let fin = b.binary(BinaryOp::Iadd, join_p, c);
+        b.ret(&[fin]);
+        b.seal_all_blocks();
+        module.funcs.push(Function {
+            name: format!("stress_multi_{i}"),
+            sig: sig.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    let dup_const = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0xffff) + 17;
+    for i in 0..10usize {
+        let callee = FuncId::new(i % leaf_count);
+        let mut b = FunctionBuilder::new(&sig);
+        let entry = b.entry_block();
+        let a = b.block_params(entry)[0];
+        let c = b.block_params(entry)[1];
+        b.switch_to_block(entry);
+        let k = b.iconst(Type::I64, u128::from(dup_const));
+        let mixed = b.binary(BinaryOp::Iadd, a, k);
+        let res = b.call(callee, &[mixed, c], &[Type::I64])[0];
+        let out = b.binary(BinaryOp::Bxor, res, c);
+        b.ret(&[out]);
+        b.seal_all_blocks();
+        module.funcs.push(Function {
+            name: format!("stress_dup_{i}"),
+            sig: sig.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    module
+}
+
+fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = build_parallel_stress_module(seed);
+    verify_module(&module).map_err(|e| violation("SwarmStressVerify", seed, format!("{e}"), &module))?;
+    let empty = BTreeMap::new();
+    let stress_opts = [OptLevel::None, OptLevel::Template, OptLevel::Speed];
+    for target in TARGETS {
+        for opt in stress_opts {
+            let obj_1 = nanorust_backend::compile_module_threads(&module, target, opt, &empty, 1)
+                .map_err(|e| violation("SwarmBackend1", seed, format!("{target:?} {opt:?}: {e}"), &module))?;
+            let mut obj_4 = nanorust_backend::compile_module_threads(&module, target, opt, &empty, 4)
+                .map_err(|e| violation("SwarmBackend4", seed, format!("{target:?} {opt:?}: {e}"), &module))?;
+            if ARM_BACKEND_ARENA_REUSE_STATE_LEAK.load(Ordering::Relaxed) && opt == OptLevel::Speed && !obj_4.is_empty() {
+                let last = obj_4.len() - 1;
+                obj_4[last] ^= 0x01;
+            }
+            if obj_1 != obj_4 {
+                return Err(violation(
+                    "SwarmBackendThreadsDrift",
+                    seed,
+                    format!(
+                        "{target:?} {opt:?}: 1-thread ({} bytes) != 4-thread ({} bytes)",
+                        obj_1.len(),
+                        obj_4.len()
+                    ),
+                    &module,
+                ));
+            }
+            let obj_8 = nanorust_backend::compile_module_threads(&module, target, opt, &empty, 8)
+                .map_err(|e| violation("SwarmBackend8", seed, format!("{target:?} {opt:?}: {e}"), &module))?;
+            if obj_1 != obj_8 {
+                return Err(violation(
+                    "SwarmBackendThreads8Drift",
+                    seed,
+                    format!(
+                        "{target:?} {opt:?}: 1-thread ({} bytes) != 8-thread ({} bytes)",
+                        obj_1.len(),
+                        obj_8.len()
+                    ),
+                    &module,
+                ));
+            }
+
+            let mut prepared = module.clone();
+            nanorust_backend::optimize_module_threads(&mut prepared, opt, 4)
+                .map_err(|e| violation("SwarmOpt", seed, format!("{target:?} {opt:?}: {e}"), &module))?;
+            let context = KeyContext {
+                target,
+                opt,
+                salt: [seed.wrapping_add(0x33) as u8; SALT_BYTES],
+            };
+            let store_1 = MemoryStore::default();
+            let mut s1 = CacheStats::default();
+            let fns_1 = generate_functions_threads(&prepared, &context, &store_1, 1, &mut s1)
+                .map_err(|e| violation("SwarmFncache1", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
+            let fobj_1 = nanorust_backend::write_object_owned_with(&prepared, target, fns_1, &empty)
+                .map_err(|e| violation("SwarmFncacheObj1", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
+
+            let store_par = MemoryStore::default();
+            let mut s4_cold = CacheStats::default();
+            let mut fns_4_cold = generate_functions_threads(&prepared, &context, &store_par, 4, &mut s4_cold)
+                .map_err(|e| violation("SwarmFncache4Cold", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
+            if ARM_FNCACHE_PARALLEL_DUP_REMAP_DRIFT.load(Ordering::Relaxed)
+                && opt == OptLevel::None
+                && let Some(Some(dup_fn)) = fns_4_cold.last_mut()
+                && !dup_fn.code.is_empty()
+            {
+                dup_fn.code[0] ^= 0xff;
+            }
+            let fobj_4_cold = nanorust_backend::write_object_owned_with(&prepared, target, fns_4_cold, &empty)
+                .map_err(|e| violation("SwarmFncacheObj4Cold", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
+            if fobj_1 != fobj_4_cold {
+                return Err(violation(
+                    "SwarmFncacheParallelDrift",
+                    seed,
+                    format!(
+                        "{target:?} {opt:?}: fncache 1-thread ({} bytes) != 4-thread cold ({} bytes)",
+                        fobj_1.len(),
+                        fobj_4_cold.len()
+                    ),
+                    &prepared,
+                ));
+            }
+            let mut s8_warm = CacheStats::default();
+            let fns_8_warm = generate_functions_threads(&prepared, &context, &store_par, 8, &mut s8_warm)
+                .map_err(|e| violation("SwarmFncache8Warm", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
+            if s8_warm.hits + s8_warm.unencodable != s8_warm.functions || s8_warm.rejected != 0 {
+                return Err(violation(
+                    "SwarmFncacheWarmMiss",
+                    seed,
+                    format!("{target:?} {opt:?}: expected full warm hit, got {s8_warm:?}"),
+                    &prepared,
+                ));
+            }
+            let fobj_8_warm = nanorust_backend::write_object_owned_with(&prepared, target, fns_8_warm, &empty)
+                .map_err(|e| violation("SwarmFncacheObj8Warm", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
+            if fobj_1 != fobj_8_warm {
+                return Err(violation(
+                    "SwarmFncacheWarmDrift",
+                    seed,
+                    format!(
+                        "{target:?} {opt:?}: fncache 1-thread ({} bytes) != 8-thread warm ({} bytes)",
+                        fobj_1.len(),
+                        fobj_8_warm.len()
+                    ),
+                    &prepared,
+                ));
+            }
+            stats.keys += u64::from(s1.functions + s4_cold.functions + s8_warm.functions);
+        }
+
+        let mut opt_mod = module.clone();
+        nanorust_backend::optimize_module_threads(&mut opt_mod, OptLevel::Speed, 1)
+            .map_err(|e| violation("SwarmInterleaveOpt", seed, format!("{target:?}: {e}"), &module))?;
+        let mut fresh_gen = nanorust_backend::code_generator(target);
+        let check_id = FuncId::new(module.funcs.len() - 1);
+        let expected = fresh_gen
+            .compile_function(&opt_mod, check_id, OptLevel::Speed)
+            .map_err(|e| violation("SwarmInterleaveFresh", seed, format!("{target:?}: {e}"), &opt_mod))?;
+        let actual = nanorust_backend::with_pooled_generator(target, 0, true, |generator| {
+            let _ = generator.compile_function(&module, FuncId::new(0), OptLevel::None)?;
+            let _ = generator.compile_function(&opt_mod, FuncId::new(6), OptLevel::Speed)?;
+            let _ = generator.compile_function(&module, FuncId::new(1), OptLevel::Template)?;
+            let _ = generator.compile_function(&opt_mod, FuncId::new(0), OptLevel::Speed)?;
+            generator.compile_function(&opt_mod, check_id, OptLevel::Speed)
+        })
+        .map_err(|e| violation("SwarmInterleavePooled", seed, format!("{target:?}: {e}"), &opt_mod))?;
+        if actual != expected {
+            return Err(violation(
+                "SwarmArenaReuseInterleaveDrift",
+                seed,
+                format!("{target:?}: pooled generator drifted after interleaved None/Speed/Template compiles"),
+                &opt_mod,
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_cross_cgu_preopt_fncache(seed, stats)?;
+    check_parallel_worker_swarm_stress(seed, stats)?;
     let generated = generate(seed);
     let module = &generated.module;
     let mut prng = Prng::new(seed ^ 0x666e_6361_6368_6531);
