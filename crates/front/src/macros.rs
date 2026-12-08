@@ -644,14 +644,33 @@ fn expand_one(
                 .collect();
             expand_fmt_call("__nr_format", source, file, &non_empty, false)
         }
-        "format_args" => {
+        "format_args" | "format_args_nl" => {
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
             let non_empty: Vec<(usize, usize)> = parts
                 .into_iter()
                 .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
                 .collect();
-            expand_fmt_call("__nr_format_args", source, file, &non_empty, false)
+            expand_fmt_call("__nr_format_args", source, file, &non_empty, name == "format_args_nl")
         }
+        "offset_of" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let non_empty: Vec<(usize, usize)> = parts
+                .into_iter()
+                .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
+                .collect();
+            if non_empty.len() != 2 {
+                return None;
+            }
+            let ty_str = slice_text(source, file, non_empty[0].0, non_empty[0].1);
+            let field_str = slice_text(source, file, non_empty[1].0, non_empty[1].1);
+            if ty_str.is_empty() || field_str.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "unsafe {{ (&(*(0usize as *const {ty_str})).{field_str}) as *const _ as usize }}"
+            ))
+        }
+        "module_path" => Some(string_literal("")),
         "dbg" => {
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
             let non_empty: Vec<(usize, usize)> = parts
@@ -786,8 +805,16 @@ fn expand_one(
                 return None;
             }
             let key = unescape(slice_text(source, file, first.0, first.1))?;
-            let val = menv.env?.get(&key)?;
-            Some(string_literal(val))
+            if let Some(val) = menv.env.and_then(|e| e.get(&key)) {
+                return Some(string_literal(val));
+            }
+            if let Ok(val) = std::env::var(&key) {
+                return Some(string_literal(&val));
+            }
+            if key == "CARGO_PKG_VERSION" {
+                return Some(string_literal("0.1.0"));
+            }
+            None
         }
         "option_env" => {
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
@@ -916,27 +943,42 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
     let total = positional.len() + named.len();
     let mut use_count = vec![0usize; total];
     let mut next_pos = 0usize;
+    let placeholder_count = pieces.iter().filter(|p| matches!(p, Piece::Argument(_, _))).count();
+    let count_ref = |r: &ArgRef, next_pos: &mut usize, use_count: &mut [usize]| -> Option<()> {
+        match r {
+            ArgRef::Next => {
+                if *next_pos >= positional.len() {
+                    return None;
+                }
+                use_count[*next_pos] += 1;
+                *next_pos += 1;
+            }
+            ArgRef::Index(idx) => {
+                if *idx >= positional.len() {
+                    return None;
+                }
+                use_count[*idx] += 1;
+            }
+            ArgRef::Name(name) => {
+                if let Some(pos) = named.iter().position(|(k, _)| k == name) {
+                    use_count[positional.len() + pos] += 1;
+                }
+            }
+        }
+        Some(())
+    };
     for piece in &pieces {
-        if let Piece::Argument(arg_ref, _) = piece {
-            match arg_ref {
-                ArgRef::Next => {
-                    if next_pos >= positional.len() {
-                        return None;
-                    }
-                    use_count[next_pos] += 1;
-                    next_pos += 1;
-                }
-                ArgRef::Index(idx) => {
-                    if *idx >= positional.len() {
-                        return None;
-                    }
-                    use_count[*idx] += 1;
-                }
-                ArgRef::Name(name) => {
-                    if let Some(pos) = named.iter().position(|(k, _)| k == name) {
-                        use_count[positional.len() + pos] += 1;
-                    }
-                }
+        if let Piece::Argument(arg_ref, spec) = piece {
+            match &spec.precision {
+                Count::Star => count_ref(&ArgRef::Next, &mut next_pos, &mut use_count)?,
+                Count::Param(r) => count_ref(r, &mut next_pos, &mut use_count)?,
+                Count::Is(_) | Count::Implied => {}
+            }
+            count_ref(arg_ref, &mut next_pos, &mut use_count)?;
+            match &spec.width {
+                Count::Param(r) => count_ref(r, &mut next_pos, &mut use_count)?,
+                Count::Star => return None,
+                Count::Is(_) | Count::Implied => {}
             }
         }
     }
@@ -953,13 +995,46 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
         };
         if count > 1 && !is_simple_ident(expr_str) {
             let var = format!("__nr_fa{}", bindings.len());
-            bindings.push((var.clone(), expr_str.clone()));
+            bindings.push((var.clone(), format!("&({expr_str})")));
             bound_names[idx] = Some(var);
         }
     }
     let mut normalized = String::new();
-    let mut out_args: Vec<String> = Vec::new();
+    let mut out_args: Vec<String> = Vec::with_capacity(placeholder_count);
+    let mut count_args: Vec<String> = Vec::new();
     next_pos = 0;
+    let resolve_expr = |r: &ArgRef, next_pos: &mut usize| -> String {
+        match r {
+            ArgRef::Next => {
+                let idx = *next_pos;
+                *next_pos += 1;
+                if let Some(ref b) = bound_names[idx] {
+                    b.clone()
+                } else {
+                    format!("&({})", positional[idx])
+                }
+            }
+            ArgRef::Index(idx) => {
+                if let Some(ref b) = bound_names[*idx] {
+                    b.clone()
+                } else {
+                    format!("&({})", positional[*idx])
+                }
+            }
+            ArgRef::Name(name) => {
+                if let Some(pos) = named.iter().position(|(k, _)| k == name) {
+                    let uidx = positional.len() + pos;
+                    if let Some(ref b) = bound_names[uidx] {
+                        b.clone()
+                    } else {
+                        format!("&({})", named[pos].1)
+                    }
+                } else {
+                    format!("&({name})")
+                }
+            }
+        }
+    };
     for piece in pieces {
         match piece {
             Piece::Literal(text) => {
@@ -974,27 +1049,36 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
                 }
             }
             Piece::Argument(arg_ref, spec) => {
-                if !matches!(spec.width, Count::Implied | Count::Is(_)) || !matches!(spec.precision, Count::Implied | Count::Is(_)) {
-                    return None;
-                }
                 if !matches!(spec.ty.as_str(), "" | "?" | "x?" | "X?" | "x" | "X" | "b" | "o" | "p" | "e" | "E") {
                     return None;
                 }
-                let expr_str = match arg_ref {
-                    ArgRef::Next => {
-                        let idx = next_pos;
-                        next_pos += 1;
-                        bound_names[idx].clone().unwrap_or_else(|| positional[idx].clone())
+                let prec_text = match &spec.precision {
+                    Count::Star => {
+                        let e = resolve_expr(&ArgRef::Next, &mut next_pos);
+                        let cidx = placeholder_count + count_args.len();
+                        count_args.push(e);
+                        Some(format!(".{cidx}$"))
                     }
-                    ArgRef::Index(idx) => bound_names[idx].clone().unwrap_or_else(|| positional[idx].clone()),
-                    ArgRef::Name(name) => {
-                        if let Some(pos) = named.iter().position(|(k, _)| k == &name) {
-                            let uidx = positional.len() + pos;
-                            bound_names[uidx].clone().unwrap_or_else(|| named[pos].1.clone())
-                        } else {
-                            name
-                        }
+                    Count::Param(r) => {
+                        let e = resolve_expr(r, &mut next_pos);
+                        let cidx = placeholder_count + count_args.len();
+                        count_args.push(e);
+                        Some(format!(".{cidx}$"))
                     }
+                    Count::Is(p) => Some(format!(".{p}")),
+                    Count::Implied => None,
+                };
+                let val_expr = resolve_expr(&arg_ref, &mut next_pos);
+                let width_text = match &spec.width {
+                    Count::Param(r) => {
+                        let e = resolve_expr(r, &mut next_pos);
+                        let cidx = placeholder_count + count_args.len();
+                        count_args.push(e);
+                        Some(format!("{cidx}$"))
+                    }
+                    Count::Is(w) => Some(w.clone()),
+                    Count::Implied => None,
+                    Count::Star => return None,
                 };
                 let mut spec_out = String::new();
                 if let Some(fill) = spec.fill {
@@ -1012,12 +1096,11 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
                 if spec.zero {
                     spec_out.push('0');
                 }
-                if let Count::Is(ref w) = spec.width {
-                    spec_out.push_str(w);
+                if let Some(w) = width_text {
+                    spec_out.push_str(&w);
                 }
-                if let Count::Is(ref p) = spec.precision {
-                    spec_out.push('.');
-                    spec_out.push_str(p);
+                if let Some(p) = prec_text {
+                    spec_out.push_str(&p);
                 }
                 spec_out.push_str(&spec.ty);
                 if spec_out.is_empty() {
@@ -1025,10 +1108,11 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
                 } else {
                     normalized.push_str(&format!("{{:{spec_out}}}"));
                 }
-                out_args.push(format!("&({expr_str})"));
+                out_args.push(val_expr);
             }
         }
     }
+    out_args.extend(count_args);
     if newline {
         normalized.push('\n');
     }

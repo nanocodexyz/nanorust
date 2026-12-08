@@ -25,7 +25,7 @@ pub fn synthesize(source: &str, file: &File) -> Option<String> {
     let mut insertions: Vec<(usize, String)> = Vec::new();
     for node in 0..ast.kind.len() {
         let kind = ast.kind[node];
-        if kind != N::ItemStruct && kind != N::ItemEnum {
+        if kind != N::ItemStruct && kind != N::ItemEnum && kind != N::ItemUnion {
             continue;
         }
         let traits = collect_derive_traits(source, file, node as u32);
@@ -37,8 +37,20 @@ pub fn synthesize(source: &str, file: &File) -> Option<String> {
         if hi == 0 || hi > toks.end.len() {
             continue;
         }
-        let kw = if kind == N::ItemStruct { T::KwStruct } else { T::KwEnum };
-        let Some(kw_tok) = (lo..hi).find(|&t| toks.kind[t] == kw) else {
+        let kw = if kind == N::ItemStruct {
+            T::KwStruct
+        } else if kind == N::ItemEnum {
+            T::KwEnum
+        } else {
+            T::Ident
+        };
+        let Some(kw_tok) = (lo..hi).find(|&t| {
+            if kind == N::ItemUnion {
+                toks.kind[t] == T::Ident && tok_text(source, file, t) == "union"
+            } else {
+                toks.kind[t] == kw
+            }
+        }) else {
             continue;
         };
         if kw_tok + 1 >= hi || !toks.kind[kw_tok + 1].is_ident_like() {
@@ -53,10 +65,24 @@ pub fn synthesize(source: &str, file: &File) -> Option<String> {
             for tr in &traits {
                 emit_struct_derive(&mut generated, tr, &name, &generics, &fields, has_copy);
             }
-        } else {
+        } else if kind == N::ItemEnum {
             let variants = parse_enum_variants(source, file, node as u32);
             for tr in &traits {
                 emit_enum_derive(&mut generated, tr, &name, &generics, &variants, has_copy);
+            }
+        } else {
+            for tr in &traits {
+                match tr.as_str() {
+                    "Copy" => {
+                        let hdr = impl_header(&generics, "core::marker::Copy", &name, "core::marker::Copy");
+                        generated.push_str(&format!("{hdr} {{}}\n"));
+                    }
+                    "Clone" if has_copy => {
+                        let hdr = impl_header(&generics, "core::clone::Clone", &name, "core::clone::Clone");
+                        generated.push_str(&format!("{hdr} {{ fn clone(&self) -> Self {{ *self }} }}\n"));
+                    }
+                    _ => {}
+                }
             }
         }
         if !generated.is_empty() {
@@ -238,7 +264,8 @@ fn parse_enum_variants(source: &str, file: &File, node: u32) -> Vec<VariantSpec>
             match file.ast.kind[vc as usize] {
                 N::Attr => {
                     let txt = node_text(source, file, vc);
-                    if txt.contains("default") {
+                    let inner = txt.trim_start_matches("#[").trim_end_matches(']').trim();
+                    if inner == "default" || inner.ends_with("::default") {
                         is_default = true;
                     }
                     let ahi = file.ast.hi[vc as usize] as usize;

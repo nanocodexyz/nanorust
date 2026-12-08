@@ -82,18 +82,77 @@ fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
             .is_some_and(|last| is_unsized(world, last, depth + 1)),
         K::Adt => {
             let def = world.tys.a(ty);
-            if world.kind(def) != crate::world::DefKind::Struct {
-                return false;
+            match world.kind(def) {
+                crate::world::DefKind::Struct => {
+                    if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
+                        return matches!(world.name(def), "Path" | "OsStr" | "CStr" | "Slice");
+                    }
+                    let Some(last_field) = world.def_fields[def as usize].last().map(|f| f.ty) else {
+                        return false;
+                    };
+                    let args = world.tys.args_of(ty).to_vec();
+                    let last_ty = world.tys.subst(last_field, &args);
+                    is_unsized(world, last_ty, depth + 1)
+                }
+                crate::world::DefKind::Opaque => {
+                    let Some(&concrete) = world.opaque_concrete.get(&def) else {
+                        return false;
+                    };
+                    let args = world.tys.args_of(ty).to_vec();
+                    let sub = world.tys.subst(concrete, &args);
+                    is_unsized(world, sub, depth + 1)
+                }
+                _ => false,
             }
-            if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
-                return matches!(world.name(def), "Path" | "OsStr" | "CStr" | "Slice");
+        }
+        K::Alias => {
+            let norm = world.normalize_deep(ty);
+            norm != ty && is_unsized(world, norm, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn is_dyn_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match world.tys.kind(ty) {
+        K::Dyn => true,
+        K::Tuple => world
+            .tys
+            .args_of(ty)
+            .last()
+            .copied()
+            .is_some_and(|last| is_dyn_unsized(world, last, depth + 1)),
+        K::Adt => {
+            let def = world.tys.a(ty);
+            match world.kind(def) {
+                crate::world::DefKind::Struct => {
+                    if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
+                        return false;
+                    }
+                    let Some(last_field) = world.def_fields[def as usize].last().map(|f| f.ty) else {
+                        return false;
+                    };
+                    let args = world.tys.args_of(ty).to_vec();
+                    let last_ty = world.tys.subst(last_field, &args);
+                    is_dyn_unsized(world, last_ty, depth + 1)
+                }
+                crate::world::DefKind::Opaque => {
+                    let Some(&concrete) = world.opaque_concrete.get(&def) else {
+                        return false;
+                    };
+                    let args = world.tys.args_of(ty).to_vec();
+                    let sub = world.tys.subst(concrete, &args);
+                    is_dyn_unsized(world, sub, depth + 1)
+                }
+                _ => false,
             }
-            let Some(last_field) = world.def_fields[def as usize].last().map(|f| f.ty) else {
-                return false;
-            };
-            let args = world.tys.args_of(ty).to_vec();
-            let last_ty = world.tys.subst(last_field, &args);
-            is_unsized(world, last_ty, depth + 1)
+        }
+        K::Alias => {
+            let norm = world.normalize_deep(ty);
+            norm != ty && is_dyn_unsized(world, norm, depth + 1)
         }
         _ => false,
     }
@@ -121,10 +180,15 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             let pointee = world.tys.inner(ty);
             let non_null = kind.is_ref();
             if is_unsized(world, pointee, 0) {
+                let meta = if is_dyn_unsized(world, pointee, 0) {
+                    ptr_scalar(true)
+                } else {
+                    Scalar::int(Prim::I64, false)
+                };
                 let mut layout = Layout::scalar(ptr_scalar(non_null));
                 layout.size = 16;
                 layout.align = 8;
-                layout.repr = Repr::Pair(ptr_scalar(non_null), Scalar::int(Prim::I64, false));
+                layout.repr = Repr::Pair(ptr_scalar(non_null), meta);
                 layout.offsets = vec![0, 8];
                 layout
             } else {
@@ -224,11 +288,30 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                     let fields: Vec<Ty> = fields.into_iter().map(|field| world.tys.subst(field, &args)).collect();
                     union_layout(world, &fields)?
                 }
+                crate::world::DefKind::Opaque => {
+                    if let Some(&concrete) = world.opaque_concrete.get(&def) {
+                        let sub = world.tys.subst(concrete, &args);
+                        let resolved = world.normalize_deep(sub);
+                        let id = layout(world, resolved)?;
+                        return Ok((*world.layouts[id as usize]).clone());
+                    }
+                    return unsupported("layout of an unsupported adt", NONE);
+                }
+                crate::world::DefKind::TyAlias => {
+                    let aliased = world.def_ty[def as usize];
+                    if !aliased.is_none() {
+                        let sub = world.tys.subst(aliased, &args);
+                        let resolved = world.normalize_deep(sub);
+                        let id = layout(world, resolved)?;
+                        return Ok((*world.layouts[id as usize]).clone());
+                    }
+                    return unsupported("layout of an unsupported adt", NONE);
+                }
                 _ => return unsupported("layout of an unsupported adt", NONE),
             }
         }
         K::FnPtr => Layout::scalar(ptr_scalar(true)),
-        K::FnDef => Layout {
+        K::FnDef | K::Foreign | K::Region => Layout {
             size: 0,
             align: 1,
             repr: Repr::Memory,
@@ -238,6 +321,39 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             variants: Vec::new(),
             flags: None,
         },
+        K::IntVar => Layout::scalar(Scalar::int(Prim::I32, true)),
+        K::FloatVar => Layout::scalar(Scalar::int(Prim::F64, false)),
+        K::ArrayConst => {
+            let elem = world.tys.inner(ty);
+            let len_ty = Ty(world.tys.b(ty));
+            if world.tys.kind(len_ty) == K::ConstInt {
+                let len = world.tys.a(len_ty) as u64;
+                let elem_id = layout(world, elem)?;
+                let elem_lay = world.layouts[elem_id as usize].clone();
+                let size = elem_lay
+                    .size
+                    .checked_mul(len)
+                    .ok_or(crate::Error::Unsupported("array size overflow", NONE))?;
+                Layout {
+                    size,
+                    align: elem_lay.align,
+                    repr: if elem_lay.repr == Repr::Uninhabited && len > 0 {
+                        Repr::Uninhabited
+                    } else if len == 1 && matches!(elem_lay.repr, Repr::Scalar(_)) {
+                        elem_lay.repr
+                    } else {
+                        Repr::Memory
+                    },
+                    offsets: Vec::new(),
+                    variant: NONE,
+                    tag: None,
+                    variants: Vec::new(),
+                    flags: None,
+                }
+            } else {
+                return unsupported("layout of this type", NONE);
+            }
+        }
         K::Alias => {
             let resolved = world.normalize_deep(ty);
             if resolved != ty {
@@ -252,11 +368,30 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                 .into_iter()
                 .map(|a| world.normalize_deep(a))
                 .collect();
+            if world.kind(def) == crate::world::DefKind::TyAlias && !world.def_ty[def as usize].is_none() {
+                let aliased = world.def_ty[def as usize];
+                let sub = world.tys.subst(aliased, &args);
+                let resolved = world.normalize_deep(sub);
+                if resolved != ty {
+                    let id = layout(world, resolved)?;
+                    return Ok((*world.layouts[id as usize]).clone());
+                }
+            }
             if !args.is_empty() {
                 let parent = world.def_parent[def as usize];
                 let name = world.name(def).to_string();
+                let self_ty = if world.tys.kind(args[0]) == K::Adt
+                    && world.kind(world.tys.a(args[0])) == crate::world::DefKind::Opaque
+                    && let Some(&concrete) = world.opaque_concrete.get(&world.tys.a(args[0]))
+                {
+                    let oargs = world.tys.args_of(args[0]).to_vec();
+                    let sub = world.tys.subst(concrete, &oargs);
+                    world.normalize_deep(sub)
+                } else {
+                    args[0]
+                };
                 if parent != NONE && world.name(parent) == "DiscriminantKind" && name == "Discriminant" {
-                    let target = args[0];
+                    let target = self_ty;
                     if world.tys.kind(target) == K::Adt && world.kind(world.tys.a(target)) == crate::world::DefKind::Enum {
                         let tlay = layout(world, target)?;
                         if let Some((scalar, _, _)) = world.layouts[tlay as usize].tag {
@@ -270,7 +405,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                 }
                 if parent != NONE
                     && let Some(&trait_hash) = world.def_hash.get(&parent)
-                    && let Some(resolved) = world.normalize_with(trait_hash, args[0], &args[1..], &name)
+                    && let Some(resolved) = world.normalize_with(trait_hash, self_ty, &args[1..], &name)
                     && resolved != ty
                 {
                     let id = layout(world, resolved)?;

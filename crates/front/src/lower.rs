@@ -1990,8 +1990,7 @@ impl<'a> Lower<'a> {
                 let dyn_id = self.world.tys.a(dyn_ty);
                 let vtable = self.ensure_vtable(concrete_ty, dyn_id, expr)?;
                 let vtable_ptr = self.b.data_addr(vtable, 0);
-                let vtable_i64 = self.b.cast(CastOp::Bitcast, Type::I64, vtable_ptr);
-                Ok(V::Pair(data_ptr, vtable_i64))
+                Ok(V::Pair(data_ptr, vtable_ptr))
             }
             Coerce::ClosureToFnPtr => {
                 let id = self.world.tys.a(ty);
@@ -3692,14 +3691,18 @@ impl<'a> Lower<'a> {
                 unsupported("static initializer", expr)
             }
             StdInitKind::VecEmpty => {
-                if self.world.tys.kind(ty) != K::Adt || self.world.tys.args_of(ty).is_empty() {
+                if self.world.tys.kind(ty) != K::Adt {
                     return unsupported("static initializer", expr);
                 }
-                let elem_ty = self.world.tys.arg(ty, 0);
-                let elem_align = u64::from(self.lay(elem_ty)?.align.max(1));
+                let elem_align = if self.world.tys.args_of(ty).is_empty() {
+                    1u64
+                } else {
+                    let elem_ty = self.world.tys.arg(ty, 0);
+                    u64::from(self.lay(elem_ty)?.align.max(1))
+                };
                 let mut cur_ty = ty;
                 let mut cur_off = off;
-                for _ in 0..8 {
+                for _ in 0..12 {
                     let ck = self.world.tys.kind(cur_ty);
                     if matches!(ck, K::Ptr | K::PtrMut) {
                         buf[cur_off..cur_off + 8].copy_from_slice(&elem_align.to_le_bytes());
@@ -3712,12 +3715,15 @@ impl<'a> Lower<'a> {
                     let (vlay, field_tys) = self.field_layout(cur_ty, NONE)?;
                     let fields = self.world.def_fields[adt as usize].clone();
                     let mut next = None;
-                    for (i, (f, fty)) in fields.iter().zip(field_tys).enumerate() {
+                    for (i, (f, fty)) in fields.iter().zip(field_tys.iter().copied()).enumerate() {
                         let fname = self.world.syms.str(f.name);
-                        if matches!(fname, "buf" | "inner" | "ptr" | "pointer") {
+                        if matches!(fname, "vec" | "buf" | "inner" | "ptr" | "pointer" | "0") {
                             next = Some((fty, cur_off + vlay.offsets[i] as usize));
                             break;
                         }
+                    }
+                    if next.is_none() && field_tys.len() == 1 {
+                        next = Some((field_tys[0], cur_off + vlay.offsets[0] as usize));
                     }
                     let Some((nty, noff)) = next else {
                         break;
@@ -4692,7 +4698,11 @@ impl<'a> Lower<'a> {
                     }
                     let addr = self.place_addr(place, place_ty, operand)?;
                     let ref_ty = self.world.tys.reference(place_ty, false);
-                    values.push((V::Scalar(addr), ref_ty));
+                    let ref_val = match place {
+                        Place::Mem(_, Some(meta)) => V::Pair(addr, meta),
+                        _ => V::Scalar(addr),
+                    };
+                    values.push((ref_val, ref_ty));
                 }
             } else {
                 let mut held = Vec::new();
@@ -4945,6 +4955,9 @@ impl<'a> Lower<'a> {
         } else {
             from
         };
+        if from == to {
+            return Ok(value);
+        }
         let fk = self.world.tys.kind(from);
         let tk = self.world.tys.kind(to);
         let value = self.scalar(value, from)?;
@@ -5013,15 +5026,36 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        let mut sig_idx = usize::from(sret.is_some());
         for (args_index, ((value, ty), pass)) in arg_values.iter().zip(&abi.args).enumerate() {
             match pass {
                 Pass::Ignore => {}
                 Pass::Direct => {
-                    let scalar = self.scalar(*value, *ty)?;
+                    let mut scalar = self.scalar(*value, *ty)?;
+                    if let Some(p) = abi.sig.params.get(sig_idx) {
+                        let got = self.b.body.value_type(scalar);
+                        if got != p.ty && matches!((got, p.ty), (Type::I64, Type::Ptr) | (Type::Ptr, Type::I64)) {
+                            scalar = self.b.cast(CastOp::Bitcast, p.ty, scalar);
+                        }
+                    }
+                    sig_idx += 1;
                     args.push(scalar);
                 }
                 Pass::Pair => {
-                    let (a, b) = self.pair(*value, *ty)?;
+                    let (mut a, mut b) = self.pair(*value, *ty)?;
+                    if let Some(p) = abi.sig.params.get(sig_idx) {
+                        let got = self.b.body.value_type(a);
+                        if got != p.ty && matches!((got, p.ty), (Type::I64, Type::Ptr) | (Type::Ptr, Type::I64)) {
+                            a = self.b.cast(CastOp::Bitcast, p.ty, a);
+                        }
+                    }
+                    if let Some(p) = abi.sig.params.get(sig_idx + 1) {
+                        let got = self.b.body.value_type(b);
+                        if got != p.ty && matches!((got, p.ty), (Type::I64, Type::Ptr) | (Type::Ptr, Type::I64)) {
+                            b = self.b.cast(CastOp::Bitcast, p.ty, b);
+                        }
+                    }
+                    sig_idx += 2;
                     args.push(a);
                     args.push(b);
                 }
@@ -5033,11 +5067,13 @@ impl<'a> Lower<'a> {
                             _ => return unsupported("indirect argument", NONE),
                         },
                     };
+                    sig_idx += 1;
                     args.push(place);
                 }
                 Pass::Cast => {
                     let parts = abi.arg_casts[args_index].clone();
                     let values = self.cast_parts(*value, *ty, &parts)?;
+                    sig_idx += values.len();
                     args.extend(values);
                 }
                 Pass::Unsupported => return unsupported("argument passing mode", NONE),
@@ -5510,13 +5546,19 @@ impl<'a> Lower<'a> {
                     } else if spec.ty == "X?" {
                         flags |= 1 << 26;
                     }
-                    let width_val: Option<u16> = match &spec.width {
-                        nanorust_syntax::builtin::Count::Is(s) => s.parse::<u16>().ok(),
-                        _ => None,
+                    let (width_val, width_indirect): (Option<u16>, bool) = match &spec.width {
+                        nanorust_syntax::builtin::Count::Is(s) => (s.parse::<u16>().ok(), false),
+                        nanorust_syntax::builtin::Count::Param(nanorust_syntax::builtin::ArgRef::Index(idx)) => {
+                            (u16::try_from(*idx).ok(), true)
+                        }
+                        _ => (None, false),
                     };
-                    let prec_val: Option<u16> = match &spec.precision {
-                        nanorust_syntax::builtin::Count::Is(s) => s.parse::<u16>().ok(),
-                        _ => None,
+                    let (prec_val, prec_indirect): (Option<u16>, bool) = match &spec.precision {
+                        nanorust_syntax::builtin::Count::Is(s) => (s.parse::<u16>().ok(), false),
+                        nanorust_syntax::builtin::Count::Param(nanorust_syntax::builtin::ArgRef::Index(idx)) => {
+                            (u16::try_from(*idx).ok(), true)
+                        }
+                        _ => (None, false),
                     };
                     if width_val.is_some() {
                         flags |= 1 << 27;
@@ -5535,6 +5577,12 @@ impl<'a> Lower<'a> {
                     if prec_val.is_some() {
                         hdr |= 1 << 2;
                     }
+                    if width_indirect {
+                        hdr |= 1 << 4;
+                    }
+                    if prec_indirect {
+                        hdr |= 1 << 5;
+                    }
                     bytecode.push(hdr);
                     if flags != default_flags {
                         bytecode.extend_from_slice(&flags.to_le_bytes());
@@ -5550,16 +5598,16 @@ impl<'a> Lower<'a> {
             }
         }
         bytecode.push(0x00);
-        if specs.len() != fmt_args.len() {
+        if fmt_args.len() < specs.len() {
             return unsupported("format arg count mismatch", expr);
         }
         let tpl_data = self.data_aligned(bytecode, 8);
         let tpl_ptr = self.b.data_addr(tpl_data, 0);
-        if specs.is_empty() {
+        if fmt_args.is_empty() {
             return Ok(V::Pair(tpl_ptr, tpl_ptr));
         }
-        let mut evals: Vec<(Value, FuncId)> = Vec::with_capacity(fmt_args.len());
-        for (&arg_node, spec_ty) in fmt_args.iter().zip(specs.iter()) {
+        let mut evals: Vec<(Value, Value)> = Vec::with_capacity(fmt_args.len());
+        for (&arg_node, spec_ty) in fmt_args[..specs.len()].iter().zip(specs.iter()) {
             let arg_ty = self.adjusted_ty(arg_node);
             if !self.world.tys.kind(arg_ty).is_ref() {
                 return unsupported("format argument reference", arg_node);
@@ -5597,14 +5645,42 @@ impl<'a> Lower<'a> {
             let fmt_self = if matches!(val, V::Pair(_, _)) { arg_ty } else { inner_ty };
             let m_args = self.world.tys.tuple(&[fmt_self]);
             let abi = self.abi_for(fmt_method, m_args, arg_node)?;
-            evals.push((ptr, abi.func));
+            let fn_ptr = self.b.func_addr(abi.func);
+            evals.push((ptr, fn_ptr));
+        }
+        for &arg_node in &fmt_args[specs.len()..] {
+            let arg_ty = self.adjusted_ty(arg_node);
+            let val = self.operand(arg_node)?;
+            if self.dead() {
+                return Ok(V::Zst);
+            }
+            let mut cur_ty = arg_ty;
+            let mut cur_val = val;
+            while self.world.tys.kind(cur_ty).is_ref() {
+                let inner_ty = self.world.tys.inner(cur_ty);
+                let ptr = self.scalar(cur_val, cur_ty)?;
+                cur_val = self.read(Place::Mem(ptr, None), inner_ty)?;
+                cur_ty = inner_ty;
+            }
+            let raw = self.scalar(cur_val, cur_ty)?;
+            let rty = self.b.body.value_type(raw);
+            let count_u64 = if rty == Type::I64 {
+                raw
+            } else if rty == Type::Ptr {
+                self.b.cast(CastOp::Bitcast, Type::I64, raw)
+            } else {
+                self.b.cast(CastOp::Zext, Type::I64, raw)
+            };
+            let mask = self.b.iconst(Type::I64, 0xffff);
+            let clamped = self.b.binary(BinaryOp::Band, count_u64, mask);
+            let zero = self.b.iconst(Type::I64, 0);
+            evals.push((zero, clamped));
         }
         let args_slot = self.slot((evals.len() * 16) as u64, 8)?;
-        for (i, (val_ptr, func_id)) in evals.into_iter().enumerate() {
-            let fn_ptr = self.b.func_addr(func_id);
+        for (i, (w0, w1)) in evals.into_iter().enumerate() {
             let off = (i * 16) as i32;
-            self.b.store(MemFlags::aligned(8), val_ptr, args_slot, off);
-            self.b.store(MemFlags::aligned(8), fn_ptr, args_slot, off + 8);
+            self.b.store(MemFlags::aligned(8), w0, args_slot, off);
+            self.b.store(MemFlags::aligned(8), w1, args_slot, off + 8);
         }
         Ok(V::Pair(tpl_ptr, args_slot))
     }
@@ -6036,8 +6112,12 @@ impl<'a> Lower<'a> {
         let Some(slot) = methods.iter().position(|&m| m == method_def) else {
             return unsupported("dyn method not in vtable", expr);
         };
-        let (data_ptr, vtable_i64) = self.pair(values[0].0, recv_ty)?;
-        let vtable_ptr = self.b.cast(CastOp::Bitcast, Type::Ptr, vtable_i64);
+        let (data_ptr, vtable_raw) = self.pair(values[0].0, recv_ty)?;
+        let vtable_ptr = if self.b.body.value_type(vtable_raw) == Type::Ptr {
+            vtable_raw
+        } else {
+            self.b.cast(CastOp::Bitcast, Type::Ptr, vtable_raw)
+        };
         let fn_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), vtable_ptr, ((3 + slot) * 8) as i32);
         let list: Vec<Ty> = if args.is_none() {
             Vec::new()
@@ -6415,7 +6495,13 @@ impl<'a> Lower<'a> {
                         self.locals[cap.local as usize] = if outer_lay.size == 0 { Place::Zst } else { Place::Mem(ptr, None) };
                     }
                     CaptureMode::ByValue => {
-                        self.locals[cap.local as usize] = if outer_lay.size == 0 { Place::Zst } else { Place::Mem(faddr, None) };
+                        if outer_lay.size == 0 {
+                            self.locals[cap.local as usize] = Place::Zst;
+                        } else if info.kind == ClosureKind::FnOnce {
+                            self.bind_local(cap.local, V::Mem(faddr), outer_ty, true)?;
+                        } else {
+                            self.locals[cap.local as usize] = Place::Mem(faddr, None);
+                        }
                     }
                 }
             }
@@ -6478,7 +6564,11 @@ impl<'a> Lower<'a> {
             match cap.mode {
                 CaptureMode::ByRef | CaptureMode::ByMutRef => {
                     let ptr = self.place_addr(place, outer_ty, expr)?;
-                    self.store(Place::Mem(faddr, None), V::Scalar(ptr), cap_ty)?;
+                    let cap_val = match place {
+                        Place::Mem(_, Some(meta)) => V::Pair(ptr, meta),
+                        _ => V::Scalar(ptr),
+                    };
+                    self.store(Place::Mem(faddr, None), cap_val, cap_ty)?;
                 }
                 CaptureMode::ByValue => {
                     let val = self.read(place, outer_ty)?;
@@ -6659,8 +6749,12 @@ impl<'a> Lower<'a> {
                 let Some((ck, inputs, output)) = self.world.dyn_fn_sig(dyn_id) else {
                     return unsupported("closure call target", expr);
                 };
-                let (data_ptr, vtable_i64) = self.pair(recv_val, call_ty)?;
-                let vtable_ptr = self.b.cast(CastOp::Bitcast, Type::Ptr, vtable_i64);
+                let (data_ptr, vtable_raw) = self.pair(recv_val, call_ty)?;
+                let vtable_ptr = if self.b.body.value_type(vtable_raw) == Type::Ptr {
+                    vtable_raw
+                } else {
+                    self.b.cast(CastOp::Bitcast, Type::Ptr, vtable_raw)
+                };
                 let slot = match ck {
                     crate::world::ClosureKind::FnOnce => 0usize,
                     crate::world::ClosureKind::FnMut => 1usize,
@@ -10262,6 +10356,33 @@ impl<'a> Lower<'a> {
                             any_wild = true;
                         }
                     }
+                }
+                Ok(Some((any_moved, any_wild)))
+            }
+            N::PatSlice => {
+                if self.world.tys.kind(ty) != K::Array {
+                    return Ok(None);
+                }
+                let arr_len = self.world.tys.b(ty) as usize;
+                let elem_ty = self.world.tys.inner(ty);
+                let elems = self.src.children(pat);
+                if elems.iter().any(|&e| {
+                    let k = self.src.kind(e);
+                    k == N::PatRest || (k == N::PatIdent && self.src.children(e).first().is_some_and(|c| self.src.kind(*c) == N::PatRest))
+                }) {
+                    return Ok(None);
+                }
+                if elems.len() != arr_len {
+                    return Ok(None);
+                }
+                let mut any_moved = false;
+                let mut any_wild = false;
+                for &elem in &elems {
+                    let Some((m, w)) = self.pat_moves_or_drops_all(elem, elem_ty, allow_top_variant)? else {
+                        return Ok(None);
+                    };
+                    any_moved |= m;
+                    any_wild |= w;
                 }
                 Ok(Some((any_moved, any_wild)))
             }

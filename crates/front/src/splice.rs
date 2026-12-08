@@ -63,7 +63,13 @@ fn read_source(
             read: None,
         };
         match nanorust_syntax::expand::expand_with(&text, &options) {
-            Ok(exp) if !exp.source.contains("__nanorust_format_args") => exp.source,
+            Ok(exp) => {
+                if exp.source.contains("__nanorust_format_args__") {
+                    exp.source.replace("__nanorust_format_args__", "format_args!")
+                } else {
+                    exp.source
+                }
+            }
             _ => text,
         }
     } else {
