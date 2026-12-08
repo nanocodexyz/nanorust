@@ -141,6 +141,7 @@ impl T {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum Edition {
     E2015,
     E2018,
@@ -235,40 +236,40 @@ const fn slot(key: u64) -> usize {
     (key.wrapping_mul(KEYWORD_MULTIPLIER) >> 57) as usize
 }
 
-const fn keyword_keys() -> [u64; KEYWORD_SLOTS] {
-    let mut table = [u64::MAX; KEYWORD_SLOTS];
-    let mut at = 0;
-    while at < KEYWORDS.len() {
-        let (text, _, _) = KEYWORDS[at];
-        let key = pack(text);
-        let index = slot(key);
-        assert!(table[index] == u64::MAX);
-        table[index] = key;
-        at += 1;
-    }
-    table
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct KeywordEntry {
+    key: u64,
+    kind: T,
+    since: Edition,
 }
 
-const fn keyword_values() -> [(T, Edition); KEYWORD_SLOTS] {
-    let mut table = [(T::Ident, Edition::E2015); KEYWORD_SLOTS];
+const fn keyword_table() -> [KeywordEntry; KEYWORD_SLOTS] {
+    let mut table = [KeywordEntry {
+        key: u64::MAX,
+        kind: T::Ident,
+        since: Edition::E2015,
+    }; KEYWORD_SLOTS];
     let mut at = 0;
     while at < KEYWORDS.len() {
         let (text, kind, edition) = KEYWORDS[at];
         let key = pack(text);
         let index = slot(key);
-        table[index] = (kind, edition);
+        assert!(table[index].key == u64::MAX);
+        table[index] = KeywordEntry { key, kind, since: edition };
         at += 1;
     }
     table
 }
 
-static KEYWORD_KEYS: [u64; KEYWORD_SLOTS] = keyword_keys();
-static KEYWORD_VALUES: [(T, Edition); KEYWORD_SLOTS] = keyword_values();
+static KEYWORD_TABLE: [KeywordEntry; KEYWORD_SLOTS] = keyword_table();
 
 #[inline(always)]
 pub fn keyword_packed(key: u64, edition: Edition) -> T {
-    let index = slot(key);
-    let candidate = KEYWORD_KEYS[index];
-    let (kind, since) = KEYWORD_VALUES[index];
-    if candidate == key && edition >= since { kind } else { T::Ident }
+    let entry = unsafe { *KEYWORD_TABLE.get_unchecked(slot(key)) };
+    if (entry.key == key) & (edition as u8 >= entry.since as u8) {
+        entry.kind
+    } else {
+        T::Ident
+    }
 }

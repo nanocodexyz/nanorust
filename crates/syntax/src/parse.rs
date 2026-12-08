@@ -179,12 +179,8 @@ impl<'a> P<'a> {
 
     #[inline(always)]
     pub fn nth(&self, n: usize) -> T {
-        let at = self.pos + n;
-        if at < self.last {
-            unsafe { *self.k.get_unchecked(at) }
-        } else {
-            T::Eof
-        }
+        let at = (self.pos + n).min(self.last);
+        unsafe { *self.k.get_unchecked(at) }
     }
 
     #[inline(always)]
@@ -273,6 +269,13 @@ impl<'a> P<'a> {
     }
 
     #[inline(always)]
+    pub fn ensure_ast(&mut self, need: usize) {
+        if self.ast_len + need > self.ast_cap {
+            self.grow_ast();
+        }
+    }
+
+    #[inline(always)]
     pub fn finish(&mut self, kind: N, mark: usize, lo: usize) {
         let len = self.ast_len;
         if len == self.ast_cap {
@@ -286,6 +289,50 @@ impl<'a> P<'a> {
             self.ast_size.add(len).write(size);
         }
         self.ast_len = len + 1;
+    }
+
+    #[inline(always)]
+    pub fn emit_ident_path_wrap(&mut self, wrapper: N) {
+        self.ensure_ast(3);
+        let len = self.ast_len;
+        let lo = self.pos as u32;
+        let hi = lo + 1;
+        self.pos = hi as usize;
+        unsafe {
+            self.ast_kind.add(len).write(N::PathSeg);
+            self.ast_lo.add(len).write(lo);
+            self.ast_hi.add(len).write(hi);
+            self.ast_size.add(len).write(1);
+            self.ast_kind.add(len + 1).write(N::Path);
+            self.ast_lo.add(len + 1).write(lo);
+            self.ast_hi.add(len + 1).write(hi);
+            self.ast_size.add(len + 1).write(2);
+            self.ast_kind.add(len + 2).write(wrapper);
+            self.ast_lo.add(len + 2).write(lo);
+            self.ast_hi.add(len + 2).write(hi);
+            self.ast_size.add(len + 2).write(3);
+        }
+        self.ast_len = len + 3;
+    }
+
+    #[inline(always)]
+    pub fn emit_ident_path(&mut self) {
+        self.ensure_ast(2);
+        let len = self.ast_len;
+        let lo = self.pos as u32;
+        let hi = lo + 1;
+        self.pos = hi as usize;
+        unsafe {
+            self.ast_kind.add(len).write(N::PathSeg);
+            self.ast_lo.add(len).write(lo);
+            self.ast_hi.add(len).write(hi);
+            self.ast_size.add(len).write(1);
+            self.ast_kind.add(len + 1).write(N::Path);
+            self.ast_lo.add(len + 1).write(lo);
+            self.ast_hi.add(len + 1).write(hi);
+            self.ast_size.add(len + 1).write(2);
+        }
+        self.ast_len = len + 2;
     }
 
     #[inline]
@@ -349,7 +396,65 @@ impl<'a> P<'a> {
 
     #[inline]
     pub fn skip_group(&mut self) -> R {
+        let mut stack = [T::Eof; 32];
+        let mut sp = 0usize;
+        let mut pos = self.pos;
+        let k = self.k;
+        loop {
+            let t = unsafe { *k.get_unchecked(pos) };
+            match t {
+                T::OpenParen => {
+                    if sp < 32 {
+                        stack[sp] = T::CloseParen;
+                        sp += 1;
+                    } else {
+                        self.pos = pos;
+                        return self.skip_group_deep(&stack, sp);
+                    }
+                }
+                T::OpenBracket => {
+                    if sp < 32 {
+                        stack[sp] = T::CloseBracket;
+                        sp += 1;
+                    } else {
+                        self.pos = pos;
+                        return self.skip_group_deep(&stack, sp);
+                    }
+                }
+                T::OpenBrace => {
+                    if sp < 32 {
+                        stack[sp] = T::CloseBrace;
+                        sp += 1;
+                    } else {
+                        self.pos = pos;
+                        return self.skip_group_deep(&stack, sp);
+                    }
+                }
+                T::CloseParen | T::CloseBracket | T::CloseBrace => {
+                    if sp == 0 || stack[sp - 1] != t {
+                        self.pos = pos;
+                        return self.err("unbalanced delimiter");
+                    }
+                    sp -= 1;
+                }
+                T::Eof => {
+                    self.pos = pos;
+                    return self.err("unclosed delimiter");
+                }
+                _ => {}
+            }
+            pos += 1;
+            if sp == 0 {
+                self.pos = pos;
+                return Ok(());
+            }
+        }
+    }
+
+    #[cold]
+    fn skip_group_deep(&mut self, prefix: &[T], sp: usize) -> R {
         let base = self.ast.delimiters.len();
+        self.ast.delimiters.extend_from_slice(&prefix[..sp]);
         loop {
             let t = self.k();
             match t {
@@ -358,10 +463,14 @@ impl<'a> P<'a> {
                 T::OpenBrace => self.ast.delimiters.push(T::CloseBrace),
                 T::CloseParen | T::CloseBracket | T::CloseBrace => {
                     if self.ast.delimiters.len() == base || self.ast.delimiters.pop() != Some(t) {
+                        self.ast.delimiters.truncate(base);
                         return self.err("unbalanced delimiter");
                     }
                 }
-                T::Eof => return self.err("unclosed delimiter"),
+                T::Eof => {
+                    self.ast.delimiters.truncate(base);
+                    return self.err("unclosed delimiter");
+                }
                 _ => {}
             }
             self.bump();
@@ -509,7 +618,10 @@ impl<'a> P<'a> {
                 }
                 T::KwStatic => {
                     let next = kind_at(at + 1);
-                    return P::is_ident(next) || next == T::KwMut || (next == T::KwUnsafe && false);
+                    return P::is_ident(next) || next == T::KwMut;
+                }
+                T::KwGen => {
+                    return kind_at(at + 1) == T::KwFn;
                 }
                 T::KwConst => {
                     let next = kind_at(at + 1);
@@ -894,7 +1006,7 @@ impl<'a> P<'a> {
         let mut at = 0;
         if self.nth(at) == T::And {
             at += 1;
-            if self.nth(at) == T::Lifetime {
+            if matches!(self.nth(at), T::Lifetime | T::RawLifetime) {
                 at += 1;
             }
             if self.nth(at) == T::KwMut {
@@ -961,7 +1073,7 @@ impl<'a> P<'a> {
         let mut at = 0;
         while matches!(self.nth(at), T::And | T::KwMut) {
             at += 1;
-            if self.nth(at - 1) == T::And && self.nth(at) == T::Lifetime {
+            if self.nth(at - 1) == T::And && matches!(self.nth(at), T::Lifetime | T::RawLifetime) {
                 return false;
             }
         }
@@ -1074,7 +1186,7 @@ impl<'a> P<'a> {
             return false;
         }
         match self.nth(1) {
-            T::Gt | T::Pound | T::Lifetime | T::KwConst => true,
+            T::Gt | T::Pound | T::Lifetime | T::RawLifetime | T::KwConst => true,
             T::Ident | T::RawIdent => matches!(self.nth(2), T::Gt | T::Comma | T::Colon | T::Eq),
             _ => false,
         }
@@ -1362,11 +1474,7 @@ impl<'a> P<'a> {
                 PathStyle::Type => next != T::Colon && next != T::Lt && next != T::OpenParen,
             };
             if simple {
-                let mark = self.mark();
-                let lo = self.pos;
-                self.pos = lo + 1;
-                self.finish(N::PathSeg, mark, lo);
-                self.finish(N::Path, mark, lo);
+                self.emit_ident_path();
                 return Ok(());
             }
         }
@@ -1616,6 +1724,7 @@ impl<'a> P<'a> {
             t[T::KwFor as usize] = 1;
             t[T::Question as usize] = 1;
             t[T::Lifetime as usize] = 1;
+            t[T::RawLifetime as usize] = 1;
             t[T::KwTypeof as usize] = 1;
             t[T::Colon as usize] = 2;
             t[T::Dollar as usize] = 3;
@@ -1650,7 +1759,27 @@ impl<'a> P<'a> {
             && !(self.nth(1) == T::Ident && self.nth(2) == T::Bang && false)
     }
 
+    #[inline]
     pub fn ty_with(&mut self, allow_plus: bool) -> R {
+        const fn simple_ty_after() -> [bool; 256] {
+            let mut t = [false; 256];
+            t[T::Comma as usize] = true;
+            t[T::CloseParen as usize] = true;
+            t[T::Gt as usize] = true;
+            t[T::Semi as usize] = true;
+            t[T::OpenBrace as usize] = true;
+            t[T::CloseBrace as usize] = true;
+            t[T::Eq as usize] = true;
+            t[T::CloseBracket as usize] = true;
+            t[T::KwWhere as usize] = true;
+            t[T::Minus as usize] = true;
+            t
+        }
+        const SIMPLE_TY_AFTER: [bool; 256] = simple_ty_after();
+        if self.k() == T::Ident && SIMPLE_TY_AFTER[self.nth(1) as usize] {
+            self.emit_ident_path_wrap(N::TyPath);
+            return Ok(());
+        }
         self.enter()?;
         let result = self.ty_inner(allow_plus);
         self.leave();
@@ -1740,7 +1869,19 @@ impl<'a> P<'a> {
                 N::TyFnPtr
             }
             T::KwFor => {
-                if matches!(self.after_binder(), T::KwFn | T::KwUnsafe | T::KwExtern) {
+                let after = self.after_binder_pos();
+                let is_fn_ptr = if after < self.last {
+                    match self.k[after] {
+                        T::KwFn | T::KwUnsafe | T::KwExtern => true,
+                        T::Ident => {
+                            after + 1 < self.last && matches!(self.k[after + 1], T::KwFn | T::KwExtern) && self.text(after) == b"safe"
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if is_fn_ptr {
                     self.for_binder()?;
                     self.fn_ptr()?;
                     N::TyFnPtr
@@ -1764,7 +1905,7 @@ impl<'a> P<'a> {
                 self.bounds(allow_plus)?;
                 N::TyDynTrait
             }
-            T::Question | T::Lifetime => {
+            T::Question | T::Lifetime | T::RawLifetime => {
                 self.bounds(allow_plus)?;
                 N::TyBareTrait
             }
@@ -1798,7 +1939,7 @@ impl<'a> P<'a> {
         Ok(())
     }
 
-    fn after_binder(&self) -> T {
+    fn after_binder_pos(&self) -> usize {
         let mut at = self.pos + 1;
         let mut depth = 0i32;
         while at < self.last {
@@ -1807,14 +1948,14 @@ impl<'a> P<'a> {
                 T::Gt => {
                     depth -= 1;
                     if depth == 0 {
-                        return if at + 1 < self.last { self.k[at + 1] } else { T::Eof };
+                        return at + 1;
                     }
                 }
                 _ => {}
             }
             at += 1;
         }
-        T::Eof
+        self.last
     }
 
     fn fn_ptr(&mut self) -> R {

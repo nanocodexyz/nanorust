@@ -119,9 +119,23 @@ const fn punct_table() -> [T; 256] {
 
 const PUNCT: [T; 256] = punct_table();
 
-const SPACES: u64 = 0x2020_2020_2020_2020;
 const LOW_BITS: u64 = 0x0101_0101_0101_0101;
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+const fn len_masks() -> [u64; 65] {
+    let mut table = [0u64; 65];
+    table[1] = 0x0000_0000_0000_00ff;
+    table[2] = 0x0000_0000_0000_ffff;
+    table[3] = 0x0000_0000_00ff_ffff;
+    table[4] = 0x0000_0000_ffff_ffff;
+    table[5] = 0x0000_00ff_ffff_ffff;
+    table[6] = 0x0000_ffff_ffff_ffff;
+    table[7] = 0x00ff_ffff_ffff_ffff;
+    table[8] = 0xffff_ffff_ffff_ffff;
+    table
+}
+
+static LEN_MASK: [u64; 65] = len_masks();
 
 #[inline(always)]
 fn word_at(src: &[u8], at: usize) -> u64 {
@@ -131,6 +145,13 @@ fn word_at(src: &[u8], at: usize) -> u64 {
 #[inline(always)]
 fn zero_bytes(word: u64) -> u64 {
     word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS
+}
+
+#[inline(always)]
+fn swar_eq_byte(word: u64, byte: u8) -> u64 {
+    let x = word ^ (LOW_BITS * byte as u64);
+    let nz = ((x & !HIGH_BITS) + (LOW_BITS * 0x7f)) | x;
+    !nz & HIGH_BITS
 }
 
 #[inline(always)]
@@ -175,7 +196,7 @@ fn swar_ident_hi(word: u64) -> u64 {
     let lower = ascii | (LOW_BITS * 0x20);
     let letter = (lower + LOW_BITS * 0x1f) & !(lower + LOW_BITS * 0x05);
     let digit = (ascii + LOW_BITS * 0x50) & !(ascii + LOW_BITS * 0x46);
-    let under = zero_bytes(word ^ (LOW_BITS * b'_' as u64));
+    let under = swar_eq_byte(word, b'_');
     (letter | digit | under) & !word & HIGH_BITS
 }
 
@@ -183,7 +204,7 @@ fn swar_ident_hi(word: u64) -> u64 {
 fn swar_space_hi(word: u64) -> u64 {
     let ascii = word & !HIGH_BITS;
     let ctrl = (ascii + LOW_BITS * 0x77) & !(ascii + LOW_BITS * 0x72);
-    let sp = zero_bytes(word ^ SPACES);
+    let sp = swar_eq_byte(word, b' ');
     (ctrl | sp) & !word & HIGH_BITS
 }
 
@@ -1075,11 +1096,7 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
                 let after = unsafe { *at.add(length) };
                 if !AFTER_IDENT_SPECIAL[after as usize] {
                     if offset + length < 64 || !IDENT_CONTINUE[after as usize] {
-                        let mask = if length <= KEYWORD_BYTES_MAX {
-                            u64::MAX >> (64 - 8 * length)
-                        } else {
-                            0
-                        };
+                        let mask = unsafe { *LEN_MASK.get_unchecked(length) };
                         let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
                         let kind = keyword_packed(word & mask, edition);
                         unsafe {
@@ -1103,9 +1120,23 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
             if fk == FK_DIGIT {
                 let length = (ends >> offset).trailing_zeros() as usize + 1;
                 let after = unsafe { *at.add(length) };
-                if offset + length < 64 && length <= 8 && after != b'.' && !AFTER_IDENT_SPECIAL[after as usize] {
-                    let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
-                    if plain_integer(word, length, after) {
+                if offset + length < 64 && after != b'.' && !AFTER_IDENT_SPECIAL[after as usize] {
+                    if length == 1 {
+                        unsafe {
+                            sink.write_unchecked(T::Int, start as u32, (start + 1) as u32);
+                        }
+                        continue;
+                    }
+                    if length <= 8 {
+                        let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
+                        if plain_integer(word, length, after) {
+                            unsafe {
+                                sink.write_unchecked(T::Int, start as u32, (start + length) as u32);
+                            }
+                            continue;
+                        }
+                    }
+                    if length >= 3 && b == b'0' && unsafe { *at.add(1) } == b'x' && unsafe { *at.add(2) }.is_ascii_hexdigit() {
                         unsafe {
                             sink.write_unchecked(T::Int, start as u32, (start + length) as u32);
                         }
@@ -1330,7 +1361,7 @@ unsafe fn lex_kernel<S: TokenSink, C: Scanner>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(enable = "avx512bw,bmi1,bmi2")]
 unsafe fn lex_with_avx512(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
     let mut errors = Vec::new();
     let mut sink = VecSink::new(out, source.len());
@@ -1340,7 +1371,7 @@ unsafe fn lex_with_avx512(source: &str, edition: Edition, invisible: bool, out: 
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
 unsafe fn lex_with_avx2(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
     let mut errors = Vec::new();
     let mut sink = VecSink::new(out, source.len());
@@ -1364,11 +1395,17 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
 pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512bw") {
+        if std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
             unsafe { lex_with_avx512(source, edition, invisible, out) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
             unsafe { lex_with_avx2(source, edition, invisible, out) };
             return;
         }
@@ -1377,7 +1414,7 @@ pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Token
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(enable = "avx512bw,bmi1,bmi2")]
 unsafe fn hash_neutral_avx512(source: &str, edition: Edition) -> u128 {
     let mut errors = Vec::new();
     let mut sink = HashSink::new(source.as_bytes());
@@ -1387,7 +1424,7 @@ unsafe fn hash_neutral_avx512(source: &str, edition: Edition) -> u128 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
 unsafe fn hash_neutral_avx2(source: &str, edition: Edition) -> u128 {
     let mut errors = Vec::new();
     let mut sink = HashSink::new(source.as_bytes());
@@ -1399,10 +1436,16 @@ unsafe fn hash_neutral_avx2(source: &str, edition: Edition) -> u128 {
 pub fn hash_neutral(source: &str, edition: Edition) -> u128 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512bw") {
+        if std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
             return unsafe { hash_neutral_avx512(source, edition) };
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+        {
             return unsafe { hash_neutral_avx2(source, edition) };
         }
     }
@@ -1500,7 +1543,7 @@ fn quote(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize, find_either: 
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(enable = "avx512bw,bmi1")]
 unsafe fn line_starts_avx512(bytes: &[u8], out: &mut Vec<u32>) {
     use std::arch::x86_64::*;
     let needle = _mm512_set1_epi8(b'\n' as i8);
@@ -1525,7 +1568,7 @@ unsafe fn line_starts_avx512(bytes: &[u8], out: &mut Vec<u32>) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1")]
 unsafe fn line_starts_avx2(bytes: &[u8], out: &mut Vec<u32>) {
     use std::arch::x86_64::*;
     let needle = _mm256_set1_epi8(b'\n' as i8);
@@ -1555,11 +1598,11 @@ pub fn line_starts(source: &str, out: &mut Vec<u32>) {
     let bytes = source.as_bytes();
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512bw") {
+        if std::arch::is_x86_feature_detected!("avx512bw") && std::arch::is_x86_feature_detected!("bmi1") {
             unsafe { line_starts_avx512(bytes, out) };
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi1") {
             unsafe { line_starts_avx2(bytes, out) };
             return;
         }

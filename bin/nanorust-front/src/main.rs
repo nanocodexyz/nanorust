@@ -1,7 +1,12 @@
+mod bench;
+mod nrx;
 mod patch;
+mod rlib;
 
 use nanorust_front::macros::MacroEnv;
-use nanorust_front::program::{ColdConfig, WorkspaceDep, build, build_crate_with_deps_timed, expand_file_with_library, parse_file};
+use nanorust_front::program::{
+    ColdConfig, ColdProgram, WorkspaceDep, build, build_crate_with_deps_timed, expand_file_with_library, parse_file,
+};
 use nanorust_front::{Error, collect::SourceFile};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
 use nanorust_syntax::{Edition, File};
@@ -62,7 +67,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(command) = args.get(1) else {
         eprintln!(
-            "usage: nanorust-front dump FILE | check FILE [-v] | run FILE ENTRY | ir FILE | compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-obj OUT.o] [-v]"
+            "usage: nanorust-front dump FILE | check FILE [--strict] [-v] | run FILE ENTRY | ir FILE | compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [--emit-rlib OUT.rlib] [--emit-nrx OUT.nrx] [--strict] [-v] | compile-workspace [DIR...] [--jobs N] [--emit-dir DIR] [--emit-obj] [--emit-rlib] [--emit-nrx] [--strict] [-v] | parse-bench [PATH...] [--jobs N] [--rounds R] [--edition auto|2021|2024] [--strict]"
         );
         return ExitCode::from(2);
     };
@@ -409,7 +414,9 @@ fn main() -> ExitCode {
             }
             if command == "check" {
                 let verbose = args.iter().any(|arg| arg == "-v");
+                let strict = strict_from_env() || args.iter().any(|arg| arg == "--strict");
                 let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+                let mut strict_failures: Vec<String> = Vec::new();
                 let mut accepted = 0;
                 for outcome in &program.outcomes {
                     match &outcome.result {
@@ -421,7 +428,7 @@ fn main() -> ExitCode {
                                 Error::Missing(_) => "missing from the export".to_string(),
                             };
                             *reasons.entry(key).or_default() += 1;
-                            if verbose {
+                            if verbose || strict {
                                 let file = program.items.def_file[&outcome.def];
                                 let src = program.items.files[file as usize].src();
                                 let node = error.node();
@@ -431,7 +438,13 @@ fn main() -> ExitCode {
                                 } else {
                                     String::new()
                                 };
-                                println!("  {} {place}: {}", program.world.path(outcome.def), error.what());
+                                let detail = format!("{} {place}: {:?}", program.world.path(outcome.def), error);
+                                if verbose {
+                                    println!("  {detail}");
+                                }
+                                if strict {
+                                    strict_failures.push(detail);
+                                }
                             }
                         }
                     }
@@ -448,6 +461,14 @@ fn main() -> ExitCode {
                 sorted.sort_by_key(|entry| std::cmp::Reverse(entry.1));
                 for (reason, count) in sorted.iter().take(40) {
                     println!("  {count:6} {reason}");
+                }
+                if strict && !strict_failures.is_empty() {
+                    strict_failures.sort();
+                    panic!(
+                        "nanorust-front check --strict: {} refused bodies:\n{}",
+                        strict_failures.len(),
+                        strict_failures.join("\n")
+                    );
                 }
                 return ExitCode::SUCCESS;
             }
@@ -477,11 +498,80 @@ fn main() -> ExitCode {
             }
         }
         "compile-crate" => cmd_compile_crate(&args[2..]),
+        "compile-workspace" => bench::cmd_compile_workspace(&args[2..]),
+        "parse-bench" => bench::cmd_parse_bench(&args[2..]),
         _ => ExitCode::from(2),
     }
 }
 
-fn default_host_cfg() -> Vec<(String, Option<String>)> {
+pub(crate) fn strict_from_env() -> bool {
+    std::env::var("NANORUST_FRONT_STRICT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+pub(crate) fn format_strict_cold_diag(crate_name: &str, built: &ColdProgram) -> String {
+    let label = if crate_name.is_empty() { "crate" } else { crate_name };
+    let loc_of = |def_opt: Option<u32>, node: u32| -> String {
+        let file_opt = def_opt.and_then(|d| built.items.def_file.get(&d).copied());
+        let Some(file) = file_opt else {
+            return String::new();
+        };
+        let sf = &built.items.files[file as usize];
+        let src = sf.src();
+        if node != u32::MAX && (node as usize) < src.ast.kind.len() {
+            let (line, col) = src.line_col(src.lo(node));
+            let lo = src.tokens.start[src.lo(node) as usize] as usize;
+            let hi = src.tokens.end[(src.hi(node).saturating_sub(1)) as usize] as usize;
+            let snippet: String = sf.source.get(lo..hi).unwrap_or("").chars().take(80).collect();
+            let snippet = snippet.replace('\n', " ");
+            format!(" ({}:{line}:{col} `{snippet}`)", sf.path)
+        } else {
+            format!(" ({})", sf.path)
+        }
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut sig_lines: Vec<String> = built
+        .items
+        .signature_errors
+        .iter()
+        .map(|(def, err)| format!("  sig_err {}{}: {err:?}", built.world.path(*def), loc_of(Some(*def), err.node())))
+        .collect();
+    sig_lines.sort();
+    lines.extend(sig_lines);
+    let mut path_to_def: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for &d in built.items.def_file.keys() {
+        path_to_def.insert(built.world.path(d), d);
+    }
+    let mut refused_lines: Vec<String> = built
+        .refused
+        .iter()
+        .map(|(path, err)| {
+            let d = path_to_def.get(path).copied();
+            format!("  refused {path}{}: {err:?}", loc_of(d, err.node()))
+        })
+        .collect();
+    refused_lines.sort();
+    lines.extend(refused_lines);
+    format!(
+        "crate={label} sig_err={} refused={} bodies={} checked={} lowered={}\n{}",
+        built.signature_errors,
+        built.refused.len(),
+        built.bodies,
+        built.checked,
+        built.lowered,
+        lines.join("\n")
+    )
+}
+
+pub(crate) fn enforce_strict_cold(crate_name: &str, built: &ColdProgram) {
+    if built.signature_errors > 0 || !built.refused.is_empty() {
+        panic!(
+            "nanorust-front --strict refused compilation:\n{}",
+            format_strict_cold_diag(crate_name, built)
+        );
+    }
+}
+
+pub(crate) fn default_host_cfg() -> Vec<(String, Option<String>)> {
     vec![
         ("unix".to_string(), None),
         ("debug_assertions".to_string(), None),
@@ -495,7 +585,7 @@ fn default_host_cfg() -> Vec<(String, Option<String>)> {
     ]
 }
 
-fn load_cold_deps(paths: &[std::path::PathBuf], skip_crate: &str) -> Vec<&'static [u8]> {
+pub(crate) fn load_cold_deps(paths: &[std::path::PathBuf], skip_crate: &str) -> Vec<&'static [u8]> {
     let mut files: Vec<std::path::PathBuf> = Vec::new();
     for path in paths {
         if path.is_dir() {
@@ -533,7 +623,7 @@ fn load_cold_deps(paths: &[std::path::PathBuf], skip_crate: &str) -> Vec<&'stati
     out
 }
 
-fn discover_sysroot_export() -> Option<std::path::PathBuf> {
+pub(crate) fn discover_sysroot_export() -> Option<std::path::PathBuf> {
     if let Ok(env_dir) = std::env::var("NANORUST_SYSROOT_EXPORT") {
         let p = std::path::PathBuf::from(env_dir);
         if p.is_dir() {
@@ -613,7 +703,7 @@ fn parse_manifest_dep_paths(manifest_dir: &std::path::Path) -> (Option<String>, 
     (lib_name.or(pkg_name), dep_dirs)
 }
 
-fn discover_workspace_deps(root_path: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+pub(crate) fn discover_workspace_deps(root_path: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
     let mut cur = root_path.parent();
     let mut manifest_dir = None;
     while let Some(dir) = cur {
@@ -655,7 +745,7 @@ fn discover_workspace_deps(root_path: &std::path::Path) -> Vec<(String, std::pat
     order
 }
 
-fn discover_cargo_env(root_path: &std::path::Path) -> BTreeMap<String, String> {
+pub(crate) fn discover_cargo_env(root_path: &std::path::Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let mut cur = root_path.parent();
     while let Some(dir) = cur {
@@ -704,7 +794,7 @@ fn discover_cargo_env(root_path: &std::path::Path) -> BTreeMap<String, String> {
 fn cmd_compile_crate(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "usage: nanorust-front compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--extern [NAME=]NRX]... [--no-sysroot] [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [-v]"
+            "usage: nanorust-front compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--extern [NAME=]NRX]... [--no-sysroot] [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [--emit-rlib OUT.rlib] [--emit-nrx OUT.nrx] [--strict] [-v]"
         );
         return ExitCode::from(2);
     }
@@ -713,8 +803,11 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
     let mut dep_paths: Vec<std::path::PathBuf> = Vec::new();
     let mut emit_ir: Option<std::path::PathBuf> = None;
     let mut emit_obj: Option<std::path::PathBuf> = None;
+    let mut emit_rlib: Option<std::path::PathBuf> = None;
+    let mut emit_nrx: Option<std::path::PathBuf> = None;
     let mut use_sysroot = true;
     let mut edition = Edition::E2024;
+    let mut strict = strict_from_env();
     let mut verbose = false;
     let mut env_vars = discover_cargo_env(&root_path);
     let mut i = 1usize;
@@ -755,12 +848,26 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 emit_obj = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--emit-rlib" if i + 1 < args.len() => {
+                emit_rlib = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--emit-nrx" if i + 1 < args.len() => {
+                emit_nrx = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--edition" if i + 1 < args.len() => {
                 edition = match args[i + 1].as_str() {
+                    "2015" => Edition::E2015,
+                    "2018" => Edition::E2018,
                     "2021" => Edition::E2021,
                     _ => Edition::E2024,
                 };
                 i += 2;
+            }
+            "--strict" => {
+                strict = true;
+                i += 1;
             }
             "-v" | "--verbose" => {
                 verbose = true;
@@ -783,6 +890,9 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
     let source = match std::fs::read_to_string(&root_path) {
         Ok(s) => s,
         Err(e) => {
+            if strict {
+                panic!("nanorust-front compile-crate --strict: failed to read {}: {e}", root_path.display());
+            }
             eprintln!("{}: {e}", root_path.display());
             return ExitCode::from(1);
         }
@@ -1090,6 +1200,7 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         }
         None
     };
+    let crate_label = crate_name.clone();
     let config = ColdConfig {
         crate_name,
         cfg: Some(cfg),
@@ -1100,23 +1211,42 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
     match build_crate_with_deps_timed(root, &mut load, deps, config) {
         Ok((built, timings)) => {
             let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
+            if strict {
+                enforce_strict_cold(&crate_label, &built);
+            }
             if let Some(ir_path) = emit_ir {
                 let ir_text = nanorust_ir::print_module(&built.module);
                 std::fs::write(&ir_path, ir_text).expect("write ir");
             }
             let mut obj_info = String::new();
-            if let Some(obj_path) = emit_obj {
+            if emit_obj.is_some() || emit_rlib.is_some() {
                 let obj_start = Instant::now();
                 match nanorust_front::patch::compile_object(&built.module) {
                     Ok(bytes) => {
-                        std::fs::write(&obj_path, &bytes).expect("write object");
-                        obj_info = format!(" obj={} bytes ({:.2} ms)", bytes.len(), obj_start.elapsed().as_secs_f64() * 1000.0);
+                        let cg_ms = obj_start.elapsed().as_secs_f64() * 1000.0;
+                        if let Some(obj_path) = emit_obj {
+                            std::fs::write(&obj_path, &bytes).expect("write object");
+                            obj_info.push_str(&format!(" obj={} bytes ({:.2} ms)", bytes.len(), cg_ms));
+                        }
+                        if let Some(rlib_path) = emit_rlib {
+                            let archive = rlib::package_rlib(&crate_label, &bytes);
+                            std::fs::write(&rlib_path, &archive).expect("write rlib");
+                            obj_info.push_str(&format!(" rlib={} bytes", archive.len()));
+                        }
                     }
                     Err(err) => {
+                        if strict {
+                            panic!("nanorust-front compile-crate --strict: compile_object error for {crate_label}: {err}");
+                        }
                         eprintln!("compile_object error: {err}");
                         return ExitCode::from(1);
                     }
                 }
+            }
+            if let Some(nrx_path) = emit_nrx {
+                let nrx_bytes = nrx::emit_nrx(&crate_label, &built);
+                std::fs::write(&nrx_path, &nrx_bytes).expect("write nrx");
+                obj_info.push_str(&format!(" nrx={} bytes", nrx_bytes.len()));
             }
             println!(
                 "cold-crate deps={} bodies={} checked={} lowered={} monomorphized={} unresolved_ext={} sig_err={} refused={} load={:.2}ms compile={:.2}ms total={:.2}ms{}",
@@ -1192,6 +1322,9 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
+            if strict {
+                panic!("nanorust-front compile-crate --strict: build error for {crate_label}: {error:?}");
+            }
             eprintln!("{error:?}");
             ExitCode::from(1)
         }

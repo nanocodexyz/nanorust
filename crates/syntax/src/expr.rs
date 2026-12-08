@@ -30,6 +30,95 @@ enum Op {
     Range,
 }
 
+const fn expr_simple_end_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    t[T::Comma as usize] = true;
+    t[T::CloseParen as usize] = true;
+    t[T::Semi as usize] = true;
+    t[T::CloseBracket as usize] = true;
+    t[T::CloseBrace as usize] = true;
+    t
+}
+
+const EXPR_SIMPLE_END: [bool; 256] = expr_simple_end_table();
+
+const fn stmt_expr_only_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    t[T::KwIf as usize] = true;
+    t[T::KwMatch as usize] = true;
+    t[T::KwFor as usize] = true;
+    t[T::KwWhile as usize] = true;
+    t[T::KwLoop as usize] = true;
+    t[T::KwReturn as usize] = true;
+    t[T::KwBreak as usize] = true;
+    t[T::KwContinue as usize] = true;
+    t[T::OpenBrace as usize] = true;
+    t[T::OpenParen as usize] = true;
+    t[T::OpenBracket as usize] = true;
+    t[T::Star as usize] = true;
+    t[T::And as usize] = true;
+    t[T::Bang as usize] = true;
+    t[T::Minus as usize] = true;
+    t[T::Lifetime as usize] = true;
+    t[T::RawLifetime as usize] = true;
+    t[T::Int as usize] = true;
+    t[T::Float as usize] = true;
+    t[T::Char as usize] = true;
+    t[T::Byte as usize] = true;
+    t[T::Str as usize] = true;
+    t[T::ByteStr as usize] = true;
+    t[T::CStr as usize] = true;
+    t[T::RawStr as usize] = true;
+    t[T::RawByteStr as usize] = true;
+    t[T::RawCStr as usize] = true;
+    t[T::KwTrue as usize] = true;
+    t[T::KwFalse as usize] = true;
+    t[T::KwMove as usize] = true;
+    t[T::Or as usize] = true;
+    t[T::KwUnderscore as usize] = true;
+    t[T::Dot as usize] = true;
+    t[T::KwYield as usize] = true;
+    t[T::KwTry as usize] = true;
+    t[T::KwBecome as usize] = true;
+    t[T::KwDo as usize] = true;
+    t
+}
+
+const STMT_EXPR_ONLY: [bool; 256] = stmt_expr_only_table();
+
+const fn ident_stmt_special_next() -> [bool; 256] {
+    let mut t = [false; 256];
+    t[T::Ident as usize] = true;
+    t[T::RawIdent as usize] = true;
+    t[T::Bang as usize] = true;
+    t[T::Colon as usize] = true;
+    t[T::KwTrait as usize] = true;
+    t[T::KwFn as usize] = true;
+    t[T::KwStatic as usize] = true;
+    t[T::KwExtern as usize] = true;
+    t[T::KwType as usize] = true;
+    t[T::KwConst as usize] = true;
+    t[T::KwUnsafe as usize] = true;
+    t[T::KwImpl as usize] = true;
+    t[T::KwAsync as usize] = true;
+    t[T::KwPub as usize] = true;
+    t
+}
+
+const IDENT_STMT_SPECIAL_NEXT: [bool; 256] = ident_stmt_special_next();
+
+const fn pat_simple_after_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    t[T::Eq as usize] = true;
+    t[T::Comma as usize] = true;
+    t[T::CloseParen as usize] = true;
+    t[T::KwIn as usize] = true;
+    t[T::CloseBracket as usize] = true;
+    t
+}
+
+const PAT_SIMPLE_AFTER: [bool; 256] = pat_simple_after_table();
+
 #[inline]
 fn requires_semi(kind: N) -> bool {
     !matches!(
@@ -39,13 +128,40 @@ fn requires_semi(kind: N) -> bool {
 }
 
 impl<'a> P<'a> {
+    #[inline]
     pub fn expr(&mut self) -> R {
-        self.expr_res(0).map(|_| ())
+        let t = self.k();
+        if EXPR_SIMPLE_END[self.nth(1) as usize] {
+            if t == T::Ident {
+                self.emit_ident_path_wrap(N::ExprPath);
+                return Ok(());
+            }
+            if t.is_literal() || t == T::KwTrue || t == T::KwFalse {
+                self.leaf(N::ExprLit);
+                return Ok(());
+            }
+        }
+        self.enter()?;
+        let result = self.assoc_slow(0, 0);
+        self.leave();
+        result.map(|_| ())
     }
 
+    #[inline]
     pub fn expr_res(&mut self, r: u8) -> Result<N, Stop> {
+        let t = self.k();
+        if EXPR_SIMPLE_END[self.nth(1) as usize] {
+            if t == T::Ident {
+                self.emit_ident_path_wrap(N::ExprPath);
+                return Ok(N::ExprPath);
+            }
+            if t.is_literal() || t == T::KwTrue || t == T::KwFalse {
+                self.leaf(N::ExprLit);
+                return Ok(N::ExprLit);
+            }
+        }
         self.enter()?;
-        let result = self.assoc(r, 0);
+        let result = self.assoc_slow(r, 0);
         self.leave();
         result
     }
@@ -64,10 +180,26 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     fn assoc(&mut self, r: u8, min: u8) -> Result<N, Stop> {
+        let t = self.k();
+        if EXPR_SIMPLE_END[self.nth(1) as usize] {
+            if t == T::Ident {
+                self.emit_ident_path_wrap(N::ExprPath);
+                return Ok(N::ExprPath);
+            }
+            if t.is_literal() || t == T::KwTrue || t == T::KwFalse {
+                self.leaf(N::ExprLit);
+                return Ok(N::ExprLit);
+            }
+        }
+        self.assoc_slow(r, min)
+    }
+
+    fn assoc_slow(&mut self, r: u8, min: u8) -> Result<N, Stop> {
         let mark = self.mark();
         let lo = self.pos;
-        let attrs = if self.at(T::Pound) {
+        let attrs = if self.k() == T::Pound {
             self.outer_attrs()?;
             self.mark() - mark
         } else {
@@ -191,76 +323,62 @@ impl<'a> P<'a> {
         if !OP_MAYBE[t as usize] {
             return None;
         }
+        if t == T::KwAs {
+            return Some((Op::Cast, 1, PREC_CAST));
+        }
+        let next_joint = if self.joint(self.pos) { self.nth(1) } else { T::Eof };
         match t {
-            T::Eq => {
-                let n1 = self.nth(1);
-                if n1 == T::Eq && self.joint(self.pos) {
-                    Some((Op::Compare, 2, PREC_COMPARE))
-                } else if n1 == T::Gt && self.joint(self.pos) {
-                    None
-                } else {
-                    Some((Op::Assign, 1, PREC_ASSIGN))
-                }
-            }
+            T::Eq => match next_joint {
+                T::Eq => Some((Op::Compare, 2, PREC_COMPARE)),
+                T::Gt => None,
+                _ => Some((Op::Assign, 1, PREC_ASSIGN)),
+            },
             T::Bang => {
-                if self.nth(1) == T::Eq && self.joint(self.pos) {
+                if next_joint == T::Eq {
                     Some((Op::Compare, 2, PREC_COMPARE))
                 } else {
                     None
                 }
             }
-            T::Lt => {
-                if self.at3(T::Lt, T::Lt, T::Eq) {
-                    Some((Op::Compound, 3, PREC_ASSIGN))
-                } else if self.at2(T::Lt, T::Lt) {
-                    Some((Op::Binary, 2, PREC_SHIFT))
-                } else if self.nth(1) == T::Eq && self.joint(self.pos) {
-                    Some((Op::Compare, 2, PREC_COMPARE))
-                } else {
-                    Some((Op::Compare, 1, PREC_COMPARE))
+            T::Lt => match next_joint {
+                T::Lt => {
+                    if self.joint(self.pos + 1) && self.nth(2) == T::Eq {
+                        Some((Op::Compound, 3, PREC_ASSIGN))
+                    } else {
+                        Some((Op::Binary, 2, PREC_SHIFT))
+                    }
                 }
-            }
-            T::Gt => {
-                if self.at3(T::Gt, T::Gt, T::Eq) {
-                    Some((Op::Compound, 3, PREC_ASSIGN))
-                } else if self.at2(T::Gt, T::Gt) {
-                    Some((Op::Binary, 2, PREC_SHIFT))
-                } else if self.nth(1) == T::Eq && self.joint(self.pos) {
-                    Some((Op::Compare, 2, PREC_COMPARE))
-                } else {
-                    Some((Op::Compare, 1, PREC_COMPARE))
+                T::Eq => Some((Op::Compare, 2, PREC_COMPARE)),
+                _ => Some((Op::Compare, 1, PREC_COMPARE)),
+            },
+            T::Gt => match next_joint {
+                T::Gt => {
+                    if self.joint(self.pos + 1) && self.nth(2) == T::Eq {
+                        Some((Op::Compound, 3, PREC_ASSIGN))
+                    } else {
+                        Some((Op::Binary, 2, PREC_SHIFT))
+                    }
                 }
-            }
-            T::And => {
-                if self.at2(T::And, T::And) {
-                    Some((Op::Binary, 2, PREC_LAND))
-                } else if self.nth(1) == T::Eq && self.joint(self.pos) {
-                    Some((Op::Compound, 2, PREC_ASSIGN))
-                } else {
-                    Some((Op::Binary, 1, PREC_BITAND))
-                }
-            }
-            T::Or => {
-                if self.at2(T::Or, T::Or) {
-                    Some((Op::Binary, 2, PREC_LOR))
-                } else if self.nth(1) == T::Eq && self.joint(self.pos) {
-                    Some((Op::Compound, 2, PREC_ASSIGN))
-                } else {
-                    Some((Op::Binary, 1, PREC_BITOR))
-                }
-            }
-            T::Minus => {
-                let n1 = self.nth(1);
-                if n1 == T::Gt && self.joint(self.pos) {
-                    None
-                } else if n1 == T::Eq && self.joint(self.pos) {
-                    Some((Op::Compound, 2, PREC_ASSIGN))
-                } else {
-                    Some((Op::Binary, 1, PREC_SUM))
-                }
-            }
+                T::Eq => Some((Op::Compare, 2, PREC_COMPARE)),
+                _ => Some((Op::Compare, 1, PREC_COMPARE)),
+            },
+            T::And => match next_joint {
+                T::And => Some((Op::Binary, 2, PREC_LAND)),
+                T::Eq => Some((Op::Compound, 2, PREC_ASSIGN)),
+                _ => Some((Op::Binary, 1, PREC_BITAND)),
+            },
+            T::Or => match next_joint {
+                T::Or => Some((Op::Binary, 2, PREC_LOR)),
+                T::Eq => Some((Op::Compound, 2, PREC_ASSIGN)),
+                _ => Some((Op::Binary, 1, PREC_BITOR)),
+            },
+            T::Minus => match next_joint {
+                T::Gt => None,
+                T::Eq => Some((Op::Compound, 2, PREC_ASSIGN)),
+                _ => Some((Op::Binary, 1, PREC_SUM)),
+            },
             T::Plus | T::Star | T::Slash | T::Percent | T::Caret => {
-                if self.nth(1) == T::Eq && self.joint(self.pos) {
+                if next_joint == T::Eq {
                     Some((Op::Compound, 2, PREC_ASSIGN))
                 } else {
                     let prec = match t {
@@ -271,8 +389,14 @@ impl<'a> P<'a> {
                     Some((Op::Binary, 1, prec))
                 }
             }
-            T::Dot if self.at_range_op() => Some((Op::Range, self.range_op_len(), PREC_RANGE)),
-            T::KwAs => Some((Op::Cast, 1, PREC_CAST)),
+            T::Dot if next_joint == T::Dot => {
+                let len = if self.joint(self.pos + 1) && matches!(self.nth(2), T::Eq | T::Dot) {
+                    3
+                } else {
+                    2
+                };
+                Some((Op::Range, len, PREC_RANGE))
+            }
             _ => None,
         }
     }
@@ -394,22 +518,17 @@ impl<'a> P<'a> {
 
     pub fn postfix(&mut self, r: u8, mark: usize, lo: usize, mut kind: N) -> Result<N, Stop> {
         loop {
-            if self.at(T::Question) {
-                self.bump();
-                self.finish(N::ExprTry, mark, lo);
-                kind = N::ExprTry;
-                continue;
-            }
-            if self.at(T::Dot) && !self.at_range_op() {
-                self.bump();
-                kind = self.dot_suffix(mark, lo)?;
-                continue;
-            }
-            if r & STMT != 0 && !requires_semi(kind) {
-                return Ok(kind);
-            }
             match self.k() {
-                T::OpenParen => {
+                T::Question => {
+                    self.bump();
+                    self.finish(N::ExprTry, mark, lo);
+                    kind = N::ExprTry;
+                }
+                T::Dot if !self.at_range_op() => {
+                    self.bump();
+                    kind = self.dot_suffix(mark, lo)?;
+                }
+                T::OpenParen if r & STMT == 0 || requires_semi(kind) => {
                     self.call_args()?;
                     if armed(Canary::SyntaxCallSpan) {
                         self.pos -= 1;
@@ -420,7 +539,7 @@ impl<'a> P<'a> {
                     }
                     kind = N::ExprCall;
                 }
-                T::OpenBracket => {
+                T::OpenBracket if r & STMT == 0 || requires_semi(kind) => {
                     self.bump();
                     self.expr()?;
                     self.expect(T::CloseBracket, "expected ] after index")?;
@@ -679,6 +798,23 @@ impl<'a> P<'a> {
                 self.mac_args()?;
                 N::ExprBuiltin
             }
+            T::Ident => {
+                if self.nth(1) != T::Colon {
+                    self.emit_ident_path();
+                } else {
+                    self.path(PathStyle::Expr)?;
+                }
+                if self.at(T::Bang) && !self.at2(T::Bang, T::Eq) && self.nth(1).is_open() {
+                    self.bump();
+                    self.mac_args()?;
+                    N::ExprMac
+                } else if self.at(T::OpenBrace) && r & NO_STRUCT == 0 {
+                    self.struct_lit()?;
+                    N::ExprStruct
+                } else {
+                    N::ExprPath
+                }
+            }
             _ if self.at_path_start() => {
                 self.path(PathStyle::Expr)?;
                 if self.at(T::Bang) && !self.at2(T::Bang, T::Eq) && self.nth(1).is_open() {
@@ -932,29 +1068,35 @@ impl<'a> P<'a> {
             self.finish(N::StmtLet, mark, lo);
             return Ok(());
         }
-        if self.at_item_start() {
-            let inner = mark;
-            let kind = self.item_in_block()?;
-            self.finish(kind, inner, lo);
-            self.finish(N::StmtItem, mark, lo);
-            return Ok(());
-        }
-        if self.at_path_start() && !self.at(T::Lt) && self.at_mac_stmt() {
-            let inner = self.mark();
-            let start = self.pos;
-            self.path(PathStyle::Expr)?;
-            self.bump();
-            let braces = self.at(T::OpenBrace);
-            self.mac_args()?;
-            if (braces && !self.at(T::Dot) && !self.at(T::Question)) || self.at(T::Semi) {
-                self.eat(T::Semi);
-                self.finish(N::StmtMac, mark, lo);
+        let t = self.k();
+        let fast_expr = STMT_EXPR_ONLY[t as usize]
+            || (t == T::Ident && !IDENT_STMT_SPECIAL_NEXT[self.nth(1) as usize])
+            || (t == T::KwSelfValue && !matches!(self.nth(1), T::Colon | T::Bang));
+        if !fast_expr {
+            if self.at_item_start() {
+                let inner = mark;
+                let kind = self.item_in_block()?;
+                self.finish(kind, inner, lo);
+                self.finish(N::StmtItem, mark, lo);
                 return Ok(());
             }
-            self.finish(N::ExprMac, inner, start);
-            let kind = self.postfix(STMT, inner, start, N::ExprMac)?;
-            let kind = self.assoc_rest(STMT, 0, inner, start, kind)?;
-            return self.stmt_end(mark, lo, kind);
+            if self.at_path_start() && t != T::Lt && self.at_mac_stmt() {
+                let inner = self.mark();
+                let start = self.pos;
+                self.path(PathStyle::Expr)?;
+                self.bump();
+                let braces = self.at(T::OpenBrace);
+                self.mac_args()?;
+                if (braces && !self.at(T::Dot) && !self.at(T::Question)) || self.at(T::Semi) {
+                    self.eat(T::Semi);
+                    self.finish(N::StmtMac, mark, lo);
+                    return Ok(());
+                }
+                self.finish(N::ExprMac, inner, start);
+                let kind = self.postfix(STMT, inner, start, N::ExprMac)?;
+                let kind = self.assoc_rest(STMT, 0, inner, start, kind)?;
+                return self.stmt_end(mark, lo, kind);
+            }
         }
         let kind = self.expr_res(STMT)?;
         self.stmt_end(mark, lo, kind)
@@ -1004,8 +1146,20 @@ impl<'a> P<'a> {
         Ok(kind)
     }
 
+    #[inline]
     pub fn pat_top(&mut self) -> R {
-        let leading = self.at(T::Or) && !self.at2(T::Or, T::Or);
+        let t = self.k();
+        if t == T::Ident {
+            let next = self.nth(1);
+            if PAT_SIMPLE_AFTER[next as usize] || (next == T::Colon && !self.nth_path_sep(1)) {
+                self.leaf(N::PatIdent);
+                return Ok(());
+            }
+        } else if t == T::KwUnderscore && self.nth(1) != T::Or {
+            self.leaf(N::PatWild);
+            return Ok(());
+        }
+        let leading = t == T::Or && !self.at2(T::Or, T::Or);
         if leading {
             self.bump();
         }
@@ -1022,7 +1176,19 @@ impl<'a> P<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn pat_no_top_alt(&mut self) -> R {
+        let t = self.k();
+        if t == T::Ident {
+            let next = self.nth(1);
+            if PAT_SIMPLE_AFTER[next as usize] || (next == T::Colon && !self.nth_path_sep(1)) {
+                self.leaf(N::PatIdent);
+                return Ok(());
+            }
+        } else if t == T::KwUnderscore {
+            self.leaf(N::PatWild);
+            return Ok(());
+        }
         self.enter()?;
         let result = self.pat(true);
         self.leave();
