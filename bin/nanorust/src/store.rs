@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const HASH_CHUNK_BYTES: usize = 1024 * 1024;
 pub const HASH_STACK_BYTES: usize = 64 * 1024;
 pub const PARALLEL_COPY_MIN_BYTES: u64 = 4 * 1024 * 1024;
-pub const PARALLEL_COPY_SLICE_BYTES: usize = 4 * 1024 * 1024;
-pub const PARALLEL_COPY_THREADS_MAX: usize = 24;
+pub const PARALLEL_COPY_SLICE_BYTES: usize = 8 * 1024 * 1024;
+pub const PARALLEL_COPY_THREADS_MAX: usize = 32;
 pub const STAT_SETTLED: Duration = Duration::from_secs(2);
 pub const MANIFESTS_PER_KEY_MAX: usize = 64;
 pub const WS_ALIAS_HEX: usize = 32;
@@ -1577,7 +1577,8 @@ impl Store {
                     return None;
                 }
                 let total = size as i64;
-                if dst_file.set_len(size).is_err() {
+                let allocated = total > 0 && unsafe { fallocate(dst_fd, 0, 0, total) } == 0;
+                if !allocated && dst_file.set_len(size).is_err() {
                     drop(dst_file);
                     let _ = fs::remove_file(staging);
                     return None;
@@ -1653,6 +1654,8 @@ impl Store {
                 out
             })
         };
+        let mut per_file_slices: Vec<(usize, Vec<(i64, i64)>)> = Vec::new();
+        let mut max_slices = 0usize;
         for item in prepped.into_iter().flatten() {
             match item {
                 PrepItem::Ready(spec_idx) => {
@@ -1660,10 +1663,20 @@ impl Store {
                 }
                 PrepItem::Job(job, file_slices) => {
                     let job_idx = files.len();
-                    for (start, end) in file_slices {
-                        chunks.push(RelocatedChunk { job_idx, start, end });
-                    }
+                    max_slices = max_slices.max(file_slices.len());
+                    per_file_slices.push((job_idx, file_slices));
                     files.push(job);
+                }
+            }
+        }
+        for round in 0..max_slices {
+            for (job_idx, file_slices) in &per_file_slices {
+                if let Some(&(start, end)) = file_slices.get(round) {
+                    chunks.push(RelocatedChunk {
+                        job_idx: *job_idx,
+                        start,
+                        end,
+                    });
                 }
             }
         }

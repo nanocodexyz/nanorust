@@ -11,10 +11,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-pub const THREADS_MAX: usize = 48;
+pub const THREADS_MAX: usize = 64;
 pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
 const VALIDATE_CHUNK_ITEMS: usize = 64;
-const STAGE_FILES_CONCURRENT_MAX: usize = 32;
+const STAGE_FILES_CONCURRENT_MAX: usize = 48;
+const HISTORY_MAX: usize = 8;
 const OUTPUT_STAMP_PLAIN: Stamp = Stamp {
     size: 0,
     mtime: 0,
@@ -154,6 +155,55 @@ fn record_path(store: &Store, key: &str) -> PathBuf {
 
 fn neutral_record_path(store: &Store, key: &str) -> PathBuf {
     store.layout.root.join("worktrees").join(format!("{key}.neutral"))
+}
+
+fn history_record_path(store: &Store, key: &str, slot: usize) -> PathBuf {
+    store.layout.root.join("worktrees").join(format!("{key}.h{slot}"))
+}
+
+fn history_neutral_path(store: &Store, key: &str, slot: usize) -> PathBuf {
+    store.layout.root.join("worktrees").join(format!("{key}.n{slot}"))
+}
+
+fn rotate_history(store: &Store, key: &str, new_bytes: &[u8]) {
+    let primary = record_path(store, key);
+    let Ok(existing) = fs::read(&primary) else {
+        return;
+    };
+    if existing == new_bytes {
+        return;
+    }
+    let existing_neutral = fs::read(neutral_record_path(store, key)).ok();
+    let mut dup_slot: Option<usize> = None;
+    for slot in 0..HISTORY_MAX {
+        if let Ok(hist) = fs::read(history_record_path(store, key, slot))
+            && hist == existing
+        {
+            dup_slot = Some(slot);
+            break;
+        }
+    }
+    let shift_end = dup_slot.unwrap_or(HISTORY_MAX - 1);
+    for slot in (1..=shift_end).rev() {
+        let prev_rec = history_record_path(store, key, slot - 1);
+        let cur_rec = history_record_path(store, key, slot);
+        if prev_rec.is_file() {
+            let _ = fs::rename(&prev_rec, &cur_rec);
+        }
+        let prev_neu = history_neutral_path(store, key, slot - 1);
+        let cur_neu = history_neutral_path(store, key, slot);
+        if prev_neu.is_file() {
+            let _ = fs::rename(&prev_neu, &cur_neu);
+        } else {
+            let _ = fs::remove_file(&cur_neu);
+        }
+    }
+    let _ = write_atomic(&history_record_path(store, key, 0), &existing, 0o644);
+    if let Some(neu) = existing_neutral {
+        let _ = write_atomic(&history_neutral_path(store, key, 0), &neu, 0o644);
+    } else {
+        let _ = fs::remove_file(history_neutral_path(store, key, 0));
+    }
 }
 
 fn listing(directory: &Path) -> Digest {
@@ -506,7 +556,9 @@ pub fn record(
         return Err("no final outputs".to_string());
     }
     let count = rows.len();
-    write_atomic(&record_path(store, key), &journal::encode_tree(&rows), 0o644).map_err(|error| error.to_string())?;
+    let encoded = journal::encode_tree(&rows);
+    rotate_history(store, key, &encoded);
+    write_atomic(&record_path(store, key), &encoded, 0o644).map_err(|error| error.to_string())?;
     let ws_norm = nanorust_syntax::crate_table::normalize(&ws.to_string_lossy());
     let mut relative_neutral: BTreeMap<String, Digest> = BTreeMap::new();
     for (path, digest) in neutral_digests {
@@ -581,7 +633,6 @@ fn validate_and_stamp(
             }
             let ok = current != Stamp::ABSENT
                 && (recorded == Stamp::ABSENT || current.size == recorded.size)
-                && path.is_file()
                 && store.file_digest(path).is_ok_and(|digest| digest == view.digest(index));
             ok.then_some(current)
         }
@@ -599,11 +650,65 @@ struct RelocatedSpec {
     staging: PathBuf,
 }
 
+fn probe_entry_matches(view: &TreeView<'_>, target_path: &[u8], target_kind: u8, ws: &Path, store: &Store) -> bool {
+    let mut buffer = [0u8; HASH_STACK_BYTES];
+    let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + target_path.len() + 8);
+    let count = view.len();
+    for index in 0..count {
+        let kind = view.kind(index);
+        if view.path(index) == target_path {
+            let same_class = (kind == target_kind)
+                || (matches!(kind, KIND_FILE | KIND_DIRECTORY | KIND_ABSENT)
+                    && matches!(target_kind, KIND_FILE | KIND_DIRECTORY | KIND_ABSENT));
+            if same_class {
+                return validate_and_stamp(view, index, ws, store, &mut buffer, &mut scratch, None).is_some();
+            }
+        }
+    }
+    false
+}
+
 pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str, hint: Option<&Path>) -> Option<String> {
-    use std::os::unix::ffi::OsStrExt;
     let clock = Instant::now();
     let bytes = fs::read(record_path(store, key)).ok()?;
-    let view = TreeView::open(&bytes)?;
+    let primary_neutral = neutral_record_path(store, key);
+    match restore_from_bytes(plan, store, ws, manifest, hint, &bytes, &primary_neutral, clock) {
+        Ok(summary) => Some(summary),
+        Err(Some((stale_path, stale_kind))) => {
+            for slot in 0..HISTORY_MAX {
+                let Ok(hist_bytes) = fs::read(history_record_path(store, key, slot)) else {
+                    continue;
+                };
+                let Some(hist_view) = TreeView::open(&hist_bytes) else {
+                    continue;
+                };
+                if !probe_entry_matches(&hist_view, &stale_path, stale_kind, ws, store) {
+                    continue;
+                }
+                let hist_neutral = history_neutral_path(store, key, slot);
+                if let Ok(summary) = restore_from_bytes(plan, store, ws, manifest, hint, &hist_bytes, &hist_neutral, clock) {
+                    return Some(summary);
+                }
+            }
+            None
+        }
+        Err(None) => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_from_bytes(
+    plan: &Plan,
+    store: &Store,
+    ws: &Path,
+    manifest: &Path,
+    hint: Option<&Path>,
+    bytes: &[u8],
+    neutral_record: &Path,
+    clock: Instant,
+) -> Result<String, Option<(Vec<u8>, u8)>> {
+    use std::os::unix::ffi::OsStrExt;
+    let view = TreeView::open(bytes).ok_or(None)?;
     let count = view.len();
     if let Some(hint_path) = hint
         && let Ok(rel) = hint_path.strip_prefix(ws)
@@ -619,11 +724,13 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                         && let Ok(meta) = fs::metadata(hint_path)
                         && (!meta.is_file() || meta.len() != recorded.size)
                     {
-                        return None;
+                        return Err(Some((rel_bytes.to_vec(), kind)));
                     }
                 }
                 let mut buffer = [0u8; HASH_STACK_BYTES];
-                validate_and_stamp(&view, index, ws, store, &mut buffer, &mut scratch, None)?;
+                if validate_and_stamp(&view, index, ws, store, &mut buffer, &mut scratch, None).is_none() {
+                    return Err(Some((rel_bytes.to_vec(), kind)));
+                }
                 break;
             }
         }
@@ -657,9 +764,9 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             let digest = view.digest(index);
             let executable = view.kind(index) == KIND_EXECUTABLE;
             let blob = store.layout.blob(&digest);
-            let meta = fs::metadata(&blob).ok()?;
+            let meta = fs::metadata(&blob).ok().ok_or(None)?;
             if !meta.is_file() {
-                return None;
+                return Err(None);
             }
             if let Some(offsets) = store.read_offsets(&digest) {
                 relocated_outputs.push(RelocatedSpec {
@@ -735,7 +842,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             (plain_extra, relocated_all)
         });
         if classify_failed.load(Ordering::Relaxed) {
-            return None;
+            return Err(None);
         }
         plain_outputs.extend(classified.0);
         relocated_outputs = classified.1;
@@ -793,7 +900,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         None
     };
     let batch_chunks = batch.as_ref().map_or(0, |b| b.chunk_count());
-    let valid_threads = (if batch_chunks > 0 { (threads / 2).clamp(1, 16) } else { threads })
+    let valid_threads = (if batch_chunks > 0 { (threads / 2).clamp(1, 32) } else { threads })
         .min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
     let stage_threads = if batch_chunks > 0 {
         threads
@@ -806,12 +913,21 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let mut stamps = vec![Stamp::ABSENT; count];
     let mat_failed = AtomicBool::new(false);
     let plain_next = AtomicUsize::new(0);
+    let first_stale: std::sync::Mutex<Option<(Vec<u8>, u8)>> = std::sync::Mutex::new(None);
     let val_gate = (std::sync::Mutex::new(valid_threads), std::sync::Condvar::new());
     let (plain_parts, dir_ok) = std::thread::scope(|scope| {
         let mut valid_handles = Vec::with_capacity(valid_threads);
         for _ in 0..valid_threads {
-            let (view, input_indices, stale, next, fresh_ws, batch_ref, val_gate) =
-                (&view, &input_indices, &stale, &next, &fresh_ws, batch.as_ref(), &val_gate);
+            let (view, input_indices, stale, first_stale, next, fresh_ws, batch_ref, val_gate) = (
+                &view,
+                &input_indices,
+                &stale,
+                &first_stale,
+                &next,
+                &fresh_ws,
+                batch.as_ref(),
+                &val_gate,
+            );
             valid_handles.push(scope.spawn(move || {
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
                 let mut buffer = vec![0u8; HASH_STACK_BYTES * 2];
@@ -838,6 +954,11 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                         String::from_utf8_lossy(view.path(index)),
                                         view.kind(index)
                                     );
+                                }
+                                if let Ok(mut slot) = first_stale.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some((view.path(index).to_vec(), view.kind(index)));
                                 }
                                 stale.store(true, Ordering::Relaxed);
                                 break;
@@ -1007,22 +1128,25 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                 let _ = fs::remove_dir(&target);
             }
         }
-        return None;
+        let stale_item = first_stale.into_inner().ok().flatten();
+        return Err(stale_item);
     }
 
     let mut mat_parts: Vec<Vec<(usize, Stamp)>> = plain_parts;
+    let mut deferred_reloc_notes: Vec<(fs::Metadata, Digest)> = Vec::new();
+    let shared_alias_tag: Option<String> = prestaged_results
+        .as_ref()
+        .and_then(|list| list.iter().find_map(Option::as_ref))
+        .map(|alias| nanorust::sha256::digest(alias.as_bytes()).hex()[..16].to_string());
+    let store_intact = store.root_intact();
     if !relocated_outputs.is_empty() && !mat_failed.load(Ordering::Relaxed) {
-        let reloc_threads = threads.min(24).min(relocated_outputs.len());
+        let reloc_threads = threads.min(32).min(relocated_outputs.len());
         let reloc_next = AtomicUsize::new(0);
-        let store_intact = store.root_intact();
-        let shared_alias_tag: Option<String> = prestaged_results
-            .as_ref()
-            .and_then(|list| list.iter().find_map(Option::as_ref))
-            .map(|alias| nanorust::sha256::digest(alias.as_bytes()).hex()[..16].to_string());
-        let reloc_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
+        type RelocPart = (Vec<(usize, Stamp)>, Vec<(fs::Metadata, Digest)>);
+        let reloc_parts: Vec<RelocPart> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(reloc_threads);
             for _ in 0..reloc_threads {
-                let (view, target, relocated_outputs, prestaged_results, ws_plain, reloc_next, mat_failed, shared_alias_tag) = (
+                let (view, target, relocated_outputs, prestaged_results, ws_plain, reloc_next, mat_failed) = (
                     &view,
                     &target,
                     &relocated_outputs,
@@ -1030,17 +1154,17 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     &ws_plain,
                     &reloc_next,
                     &mat_failed,
-                    shared_alias_tag.as_deref(),
                 );
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
+                    let mut notes = Vec::new();
                     loop {
                         if mat_failed.load(Ordering::Relaxed) {
-                            return local;
+                            return (local, notes);
                         }
                         let rpos = reloc_next.fetch_add(1, Ordering::Relaxed);
                         let Some(spec) = relocated_outputs.get(rpos) else {
-                            return local;
+                            return (local, notes);
                         };
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
                         let placed_meta = prestaged_results
@@ -1049,18 +1173,18 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                             .and_then(Option::as_ref)
                             .and_then(|_| {
                                 if fs::rename(&spec.staging, &path).is_ok() {
-                                    let meta = fs::metadata(&path).ok()?;
-                                    if store_intact && let Some(tag) = shared_alias_tag {
-                                        store.note_written_relocated_with_meta(&meta, &spec.digest, tag);
-                                    }
-                                    Some(meta)
+                                    fs::metadata(&path).ok()
                                 } else {
                                     let _ = fs::remove_file(&spec.staging);
                                     None
                                 }
                             });
                         let mut current = if let Some(meta) = placed_meta {
-                            stamp_from_file_metadata(&meta)
+                            let s = stamp_from_file_metadata(&meta);
+                            if store_intact {
+                                notes.push((meta, spec.digest));
+                            }
+                            s
                         } else {
                             let _ = fs::remove_file(&spec.staging);
                             let _ = fs::remove_file(&path);
@@ -1069,7 +1193,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                 .is_err()
                             {
                                 mat_failed.store(true, Ordering::Relaxed);
-                                return local;
+                                return (local, notes);
                             }
                             stamp(&path)
                         };
@@ -1084,7 +1208,10 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             }
             out
         });
-        mat_parts.extend(reloc_parts);
+        for (part, notes) in reloc_parts {
+            mat_parts.push(part);
+            deferred_reloc_notes.extend(notes);
+        }
     }
     if mat_failed.load(Ordering::Relaxed) {
         for spec in &relocated_outputs {
@@ -1093,7 +1220,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         if let Some(dir) = &local_stage_dir {
             let _ = fs::remove_dir_all(dir);
         }
-        return None;
+        return Err(None);
     }
     let mut restored = 0usize;
     for part in mat_parts {
@@ -1163,6 +1290,15 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let bound = u128::from(hashed) / (HASH_BYTES_PER_US * threads as u128) + (count / threads) as u128 + restored as u128 * LINK_US;
     crate::noop::component("worktree", clock.elapsed().as_micros(), bound);
     std::thread::scope(|scope| {
+        let notes_ref = &deferred_reloc_notes;
+        let tag_ref = shared_alias_tag.as_deref();
+        let notes_handle = scope.spawn(move || {
+            if let Some(tag) = tag_ref {
+                for (meta, digest) in notes_ref {
+                    store.note_written_relocated_with_meta(meta, digest, tag);
+                }
+            }
+        });
         let cleanup_handle = scope.spawn(|| {
             if let Some(dir) = &local_stage_dir
                 && fs::remove_dir(dir).is_err()
@@ -1177,7 +1313,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             }
             let neutral_file = crate::noop::neutral_path(plan);
             if crate::neutral::enabled()
-                && let Ok(raw_neutral) = fs::read(neutral_record_path(store, key))
+                && let Ok(raw_neutral) = fs::read(neutral_record)
             {
                 let ws_norm = nanorust_syntax::crate_table::normalize(&ws.to_string_lossy());
                 if let Some(expanded) = crate::neutral::expand_relative_journal(&raw_neutral, &ws_norm) {
@@ -1204,8 +1340,9 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         let _ = write_atomic(&plan.path, &journal::encode_arena(&plan.environment, &arena, &entries), 0o644);
         let _ = neutral_handle.join();
         let _ = cleanup_handle.join();
+        let _ = notes_handle.join();
     });
-    Some(format!(
+    Ok(format!(
         "    Finished nanorust: {restored} outputs restored from the store, {count} inputs checked, no cargo ({:.1} ms)",
         clock.elapsed().as_secs_f64() * 1000.0
     ))

@@ -406,9 +406,11 @@ fn matching_uplifts(unit: &Unit, bin_out: &Path) -> Vec<PathBuf> {
 }
 
 const SHARD_IDX_FILE: &str = "nanorust-shard-idx.bin";
-const SHARD_IDX_MAGIC: [u8; 8] = *b"NRSI0006";
-const SHARD_PRUNE_MIN: usize = 2;
+const SHARD_IDX_MAGIC: [u8; 8] = *b"NRSI0008";
+const SHARD_PRUNE_MIN: usize = 12;
 const SHARD_SEED_FANOUT_MAX: usize = 12;
+const MAX_UPSTREAM_SHARD_CRATES: usize = 24;
+const MAX_UPSTREAM_FALLBACK_DIRS: usize = 4;
 
 fn collect_file_idents(changed_files: &[String], parsed_cache: &HashMap<String, SourceFile>) -> HashSet<String> {
     let mut idents: HashSet<String> = HashSet::with_capacity(128);
@@ -470,7 +472,7 @@ fn is_core_std_crate(name: &str) -> bool {
 }
 
 fn prune_nrx_tier0(pruned_paths: &[PathBuf], file_idents: &HashSet<String>) -> Option<Vec<PathBuf>> {
-    if pruned_paths.len() <= 3 || file_idents.is_empty() {
+    if pruned_paths.len() <= 6 || file_idents.is_empty() {
         return None;
     }
     let filtered: Vec<PathBuf> = pruned_paths
@@ -490,6 +492,16 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn fnv1a_lower_tagged(tag: u8, bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(tag);
+    h = h.wrapping_mul(0x100000001b3);
+    for &b in bytes {
+        h ^= u64::from(b.to_ascii_lowercase());
         h = h.wrapping_mul(0x100000001b3);
     }
     h
@@ -575,6 +587,7 @@ fn push_ident_tokens(text: &str, out: &mut Vec<u64>) {
             let token = &bytes[start..i];
             if token.len() >= 2 && !is_rust_keyword(token) {
                 out.push(fnv1a_bytes(token));
+                out.push(fnv1a_lower_tagged(1, token));
             }
         } else {
             i += 1;
@@ -797,6 +810,7 @@ fn push_mangled_type_hashes(sym: &str, shard_idx: u16, out: &mut Vec<(u64, u16)>
                     && seg.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
                 {
                     out.push((fnv1a_bytes(seg), shard_idx));
+                    out.push((fnv1a_lower_tagged(1, seg), shard_idx));
                 }
             }
         } else {
@@ -970,7 +984,7 @@ fn build_shard_index(paths: &[PathBuf], fp: u64, idx_path: &Path) -> Option<Vec<
                                 if sym.contains("alloc") || sym.contains("core") || sym.contains("std") {
                                     local.push((fnv1a_bytes(b"__fmt_std"), shard_idx));
                                 }
-                            } else if name == "drop_in_place" && r < sym_n {
+                            } else if (name == "drop_glue" || name == "drop_in_place") && r < sym_n {
                                 let sym = rec.str(rec.u32(S::MonoSymbol, r));
                                 push_mangled_type_hashes(sym, shard_idx, &mut local);
                             }
@@ -1172,6 +1186,49 @@ fn resolve_upstream_shard_dirs(pending_lookups: &[(PathBuf, String)], inc_cache:
         }
     }
     dirs
+}
+
+struct ResolvedUpstream {
+    shards: Vec<&'static [u8]>,
+    fallback_dirs: Vec<PathBuf>,
+}
+
+fn resolve_upstream_bounded(
+    pending_lookups: &[(PathBuf, String)],
+    direct_externs: &HashSet<String>,
+    file_idents: &HashSet<String>,
+    _only_hashes: &[u64],
+    _seed_hashes: &[u64],
+    inc_cache: &mut IncDirCache,
+) -> ResolvedUpstream {
+    if pending_lookups.is_empty() {
+        return ResolvedUpstream {
+            shards: Vec::new(),
+            fallback_dirs: Vec::new(),
+        };
+    }
+    let mut prioritized: Vec<(PathBuf, String)> = Vec::with_capacity(MAX_UPSTREAM_SHARD_CRATES);
+    for item in pending_lookups {
+        if prioritized.len() >= MAX_UPSTREAM_FALLBACK_DIRS {
+            break;
+        }
+        if direct_externs.contains(&item.1) {
+            prioritized.push(item.clone());
+        }
+    }
+    for item in pending_lookups {
+        if prioritized.len() >= MAX_UPSTREAM_FALLBACK_DIRS * 2 {
+            break;
+        }
+        if !direct_externs.contains(&item.1) && file_idents.contains(&item.1) {
+            prioritized.push(item.clone());
+        }
+    }
+    let dirs = resolve_upstream_shard_dirs(&prioritized, inc_cache);
+    ResolvedUpstream {
+        shards: Vec::new(),
+        fallback_dirs: dirs,
+    }
 }
 
 fn collect_record_dep_krates<'a>(rec: &nanorust_export::Record<'a>, out: &mut HashSet<&'a str>) {
@@ -1663,7 +1720,8 @@ fn try_live_patch_root(
                 .ok()
                 .and_then(|hex| nanorust::sha256::Digest::from_hex(hex.trim()))
                 .and_then(|key| {
-                    let store = crate::store::Store::open_existing(&crate::config::Config::from_env().home).ok()?;
+                    let store_path = crate::config::Config::from_env().store?;
+                    let store = crate::store::Store::open_existing(&store_path).ok()?;
                     crate::incremental::seed_by_key(&store, &key, &inc_path, &root_inv.crate_name)
                         .ok()
                         .filter(|ok| *ok)
@@ -2257,7 +2315,8 @@ fn try_live_patch_root(
     }
 
     let (reachable, pending_upstream) = reachable_and_upstream;
-    let mut resolved_upstream: Option<Vec<PathBuf>> = None;
+    let direct_extern_set: HashSet<String> = direct_extern_crates(&root_inv.args).into_iter().collect();
+    let mut resolved_upstream: Option<ResolvedUpstream> = None;
     let nrx_paths: Vec<PathBuf> = all_export_paths?
         .into_iter()
         .filter(|path| nrx_crate_prefix(path).is_none_or(|name| reachable.contains(name)))
@@ -2347,7 +2406,7 @@ fn try_live_patch_root(
             start,
         ) {
             DeltaResult::Compiled(bytes) => bytes,
-            DeltaResult::Failed | DeltaResult::MissingCallee if arch_pruned => {
+            DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused if arch_pruned => {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
@@ -2357,9 +2416,18 @@ fn try_live_patch_root(
                 if !all_deps_loaded {
                     append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
                 }
-                let up_dirs = resolved_upstream
-                    .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
-                    .clone();
+                let up = resolved_upstream.get_or_insert_with(|| {
+                    resolve_upstream_bounded(
+                        &pending_upstream,
+                        &direct_extern_set,
+                        &file_idents,
+                        &only_hashes,
+                        &seed_hashes,
+                        inc_cache,
+                    )
+                });
+                all_deps_static.extend(up.shards.iter().copied());
+                let up_dirs = up.fallback_dirs.clone();
                 let DeltaResult::Compiled(bytes) = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
@@ -2442,7 +2510,7 @@ fn try_live_patch_root(
             start,
         ) {
             DeltaResult::Compiled(bytes) => bytes,
-            DeltaResult::Failed | DeltaResult::MissingCallee if pruned_was_smaller || !is_root_bin => {
+            DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused if pruned_was_smaller || !is_root_bin => {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
@@ -2461,9 +2529,18 @@ fn try_live_patch_root(
                         push_unique_record(&mut all_deps_static, bin_rec, &mut all_seen_crates);
                     }
                 }
-                let up_dirs = resolved_upstream
-                    .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
-                    .clone();
+                let up = resolved_upstream.get_or_insert_with(|| {
+                    resolve_upstream_bounded(
+                        &pending_upstream,
+                        &direct_extern_set,
+                        &file_idents,
+                        &only_hashes,
+                        &seed_hashes,
+                        inc_cache,
+                    )
+                });
+                all_deps_static.extend(up.shards.iter().copied());
+                let up_dirs = up.fallback_dirs.clone();
                 let DeltaResult::Compiled(bytes) = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
@@ -2486,20 +2563,6 @@ fn try_live_patch_root(
             }
             _ => return None,
         };
-        if !archive_targets.is_empty() {
-            let (syms, bytes, arch_paths) = match patch_archive_targets(&delta_obj, &archive_targets) {
-                Ok(v) => v,
-                Err(e) => {
-                    if trace {
-                        eprintln!("nanorust-fastpath: archive patch err: {e}");
-                    }
-                    return None;
-                }
-            };
-            total_symbols += syms;
-            total_bytes += bytes;
-            patched_paths.extend(arch_paths);
-        }
         let (_, bin_out, uplifts, _) = &bin_targets[0];
         let extra_refs: Vec<&Path> = uplifts.iter().map(PathBuf::as_path).collect();
         let report = match patch::patch_binary_with(&delta_obj, bin_out, &extra_refs, is_root_bin) {
@@ -2517,11 +2580,41 @@ fn try_live_patch_root(
             patched_paths.push(bin_out.clone());
             patched_paths.extend(uplifts.iter().cloned());
         }
+        if !archive_targets.is_empty() {
+            let (syms, bytes, arch_paths) = match patch_archive_targets(&delta_obj, &archive_targets) {
+                Ok(v) => v,
+                Err(e) => {
+                    if trace {
+                        eprintln!("nanorust-fastpath: archive patch err: {e}");
+                    }
+                    return None;
+                }
+            };
+            total_symbols += syms;
+            total_bytes += bytes;
+            patched_paths.extend(arch_paths);
+        }
     } else {
         let mut local_bufs: Vec<&[u8]> = Vec::with_capacity(local_check_end + 1);
         local_bufs.push(local_static);
         local_bufs.extend_from_slice(&deps_static[..local_check_end]);
-        let local_has_mono = !matching_mono_symbols(&local_bufs, local_krate.as_bytes(), &only_names).is_empty();
+        let mut local_has_mono = !matching_mono_symbols(&local_bufs, local_krate.as_bytes(), &only_names).is_empty();
+        if !local_has_mono && local_shards_pruned {
+            let full_local = map_shards(&session_dir);
+            let mut full_bufs: Vec<&[u8]> = Vec::with_capacity(full_local.len() + 1);
+            full_bufs.push(local_static);
+            full_bufs.extend_from_slice(&full_local);
+            if !matching_mono_symbols(&full_bufs, local_krate.as_bytes(), &only_names).is_empty() {
+                let rest = all_deps_static.split_off(local_check_end);
+                let deps_rest = deps_static.split_off(local_check_end);
+                all_deps_static = full_local.clone();
+                all_deps_static.extend(rest);
+                deps_static = full_local;
+                deps_static.extend(deps_rest);
+                local_shards_pruned = false;
+                local_has_mono = true;
+            }
+        }
         let mut retry_indices: Vec<usize> = Vec::new();
         let mut need_archive_patch = false;
         if local_has_mono {
@@ -2541,8 +2634,10 @@ fn try_live_patch_root(
                 trace,
                 start,
             );
-            if matches!(shared_delta, DeltaResult::Failed | DeltaResult::MissingCallee)
-                && (shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len())
+            if matches!(
+                shared_delta,
+                DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
+            ) && (shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len())
             {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
@@ -2555,11 +2650,20 @@ fn try_live_patch_root(
                     append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
                     all_deps_loaded = true;
                 }
+                let up = resolved_upstream.get_or_insert_with(|| {
+                    resolve_upstream_bounded(
+                        &pending_upstream,
+                        &direct_extern_set,
+                        &file_idents,
+                        &only_hashes,
+                        &seed_hashes,
+                        inc_cache,
+                    )
+                });
                 seen_crates = all_seen_crates.clone();
                 deps_static = all_deps_static.clone();
-                let up_dirs = resolved_upstream
-                    .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
-                    .clone();
+                deps_static.extend(up.shards.iter().copied());
+                let up_dirs = up.fallback_dirs.clone();
                 shared_delta = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
@@ -2713,7 +2817,7 @@ fn try_live_patch_root(
                         scope.spawn(move || {
                             let mut local = Vec::with_capacity(slice.len());
                             for sess in slice {
-                                let (shards, _) = map_shards_pruned(sess, only_ref, seed_ref, SHARD_SEED_FANOUT_MAX);
+                                let (mut shards, pruned) = map_shards_pruned(sess, only_ref, seed_ref, SHARD_SEED_FANOUT_MAX);
                                 let rec = map_file(&sess.join(SESSION_RECORD)).and_then(|buf| {
                                     let parsed = nanorust_export::Record::open(buf).ok()?;
                                     Some((buf, parsed.stable_crate_id()))
@@ -2723,7 +2827,16 @@ fn try_live_patch_root(
                                 if let Some((buf, _)) = rec {
                                     bufs.push(buf);
                                 }
-                                let matched = matching_mono_symbols(&bufs, local_krate_bytes, only_names_ref);
+                                let mut matched = matching_mono_symbols(&bufs, local_krate_bytes, only_names_ref);
+                                if matched.is_empty() && pruned {
+                                    shards = map_shards(sess);
+                                    bufs.clear();
+                                    bufs.extend(shards.iter().copied());
+                                    if let Some((buf, _)) = rec {
+                                        bufs.push(buf);
+                                    }
+                                    matched = matching_mono_symbols(&bufs, local_krate_bytes, only_names_ref);
+                                }
                                 local.push((sess.clone(), (shards, rec, matched)));
                             }
                             local
@@ -2807,7 +2920,10 @@ fn try_live_patch_root(
                     trace,
                     start,
                 );
-                if matches!(union_res, DeltaResult::Failed | DeltaResult::MissingCallee) {
+                if matches!(
+                    union_res,
+                    DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
+                ) {
                     if local_shards_pruned {
                         let full_local = map_shards(&session_dir);
                         let rest = all_deps_static.split_off(local_check_end);
@@ -2832,9 +2948,18 @@ fn try_live_patch_root(
                             }
                         }
                     }
-                    let up_dirs = resolved_upstream
-                        .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
-                        .clone();
+                    let up = resolved_upstream.get_or_insert_with(|| {
+                        resolve_upstream_bounded(
+                            &pending_upstream,
+                            &direct_extern_set,
+                            &file_idents,
+                            &only_hashes,
+                            &seed_hashes,
+                            inc_cache,
+                        )
+                    });
+                    full_union.extend(up.shards.iter().copied());
+                    let up_dirs = up.fallback_dirs.clone();
                     union_res = compile_delta_object(
                         full_table.as_ref(),
                         &mut parsed_cache,
@@ -2953,7 +3078,10 @@ fn try_live_patch_root(
                     trace,
                     start,
                 );
-                if matches!(primary_res, DeltaResult::Failed | DeltaResult::MissingCallee) {
+                if matches!(
+                    primary_res,
+                    DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
+                ) {
                     if local_shards_pruned {
                         let full_local = map_shards(&session_dir);
                         let rest = all_deps_static.split_off(local_check_end);
@@ -2974,9 +3102,18 @@ fn try_live_patch_root(
                             }
                         }
                     }
-                    let up_dirs = resolved_upstream
-                        .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
-                        .clone();
+                    let up = resolved_upstream.get_or_insert_with(|| {
+                        resolve_upstream_bounded(
+                            &pending_upstream,
+                            &direct_extern_set,
+                            &file_idents,
+                            &only_hashes,
+                            &seed_hashes,
+                            inc_cache,
+                        )
+                    });
+                    full_primary.extend(up.shards.iter().copied());
+                    let up_dirs = up.fallback_dirs.clone();
                     primary_res = compile_delta_object(
                         full_table.as_ref(),
                         &mut parsed_cache,
@@ -3023,9 +3160,8 @@ fn try_live_patch_root(
                         let root_file_ref = root_file.as_str();
                         let panic_ref = &panic_map;
                         let cfg_ref = &cfg;
-                        let resolved_up_slice: Vec<PathBuf> = resolved_upstream
-                            .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
-                            .clone();
+                        let resolved_up_slice: Vec<PathBuf> =
+                            resolved_upstream.as_ref().map(|up| up.fallback_dirs.clone()).unwrap_or_default();
                         let upstream_ref = &resolved_up_slice;
                         let only_ref = &only;
                         let bin_delta_ref = &bin_delta;
@@ -3116,7 +3252,17 @@ fn try_live_patch_root(
                         let cfg_clone = cfg.clone();
                         let fast_up_clone = fast_upstream_dirs.clone();
                         let upstream_clone = resolved_upstream
-                            .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
+                            .get_or_insert_with(|| {
+                                resolve_upstream_bounded(
+                                    &pending_upstream,
+                                    &direct_extern_set,
+                                    &file_idents,
+                                    &only_hashes,
+                                    &seed_hashes,
+                                    inc_cache,
+                                )
+                            })
+                            .fallback_dirs
                             .clone();
                         let only_ref = &only;
                         let allow_none = *complete;
