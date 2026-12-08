@@ -1,4 +1,4 @@
-use crate::store::{Store, StoreError, io_at, temporary_name, write_atomic};
+use crate::store::{Store, StoreError, copy_file_fast, io_at, temporary_name, write_atomic};
 use nanorust::sha256::{Digest, Sha256};
 use std::fs;
 use std::io;
@@ -508,22 +508,91 @@ fn store_session(
         names.push(name);
     }
     names.sort();
-    let mut files = Vec::with_capacity(names.len());
-    for name in names {
-        let path = directory.join(&name);
-        let digest = store.file_digest(&path)?;
-        let bytes = fs::metadata(&path).map_err(io_at(&path))?.len();
+    let ingest_one = |name: &str| -> Result<(String, Digest, u64), StoreError> {
+        let path = directory.join(name);
+        let meta = fs::metadata(&path).map_err(io_at(&path))?;
+        let digest = store.file_digest_with_meta(&path, &meta)?;
+        let bytes = meta.len();
         let blob = store.layout.blob(&digest);
         if !blob.is_file() {
-            let parent = blob.parent().expect("blob has a parent");
-            fs::create_dir_all(parent).map_err(io_at(parent))?;
             let temporary = store.layout.tmp().join(temporary_name("incremental"));
-            fs::copy(&path, &temporary).map_err(io_at(&path))?;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
-            fs::rename(&temporary, &blob).map_err(io_at(&blob))?;
+            let res = (|| -> Result<(), StoreError> {
+                copy_file_fast(&path, &temporary).map_err(io_at(&path))?;
+                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
+                if fs::rename(&temporary, &blob).is_err() {
+                    let parent = blob.parent().expect("blob has a parent");
+                    fs::create_dir_all(parent).map_err(io_at(parent))?;
+                    fs::rename(&temporary, &blob).map_err(io_at(&blob))?;
+                }
+                Ok(())
+            })();
+            if res.is_err() {
+                let _ = fs::remove_file(&temporary);
+            }
+            res?;
         }
-        files.push((name, digest, bytes));
-    }
+        Ok((name.to_string(), digest, bytes))
+    };
+    let files: Vec<(String, Digest, u64)> = if names.len() <= 8 {
+        let mut out = Vec::with_capacity(names.len());
+        for name in &names {
+            out.push(ingest_one(name)?);
+        }
+        out
+    } else {
+        let workers = crate::noop::parallelism().clamp(1, 16).min(names.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let first_err: std::sync::Mutex<Option<StoreError>> = std::sync::Mutex::new(None);
+        let parts: Vec<Vec<(String, Digest, u64)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let (names, next, failed, first_err, ingest_one) = (&names, &next, &failed, &first_err, &ingest_one);
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            return local;
+                        }
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(name) = names.get(idx) else {
+                            return local;
+                        };
+                        match ingest_one(name) {
+                            Ok(entry) => local.push(entry),
+                            Err(err) => {
+                                if let Ok(mut slot) = first_err.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(err);
+                                }
+                                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return local;
+                            }
+                        }
+                    }
+                }));
+            }
+            let mut all = Vec::with_capacity(workers);
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all.push(part);
+                }
+            }
+            all
+        });
+        if failed.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(err) = first_err.into_inner().ok().flatten()
+        {
+            return Err(err);
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for part in parts {
+            out.extend(part);
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
     let count = files.len();
     let record = Record {
         crate_directory: crate_directory.to_string(),

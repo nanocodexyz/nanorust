@@ -175,6 +175,26 @@ impl Layout {
         fanned_root(&self.root, "offsets", digest)
     }
 
+    pub fn bundles(&self) -> PathBuf {
+        self.root.join("bundles")
+    }
+
+    pub fn bundle(&self, key: &Digest) -> PathBuf {
+        fanned_root(&self.root, "bundles", key)
+    }
+
+    pub fn stat_table(&self) -> PathBuf {
+        self.root.join("stat-v2.bin")
+    }
+
+    pub fn stat_rel_table(&self) -> PathBuf {
+        self.root.join("stat-rel-v2.bin")
+    }
+
+    pub fn worktree_clean_table(&self) -> PathBuf {
+        self.root.join("worktrees").join("clean-v3.bin")
+    }
+
     pub fn tmp(&self) -> PathBuf {
         self.root.join("tmp")
     }

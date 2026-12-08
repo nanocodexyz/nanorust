@@ -1,5 +1,5 @@
 use crate::config::{Config, nanorust_home};
-use nanorust::journal::{self, Stamp, View};
+use nanorust::journal::{self, MappedBytes, Stamp, View};
 use nanorust::json::{self, Value};
 use nanorust::sha256::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -166,11 +166,12 @@ fn build_script_reads_files(directory: &Path) -> bool {
 pub struct Plan {
     pub path: PathBuf,
     pub environment: Digest,
+    pub movable_environment: Digest,
     cwd: PathBuf,
-    args: Vec<String>,
-    llvm: bool,
-    no_store: bool,
-    toolchain: String,
+    pub args: Vec<String>,
+    pub llvm: bool,
+    pub no_store: bool,
+    pub toolchain: String,
     custom_target: bool,
     worktree_cache: OnceLock<Option<(PathBuf, PathBuf, String)>>,
 }
@@ -183,17 +184,21 @@ impl Plan {
                     return None;
                 }
                 let manifest = crate::worktree::manifest_root(&self.cwd)?;
-                let ws = crate::worktree::workspace_scope(&manifest);
+                let manifest_bytes = fs::read(manifest.join("Cargo.toml")).ok();
+                let ws = crate::worktree::workspace_scope_with_manifest(&manifest, manifest_bytes.as_deref());
                 let relative = self.cwd.strip_prefix(&ws).ok()?.to_string_lossy().into_owned();
-                let movable = environment_digest(true);
                 let mut manifest_hasher = Sha256::new();
-                if let Ok(bytes) = fs::read(ws.join("Cargo.toml")) {
-                    manifest_hasher.field("ws_manifest", &bytes);
-                }
-                if manifest != ws
-                    && let Ok(bytes) = fs::read(manifest.join("Cargo.toml"))
-                {
-                    manifest_hasher.field("pkg_manifest", &bytes);
+                if manifest == ws {
+                    if let Some(bytes) = &manifest_bytes {
+                        manifest_hasher.field("ws_manifest", bytes);
+                    }
+                } else {
+                    if let Ok(bytes) = fs::read(ws.join("Cargo.toml")) {
+                        manifest_hasher.field("ws_manifest", &bytes);
+                    }
+                    if let Some(bytes) = &manifest_bytes {
+                        manifest_hasher.field("pkg_manifest", bytes);
+                    }
                 }
                 let manifest_digest = manifest_hasher.finish();
                 let key = crate::worktree::key(
@@ -202,7 +207,7 @@ impl Plan {
                     self.llvm,
                     self.no_store,
                     &self.toolchain,
-                    &movable,
+                    &self.movable_environment,
                     &manifest_digest,
                 );
                 Some((ws, manifest, key))
@@ -221,20 +226,23 @@ fn subcommand(args: &[String]) -> Option<&str> {
         .find(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
 }
 
-fn environment_digest(omit_target_dir: bool) -> Digest {
+fn environment_digests() -> (Digest, Digest) {
     let mut variables: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(name, _)| {
-            !VOLATILE.contains(&name.as_str()) && !name.starts_with("PYRAMID_") && (!omit_target_dir || name != "CARGO_TARGET_DIR")
-        })
+        .filter(|(name, _)| !VOLATILE.contains(&name.as_str()) && !name.starts_with("PYRAMID_"))
         .collect();
     variables.sort();
-    let mut hasher = Sha256::new();
+    let mut full = Sha256::new();
+    let mut movable = Sha256::new();
     for (name, value) in &variables {
-        hasher.field("name", name.as_bytes());
-        hasher.field("value", value.as_bytes());
+        full.field("name", name.as_bytes());
+        full.field("value", value.as_bytes());
+        if name != "CARGO_TARGET_DIR" {
+            movable.field("name", name.as_bytes());
+            movable.field("value", value.as_bytes());
+        }
     }
-    hasher.finish()
+    (full.finish(), movable.finish())
 }
 
 pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
@@ -261,13 +269,14 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
     let toolchain = crate::driver::chosen_toolchain();
     hasher.field("toolchain", toolchain.as_bytes());
-    let environment = environment_digest(false);
+    let (environment, movable_environment) = environment_digests();
     hasher.field("environment", &environment.0);
     let key = hasher.finish().hex();
     let custom_target = args.iter().any(|arg| arg.starts_with("--target-dir"));
     Some(Plan {
         path: home.join("journal").join(&key[..32]),
         environment,
+        movable_environment,
         cwd,
         args: args.to_vec(),
         llvm,
@@ -286,22 +295,44 @@ pub fn component(name: &str, wall_us: u128, bound_us: u128) {
     }
 }
 
-pub fn listing(directory: &Path) -> Digest {
-    let mut names: Vec<Vec<u8>> = fs::read_dir(directory)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name().into_encoded_bytes())
-                .filter(|name| name.as_slice() != b"target")
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
+#[derive(Default)]
+pub struct ListingScratch {
+    arena: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+}
+
+pub fn listing_with_scratch(directory: &Path, scratch: &mut ListingScratch) -> Digest {
+    use std::os::unix::ffi::OsStrExt;
+    scratch.arena.clear();
+    scratch.spans.clear();
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let bytes = name.as_bytes();
+            if bytes == b"target" {
+                continue;
+            }
+            let start = scratch.arena.len() as u32;
+            scratch.arena.extend_from_slice(bytes);
+            scratch.spans.push((start, bytes.len() as u32));
+        }
+    }
+    let arena = &scratch.arena;
+    scratch.spans.sort_unstable_by(|a, b| {
+        let la = &arena[a.0 as usize..(a.0 + a.1) as usize];
+        let lb = &arena[b.0 as usize..(b.0 + b.1) as usize];
+        la.cmp(lb)
+    });
     let mut hasher = Sha256::new();
-    for name in &names {
-        hasher.field("name", name);
+    for &(start, len) in &scratch.spans {
+        hasher.field("name", &scratch.arena[start as usize..(start + len) as usize]);
     }
     hasher.finish()
+}
+
+pub fn listing(directory: &Path) -> Digest {
+    let mut scratch = ListingScratch::default();
+    listing_with_scratch(directory, &mut scratch)
 }
 
 pub fn stamp_from_file_meta(metadata: &fs::Metadata) -> Stamp {
@@ -382,7 +413,7 @@ fn path_of(bytes: &[u8]) -> &Path {
 
 pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
     let clock = Instant::now();
-    let Ok(bytes) = fs::read(&plan.path) else {
+    let Ok(bytes) = MappedBytes::open(&plan.path) else {
         return Err(StaleInfo::default());
     };
     let Some(view) = View::open(&bytes) else {
@@ -547,7 +578,7 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
             return Err(build_stale(Some(hint), computed));
         }
         if !patch_stamps_in_place(&plan.path, count, &updates) {
-            let mut updated = bytes;
+            let mut updated = bytes.to_vec();
             for (index, current) in updates {
                 journal::patch_stamp(&mut updated, index, current);
             }
@@ -573,6 +604,7 @@ pub struct Units {
     pub manifests: BTreeMap<String, String>,
     pub scripts: Vec<(String, String)>,
     pub crates: Vec<(String, nanorust_syntax::Edition)>,
+    pub artifacts: Vec<(String, Vec<String>)>,
 }
 
 impl Units {
@@ -605,15 +637,19 @@ impl Units {
                     .iter()
                     .filter_map(Value::text)
                     .any(|kind| kind == "custom-build");
-                if !custom_build
-                    && let Some(target) = message.get("target")
-                    && let Some(src_path) = text(target, "src_path")
-                {
-                    let edition = text(target, "edition")
-                        .as_deref()
-                        .and_then(nanorust_syntax::Edition::parse)
-                        .unwrap_or(nanorust_syntax::Edition::E2015);
-                    self.crates.push((src_path, edition));
+                if !custom_build {
+                    if let Some(target) = message.get("target")
+                        && let Some(src_path) = text(target, "src_path")
+                    {
+                        let edition = text(target, "edition")
+                            .as_deref()
+                            .and_then(nanorust_syntax::Edition::parse)
+                            .unwrap_or(nanorust_syntax::Edition::E2015);
+                        self.crates.push((src_path, edition));
+                    }
+                    if !manifest.is_empty() && !files.is_empty() {
+                        self.artifacts.push((manifest.clone(), files));
+                    }
                 }
                 self.candidates.push((candidates, manifest, custom_build));
             }
@@ -653,15 +689,15 @@ fn walk(directory: &Path, into: &mut BTreeSet<String>) -> Result<(), String> {
 
 fn resolve(relative: &str, package: &Path) -> String {
     if relative.starts_with('/') {
-        return relative.to_string();
+        return clean_path_buf(Path::new(relative)).to_string_lossy().into_owned();
     }
     for base in package.ancestors() {
-        let candidate = base.join(relative);
+        let candidate = clean_path_buf(&base.join(relative));
         if candidate.exists() {
             return candidate.to_string_lossy().into_owned();
         }
     }
-    package.join(relative).to_string_lossy().into_owned()
+    clean_path_buf(&package.join(relative)).to_string_lossy().into_owned()
 }
 
 pub fn record(
@@ -775,12 +811,17 @@ pub fn record(
     if let Some(backend) = &config.backend {
         paths.insert(backend.to_string_lossy().into_owned());
     }
-    let target = units.outputs.iter().next().and_then(|output| {
-        Path::new(output)
-            .ancestors()
-            .find(|directory| directory.join("CACHEDIR.TAG").is_file())
-            .map(Path::to_path_buf)
-    });
+    let target = units
+        .outputs
+        .iter()
+        .next()
+        .and_then(|output| {
+            Path::new(output)
+                .ancestors()
+                .find(|directory| directory.join("CACHEDIR.TAG").is_file())
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| plan.worktree().map(|(_, manifest, _)| crate::worktree::target_root(manifest)));
     let mut entries: Vec<(String, Stamp)> = Vec::with_capacity(paths.len());
     for path in paths {
         let stamp = stamp(Path::new(&path));
@@ -837,15 +878,33 @@ pub fn record(
             Err(_) => {}
         }
     }
-    if let (Some((ws, _, key)), Some(target), Some(root)) = (plan.worktree(), &target, &config.store)
+    if let (Some((ws, manifest, key)), Some(target), Some(root)) = (plan.worktree(), &target, &config.store)
         && let Ok(store) = crate::store::Store::open(root)
     {
         let all: BTreeSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();
-        let outcome = crate::worktree::record(&store, ws, key, &all, &units.outputs, target, &neutral_digests);
+        let dep_outputs: Vec<String> = units
+            .artifacts
+            .iter()
+            .filter(|(pkg_manifest, _)| Path::new(pkg_manifest).starts_with(&cargo_home))
+            .flat_map(|(_, files)| files.iter().cloned())
+            .collect();
+        let (outcome, dep_outcome) = std::thread::scope(|scope| {
+            let wt_handle = scope.spawn(|| crate::worktree::record(&store, ws, key, &all, &units.outputs, target, &neutral_digests));
+            let dep_res = if dep_outputs.is_empty() {
+                None
+            } else {
+                crate::worktree::record_dep_bundle(plan, &store, ws, manifest, target, &dep_outputs)
+            };
+            let wt_res = wt_handle.join().unwrap_or_else(|_| Err("worktree record panicked".to_string()));
+            (wt_res, dep_res)
+        });
         if config.debug {
             match outcome {
                 Ok(rows) => eprintln!("nanorust: debug: worktree record of {rows} rows"),
                 Err(reason) => eprintln!("nanorust: debug: no worktree record: {reason}"),
+            }
+            if let Some(count) = dep_outcome {
+                eprintln!("nanorust: debug: dep bundle recorded ({count} artifacts)");
             }
         }
     }

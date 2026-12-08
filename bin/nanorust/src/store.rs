@@ -6,7 +6,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const HASH_CHUNK_BYTES: usize = 1024 * 1024;
@@ -24,7 +25,17 @@ pub const WS_SENTINEL_TAG: &str = "________________________________";
 #[cfg(target_os = "linux")]
 const PROT_READ: i32 = 1;
 #[cfg(target_os = "linux")]
+const PROT_WRITE: i32 = 2;
+#[cfg(target_os = "linux")]
+const MAP_SHARED: i32 = 1;
+#[cfg(target_os = "linux")]
 const MAP_PRIVATE: i32 = 2;
+#[cfg(target_os = "linux")]
+const STAT_TABLE_SLOTS: usize = 32_768;
+#[cfg(target_os = "linux")]
+const STAT_TABLE_SLOT_WORDS: usize = 16;
+#[cfg(target_os = "linux")]
+const STAT_TABLE_BYTES: usize = STAT_TABLE_SLOTS * STAT_TABLE_SLOT_WORDS * 8;
 #[cfg(target_os = "linux")]
 static REFLINK_UNSUPPORTED_DEV: AtomicU64 = AtomicU64::new(u64::MAX);
 #[cfg(target_os = "linux")]
@@ -186,10 +197,17 @@ pub fn temporary_name(hint: &str) -> String {
 
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
     let parent = path.parent().expect("atomic write target has a parent");
-    fs::create_dir_all(parent).map_err(io_at(parent))?;
     let temporary = parent.join(temporary_name("write"));
+    let file_res = match fs::File::create(&temporary) {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent).map_err(io_at(parent))?;
+            fs::File::create(&temporary).map_err(io_at(&temporary))
+        }
+        Err(error) => Err(io_at(&temporary)(error)),
+    };
+    let mut file = file_res?;
     let result = (|| {
-        let mut file = fs::File::create(&temporary)?;
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         drop(file);
@@ -872,10 +890,181 @@ fn scan_worktree_mmap(
 }
 
 #[cfg(target_os = "linux")]
-struct RelocatedChunk {
-    job_idx: usize,
-    start: i64,
-    end: i64,
+struct MmapStatTable {
+    ptr: *mut AtomicU64,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for MmapStatTable {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for MmapStatTable {}
+
+#[cfg(target_os = "linux")]
+impl Drop for MmapStatTable {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = munmap(self.ptr.cast::<std::ffi::c_void>(), STAT_TABLE_BYTES);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl MmapStatTable {
+    fn open(path: &Path, tmp_dir: &Path) -> Option<MmapStatTable> {
+        use std::os::fd::AsRawFd;
+        let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::create_dir_all(tmp_dir);
+                let staging = tmp_dir.join(temporary_name("stat-tbl"));
+                let created = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&staging).ok()?;
+                if created.set_len(STAT_TABLE_BYTES as u64).is_err() || created.set_permissions(fs::Permissions::from_mode(0o644)).is_err()
+                {
+                    drop(created);
+                    let _ = fs::remove_file(&staging);
+                    return None;
+                }
+                drop(created);
+                let link_res = fs::hard_link(&staging, path);
+                let _ = fs::remove_file(&staging);
+                match link_res {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return None,
+                }
+                fs::OpenOptions::new().read(true).write(true).open(path).ok()?
+            }
+            Err(_) => return None,
+        };
+        let meta = file.metadata().ok()?;
+        if meta.len() != STAT_TABLE_BYTES as u64 {
+            return None;
+        }
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                STAT_TABLE_BYTES,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == usize::MAX as *mut std::ffi::c_void {
+            return None;
+        }
+        Some(MmapStatTable {
+            ptr: ptr.cast::<AtomicU64>(),
+        })
+    }
+
+    fn slot_index(dev: u64, ino: u64, aux: u64) -> usize {
+        let mut h =
+            dev.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ino.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ aux.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        (h as usize) & (STAT_TABLE_SLOTS - 1)
+    }
+
+    fn tag(dev: u64, ino: u64, size: u64, mtime: u64, aux: u64, flags: u64, d: [u64; 4]) -> (u64, u64) {
+        let mut buf = [0u8; 80];
+        buf[0..8].copy_from_slice(&dev.to_le_bytes());
+        buf[8..16].copy_from_slice(&ino.to_le_bytes());
+        buf[16..24].copy_from_slice(&size.to_le_bytes());
+        buf[24..32].copy_from_slice(&mtime.to_le_bytes());
+        buf[32..40].copy_from_slice(&aux.to_le_bytes());
+        buf[40..48].copy_from_slice(&flags.to_le_bytes());
+        buf[48..56].copy_from_slice(&d[0].to_le_bytes());
+        buf[56..64].copy_from_slice(&d[1].to_le_bytes());
+        buf[64..72].copy_from_slice(&d[2].to_le_bytes());
+        buf[72..80].copy_from_slice(&d[3].to_le_bytes());
+        let sum = nanorust::sha256::digest(&buf);
+        let lo = u64::from_le_bytes(sum.0[0..8].try_into().expect("8")) | 1;
+        let hi = u64::from_le_bytes(sum.0[8..16].try_into().expect("8"));
+        (lo, hi)
+    }
+
+    fn slot(&self, index: usize) -> &[AtomicU64; STAT_TABLE_SLOT_WORDS] {
+        unsafe {
+            let base = self.ptr.add(index * STAT_TABLE_SLOT_WORDS);
+            &*(base as *const [AtomicU64; STAT_TABLE_SLOT_WORDS])
+        }
+    }
+
+    fn get(&self, dev: u64, ino: u64, size: u64, mtime: i128, aux: u64) -> Option<(u64, Digest)> {
+        let mtime_u64 = mtime as i64 as u64;
+        let s = self.slot(Self::slot_index(dev, ino, aux));
+        let lo1 = s[0].load(Ordering::Acquire);
+        if lo1 == 0 {
+            return None;
+        }
+        let hi1 = s[1].load(Ordering::Acquire);
+        let r_dev = s[2].load(Ordering::Relaxed);
+        let r_ino = s[3].load(Ordering::Relaxed);
+        let r_size = s[4].load(Ordering::Relaxed);
+        let r_mtime = s[5].load(Ordering::Relaxed);
+        let r_aux = s[6].load(Ordering::Relaxed);
+        let r_flags = s[7].load(Ordering::Relaxed);
+        let d = [
+            s[8].load(Ordering::Relaxed),
+            s[9].load(Ordering::Relaxed),
+            s[10].load(Ordering::Relaxed),
+            s[11].load(Ordering::Relaxed),
+        ];
+        std::sync::atomic::fence(Ordering::Acquire);
+        let lo2 = s[0].load(Ordering::Relaxed);
+        let hi2 = s[1].load(Ordering::Relaxed);
+        if lo1 != lo2 || hi1 != hi2 || r_dev != dev || r_ino != ino || r_size != size || r_mtime != mtime_u64 || r_aux != aux {
+            return None;
+        }
+        if Self::tag(r_dev, r_ino, r_size, r_mtime, r_aux, r_flags, d) != (lo1, hi1) {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&d[0].to_le_bytes());
+        bytes[8..16].copy_from_slice(&d[1].to_le_bytes());
+        bytes[16..24].copy_from_slice(&d[2].to_le_bytes());
+        bytes[24..32].copy_from_slice(&d[3].to_le_bytes());
+        Some((r_flags, Digest(bytes)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put(&self, dev: u64, ino: u64, size: u64, mtime: i128, aux: u64, flags: u64, digest: &Digest) {
+        let mtime_u64 = mtime as i64 as u64;
+        let d = [
+            u64::from_le_bytes(digest.0[0..8].try_into().expect("8")),
+            u64::from_le_bytes(digest.0[8..16].try_into().expect("8")),
+            u64::from_le_bytes(digest.0[16..24].try_into().expect("8")),
+            u64::from_le_bytes(digest.0[24..32].try_into().expect("8")),
+        ];
+        let (lo, hi) = Self::tag(dev, ino, size, mtime_u64, aux, flags, d);
+        let s = self.slot(Self::slot_index(dev, ino, aux));
+        s[0].store(0, Ordering::Release);
+        s[2].store(dev, Ordering::Relaxed);
+        s[3].store(ino, Ordering::Relaxed);
+        s[4].store(size, Ordering::Relaxed);
+        s[5].store(mtime_u64, Ordering::Relaxed);
+        s[6].store(aux, Ordering::Relaxed);
+        s[7].store(flags, Ordering::Relaxed);
+        s[8].store(d[0], Ordering::Relaxed);
+        s[9].store(d[1], Ordering::Relaxed);
+        s[10].store(d[2], Ordering::Relaxed);
+        s[11].store(d[3], Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        s[1].store(hi, Ordering::Release);
+        s[0].store(lo, Ordering::Release);
+    }
+}
+
+fn tag_u64(bytes: &[u8]) -> u64 {
+    let sum = nanorust::sha256::digest(bytes);
+    u64::from_le_bytes(sum.0[0..8].try_into().expect("8"))
 }
 
 #[cfg(target_os = "linux")]
@@ -887,18 +1076,15 @@ struct RelocatedFileJob<'a> {
     dst_fd: i32,
     staging: PathBuf,
     offsets: &'a [u64],
+    extents: Vec<(i64, i64)>,
     mode: u32,
-    remaining: std::sync::atomic::AtomicUsize,
-    stopped: AtomicBool,
-    failed: AtomicBool,
     done_ok: AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
 pub struct RelocatedBatch<'a> {
     files: Vec<RelocatedFileJob<'a>>,
-    chunks: Vec<RelocatedChunk>,
-    next_chunk: std::sync::atomic::AtomicUsize,
+    next_file: AtomicUsize,
     sentinel_bytes: Vec<u8>,
     alias_bytes: Vec<u8>,
     alias_path: String,
@@ -910,8 +1096,7 @@ impl<'a> RelocatedBatch<'a> {
     fn empty(len: usize) -> Self {
         Self {
             files: Vec::new(),
-            chunks: Vec::new(),
-            next_chunk: std::sync::atomic::AtomicUsize::new(0),
+            next_file: AtomicUsize::new(0),
             sentinel_bytes: Vec::new(),
             alias_bytes: Vec::new(),
             alias_path: String::new(),
@@ -920,7 +1105,7 @@ impl<'a> RelocatedBatch<'a> {
     }
 
     pub fn chunk_count(&self) -> usize {
-        self.chunks.len()
+        self.files.len()
     }
 
     pub fn run_worker(&self, abort: &AtomicBool) {
@@ -928,26 +1113,21 @@ impl<'a> RelocatedBatch<'a> {
             if abort.load(Ordering::Relaxed) {
                 return;
             }
-            let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
-            let Some(chunk) = self.chunks.get(idx) else {
+            let idx = self.next_file.fetch_add(1, Ordering::Relaxed);
+            let Some(job) = self.files.get(idx) else {
                 return;
             };
-            let job = &self.files[chunk.job_idx];
-            if !job.stopped.load(Ordering::Relaxed) && !job.failed.load(Ordering::Relaxed) {
-                copy_extent_linux(
-                    job.src_fd,
-                    job.dst_fd,
-                    chunk.start,
-                    chunk.end,
-                    Some(abort),
-                    &job.stopped,
-                    &job.failed,
-                );
+            let stopped = AtomicBool::new(false);
+            let failed = AtomicBool::new(false);
+            for &(start, end) in &job.extents {
+                if abort.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                copy_extent_linux(job.src_fd, job.dst_fd, start, end, Some(abort), &stopped, &failed);
             }
-            if job.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-                && !abort.load(Ordering::Relaxed)
-                && !job.stopped.load(Ordering::Relaxed)
-                && !job.failed.load(Ordering::Relaxed)
+            if !abort.load(Ordering::Relaxed)
+                && !stopped.load(Ordering::Relaxed)
+                && !failed.load(Ordering::Relaxed)
                 && let Ok(mut guard) = job.dst_file.lock()
                 && let Some(mut dst_file) = guard.take()
             {
@@ -959,6 +1139,11 @@ impl<'a> RelocatedBatch<'a> {
                     drop(dst_file);
                     let _ = fs::remove_file(&job.staging);
                 }
+            } else {
+                if let Ok(mut guard) = job.dst_file.lock() {
+                    let _ = guard.take();
+                }
+                let _ = fs::remove_file(&job.staging);
             }
         }
     }
@@ -1001,6 +1186,12 @@ pub struct Store {
     pub layout: Layout,
     existing_only: bool,
     root_id: Option<(u64, u64)>,
+    #[cfg(target_os = "linux")]
+    stat_table: OnceLock<Option<MmapStatTable>>,
+    #[cfg(target_os = "linux")]
+    stat_rel_table: OnceLock<Option<MmapStatTable>>,
+    #[cfg(target_os = "linux")]
+    clean_table: OnceLock<Option<MmapStatTable>>,
 }
 
 impl Store {
@@ -1022,6 +1213,12 @@ impl Store {
             layout,
             existing_only: false,
             root_id: None,
+            #[cfg(target_os = "linux")]
+            stat_table: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            stat_rel_table: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            clean_table: OnceLock::new(),
         })
     }
 
@@ -1042,7 +1239,49 @@ impl Store {
             layout,
             existing_only: true,
             root_id: Some((metadata.dev(), metadata.ino())),
+            #[cfg(target_os = "linux")]
+            stat_table: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            stat_rel_table: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            clean_table: OnceLock::new(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stat_mmap(&self) -> Option<&MmapStatTable> {
+        self.stat_table
+            .get_or_init(|| {
+                if !self.root_intact() {
+                    return None;
+                }
+                MmapStatTable::open(&self.layout.stat_table(), &self.layout.tmp())
+            })
+            .as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stat_rel_mmap(&self) -> Option<&MmapStatTable> {
+        self.stat_rel_table
+            .get_or_init(|| {
+                if !self.root_intact() {
+                    return None;
+                }
+                MmapStatTable::open(&self.layout.stat_rel_table(), &self.layout.tmp())
+            })
+            .as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clean_mmap(&self) -> Option<&MmapStatTable> {
+        self.clean_table
+            .get_or_init(|| {
+                if !self.root_intact() {
+                    return None;
+                }
+                MmapStatTable::open(&self.layout.worktree_clean_table(), &self.layout.tmp())
+            })
+            .as_ref()
     }
 
     pub fn root_intact(&self) -> bool {
@@ -1069,13 +1308,19 @@ impl Store {
     pub fn write_atomic_checked(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
         self.ensure_intact(path)?;
         let parent = path.parent().expect("atomic write target has a parent");
-        fs::create_dir_all(parent).map_err(io_at(parent))?;
         let temporary = parent.join(temporary_name("write"));
-        let result = (|| {
-            if !self.root_intact() {
-                return Err(io::Error::from(io::ErrorKind::NotFound));
+        let mut file = match fs::File::create(&temporary) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent).map_err(io_at(parent))?;
+                if !self.root_intact() {
+                    return Err(StoreError::Io(path.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)));
+                }
+                fs::File::create(&temporary).map_err(io_at(&temporary))?
             }
-            let mut file = fs::File::create(&temporary)?;
+            Err(error) => return Err(io_at(&temporary)(error)),
+        };
+        let result = (|| {
             file.write_all(bytes)?;
             file.set_permissions(fs::Permissions::from_mode(mode))?;
             drop(file);
@@ -1090,6 +1335,35 @@ impl Store {
         result.map_err(io_at(path))
     }
 
+    pub fn check_worktree_clean(&self, metadata: &fs::Metadata, scope_tag: u64) -> Option<Digest> {
+        #[cfg(target_os = "linux")]
+        if let Some(table) = self.clean_mmap()
+            && let Some((flags, digest)) = table.get(metadata.dev(), metadata.ino(), metadata.size(), mtime_nanos(metadata), scope_tag)
+            && flags == 1
+        {
+            return Some(digest);
+        }
+        let _ = (metadata, scope_tag);
+        None
+    }
+
+    pub fn note_worktree_clean(&self, metadata: &fs::Metadata, scope_tag: u64, digest: &Digest) {
+        #[cfg(target_os = "linux")]
+        if let Some(table) = self.clean_mmap() {
+            table.put(
+                metadata.dev(),
+                metadata.ino(),
+                metadata.size(),
+                mtime_nanos(metadata),
+                scope_tag,
+                1,
+                digest,
+            );
+            return;
+        }
+        let _ = (metadata, scope_tag, digest);
+    }
+
     pub fn file_digest(&self, path: &Path) -> Result<Digest, StoreError> {
         if let (Ok(cached_path), Ok(cached_hex)) = (
             std::env::var("NANORUST_CACHED_BACKEND_PATH"),
@@ -1100,12 +1374,17 @@ impl Store {
             return Ok(digest);
         }
         let metadata = fs::metadata(path).map_err(io_at(path))?;
-        let record = self.layout.stat(metadata.dev(), metadata.ino());
-        let stamp = format!("{} {}", metadata.size(), mtime_nanos(&metadata));
-        if let Ok(text) = fs::read_to_string(&record)
-            && let Some((seen, digest)) = text.trim_end().rsplit_once(' ')
-            && seen == stamp
-            && let Some(digest) = Digest::from_hex(digest)
+        self.file_digest_with_meta(path, &metadata)
+    }
+
+    pub fn file_digest_with_meta(&self, path: &Path, metadata: &fs::Metadata) -> Result<Digest, StoreError> {
+        let dev = metadata.dev();
+        let ino = metadata.ino();
+        let size = metadata.size();
+        let mtime = mtime_nanos(metadata);
+        #[cfg(target_os = "linux")]
+        if let Some(table) = self.stat_mmap()
+            && let Some((1, digest)) = table.get(dev, ino, size, mtime, 0)
         {
             return Ok(digest);
         }
@@ -1117,7 +1396,14 @@ impl Store {
             .ok()
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
             .is_some_and(|age| age >= STAT_SETTLED);
-        if bytes == metadata.size() && after.size() == metadata.size() && mtime_nanos(&after) == mtime_nanos(&metadata) && settled {
+        if bytes == size && after.size() == size && mtime_nanos(&after) == mtime && settled {
+            #[cfg(target_os = "linux")]
+            if let Some(table) = self.stat_mmap() {
+                table.put(dev, ino, size, mtime, 0, 1, &digest);
+                return Ok(digest);
+            }
+            let record = self.layout.stat(dev, ino);
+            let stamp = format!("{size} {mtime}");
             let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
         }
         Ok(digest)
@@ -1128,6 +1414,19 @@ impl Store {
             return;
         }
         if let Ok(metadata) = fs::metadata(path) {
+            #[cfg(target_os = "linux")]
+            if let Some(table) = self.stat_mmap() {
+                table.put(
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.size(),
+                    mtime_nanos(&metadata),
+                    0,
+                    1,
+                    digest,
+                );
+                return;
+            }
             let record = self.layout.stat(metadata.dev(), metadata.ino());
             let stamp = format!("{} {}", metadata.size(), mtime_nanos(&metadata));
             let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
@@ -1244,6 +1543,20 @@ impl Store {
     }
 
     pub fn note_written_relocated_with_meta(&self, metadata: &fs::Metadata, digest: &Digest, alias_tag: &str) {
+        #[cfg(target_os = "linux")]
+        if let Some(table) = self.stat_rel_mmap() {
+            let aux = tag_u64(alias_tag.as_bytes());
+            table.put(
+                metadata.dev(),
+                metadata.ino(),
+                metadata.size(),
+                mtime_nanos(metadata),
+                aux,
+                1,
+                digest,
+            );
+            return;
+        }
         let record = self.layout.stat_relocated(metadata.dev(), metadata.ino());
         let stamp = format!("{} {} {}", metadata.size(), mtime_nanos(metadata), alias_tag);
         let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
@@ -1251,9 +1564,17 @@ impl Store {
 
     pub fn file_digest_relocating(&self, path: &Path, alias: &str) -> Result<Digest, StoreError> {
         let metadata = fs::metadata(path).map_err(io_at(path))?;
-        let record = self.layout.stat_relocated(metadata.dev(), metadata.ino());
         let tag = nanorust::sha256::digest(alias.as_bytes()).hex();
-        let stamp = format!("{} {} {}", metadata.size(), mtime_nanos(&metadata), &tag[..16]);
+        let tag_prefix = &tag[..16];
+        #[cfg(target_os = "linux")]
+        if let Some(table) = self.stat_rel_mmap() {
+            let aux = tag_u64(tag_prefix.as_bytes());
+            if let Some((1, digest)) = table.get(metadata.dev(), metadata.ino(), metadata.size(), mtime_nanos(&metadata), aux) {
+                return Ok(digest);
+            }
+        }
+        let record = self.layout.stat_relocated(metadata.dev(), metadata.ino());
+        let stamp = format!("{} {} {}", metadata.size(), mtime_nanos(&metadata), tag_prefix);
         if let Ok(text) = fs::read_to_string(&record)
             && let Some((seen, digest)) = text.trim_end().rsplit_once(' ')
             && seen == stamp
@@ -1303,6 +1624,20 @@ impl Store {
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
             .is_some_and(|age| age >= STAT_SETTLED);
         if emitted == metadata.size() && after.size() == metadata.size() && mtime_nanos(&after) == mtime_nanos(&metadata) && settled {
+            #[cfg(target_os = "linux")]
+            if let Some(table) = self.stat_rel_mmap() {
+                let aux = tag_u64(tag_prefix.as_bytes());
+                table.put(
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.size(),
+                    mtime_nanos(&metadata),
+                    aux,
+                    1,
+                    &digest,
+                );
+                return Ok(digest);
+            }
             let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
         }
         Ok(digest)
@@ -1404,7 +1739,8 @@ impl Store {
         ws_needle: &[u8],
         target_needle: &[u8],
         alias: Option<&str>,
-    ) -> Result<(Digest, bool), String> {
+        executable: bool,
+    ) -> Result<(Digest, Vec<u64>), String> {
         self.ensure_intact(&self.layout.root).map_err(|error| error.to_string())?;
         let sentinel = self.ws_sentinel();
         let alias_bytes = alias.map(str::as_bytes);
@@ -1479,8 +1815,15 @@ impl Store {
             self.write_offsets(&digest, &offsets).map_err(|error| error.to_string())?;
         }
         let blob = self.layout.blob(&digest);
+        let blob_mode = if executable { 0o555 } else { 0o444 };
         if blob.is_file() {
-            return Ok((digest, relocated));
+            if executable
+                && let Ok(blob_meta) = fs::metadata(&blob)
+                && blob_meta.permissions().mode() & 0o111 == 0
+            {
+                let _ = fs::set_permissions(&blob, fs::Permissions::from_mode(0o555));
+            }
+            return Ok((digest, offsets));
         }
         let temporary = self.layout.tmp().join(temporary_name("wt-ingest"));
         let copied_result = (|| -> Result<(), String> {
@@ -1498,13 +1841,21 @@ impl Store {
             }
             if blob.is_file() {
                 let _ = fs::remove_file(&temporary);
+                if executable
+                    && let Ok(blob_meta) = fs::metadata(&blob)
+                    && blob_meta.permissions().mode() & 0o111 == 0
+                {
+                    let _ = fs::set_permissions(&blob, fs::Permissions::from_mode(0o555));
+                }
             } else {
                 self.ensure_intact(&blob).map_err(|error| error.to_string())?;
-                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(|error| error.to_string())?;
+                fs::set_permissions(&temporary, fs::Permissions::from_mode(blob_mode)).map_err(|error| error.to_string())?;
                 let parent = blob.parent().expect("blob has a parent");
-                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                self.ensure_intact(&blob).map_err(|error| error.to_string())?;
-                fs::rename(&temporary, &blob).map_err(|error| error.to_string())?;
+                if fs::rename(&temporary, &blob).is_err() {
+                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                    self.ensure_intact(&blob).map_err(|error| error.to_string())?;
+                    fs::rename(&temporary, &blob).map_err(|error| error.to_string())?;
+                }
             }
             Ok(())
         })();
@@ -1512,7 +1863,7 @@ impl Store {
             let _ = fs::remove_file(&temporary);
         }
         copied_result?;
-        Ok((digest, relocated))
+        Ok((digest, offsets))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1547,12 +1898,11 @@ impl Store {
         let alias_bytes = alias.as_bytes().to_vec();
         let mut ready_aliases: Vec<Option<String>> = vec![None; specs.len()];
         let mut files: Vec<RelocatedFileJob<'a>> = Vec::with_capacity(specs.len());
-        let mut chunks: Vec<RelocatedChunk> = Vec::new();
         let mut order: Vec<usize> = (0..specs.len()).collect();
         order.sort_by(|&a, &b| specs[b].2.cmp(&specs[a].2).then_with(|| a.cmp(&b)));
         enum PrepItem<'a> {
             Ready(usize),
-            Job(RelocatedFileJob<'a>, Vec<(i64, i64)>),
+            Job(RelocatedFileJob<'a>),
         }
         let prep_one = |spec_idx: usize| -> Option<PrepItem<'a>> {
             if abort.load(Ordering::Relaxed) {
@@ -1593,28 +1943,29 @@ impl Store {
                 return None;
             }
             let total = size as i64;
-            let allocated = total > 0 && unsafe { fallocate(dst_fd, 0, 0, total) } == 0;
-            if !allocated && dst_file.set_len(size).is_err() {
-                drop(dst_file);
-                let _ = fs::remove_file(staging);
-                return None;
-            }
+            let is_sparse = total > 0 && src_meta.blocks().saturating_mul(512) < size;
             let extents = if total == 0 {
                 Vec::new()
-            } else if src_meta.blocks().saturating_mul(512) >= size {
-                vec![(0, total)]
-            } else {
+            } else if is_sparse {
                 sparse_extents(src_fd, total).unwrap_or_else(|| vec![(0, total)])
+            } else {
+                vec![(0, total)]
             };
-            let mut file_slices: Vec<(i64, i64)> = Vec::new();
-            for (mut s, e) in extents {
-                while s < e {
-                    let end = (s + PARALLEL_COPY_SLICE_BYTES as i64).min(e);
-                    file_slices.push((s, end));
-                    s = end;
+            if is_sparse {
+                if dst_file.set_len(size).is_err() {
+                    drop(dst_file);
+                    let _ = fs::remove_file(staging);
+                    return None;
+                }
+            } else {
+                let allocated = total > 0 && unsafe { fallocate(dst_fd, 0, 0, total) } == 0;
+                if !allocated && dst_file.set_len(size).is_err() {
+                    drop(dst_file);
+                    let _ = fs::remove_file(staging);
+                    return None;
                 }
             }
-            if file_slices.is_empty() {
+            if extents.is_empty() {
                 let ok = patch_file_offsets(&mut dst_file, offsets, &sentinel_bytes, &alias_bytes).is_ok()
                     && dst_file.set_permissions(fs::Permissions::from_mode(mode)).is_ok();
                 if ok {
@@ -1624,24 +1975,18 @@ impl Store {
                 let _ = fs::remove_file(staging);
                 return None;
             }
-            let remaining = std::sync::atomic::AtomicUsize::new(file_slices.len());
-            Some(PrepItem::Job(
-                RelocatedFileJob {
-                    spec_idx,
-                    _src_file: src_file,
-                    dst_file: std::sync::Mutex::new(Some(dst_file)),
-                    src_fd,
-                    dst_fd,
-                    staging: staging.clone(),
-                    offsets,
-                    mode,
-                    remaining,
-                    stopped: AtomicBool::new(false),
-                    failed: AtomicBool::new(false),
-                    done_ok: AtomicBool::new(false),
-                },
-                file_slices,
-            ))
+            Some(PrepItem::Job(RelocatedFileJob {
+                spec_idx,
+                _src_file: src_file,
+                dst_file: std::sync::Mutex::new(Some(dst_file)),
+                src_fd,
+                dst_fd,
+                staging: staging.clone(),
+                offsets,
+                extents,
+                mode,
+                done_ok: AtomicBool::new(false),
+            }))
         };
         let prepped: Vec<Option<PrepItem<'a>>> = if order.len() <= 2 {
             order.iter().map(|&idx| prep_one(idx)).collect()
@@ -1662,36 +2007,19 @@ impl Store {
                 out
             })
         };
-        let mut per_file_slices: Vec<(usize, Vec<(i64, i64)>)> = Vec::new();
-        let mut max_slices = 0usize;
         for item in prepped.into_iter().flatten() {
             match item {
                 PrepItem::Ready(spec_idx) => {
                     ready_aliases[spec_idx] = Some(alias.clone());
                 }
-                PrepItem::Job(job, file_slices) => {
-                    let job_idx = files.len();
-                    max_slices = max_slices.max(file_slices.len());
-                    per_file_slices.push((job_idx, file_slices));
+                PrepItem::Job(job) => {
                     files.push(job);
-                }
-            }
-        }
-        for round in 0..max_slices {
-            for (job_idx, file_slices) in &per_file_slices {
-                if let Some(&(start, end)) = file_slices.get(round) {
-                    chunks.push(RelocatedChunk {
-                        job_idx: *job_idx,
-                        start,
-                        end,
-                    });
                 }
             }
         }
         RelocatedBatch {
             files,
-            chunks,
-            next_chunk: std::sync::atomic::AtomicUsize::new(0),
+            next_file: AtomicUsize::new(0),
             sentinel_bytes,
             alias_bytes,
             alias_path: alias,
@@ -1793,6 +2121,14 @@ impl Store {
 
     pub fn restore_blob(&self, digest: &Digest, bytes: u64, destination: &Path, executable: bool) -> Result<(), StoreError> {
         let source = self.layout.blob(digest);
+        if let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(&source), fs::metadata(destination))
+            && src_meta.dev() == dst_meta.dev()
+            && src_meta.ino() == dst_meta.ino()
+            && dst_meta.len() == bytes
+            && (!executable || dst_meta.permissions().mode() & 0o111 != 0)
+        {
+            return Ok(());
+        }
         let parent = destination.parent().expect("restore target has a parent");
         let temporary = parent.join(temporary_name("restore"));
         let result = (|| {
@@ -1812,6 +2148,135 @@ impl Store {
         result.map_err(io_at(&source))?;
         self.note_written(destination, digest);
         Ok(())
+    }
+
+    pub fn write_dep_bundle(&self, key: &Digest, rows: &[nanorust::journal::DepBundleRow]) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut sorted = rows.to_vec();
+        sorted.sort_by(|left, right| left.path.cmp(&right.path));
+        sorted.dedup_by(|left, right| left.path == right.path);
+        let bytes = nanorust::journal::encode_dep_bundle(&sorted);
+        let path = self.layout.bundle(key);
+        if path.is_file() {
+            return Ok(());
+        }
+        self.write_atomic_checked(&path, &bytes, 0o444)
+    }
+
+    pub fn hydrate_dep_bundle(&self, key: &Digest, target_dir: &Path) -> Option<usize> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = self.layout.bundle(key);
+        let mapped = nanorust::journal::MappedBytes::open(&path).ok()?;
+        let view = nanorust::journal::DepBundleView::open(&mapped)?;
+        let count = view.len();
+        if count == 0 {
+            return Some(0);
+        }
+        let mut parents: Vec<&[u8]> = Vec::new();
+        for index in 0..count {
+            let rel = view.path(index);
+            if let Some(pos) = rel.iter().rposition(|&b| b == b'/') {
+                parents.push(&rel[..pos]);
+            }
+        }
+        parents.sort_unstable();
+        parents.dedup();
+        let mut leaf_parents: Vec<&[u8]> = Vec::with_capacity(parents.len());
+        for idx in 0..parents.len() {
+            let cur = parents[idx];
+            let covered = parents
+                .get(idx + 1)
+                .is_some_and(|next| next.len() > cur.len() && next[cur.len()] == b'/' && &next[..cur.len()] == cur);
+            if !covered {
+                leaf_parents.push(cur);
+            }
+        }
+        if fs::create_dir_all(target_dir).is_err() {
+            return None;
+        }
+        let cachedir_tag = target_dir.join("CACHEDIR.TAG");
+        if !cachedir_tag.exists() {
+            let _ = write_atomic(&cachedir_tag, b"Signature: 8a477f597d28d172789f06886806bc55\n", 0o644);
+        }
+        let dir_failed = AtomicBool::new(false);
+        if leaf_parents.len() <= 2 {
+            for rel_parent in &leaf_parents {
+                if fs::create_dir_all(target_dir.join(std::ffi::OsStr::from_bytes(rel_parent))).is_err() {
+                    return None;
+                }
+            }
+        } else {
+            let workers = crate::noop::parallelism().clamp(1, 16).min(leaf_parents.len());
+            let next_dir = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let (leaf_parents, next_dir, dir_failed) = (&leaf_parents, &next_dir, &dir_failed);
+                    scope.spawn(move || {
+                        loop {
+                            if dir_failed.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let idx = next_dir.fetch_add(1, Ordering::Relaxed);
+                            let Some(rel_parent) = leaf_parents.get(idx) else {
+                                return;
+                            };
+                            if fs::create_dir_all(target_dir.join(std::ffi::OsStr::from_bytes(rel_parent))).is_err() {
+                                dir_failed.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            if dir_failed.load(Ordering::Relaxed) {
+                return None;
+            }
+        }
+        let threads = crate::noop::parallelism().clamp(1, 32).min(count.div_ceil(8).max(1));
+        let next = AtomicUsize::new(0);
+        let hydrated = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let (view, next, hydrated) = (&view, &next, &hydrated);
+                scope.spawn(move || {
+                    loop {
+                        let start = next.fetch_add(8, Ordering::Relaxed);
+                        if start >= count {
+                            return;
+                        }
+                        let end = (start + 8).min(count);
+                        for index in start..end {
+                            let digest = view.digest(index);
+                            let blob = self.layout.blob(&digest);
+                            let Ok(blob_meta) = fs::metadata(&blob) else {
+                                continue;
+                            };
+                            if !blob_meta.is_file() || blob_meta.len() != view.size(index) {
+                                continue;
+                            }
+                            let executable = view.executable(index);
+                            if executable && blob_meta.permissions().mode() & 0o111 == 0 {
+                                let _ = fs::set_permissions(&blob, fs::Permissions::from_mode(0o555));
+                            }
+                            let dst = target_dir.join(std::ffi::OsStr::from_bytes(view.path(index)));
+                            if dst.exists() {
+                                continue;
+                            }
+                            if fs::hard_link(&blob, &dst).is_ok() {
+                                hydrated.fetch_add(1, Ordering::Relaxed);
+                            } else if copy_file_fast(&blob, &dst).is_ok() {
+                                let mode = if executable { 0o755 } else { 0o644 };
+                                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
+                                hydrated.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Some(hydrated.load(Ordering::Relaxed))
     }
 
     pub fn read_action(&self, key: &Digest) -> Result<Option<Action>, StoreError> {

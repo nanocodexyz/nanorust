@@ -1,6 +1,9 @@
-use crate::noop::{Plan, stamp, stamp_from_file_meta};
+use crate::noop::{ListingScratch, Plan, listing_with_scratch, stamp, stamp_from_file_meta};
 use crate::store::{HASH_STACK_BYTES, Store, copy_file_fast, temporary_name, write_atomic};
-use nanorust::journal::{self, KIND_ABSENT, KIND_DIRECTORY, KIND_EXECUTABLE, KIND_EXTERNAL, KIND_FILE, KIND_OUTPUT, Row, Stamp, TreeView};
+use nanorust::journal::{
+    self, DepBundleRow, KIND_ABSENT, KIND_DIRECTORY, KIND_EXECUTABLE, KIND_EXTERNAL, KIND_FILE, KIND_OUTPUT, MappedBytes, Row, Stamp,
+    TreeBundleView, row_group,
+};
 use nanorust::sha256::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -9,40 +12,106 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 pub const THREADS_MAX: usize = 64;
 pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
 const VALIDATE_CHUNK_ITEMS: usize = 64;
 const STAGE_FILES_CONCURRENT_MAX: usize = 48;
-const HISTORY_MAX: usize = 8;
+const SNAPSHOT_HISTORY_MAX: usize = 64;
 const OUTPUT_STAMP_PLAIN: Stamp = Stamp {
     size: 0,
     mtime: 0,
-    inode: 1,
     ctime: 0,
+    inode: 1,
 };
 const OUTPUT_STAMP_RELOC: Stamp = Stamp {
     size: 0,
     mtime: 0,
-    inode: 2,
     ctime: 0,
+    inode: 2,
 };
-pub const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
-pub const HASH_BYTES_PER_US: u128 = 2000;
-pub const LINK_US: u128 = 5;
+const EMPTY_DIGEST: Digest = Digest([
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b,
+    0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+]);
+const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
+
+#[cfg(target_os = "linux")]
+const O_RDONLY: i32 = 0;
+#[cfg(target_os = "linux")]
+const O_DIRECTORY: i32 = 0o200000;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2000000;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn openat(dirfd: i32, pathname: *const i8, flags: i32, ...) -> i32;
+    fn faccessat(dirfd: i32, pathname: *const i8, mode: i32, flags: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+struct DirFd(i32);
+
+#[cfg(target_os = "linux")]
+impl DirFd {
+    fn open(path: &Path) -> Option<DirFd> {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut cbuf = Vec::with_capacity(bytes.len() + 1);
+        cbuf.extend_from_slice(bytes);
+        cbuf.push(0);
+        let fd = unsafe { openat(-100, cbuf.as_ptr().cast::<i8>(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        (fd >= 0).then_some(DirFd(fd))
+    }
+
+    fn open_file(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<fs::File> {
+        use std::os::fd::FromRawFd;
+        if rel.is_empty() || rel.contains(&0) {
+            return None;
+        }
+        cbuf.clear();
+        cbuf.extend_from_slice(rel);
+        cbuf.push(0);
+        let fd = unsafe { openat(self.0, cbuf.as_ptr().cast::<i8>(), O_RDONLY | O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        Some(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    fn exists(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> bool {
+        if rel.is_empty() || rel.contains(&0) {
+            return false;
+        }
+        cbuf.clear();
+        cbuf.extend_from_slice(rel);
+        cbuf.push(0);
+        unsafe { faccessat(self.0, cbuf.as_ptr().cast::<i8>(), 0, 0) == 0 }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirFd {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = close(self.0);
+        }
+    }
+}
 
 pub fn target_root(manifest_root: &Path) -> PathBuf {
-    match std::env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
-        Some(directory) => {
-            let directory = PathBuf::from(directory);
-            if directory.is_absolute() {
-                directory
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(directory) if !directory.is_empty() => {
+            let path = PathBuf::from(directory);
+            if path.is_absolute() {
+                path
             } else {
-                std::env::current_dir().unwrap_or_default().join(directory)
+                std::env::current_dir().map_or(path.clone(), |cwd| cwd.join(path))
             }
         }
-        None => manifest_root.join("target"),
+        _ => manifest_root.join("target"),
     }
 }
 
@@ -50,43 +119,48 @@ pub fn manifest_root(cwd: &Path) -> Option<PathBuf> {
     if let Some(found) = cwd.ancestors().find(|directory| directory.join("Cargo.lock").is_file()) {
         return Some(found.to_path_buf());
     }
-    let home = crate::config::home_dir();
-    let git = crate::wrapper::find_upwards(cwd, ".git");
-    let mut found = None;
+    let mut deepest = None;
     for directory in cwd.ancestors() {
-        if directory == home || directory == Path::new("/") {
-            break;
+        let manifest = directory.join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
         }
-        if directory.join("Cargo.toml").is_file() {
-            found = Some(directory.to_path_buf());
-        }
-        if git.as_deref() == Some(directory) {
-            break;
+        deepest.get_or_insert_with(|| directory.to_path_buf());
+        if fs::read_to_string(&manifest).is_ok_and(|text| text.lines().any(|line| line.trim() == "[workspace]")) {
+            return Some(directory.to_path_buf());
         }
     }
-    found
+    deepest
 }
 
-fn safe_scope(parent: &Path, cargo_home: &str) -> bool {
-    let home = crate::config::home_dir();
-    let Some(text) = parent.to_str() else { return false };
-    if parent == Path::new("/") || parent == home || matches!(text, "/tmp" | "/var" | "/var/tmp" | "/dev" | "/dev/shm" | "/home" | "/Users")
+fn clean_path_buf(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn safe_scope(candidate: &Path, cargo_home: &str) -> bool {
+    let plain = nanorust::roots::plain(&candidate.to_string_lossy());
+    if plain == "/" || plain == "/tmp" || plain == "/var" || plain == "/var/tmp" || plain == "/home" || plain == "/Users" {
+        return false;
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && plain == nanorust::roots::plain(&home)
     {
         return false;
     }
-    !nanorust::derive::under(cargo_home, text) && !nanorust::derive::under(text, cargo_home)
+    cargo_home.is_empty() || (plain != cargo_home && !nanorust::derive::under(cargo_home, &plain))
 }
 
-fn has_sibling_path_dep(manifest_dir: &Path, cargo_home: &str) -> bool {
-    let Ok(text) = fs::read_to_string(manifest_dir.join("Cargo.toml")) else {
-        return false;
-    };
-    let Some(parent) = manifest_dir.parent() else {
-        return false;
-    };
-    if !safe_scope(parent, cargo_home) {
-        return false;
-    }
+fn text_has_sibling_dep(text: &str, pkg_dir: &Path, manifest_dir: &Path, parent: &Path) -> bool {
     for line in text.lines() {
         let trimmed = line.split('#').next().unwrap_or("");
         for quote in ['"', '\''] {
@@ -99,14 +173,12 @@ fn has_sibling_path_dep(manifest_dir: &Path, cargo_home: &str) -> bool {
                 let Some(after) = after.strip_prefix(quote) else { continue };
                 let Some(end) = after.find(quote) else { continue };
                 let rel = &after[..end];
-                if let Some(sub) = rel.strip_prefix("../")
-                    && !sub.starts_with("..")
-                    && !sub.is_empty()
-                {
-                    let candidate = parent.join(sub);
-                    if candidate.exists() && !candidate.starts_with(manifest_dir) {
-                        return true;
-                    }
+                if !rel.starts_with("..") {
+                    continue;
+                }
+                let resolved = clean_path_buf(&pkg_dir.join(rel));
+                if resolved.starts_with(parent) && !resolved.starts_with(manifest_dir) && resolved.exists() {
+                    return true;
                 }
             }
         }
@@ -114,9 +186,111 @@ fn has_sibling_path_dep(manifest_dir: &Path, cargo_home: &str) -> bool {
     false
 }
 
-pub fn workspace_scope(manifest_dir: &Path) -> PathBuf {
+fn workspace_member_dirs(manifest_dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut members: Vec<String> = Vec::new();
+    let mut in_workspace = false;
+    let mut in_members = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            in_workspace = line == "[workspace]";
+            in_members = false;
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        let scan = if let Some(rest) = line.strip_prefix("members") {
+            let Some(after) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let after = after.trim_start();
+            if let Some(after) = after.strip_prefix('[') {
+                in_members = true;
+                after
+            } else {
+                continue;
+            }
+        } else if in_members {
+            line
+        } else {
+            continue;
+        };
+        let mut cursor = scan;
+        while let Some(open) = cursor.find(['"', '\'']) {
+            let quote = cursor.as_bytes()[open] as char;
+            cursor = &cursor[open + 1..];
+            let Some(close) = cursor.find(quote) else {
+                break;
+            };
+            members.push(cursor[..close].to_string());
+            cursor = &cursor[close + 1..];
+        }
+        if scan.contains(']') {
+            in_members = false;
+        }
+    }
+    let mut out = Vec::new();
+    for pat in members {
+        if let Some(prefix) = pat.strip_suffix("/*") {
+            let dir = manifest_dir.join(prefix);
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.filter_map(Result::ok) {
+                    let path = entry.path();
+                    if path.is_dir() && path.join("Cargo.toml").is_file() {
+                        out.push(path);
+                    }
+                }
+            }
+        } else if !pat.contains('*') {
+            let path = manifest_dir.join(&pat);
+            if path.is_dir() && path.join("Cargo.toml").is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn has_sibling_path_dep(manifest_dir: &Path, cargo_home: &str, manifest_bytes: Option<&[u8]>) -> bool {
+    let Some(parent) = manifest_dir.parent() else {
+        return false;
+    };
+    if !safe_scope(parent, cargo_home) {
+        return false;
+    }
+    let owned;
+    let text = match manifest_bytes {
+        Some(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => return false,
+        },
+        None => {
+            let Ok(s) = fs::read_to_string(manifest_dir.join("Cargo.toml")) else {
+                return false;
+            };
+            owned = s;
+            &owned
+        }
+    };
+    if text_has_sibling_dep(text, manifest_dir, manifest_dir, parent) {
+        return true;
+    }
+    if text.contains("[workspace]") {
+        for member in workspace_member_dirs(manifest_dir, text) {
+            if let Ok(member_text) = fs::read_to_string(member.join("Cargo.toml"))
+                && text_has_sibling_dep(&member_text, &member, manifest_dir, parent)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn workspace_scope_with_manifest(manifest_dir: &Path, manifest_bytes: Option<&[u8]>) -> PathBuf {
     let cargo_home = nanorust::roots::plain(&crate::wrapper::cargo_home());
-    if has_sibling_path_dep(manifest_dir, &cargo_home)
+    if has_sibling_path_dep(manifest_dir, &cargo_home, manifest_bytes)
         && let Some(parent) = manifest_dir.parent()
     {
         return parent.to_path_buf();
@@ -124,8 +298,13 @@ pub fn workspace_scope(manifest_dir: &Path) -> PathBuf {
     manifest_dir.to_path_buf()
 }
 
+pub fn workspace_scope(manifest_dir: &Path) -> PathBuf {
+    workspace_scope_with_manifest(manifest_dir, None)
+}
+
 pub fn workspace_root(cwd: &Path) -> Option<PathBuf> {
-    manifest_root(cwd).map(|root| workspace_scope(&root))
+    let manifest = manifest_root(cwd)?;
+    Some(workspace_scope(&manifest))
 }
 
 pub fn key(
@@ -135,87 +314,57 @@ pub fn key(
     no_store: bool,
     toolchain: &str,
     environment: &Digest,
-    manifest_digest: &Digest,
+    manifest: &Digest,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.field("cwd", relative_cwd.as_bytes());
+    hasher.field("relative", relative_cwd.as_bytes());
     for arg in args {
         hasher.field("arg", arg.as_bytes());
     }
     hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
     hasher.field("toolchain", toolchain.as_bytes());
     hasher.field("environment", &environment.0);
-    hasher.field("manifest", &manifest_digest.0);
+    hasher.field("manifest", &manifest.0);
     hasher.finish().hex()[..32].to_string()
 }
 
-fn record_path(store: &Store, key: &str) -> PathBuf {
+fn legacy_record_path(store: &Store, key: &str) -> PathBuf {
     store.layout.root.join("worktrees").join(key)
 }
 
-fn neutral_record_path(store: &Store, key: &str) -> PathBuf {
+fn legacy_neutral_path(store: &Store, key: &str) -> PathBuf {
     store.layout.root.join("worktrees").join(format!("{key}.neutral"))
 }
 
-fn history_record_path(store: &Store, key: &str, slot: usize) -> PathBuf {
-    store.layout.root.join("worktrees").join(format!("{key}.h{slot}"))
+fn snapshot_dir(store: &Store, key: &str) -> PathBuf {
+    store.layout.root.join("worktrees").join(format!("{key}.d"))
 }
 
-fn history_neutral_path(store: &Store, key: &str, slot: usize) -> PathBuf {
-    store.layout.root.join("worktrees").join(format!("{key}.n{slot}"))
+fn latest_pointer_path(store: &Store, key: &str) -> PathBuf {
+    store.layout.root.join("worktrees").join(format!("{key}.latest"))
 }
 
-fn rotate_history(store: &Store, key: &str, new_bytes: &[u8]) {
-    let primary = record_path(store, key);
-    let Ok(existing) = fs::read(&primary) else {
+fn prune_old_snapshots(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    if existing == new_bytes {
+    let mut snaps: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("nrw") {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .collect();
+    if snaps.len() <= SNAPSHOT_HISTORY_MAX {
         return;
     }
-    let existing_neutral = fs::read(neutral_record_path(store, key)).ok();
-    let mut dup_slot: Option<usize> = None;
-    for slot in 0..HISTORY_MAX {
-        if let Ok(hist) = fs::read(history_record_path(store, key, slot))
-            && hist == existing
-        {
-            dup_slot = Some(slot);
-            break;
-        }
-    }
-    let shift_end = dup_slot.unwrap_or(HISTORY_MAX - 1);
-    for slot in (1..=shift_end).rev() {
-        let prev_rec = history_record_path(store, key, slot - 1);
-        let cur_rec = history_record_path(store, key, slot);
-        if prev_rec.is_file() {
-            let _ = fs::rename(&prev_rec, &cur_rec);
-        }
-        let prev_neu = history_neutral_path(store, key, slot - 1);
-        let cur_neu = history_neutral_path(store, key, slot);
-        if prev_neu.is_file() {
-            let _ = fs::rename(&prev_neu, &cur_neu);
-        } else {
-            let _ = fs::remove_file(&cur_neu);
-        }
-    }
-    let _ = write_atomic(&history_record_path(store, key, 0), &existing, 0o644);
-    if let Some(neu) = existing_neutral {
-        let _ = write_atomic(&history_neutral_path(store, key, 0), &neu, 0o644);
-    } else {
-        let _ = fs::remove_file(history_neutral_path(store, key, 0));
-    }
-}
-
-fn listing(directory: &Path) -> Digest {
-    crate::noop::listing(directory)
-}
-
-fn stamp_from_file_metadata(metadata: &fs::Metadata) -> Stamp {
-    Stamp {
-        size: metadata.size(),
-        mtime: metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec(),
-        ctime: metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
-        inode: metadata.ino(),
+    snaps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, path) in snaps.into_iter().skip(SNAPSHOT_HISTORY_MAX) {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -228,31 +377,88 @@ fn stamp_from_dir_listing(metadata: &fs::Metadata, digest: &Digest) -> Stamp {
     }
 }
 
-fn hash_file_stream(path: &Path, buffer: &mut [u8; HASH_STACK_BYTES]) -> Result<(Digest, Stamp), std::io::Error> {
-    let mut file = fs::File::open(path)?;
-    let metadata = file.metadata()?;
-    if metadata.is_dir() {
-        return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory));
+fn stamp_from_file_metadata(metadata: &fs::Metadata) -> Stamp {
+    stamp_from_file_meta(metadata)
+}
+
+fn hash_file_into(path: &Path, buffer: &mut Vec<u8>) -> Option<(Digest, u64)> {
+    let mut file = fs::File::open(path).ok()?;
+    if buffer.is_empty() {
+        buffer.resize(HASH_STACK_BYTES, 0);
     }
     let mut hasher = Sha256::new();
+    let mut total = 0u64;
     loop {
-        let read = file.read(buffer)?;
+        let read = file.read(buffer).ok()?;
         if read == 0 {
             break;
         }
+        total += read as u64;
         hasher.update(&buffer[..read]);
     }
-    Ok((hasher.finish(), stamp_from_file_metadata(&metadata)))
+    Some((hasher.finish(), total))
 }
 
-fn validate_file_stream(path: &Path, recorded: Stamp, expected: Digest, buffer: &mut [u8], fresh_ws: Option<&AtomicBool>) -> Option<Stamp> {
+fn validate_opened_file(
+    mut file: fs::File,
+    recorded: Stamp,
+    expected: Digest,
+    buffer: &mut Vec<u8>,
+    fresh_ws: Option<&AtomicBool>,
+) -> Option<Stamp> {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let current = stamp_from_file_metadata(&metadata);
+    if recorded.unchanged(current) {
+        return Some(current);
+    }
+    if current.size != recorded.size {
+        return None;
+    }
+    if let Some(flag) = fresh_ws
+        && current.inode != recorded.inode
+    {
+        flag.store(true, Ordering::Relaxed);
+    }
+    if current.size == 0 {
+        return (expected == EMPTY_DIGEST).then_some(current);
+    }
+    if buffer.is_empty() {
+        buffer.resize(HASH_STACK_BYTES * 2, 0);
+    }
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    let buf_len = buffer.len();
+    loop {
+        let read = file.read(buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        hasher.update(&buffer[..read]);
+        if total == current.size && read < buf_len {
+            break;
+        }
+    }
+    (total == current.size && hasher.finish() == expected).then_some(current)
+}
+
+fn validate_file_stream(
+    path: &Path,
+    recorded: Stamp,
+    expected: Digest,
+    buffer: &mut Vec<u8>,
+    fresh_ws: Option<&AtomicBool>,
+) -> Option<Stamp> {
     let skip_prestat = fresh_ws.is_some_and(|flag| flag.load(Ordering::Relaxed));
-    if recorded != Stamp::ABSENT && !skip_prestat {
-        let meta = fs::metadata(path).ok()?;
-        if meta.is_dir() {
+    if !skip_prestat {
+        let metadata = fs::metadata(path).ok()?;
+        if !metadata.is_file() {
             return None;
         }
-        let current = stamp_from_file_metadata(&meta);
+        let current = stamp_from_file_metadata(&metadata);
         if recorded.unchanged(current) {
             return Some(current);
         }
@@ -264,41 +470,22 @@ fn validate_file_stream(path: &Path, recorded: Stamp, expected: Digest, buffer: 
         {
             flag.store(true, Ordering::Relaxed);
         }
-    }
-    let mut file = fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if metadata.is_dir() {
-        return None;
-    }
-    let current = stamp_from_file_metadata(&metadata);
-    if recorded != Stamp::ABSENT && recorded.unchanged(current) {
-        return Some(current);
-    }
-    if recorded != Stamp::ABSENT && current.size != recorded.size {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    loop {
-        let read = file.read(buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    (hasher.finish() == expected).then_some(current)
-}
-
-fn nearest_existing_dev(path: &Path) -> Option<u64> {
-    for ancestor in path.ancestors() {
-        if let Ok(metadata) = fs::metadata(ancestor) {
-            return Some(metadata.dev());
+        if current.size == 0 {
+            return (expected == EMPTY_DIGEST).then_some(current);
         }
     }
-    None
+    let file = fs::File::open(path).ok()?;
+    validate_opened_file(file, recorded, expected, buffer, fresh_ws)
 }
 
-fn same_device(left: &Path, right: &Path) -> bool {
-    matches!((nearest_existing_dev(left), nearest_existing_dev(right)), (Some(a), Some(b)) if a == b)
+pub const HASH_BYTES_PER_US: u128 = 512;
+pub const LINK_US: u128 = 5;
+
+fn push_rel_path(scratch: &mut PathBuf, ws: &Path, rel: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+    scratch.clear();
+    scratch.push(ws);
+    scratch.push(std::ffi::OsStr::from_bytes(rel));
 }
 
 pub fn record(
@@ -310,7 +497,6 @@ pub fn record(
     target: &Path,
     neutral_digests: &BTreeMap<String, Digest>,
 ) -> Result<usize, String> {
-    let zero = Digest([0u8; 32]);
     let needle = ws.as_os_str().as_encoded_bytes();
     let target_needle = target.as_os_str().as_encoded_bytes();
     let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
@@ -318,15 +504,16 @@ pub fn record(
     let alias = store
         .ws_alias_allowed(&ws_plain, Some(&target_plain))
         .then(|| store.ws_alias_path(&ws_plain));
-    let mut scope_hasher = Sha256::new();
-    scope_hasher.field("ws", needle);
-    scope_hasher.field("target", target_needle);
-    if let Some(alias) = &alias {
-        scope_hasher.field("alias", alias.as_bytes());
-    }
-    let scope_hex = scope_hasher.finish().hex();
-    let scope_tag = &scope_hex[..16];
-
+    let scope_tag = {
+        let mut h = Sha256::new();
+        h.field("ws", needle);
+        h.field("target", target_needle);
+        if let Some(alias) = &alias {
+            h.field("alias", alias.as_bytes());
+        }
+        let d = h.finish();
+        u64::from_le_bytes(d.0[0..8].try_into().expect("8"))
+    };
     let mut output_items: Vec<(usize, &String, PathBuf)> = Vec::new();
     let mut input_items: Vec<(usize, &String)> = Vec::new();
     for (order, path) in paths.iter().enumerate() {
@@ -344,262 +531,408 @@ pub fn record(
             input_items.push((order, path));
         }
     }
-
+    if output_items.is_empty() {
+        return Err("no final outputs".to_string());
+    }
+    let failed = AtomicBool::new(false);
     let first_error: Mutex<Option<String>> = Mutex::new(None);
-    let aborted = AtomicBool::new(false);
     let set_error = |message: String| {
-        aborted.store(true, Ordering::Relaxed);
         if let Ok(mut slot) = first_error.lock()
             && slot.is_none()
         {
             *slot = Some(message);
         }
+        failed.store(true, Ordering::Relaxed);
     };
-
-    let output_threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
+    let out_threads = crate::noop::parallelism()
         .clamp(1, RECORD_OUTPUT_THREADS_MAX)
-        .min(output_items.len().max(1));
-    let output_next = AtomicUsize::new(0);
-    let output_rows: Vec<(usize, Row)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(output_threads);
-        for _ in 0..output_threads {
-            let (output_items, output_next, aborted, set_error, alias) = (&output_items, &output_next, &aborted, &set_error, &alias);
+        .min(output_items.len());
+    let out_next = AtomicUsize::new(0);
+    let output_rows: Vec<(Row, Option<Vec<u64>>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(out_threads);
+        for _ in 0..out_threads {
+            let (output_items, out_next, failed, set_error, alias_ref) = (&output_items, &out_next, &failed, &set_error, alias.as_deref());
             handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
+                let mut local: Vec<(Row, Option<Vec<u64>>)> = Vec::new();
                 loop {
-                    if aborted.load(Ordering::Relaxed) {
-                        break;
+                    if failed.load(Ordering::Relaxed) {
+                        return local;
                     }
-                    let idx = output_next.fetch_add(1, Ordering::Relaxed);
-                    let Some((order, path, relative)) = output_items.get(idx) else {
-                        break;
+                    let idx = out_next.fetch_add(1, Ordering::Relaxed);
+                    let Some((_, path, relative)) = output_items.get(idx) else {
+                        return local;
                     };
                     let full = Path::new(path);
                     let metadata = match fs::metadata(full) {
                         Ok(metadata) => metadata,
                         Err(error) => {
                             set_error(error.to_string());
-                            break;
+                            return local;
                         }
                     };
-                    let clean_path = store.layout.root.join("worktrees").join("clean-v2").join(format!(
-                        "{:x}-{:x}-{scope_tag}",
-                        metadata.dev(),
-                        metadata.ino()
-                    ));
-                    let stamp_text = format!("{} {}", metadata.size(), crate::store::mtime_nanos(&metadata));
-                    let cached = fs::read_to_string(&clean_path).ok().and_then(|text| {
-                        let (seen, hex) = text.trim_end().rsplit_once(' ')?;
-                        if seen != stamp_text {
-                            return None;
-                        }
-                        let digest = Digest::from_hex(hex)?;
-                        store.has_blob(&digest).then_some(digest)
-                    });
-                    let digest = match cached {
-                        Some(digest) => digest,
-                        None => match store.ingest_worktree_output(full, needle, target_needle, alias.as_deref()) {
-                            Ok((digest, _)) => {
-                                let _ = write_atomic(&clean_path, format!("{stamp_text} {}\n", digest.hex()).as_bytes(), 0o644);
-                                digest
+                    let executable = metadata.permissions().mode() & 0o111 != 0;
+                    let cached = store
+                        .check_worktree_clean(&metadata, scope_tag)
+                        .filter(|digest| store.layout.blob(digest).is_file());
+                    let (digest, offsets_opt) = match cached {
+                        Some(digest) => {
+                            if executable
+                                && let Ok(blob_meta) = fs::metadata(store.layout.blob(&digest))
+                                && blob_meta.permissions().mode() & 0o111 == 0
+                            {
+                                let _ = fs::set_permissions(store.layout.blob(&digest), fs::Permissions::from_mode(0o555));
                             }
-                            Err(reason) => {
-                                set_error(reason);
-                                break;
+                            let offsets = store.read_offsets(&digest);
+                            (digest, offsets)
+                        }
+                        None => match store.ingest_worktree_output(full, needle, target_needle, alias_ref, executable) {
+                            Ok((digest, offsets)) => {
+                                store.note_worktree_clean(&metadata, scope_tag, &digest);
+                                let offsets_opt = (!offsets.is_empty()).then_some(offsets);
+                                (digest, offsets_opt)
+                            }
+                            Err(error) => {
+                                set_error(error);
+                                return local;
                             }
                         },
                     };
-                    let executable = metadata.permissions().mode() & 0o111 != 0;
-                    if executable {
-                        let _ = fs::set_permissions(store.layout.blob(&digest), fs::Permissions::from_mode(0o555));
-                    }
-                    let has_offsets = store.layout.offsets(&digest).is_file();
+                    let has_offsets = offsets_opt.is_some();
                     local.push((
-                        *order,
                         Row {
                             kind: if executable { KIND_EXECUTABLE } else { KIND_OUTPUT },
                             path: relative.to_string_lossy().into_owned(),
                             digest,
                             stamp: if has_offsets { OUTPUT_STAMP_RELOC } else { OUTPUT_STAMP_PLAIN },
                         },
+                        offsets_opt,
                     ));
                 }
-                local
             }));
         }
-        let mut collected = Vec::with_capacity(output_items.len());
+        let mut all = Vec::with_capacity(output_items.len());
         for handle in handles {
             if let Ok(part) = handle.join() {
-                collected.extend(part);
+                all.extend(part);
             }
         }
-        collected
+        all
     });
-    if let Ok(mut slot) = first_error.lock()
-        && let Some(error) = slot.take()
-    {
-        return Err(error);
+    if failed.load(Ordering::Relaxed) {
+        return Err(first_error
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "worktree record failed".to_string()));
     }
 
-    let input_threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
+    let in_threads = crate::noop::parallelism()
         .clamp(1, THREADS_MAX)
-        .min(input_items.len().max(1));
-    let input_next = AtomicUsize::new(0);
-    let input_rows: Vec<(usize, Row)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(input_threads);
-        for _ in 0..input_threads {
-            let (input_items, input_next, aborted, set_error) = (&input_items, &input_next, &aborted, &set_error);
+        .min(input_items.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
+    let in_next = AtomicUsize::new(0);
+    let zero = Digest([0; 32]);
+    let input_rows: Vec<Row> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(in_threads);
+        for _ in 0..in_threads {
+            let (input_items, in_next, failed, set_error) = (&input_items, &in_next, &failed, &set_error);
             handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                let mut buffer = [0u8; HASH_STACK_BYTES];
+                let mut local: Vec<Row> = Vec::new();
+                let mut buffer: Vec<u8> = Vec::new();
+                let mut dir_scratch = ListingScratch::default();
                 loop {
-                    if aborted.load(Ordering::Relaxed) {
-                        break;
+                    if failed.load(Ordering::Relaxed) {
+                        return local;
                     }
-                    let idx = input_next.fetch_add(1, Ordering::Relaxed);
-                    let Some((order, path)) = input_items.get(idx) else {
-                        break;
-                    };
-                    let full = Path::new(path);
-                    if let Ok(relative) = full.strip_prefix(ws) {
-                        let relative = relative.to_string_lossy().into_owned();
-                        let row = match fs::metadata(full) {
-                            Ok(metadata) if metadata.is_dir() => {
-                                let digest = listing(full);
-                                Row {
-                                    kind: KIND_DIRECTORY,
-                                    path: relative,
-                                    digest,
-                                    stamp: stamp_from_dir_listing(&metadata, &digest),
+                    let start = in_next.fetch_add(VALIDATE_CHUNK_ITEMS, Ordering::Relaxed);
+                    if start >= input_items.len() {
+                        return local;
+                    }
+                    let end = (start + VALIDATE_CHUNK_ITEMS).min(input_items.len());
+                    for (_, path) in &input_items[start..end] {
+                        if failed.load(Ordering::Relaxed) {
+                            return local;
+                        }
+                        let full = Path::new(path);
+                        if let Ok(relative) = full.strip_prefix(ws) {
+                            let relative_str = relative.to_string_lossy().into_owned();
+                            match fs::metadata(full) {
+                                Ok(metadata) if metadata.is_dir() => {
+                                    let digest = listing_with_scratch(full, &mut dir_scratch);
+                                    local.push(Row {
+                                        kind: KIND_DIRECTORY,
+                                        path: relative_str,
+                                        digest,
+                                        stamp: stamp_from_dir_listing(&metadata, &digest),
+                                    });
                                 }
-                            }
-                            Ok(_) => match hash_file_stream(full, &mut buffer) {
-                                Ok((digest, current)) => Row {
-                                    kind: KIND_FILE,
-                                    path: relative,
-                                    digest,
-                                    stamp: current,
-                                },
-                                Err(error) => {
-                                    set_error(format!("{}: {error}", full.display()));
-                                    break;
+                                Ok(metadata) if metadata.is_file() => {
+                                    let Some((digest, _)) = hash_file_into(full, &mut buffer) else {
+                                        set_error(format!("{path}: could not hash"));
+                                        return local;
+                                    };
+                                    local.push(Row {
+                                        kind: KIND_FILE,
+                                        path: relative_str,
+                                        digest,
+                                        stamp: stamp_from_file_metadata(&metadata),
+                                    });
                                 }
-                            },
-                            Err(_) => Row {
-                                kind: KIND_ABSENT,
-                                path: relative,
-                                digest: zero,
-                                stamp: Stamp::ABSENT,
-                            },
-                        };
-                        local.push((*order, row));
-                    } else {
-                        let current = stamp(full);
-                        let digest = if current != Stamp::ABSENT && full.is_file() {
-                            match store.file_digest(full) {
-                                Ok(digest) => digest,
-                                Err(error) => {
-                                    set_error(error.to_string());
-                                    break;
+                                _ => {
+                                    local.push(Row {
+                                        kind: KIND_ABSENT,
+                                        path: relative_str,
+                                        digest: zero,
+                                        stamp: Stamp::ABSENT,
+                                    });
                                 }
                             }
                         } else {
-                            zero
-                        };
-                        local.push((
-                            *order,
-                            Row {
+                            let current = stamp(full);
+                            let digest = if current != Stamp::ABSENT && full.is_file() {
+                                match store.file_digest(full) {
+                                    Ok(digest) => digest,
+                                    Err(error) => {
+                                        set_error(error.to_string());
+                                        return local;
+                                    }
+                                }
+                            } else {
+                                zero
+                            };
+                            local.push(Row {
                                 kind: KIND_EXTERNAL,
                                 path: (*path).clone(),
                                 digest,
                                 stamp: current,
-                            },
-                        ));
+                            });
+                        }
                     }
                 }
-                local
             }));
         }
-        let mut collected = Vec::with_capacity(input_items.len());
+        let mut all = Vec::with_capacity(input_items.len());
         for handle in handles {
             if let Ok(part) = handle.join() {
-                collected.extend(part);
+                all.extend(part);
             }
         }
-        collected
+        all
     });
-    if let Ok(mut slot) = first_error.lock()
-        && let Some(error) = slot.take()
-    {
-        return Err(error);
+    if failed.load(Ordering::Relaxed) {
+        return Err(first_error
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "worktree record failed".to_string()));
     }
 
-    let mut ordered: Vec<(usize, Row)> = Vec::with_capacity(output_rows.len() + input_rows.len());
-    ordered.extend(output_rows);
-    ordered.extend(input_rows);
-    ordered.sort_by_key(|(order, _)| *order);
-    let mut rows: Vec<Row> = ordered.into_iter().map(|(_, row)| row).collect();
+    let mut ws_rows: Vec<Row> = Vec::new();
+    let mut ext_rows: Vec<Row> = Vec::new();
+    for row in input_rows {
+        if row_group(row.kind) == 0 {
+            ws_rows.push(row);
+        } else {
+            ext_rows.push(row);
+        }
+    }
+    ws_rows.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.kind.cmp(&b.kind)));
+    ws_rows.dedup_by(|a, b| a.path == b.path);
+    ext_rows.sort_by(|a, b| a.path.cmp(&b.path));
+    ext_rows.dedup_by(|a, b| a.path == b.path);
 
+    let mut out_sorted = output_rows;
     let tag = target.join("CACHEDIR.TAG");
     if let (Ok(bytes), Ok(relative)) = (fs::read(&tag), tag.strip_prefix(target)) {
         let digest = store.put_blob(&bytes).map_err(|error| error.to_string())?;
-        rows.push(Row {
-            kind: KIND_OUTPUT,
-            path: relative.to_string_lossy().into_owned(),
-            digest,
-            stamp: OUTPUT_STAMP_PLAIN,
-        });
+        out_sorted.push((
+            Row {
+                kind: KIND_OUTPUT,
+                path: relative.to_string_lossy().into_owned(),
+                digest,
+                stamp: OUTPUT_STAMP_PLAIN,
+            },
+            None,
+        ));
     }
-    if !rows.iter().any(|row| row.kind == KIND_OUTPUT || row.kind == KIND_EXECUTABLE) {
-        return Err("no final outputs".to_string());
+    out_sorted.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    out_sorted.dedup_by(|a, b| a.0.path == b.0.path);
+
+    let ws_end = ws_rows.len();
+    let ext_end = ws_end + ext_rows.len();
+    let total_rows = ext_end + out_sorted.len();
+    let mut rows: Vec<Row> = Vec::with_capacity(total_rows);
+    rows.extend(ws_rows);
+    rows.extend(ext_rows);
+    let mut reloc_owned: Vec<(u32, Vec<u64>)> = Vec::new();
+    for (row, offsets_opt) in out_sorted {
+        let row_idx = rows.len() as u32;
+        rows.push(row);
+        if let Some(offsets) = offsets_opt {
+            reloc_owned.push((row_idx, offsets));
+        }
     }
-    let count = rows.len();
-    let encoded = journal::encode_tree(&rows);
-    rotate_history(store, key, &encoded);
-    write_atomic(&record_path(store, key), &encoded, 0o644).map_err(|error| error.to_string())?;
+    let reloc_refs: Vec<(u32, &[u64])> = reloc_owned.iter().map(|(idx, list)| (*idx, list.as_slice())).collect();
+
     let ws_norm = nanorust_syntax::crate_table::normalize(&ws.to_string_lossy());
     let mut relative_neutral: BTreeMap<String, Digest> = BTreeMap::new();
     for (path, digest) in neutral_digests {
-        if let Some(rest) = path.strip_prefix(&ws_norm).and_then(|rest| rest.strip_prefix('/')) {
-            relative_neutral.insert(rest.to_string(), *digest);
+        let norm = nanorust_syntax::crate_table::normalize(path);
+        if let Some(rel) = norm.strip_prefix(&ws_norm).and_then(|rest| rest.strip_prefix('/')) {
+            relative_neutral.insert(rel.to_string(), *digest);
         }
     }
-    if relative_neutral.is_empty() {
-        let _ = fs::remove_file(neutral_record_path(store, key));
+    let neutral_bytes = if relative_neutral.is_empty() {
+        Vec::new()
     } else {
-        let _ = write_atomic(
-            &neutral_record_path(store, key),
-            &crate::neutral::encode_journal(&relative_neutral),
-            0o644,
-        );
+        crate::neutral::encode_journal(&relative_neutral)
+    };
+
+    let encoded = journal::encode_tree_bundle(&rows, ws_end, ext_end, &reloc_refs, &neutral_bytes);
+    let snap_hex = nanorust::sha256::digest(&encoded).hex()[..32].to_string();
+    let dir = snapshot_dir(store, key);
+    let snap_path = dir.join(format!("{snap_hex}.nrw"));
+    if !snap_path.is_file() {
+        write_atomic(&snap_path, &encoded, 0o644).map_err(|error| error.to_string())?;
+    } else if let Ok(file) = fs::File::open(&snap_path) {
+        let _ = file.set_modified(SystemTime::now());
     }
-    Ok(count)
+    let _ = write_atomic(&latest_pointer_path(store, key), snap_hex.as_bytes(), 0o644);
+    prune_old_snapshots(&dir);
+    Ok(rows.len())
 }
 
+pub fn dep_bundle_key(plan: &Plan, manifest: &Path, store: &Store) -> Option<Digest> {
+    let lock_bytes = fs::read(manifest.join("Cargo.lock")).ok()?;
+    let config = crate::config::Config::from_env();
+    let mut hasher = Sha256::new();
+    hasher.field("lock", &lock_bytes);
+    for arg in &plan.args {
+        hasher.field("arg", arg.as_bytes());
+    }
+    hasher.field("llvm", &[u8::from(plan.llvm), u8::from(plan.no_store)]);
+    hasher.field("toolchain", plan.toolchain.as_bytes());
+    hasher.field("env", &plan.movable_environment.0);
+    if let Some(backend) = &config.backend
+        && let Ok(digest) = store.file_digest(backend)
+    {
+        hasher.field("backend", &digest.0);
+    }
+    Some(hasher.finish())
+}
+
+pub fn record_dep_bundle(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, target: &Path, dep_outputs: &[String]) -> Option<usize> {
+    let key = dep_bundle_key(plan, manifest, store)?;
+    if store.layout.bundle(&key).is_file() {
+        return None;
+    }
+    let needle = ws.as_os_str().as_encoded_bytes();
+    let target_needle = target.as_os_str().as_encoded_bytes();
+    let mut items: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for raw in dep_outputs {
+        let full = Path::new(raw);
+        let Ok(rel) = full.strip_prefix(target) else {
+            continue;
+        };
+        let is_dep_dir = rel.components().any(|c| c.as_os_str() == "deps" || c.as_os_str() == "build");
+        if !is_dep_dir || raw.ends_with(".d") || !full.is_file() {
+            continue;
+        }
+        let rel_str = rel.to_string_lossy().into_owned();
+        if seen.insert(rel_str.clone()) {
+            items.push((full.to_path_buf(), rel_str));
+        }
+        let nrx = full.with_extension("nrx");
+        if nrx.is_file()
+            && let Ok(nrx_rel) = nrx.strip_prefix(target)
+        {
+            let nrx_str = nrx_rel.to_string_lossy().into_owned();
+            if seen.insert(nrx_str.clone()) {
+                items.push((nrx, nrx_str));
+            }
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let threads = crate::noop::parallelism().clamp(1, RECORD_OUTPUT_THREADS_MAX).min(items.len());
+    let next = AtomicUsize::new(0);
+    let rows: Vec<DepBundleRow> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let (items, next) = (&items, &next);
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((full, rel_str)) = items.get(idx) else {
+                        return local;
+                    };
+                    let Ok(meta) = fs::metadata(full) else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let executable = meta.permissions().mode() & 0o111 != 0;
+                    if let Ok((digest, offsets)) = store.ingest_worktree_output(full, needle, target_needle, None, executable)
+                        && offsets.is_empty()
+                    {
+                        local.push(DepBundleRow {
+                            path: rel_str.clone(),
+                            digest,
+                            size: meta.len(),
+                            executable,
+                        });
+                    }
+                }
+            }));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                out.extend(part);
+            }
+        }
+        out
+    });
+    if rows.is_empty() {
+        return None;
+    }
+    let count = rows.len();
+    store.write_dep_bundle(&key, &rows).ok()?;
+    Some(count)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_and_stamp(
-    view: &TreeView<'_>,
+    view: &TreeBundleView<'_>,
     index: usize,
     ws: &Path,
+    #[cfg(target_os = "linux")] ws_fd: Option<&DirFd>,
     store: &Store,
-    buffer: &mut [u8],
+    buffer: &mut Vec<u8>,
     scratch: &mut PathBuf,
+    cbuf: &mut Vec<u8>,
+    dir_scratch: &mut ListingScratch,
     fresh_ws: Option<&AtomicBool>,
 ) -> Option<Stamp> {
     use std::os::unix::ffi::OsStrExt;
     let raw = std::ffi::OsStr::from_bytes(view.path(index));
     match view.kind(index) {
         KIND_FILE => {
-            scratch.clear();
-            scratch.push(ws);
-            scratch.push(raw);
+            #[cfg(target_os = "linux")]
+            if let Some(dir) = ws_fd
+                && fresh_ws.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                let file = dir.open_file(view.path(index), cbuf)?;
+                return validate_opened_file(file, view.stamp(index), view.digest(index), buffer, fresh_ws);
+            }
+            push_rel_path(scratch, ws, view.path(index));
             validate_file_stream(scratch, view.stamp(index), view.digest(index), buffer, fresh_ws)
         }
         KIND_DIRECTORY => {
-            scratch.clear();
-            scratch.push(ws);
-            scratch.push(raw);
+            push_rel_path(scratch, ws, view.path(index));
             let metadata = fs::metadata(&*scratch).ok()?;
             if !metadata.is_dir() {
                 return None;
@@ -615,13 +948,15 @@ fn validate_and_stamp(
             {
                 return Some(recorded);
             }
-            let digest = listing(scratch);
+            let digest = listing_with_scratch(scratch, dir_scratch);
             (digest == view.digest(index)).then_some(stamp_from_dir_listing(&metadata, &digest))
         }
         KIND_ABSENT => {
-            scratch.clear();
-            scratch.push(ws);
-            scratch.push(raw);
+            #[cfg(target_os = "linux")]
+            if let Some(dir) = ws_fd {
+                return (!dir.exists(view.path(index), cbuf)).then_some(Stamp::ABSENT);
+            }
+            push_rel_path(scratch, ws, view.path(index));
             (!scratch.exists()).then_some(Stamp::ABSENT)
         }
         KIND_EXTERNAL => {
@@ -636,7 +971,6 @@ fn validate_and_stamp(
                 && store.file_digest(path).is_ok_and(|digest| digest == view.digest(index));
             ok.then_some(current)
         }
-        KIND_OUTPUT | KIND_EXECUTABLE => store.has_blob(&view.digest(index)).then_some(Stamp::ABSENT),
         _ => None,
     }
 }
@@ -645,122 +979,242 @@ struct RelocatedSpec {
     index: usize,
     digest: Digest,
     offsets: Vec<u64>,
-    len: u64,
+    bytes: u64,
     executable: bool,
     staging: PathBuf,
 }
 
-fn probe_entry_matches(view: &TreeView<'_>, target_path: &[u8], target_kind: u8, ws: &Path, store: &Store) -> bool {
-    let mut buffer = [0u8; HASH_STACK_BYTES];
-    let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + target_path.len() + 8);
-    let count = view.len();
-    for index in 0..count {
-        let kind = view.kind(index);
-        if view.path(index) == target_path {
-            let same_class = (kind == target_kind)
-                || (matches!(kind, KIND_FILE | KIND_DIRECTORY | KIND_ABSENT)
-                    && matches!(target_kind, KIND_FILE | KIND_DIRECTORY | KIND_ABSENT));
-            if same_class {
-                return validate_and_stamp(view, index, ws, store, &mut buffer, &mut scratch, None).is_some();
+fn candidate_allows_stale(
+    view: &TreeBundleView<'_>,
+    stale_path: &[u8],
+    stale_kind: u8,
+    ws: &Path,
+    #[cfg(target_os = "linux")] ws_fd: Option<&DirFd>,
+    store: &Store,
+) -> bool {
+    let group = row_group(stale_kind);
+    let Some(index) = view.find_in_group(group, stale_path) else {
+        return true;
+    };
+    let mut buffer = Vec::new();
+    let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + stale_path.len() + 8);
+    let mut cbuf = Vec::new();
+    let mut dir_scratch = ListingScratch::default();
+    validate_and_stamp(
+        view,
+        index,
+        ws,
+        #[cfg(target_os = "linux")]
+        ws_fd,
+        store,
+        &mut buffer,
+        &mut scratch,
+        &mut cbuf,
+        &mut dir_scratch,
+        None,
+    )
+    .is_some()
+}
+
+fn collect_candidates(store: &Store, key: &str) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut out: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let dir = snapshot_dir(store, key);
+    let mut latest_name: Option<String> = None;
+    if let Ok(hex) = fs::read_to_string(latest_pointer_path(store, key)) {
+        let trimmed = hex.trim();
+        if !trimmed.is_empty() {
+            let candidate = dir.join(format!("{trimmed}.nrw"));
+            if candidate.is_file() {
+                latest_name = Some(format!("{trimmed}.nrw"));
+                out.push((candidate, None));
             }
         }
     }
-    false
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut rest: Vec<(SystemTime, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_string();
+                if !name.ends_with(".nrw") || latest_name.as_deref() == Some(name.as_str()) {
+                    return None;
+                }
+                let modified = entry.metadata().ok()?.modified().ok()?;
+                Some((modified, entry.path()))
+            })
+            .collect();
+        rest.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, path) in rest {
+            out.push((path, None));
+        }
+    }
+    let legacy = legacy_record_path(store, key);
+    if legacy.is_file() {
+        out.push((legacy, Some(legacy_neutral_path(store, key))));
+    }
+    out
 }
 
 pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str, hint: Option<&Path>) -> Option<String> {
     let clock = Instant::now();
-    let bytes = fs::read(record_path(store, key)).ok()?;
-    let primary_neutral = neutral_record_path(store, key);
-    match restore_from_bytes(plan, store, ws, manifest, hint, &bytes, &primary_neutral, clock) {
-        Ok(summary) => Some(summary),
-        Err(Some((stale_path, stale_kind))) => {
-            for slot in 0..HISTORY_MAX {
-                let Ok(hist_bytes) = fs::read(history_record_path(store, key, slot)) else {
-                    continue;
-                };
-                let Some(hist_view) = TreeView::open(&hist_bytes) else {
-                    continue;
-                };
-                if !probe_entry_matches(&hist_view, &stale_path, stale_kind, ws, store) {
-                    continue;
-                }
-                let hist_neutral = history_neutral_path(store, key, slot);
-                if let Ok(summary) = restore_from_bytes(plan, store, ws, manifest, hint, &hist_bytes, &hist_neutral, clock) {
-                    return Some(summary);
-                }
-            }
-            None
+    let candidates = collect_candidates(store, key);
+    #[cfg(target_os = "linux")]
+    let ws_fd = DirFd::open(ws);
+    let multi = candidates.len() > 1;
+    let mut stale_checks: Vec<(Vec<u8>, u8)> = Vec::new();
+    for (idx, (snap_path, legacy_neutral)) in candidates.iter().enumerate() {
+        let Ok(mapped) = MappedBytes::open(snap_path) else {
+            continue;
+        };
+        let Some(view) = TreeBundleView::open(&mapped) else {
+            continue;
+        };
+        if idx > 0
+            && !stale_checks.iter().all(|(path, kind)| {
+                candidate_allows_stale(
+                    &view,
+                    path,
+                    *kind,
+                    ws,
+                    #[cfg(target_os = "linux")]
+                    ws_fd.as_ref(),
+                    store,
+                )
+            })
+        {
+            continue;
         }
-        Err(None) => None,
+        let defer_staging = multi && view.grouped() && view.ws_range().len() <= 512;
+        match restore_from_view(
+            plan,
+            store,
+            ws,
+            #[cfg(target_os = "linux")]
+            ws_fd.as_ref(),
+            manifest,
+            hint,
+            &view,
+            legacy_neutral.as_deref(),
+            defer_staging,
+            clock,
+        ) {
+            Ok(summary) => return Some(summary),
+            Err(Some((stale_path, stale_kind))) => {
+                stale_checks.push((stale_path, stale_kind));
+            }
+            Err(None) => {}
+        }
     }
+    let target = target_root(manifest);
+    if !target.join("debug").join("deps").exists()
+        && !target.join("debug").join("build").exists()
+        && !target.join("release").join("deps").exists()
+        && !target.join("release").join("build").exists()
+        && let Some(bundle_key) = dep_bundle_key(plan, manifest, store)
+    {
+        let _ = store.hydrate_dep_bundle(&bundle_key, &target);
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
-fn restore_from_bytes(
+fn restore_from_view(
     plan: &Plan,
     store: &Store,
     ws: &Path,
+    #[cfg(target_os = "linux")] ws_fd: Option<&DirFd>,
     manifest: &Path,
     hint: Option<&Path>,
-    bytes: &[u8],
-    neutral_record: &Path,
+    view: &TreeBundleView<'_>,
+    legacy_neutral: Option<&Path>,
+    defer_staging: bool,
     clock: Instant,
 ) -> Result<String, Option<(Vec<u8>, u8)>> {
     use std::os::unix::ffi::OsStrExt;
-    let view = TreeView::open(bytes).ok_or(None)?;
     let count = view.len();
     if let Some(hint_path) = hint
         && let Ok(rel) = hint_path.strip_prefix(ws)
     {
         let rel_bytes = rel.as_os_str().as_bytes();
-        let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + rel_bytes.len() + 8);
-        for index in 0..count {
+        if let Some(index) = view.find_in_group(0, rel_bytes) {
             let kind = view.kind(index);
-            if matches!(kind, KIND_FILE | KIND_DIRECTORY | KIND_ABSENT) && view.path(index) == rel_bytes {
-                if kind == KIND_FILE {
-                    let recorded = view.stamp(index);
-                    if recorded != Stamp::ABSENT
-                        && let Ok(meta) = fs::metadata(hint_path)
-                        && (!meta.is_file() || meta.len() != recorded.size)
-                    {
-                        return Err(Some((rel_bytes.to_vec(), kind)));
-                    }
-                }
-                let mut buffer = [0u8; HASH_STACK_BYTES];
-                if validate_and_stamp(&view, index, ws, store, &mut buffer, &mut scratch, None).is_none() {
+            if kind == KIND_FILE {
+                let recorded = view.stamp(index);
+                if recorded != Stamp::ABSENT
+                    && let Ok(meta) = fs::metadata(hint_path)
+                    && (!meta.is_file() || meta.len() != recorded.size)
+                {
                     return Err(Some((rel_bytes.to_vec(), kind)));
                 }
-                break;
+            }
+            let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + rel_bytes.len() + 8);
+            let mut buffer = Vec::new();
+            let mut cbuf = Vec::new();
+            let mut dir_scratch = ListingScratch::default();
+            if validate_and_stamp(
+                view,
+                index,
+                ws,
+                #[cfg(target_os = "linux")]
+                ws_fd,
+                store,
+                &mut buffer,
+                &mut scratch,
+                &mut cbuf,
+                &mut dir_scratch,
+                None,
+            )
+            .is_none()
+            {
+                return Err(Some((rel_bytes.to_vec(), kind)));
             }
         }
     }
-    let threads = crate::noop::parallelism().clamp(1, THREADS_MAX);
-    let target = target_root(manifest);
-    let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
-    let ws_alias_ok = store.ws_alias_allowed(&ws_plain, None);
-    let store_same_dev = same_device(&store.layout.tmp(), &target);
-    let mut local_stage_dir: Option<PathBuf> = None;
-    let mut created_target_for_stage = false;
 
-    let mut non_plain_indices: Vec<usize> = Vec::with_capacity(32);
-    let mut plain_outputs: Vec<(usize, Digest, bool, Option<Stamp>)> = Vec::with_capacity(64);
+    let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
+    let target = target_root(manifest);
     let mut input_indices: Vec<usize> = Vec::with_capacity(count);
-    for index in 0..count {
-        let kind = view.kind(index);
-        if kind == KIND_OUTPUT || kind == KIND_EXECUTABLE {
+    let mut plain_outputs: Vec<(usize, Digest, bool)> = Vec::new();
+    let mut non_plain_indices: Vec<usize> = Vec::new();
+    if view.grouped() {
+        input_indices.extend(0..view.ext_range().end);
+        for index in view.out_range() {
             if view.stamp(index) == OUTPUT_STAMP_PLAIN {
-                plain_outputs.push((index, view.digest(index), kind == KIND_EXECUTABLE, None));
+                plain_outputs.push((index, view.digest(index), view.kind(index) == KIND_EXECUTABLE));
             } else {
                 non_plain_indices.push(index);
             }
-        } else {
-            input_indices.push(index);
+        }
+    } else {
+        for index in 0..count {
+            match view.kind(index) {
+                KIND_OUTPUT | KIND_EXECUTABLE => {
+                    if view.stamp(index) == OUTPUT_STAMP_PLAIN {
+                        plain_outputs.push((index, view.digest(index), view.kind(index) == KIND_EXECUTABLE));
+                    } else {
+                        non_plain_indices.push(index);
+                    }
+                }
+                _ => input_indices.push(index),
+            }
         }
     }
-    let mut relocated_outputs: Vec<RelocatedSpec> = Vec::with_capacity(non_plain_indices.len());
-    if non_plain_indices.len() < 4 {
-        for &index in &non_plain_indices {
+
+    let mut local_stage_dir: Option<PathBuf> = None;
+    let stage_root = if !non_plain_indices.is_empty() && fs::create_dir_all(&target).is_ok() {
+        let dir = target.join(temporary_name("wt-stage"));
+        if fs::create_dir(&dir).is_ok() {
+            local_stage_dir = Some(dir.clone());
+            dir
+        } else {
+            store.layout.tmp()
+        }
+    } else {
+        store.layout.tmp()
+    };
+
+    let mut relocated_outputs: Vec<RelocatedSpec> = Vec::new();
+    if non_plain_indices.len() <= 2 {
+        for index in non_plain_indices {
             let digest = view.digest(index);
             let executable = view.kind(index) == KIND_EXECUTABLE;
             let blob = store.layout.blob(&digest);
@@ -768,71 +1222,63 @@ fn restore_from_bytes(
             if !meta.is_file() {
                 return Err(None);
             }
-            if let Some(offsets) = store.read_offsets(&digest) {
+            if let Some(offsets) = view.reloc_offsets(index).or_else(|| store.read_offsets(&digest)) {
                 relocated_outputs.push(RelocatedSpec {
                     index,
                     digest,
                     offsets,
-                    len: meta.len(),
+                    bytes: meta.len(),
                     executable,
-                    staging: PathBuf::new(),
+                    staging: stage_root.join(temporary_name("wt-reloc")),
                 });
             } else {
-                let mut blob_stamp = stamp_from_file_meta(&meta);
-                blob_stamp.ctime = journal::CTIME_ANY;
-                plain_outputs.push((index, digest, executable, Some(blob_stamp)));
+                plain_outputs.push((index, digest, executable));
             }
         }
     } else {
         let classify_failed = AtomicBool::new(false);
-        let classify_next = AtomicUsize::new(0);
-        let classify_threads = threads.min(16).min(non_plain_indices.len());
+        let classify_threads = crate::noop::parallelism().clamp(1, 16).min(non_plain_indices.len());
+        let chunk = non_plain_indices.len().div_ceil(classify_threads);
         let classified = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(classify_threads);
-            for _ in 0..classify_threads {
-                let (view, non_plain_indices, classify_next, classify_failed) =
-                    (&view, &non_plain_indices, &classify_next, &classify_failed);
+            for slice in non_plain_indices.chunks(chunk) {
+                let (view, stage_root, classify_failed) = (view, &stage_root, &classify_failed);
                 handles.push(scope.spawn(move || {
-                    let mut plain: Vec<(usize, Digest, bool, Option<Stamp>)> = Vec::new();
-                    let mut relocated: Vec<RelocatedSpec> = Vec::new();
-                    loop {
+                    let mut plain = Vec::new();
+                    let mut reloc = Vec::new();
+                    for &index in slice {
                         if classify_failed.load(Ordering::Relaxed) {
-                            return (plain, relocated);
+                            return (plain, reloc);
                         }
-                        let pos = classify_next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&index) = non_plain_indices.get(pos) else {
-                            return (plain, relocated);
-                        };
                         let digest = view.digest(index);
                         let executable = view.kind(index) == KIND_EXECUTABLE;
                         let blob = store.layout.blob(&digest);
                         let Ok(meta) = fs::metadata(&blob) else {
                             classify_failed.store(true, Ordering::Relaxed);
-                            return (plain, relocated);
+                            return (plain, reloc);
                         };
                         if !meta.is_file() {
                             classify_failed.store(true, Ordering::Relaxed);
-                            return (plain, relocated);
+                            return (plain, reloc);
                         }
-                        if let Some(offsets) = store.read_offsets(&digest) {
-                            relocated.push(RelocatedSpec {
+                        if let Some(offsets) = view.reloc_offsets(index).or_else(|| store.read_offsets(&digest)) {
+                            reloc.push(RelocatedSpec {
                                 index,
                                 digest,
                                 offsets,
-                                len: meta.len(),
+                                bytes: meta.len(),
                                 executable,
-                                staging: PathBuf::new(),
+                                staging: stage_root.join(temporary_name("wt-reloc")),
                             });
                         } else {
-                            let mut blob_stamp = stamp_from_file_meta(&meta);
-                            blob_stamp.ctime = journal::CTIME_ANY;
-                            plain.push((index, digest, executable, Some(blob_stamp)));
+                            plain.push((index, digest, executable));
                         }
                     }
+                    (plain, reloc)
                 }));
             }
             let mut plain_extra = Vec::new();
-            let mut relocated_all = Vec::with_capacity(non_plain_indices.len());
+            let mut relocated_all = Vec::new();
             for handle in handles {
                 if let Ok((p, r)) = handle.join() {
                     plain_extra.extend(p);
@@ -842,84 +1288,115 @@ fn restore_from_bytes(
             (plain_extra, relocated_all)
         });
         if classify_failed.load(Ordering::Relaxed) {
+            if let Some(dir) = &local_stage_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
             return Err(None);
         }
         plain_outputs.extend(classified.0);
         relocated_outputs = classified.1;
     }
-    let stage_root = if !ws_alias_ok || relocated_outputs.is_empty() {
-        None
-    } else if store_same_dev {
-        Some(store.layout.tmp())
-    } else {
-        let existed = target.exists();
-        let candidate = target.join(temporary_name("wt-stage-dir"));
-        if fs::create_dir_all(&candidate).is_ok() {
-            created_target_for_stage = !existed;
-            local_stage_dir = Some(candidate.clone());
-            Some(candidate)
-        } else {
-            None
+
+    if defer_staging && !relocated_outputs.is_empty() {
+        let mut buffer = Vec::new();
+        let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
+        let mut cbuf = Vec::new();
+        let mut dir_scratch = ListingScratch::default();
+        let probe_fresh = AtomicBool::new(false);
+        for index in view.ws_range() {
+            if validate_and_stamp(
+                view,
+                index,
+                ws,
+                #[cfg(target_os = "linux")]
+                ws_fd,
+                store,
+                &mut buffer,
+                &mut scratch,
+                &mut cbuf,
+                &mut dir_scratch,
+                Some(&probe_fresh),
+            )
+            .is_none()
+            {
+                if let Some(dir) = &local_stage_dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(Some((view.path(index).to_vec(), view.kind(index))));
+            }
         }
-    };
-    let can_prestage = stage_root.is_some();
-    if let Some(dir) = &stage_root {
-        for spec in &mut relocated_outputs {
-            spec.staging = dir.join(temporary_name("wt-stage"));
-        }
-    }
-    relocated_outputs.sort_by(|left, right| right.len.cmp(&left.len).then(left.index.cmp(&right.index)));
-    if can_prestage && !relocated_outputs.is_empty() {
-        let _ = store.ensure_ws_alias(&ws_plain);
     }
 
+    let mut unique_rel_parents: Vec<&[u8]> = Vec::new();
+    for &(index, _, _) in &plain_outputs {
+        let rel = view.path(index);
+        if let Some(pos) = rel.iter().rposition(|&b| b == b'/') {
+            unique_rel_parents.push(&rel[..pos]);
+        }
+    }
+    for spec in &relocated_outputs {
+        let rel = view.path(spec.index);
+        if let Some(pos) = rel.iter().rposition(|&b| b == b'/') {
+            unique_rel_parents.push(&rel[..pos]);
+        }
+    }
+    unique_rel_parents.sort_unstable();
+    unique_rel_parents.dedup();
+    let mut leaf_parents: Vec<&[u8]> = Vec::with_capacity(unique_rel_parents.len());
+    for idx in 0..unique_rel_parents.len() {
+        let cur = unique_rel_parents[idx];
+        let covered = unique_rel_parents
+            .get(idx + 1)
+            .is_some_and(|next| next.len() > cur.len() && next[cur.len()] == b'/' && &next[..cur.len()] == cur);
+        if !covered {
+            leaf_parents.push(cur);
+        }
+    }
+
+    let target_existed = target.exists();
+    let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
+    let threads = crate::noop::parallelism().clamp(1, THREADS_MAX);
     let stale = AtomicBool::new(false);
     let fresh_ws = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
-    let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
-    let prestage_active = can_prestage && !relocated_outputs.is_empty();
-    let batch_specs: Vec<(Digest, &[u64], u64, PathBuf, bool)> = if prestage_active {
-        relocated_outputs
+    let batch = if !relocated_outputs.is_empty() {
+        let batch_specs: Vec<(Digest, &[u64], u64, PathBuf, bool)> = relocated_outputs
             .iter()
             .map(|spec| {
                 (
                     spec.digest,
                     spec.offsets.as_slice(),
-                    spec.len,
+                    spec.bytes,
                     spec.staging.clone(),
                     spec.executable,
                 )
             })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let batch = if prestage_active {
+            .collect();
         Some(store.prepare_relocated_batch(&batch_specs, &ws_plain, &stale))
     } else {
         None
     };
-    let batch_chunks = batch.as_ref().map_or(0, |b| b.chunk_count());
-    let valid_threads = (if batch_chunks > 0 { (threads / 2).clamp(1, 32) } else { threads })
-        .min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
-    let stage_threads = if batch_chunks > 0 {
+    let batch_jobs = batch.as_ref().map_or(0, |b| b.chunk_count());
+    let valid_threads =
+        (if batch_jobs > 0 { (threads / 2).clamp(1, 32) } else { threads }).min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
+    let stage_threads = if batch_jobs > 0 {
         threads
             .saturating_sub(valid_threads)
             .clamp(1, STAGE_FILES_CONCURRENT_MAX)
-            .min(batch_chunks)
+            .min(batch_jobs)
     } else {
         0
     };
     let mut stamps = vec![Stamp::ABSENT; count];
     let mat_failed = AtomicBool::new(false);
     let plain_next = AtomicUsize::new(0);
-    let first_stale: std::sync::Mutex<Option<(Vec<u8>, u8)>> = std::sync::Mutex::new(None);
-    let val_gate = (std::sync::Mutex::new(valid_threads), std::sync::Condvar::new());
+    let first_stale: Mutex<Option<(Vec<u8>, u8)>> = Mutex::new(None);
+    let val_gate = (Mutex::new(valid_threads), std::sync::Condvar::new());
     let (plain_parts, dir_ok) = std::thread::scope(|scope| {
         let mut valid_handles = Vec::with_capacity(valid_threads);
         for _ in 0..valid_threads {
             let (view, input_indices, stale, first_stale, next, fresh_ws, batch_ref, val_gate) = (
-                &view,
+                view,
                 &input_indices,
                 &stale,
                 &first_stale,
@@ -930,8 +1407,11 @@ fn restore_from_bytes(
             );
             valid_handles.push(scope.spawn(move || {
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
-                let mut buffer = vec![0u8; HASH_STACK_BYTES * 2];
+                let mut buffer: Vec<u8> = Vec::new();
                 let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
+                let mut cbuf: Vec<u8> = Vec::new();
+                let mut dir_scratch = ListingScratch::default();
+                let mut hashed = 0u64;
                 loop {
                     if stale.load(Ordering::Relaxed) {
                         break;
@@ -945,8 +1425,25 @@ fn restore_from_bytes(
                         if stale.load(Ordering::Relaxed) {
                             break;
                         }
-                        match validate_and_stamp(view, index, ws, store, &mut buffer, &mut scratch, Some(fresh_ws)) {
-                            Some(current) => local.push((index, current)),
+                        match validate_and_stamp(
+                            view,
+                            index,
+                            ws,
+                            #[cfg(target_os = "linux")]
+                            ws_fd,
+                            store,
+                            &mut buffer,
+                            &mut scratch,
+                            &mut cbuf,
+                            &mut dir_scratch,
+                            Some(fresh_ws),
+                        ) {
+                            Some(current) => {
+                                if view.kind(index) == KIND_FILE {
+                                    hashed += current.size;
+                                }
+                                local.push((index, current));
+                            }
                             None => {
                                 if debug {
                                     eprintln!(
@@ -968,17 +1465,17 @@ fn restore_from_bytes(
                 }
                 {
                     let mut rem = val_gate.0.lock().unwrap();
-                    *rem = rem.saturating_sub(1);
+                    *rem -= 1;
                     if *rem == 0 {
-                        val_gate.1.notify_all();
+                        val_gate.1.notify_one();
                     }
                 }
-                if let Some(batch) = batch_ref
-                    && !stale.load(Ordering::Relaxed)
+                if !stale.load(Ordering::Relaxed)
+                    && let Some(batch) = batch_ref
                 {
                     batch.run_worker(stale);
                 }
-                local
+                (local, hashed)
             }));
         }
         let mut stage_handles = Vec::with_capacity(stage_threads);
@@ -990,141 +1487,157 @@ fn restore_from_bytes(
                 }));
             }
         }
-        let mut unique_rel_parents: std::collections::HashSet<&[u8]> = std::collections::HashSet::with_capacity(16);
-        let mut need_target_root = false;
-        for index in plain_outputs
-            .iter()
-            .map(|&(index, _, _, _)| index)
-            .chain(relocated_outputs.iter().map(|spec| spec.index))
-        {
-            let raw = view.path(index);
-            if let Some(pos) = raw.iter().rposition(|&b| b == b'/') {
-                if pos > 0 {
-                    unique_rel_parents.insert(&raw[..pos]);
-                } else {
-                    need_target_root = true;
-                }
-            } else {
-                need_target_root = true;
-            }
-        }
         {
             let mut rem = val_gate.0.lock().unwrap();
             while *rem > 0 {
                 rem = val_gate.1.wait(rem).unwrap();
             }
         }
-        if stale.load(Ordering::Relaxed) {
-            for handle in valid_handles {
-                let _ = handle.join();
-            }
-            for handle in stage_handles {
-                let _ = handle.join();
-            }
-            return (Vec::new(), false);
-        }
         let mut dir_ok = true;
-        if need_target_root && fs::create_dir_all(&target).is_err() {
-            dir_ok = false;
-        }
-        if dir_ok {
-            for rel_parent in &unique_rel_parents {
-                if fs::create_dir_all(target.join(std::ffi::OsStr::from_bytes(rel_parent))).is_err() {
-                    dir_ok = false;
-                    break;
+        let mut plain_parts: Vec<Vec<(usize, Stamp)>> = Vec::new();
+        if !stale.load(Ordering::Relaxed) {
+            if fs::create_dir_all(&target).is_err() {
+                dir_ok = false;
+            } else if leaf_parents.len() <= 2 {
+                for rel_parent in &leaf_parents {
+                    if fs::create_dir_all(target.join(std::ffi::OsStr::from_bytes(rel_parent))).is_err() {
+                        dir_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                let dir_failed = AtomicBool::new(false);
+                let dir_next = AtomicUsize::new(0);
+                let dir_workers = threads.min(16).min(leaf_parents.len());
+                std::thread::scope(|dir_scope| {
+                    for _ in 0..dir_workers {
+                        let (leaf_parents, target, dir_next, dir_failed) = (&leaf_parents, &target, &dir_next, &dir_failed);
+                        dir_scope.spawn(move || {
+                            loop {
+                                if dir_failed.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let idx = dir_next.fetch_add(1, Ordering::Relaxed);
+                                let Some(rel_parent) = leaf_parents.get(idx) else {
+                                    return;
+                                };
+                                if fs::create_dir_all(target.join(std::ffi::OsStr::from_bytes(rel_parent))).is_err() {
+                                    dir_failed.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                });
+                dir_ok = !dir_failed.load(Ordering::Relaxed);
+            }
+            if dir_ok && !plain_outputs.is_empty() {
+                let materialize_one = |index: usize, digest: Digest, executable: bool| -> Option<(usize, Stamp)> {
+                    let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
+                    let blob = store.layout.blob(&digest);
+                    let mut current = match fs::hard_link(&blob, &path) {
+                        Ok(()) => {
+                            let meta = fs::metadata(&path).ok()?;
+                            if executable && meta.permissions().mode() & 0o111 == 0 {
+                                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o555));
+                            }
+                            stamp_from_file_metadata(&meta)
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let _ = fs::remove_file(&path);
+                            if fs::hard_link(&blob, &path).is_ok() {
+                                let meta = fs::metadata(&path).ok()?;
+                                if executable && meta.permissions().mode() & 0o111 == 0 {
+                                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o555));
+                                }
+                                stamp_from_file_metadata(&meta)
+                            } else {
+                                copy_file_fast(&blob, &path).ok()?;
+                                fs::set_permissions(&path, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 })).ok()?;
+                                stamp(&path)
+                            }
+                        }
+                        Err(_) => {
+                            let _ = fs::remove_file(&path);
+                            copy_file_fast(&blob, &path).ok()?;
+                            fs::set_permissions(&path, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 })).ok()?;
+                            stamp(&path)
+                        }
+                    };
+                    if current == Stamp::ABSENT {
+                        return None;
+                    }
+                    current.ctime = journal::CTIME_ANY;
+                    Some((index, current))
+                };
+                if plain_outputs.len() <= 4 {
+                    let mut local = Vec::with_capacity(plain_outputs.len());
+                    for &(index, digest, executable) in &plain_outputs {
+                        match materialize_one(index, digest, executable) {
+                            Some(item) => local.push(item),
+                            None => {
+                                mat_failed.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    plain_parts.push(local);
+                } else {
+                    let plain_threads = threads.min(16).min(plain_outputs.len());
+                    let mut plain_handles = Vec::with_capacity(plain_threads);
+                    for _ in 0..plain_threads {
+                        let (plain_outputs, plain_next, mat_failed) = (&plain_outputs, &plain_next, &mat_failed);
+                        plain_handles.push(scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                if mat_failed.load(Ordering::Relaxed) {
+                                    return local;
+                                }
+                                let pos = plain_next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(index, digest, executable)) = plain_outputs.get(pos) else {
+                                    return local;
+                                };
+                                match materialize_one(index, digest, executable) {
+                                    Some(item) => local.push(item),
+                                    None => {
+                                        mat_failed.store(true, Ordering::Relaxed);
+                                        return local;
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                    for h in plain_handles {
+                        if let Ok(part) = h.join() {
+                            plain_parts.push(part);
+                        }
+                    }
                 }
             }
         }
-        let plain_parts = if dir_ok && !plain_outputs.is_empty() {
-            let plain_threads = threads.min(16).min(plain_outputs.len());
-            let mut plain_handles = Vec::with_capacity(plain_threads);
-            for _ in 0..plain_threads {
-                let (view, target, plain_outputs, plain_next, mat_failed) = (&view, &target, &plain_outputs, &plain_next, &mat_failed);
-                plain_handles.push(scope.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        if mat_failed.load(Ordering::Relaxed) {
-                            return local;
-                        }
-                        let pos = plain_next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(index, digest, executable, blob_stamp)) = plain_outputs.get(pos) else {
-                            return local;
-                        };
-                        let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
-                        let blob = store.layout.blob(&digest);
-                        let linked = match fs::hard_link(&blob, &path) {
-                            Ok(()) => true,
-                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                                let _ = fs::remove_file(&path);
-                                fs::hard_link(&blob, &path).is_ok()
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                mat_failed.store(true, Ordering::Relaxed);
-                                return local;
-                            }
-                            Err(_) => {
-                                let _ = fs::remove_file(&path);
-                                false
-                            }
-                        };
-                        let current = if linked {
-                            if let Some(known) = blob_stamp {
-                                known
-                            } else if let Ok(meta) = fs::metadata(&path) {
-                                let mut s = stamp_from_file_metadata(&meta);
-                                s.ctime = journal::CTIME_ANY;
-                                s
-                            } else {
-                                mat_failed.store(true, Ordering::Relaxed);
-                                return local;
-                            }
-                        } else {
-                            if copy_file_fast(&blob, &path).is_err() {
-                                mat_failed.store(true, Ordering::Relaxed);
-                                return local;
-                            }
-                            let mode = if executable { 0o755 } else { 0o644 };
-                            if fs::set_permissions(&path, fs::Permissions::from_mode(mode)).is_err() {
-                                mat_failed.store(true, Ordering::Relaxed);
-                                return local;
-                            }
-                            let mut stamped = stamp(&path);
-                            stamped.ctime = journal::CTIME_ANY;
-                            stamped
-                        };
-                        local.push((index, current));
-                    }
-                }));
-            }
-            let mut out = Vec::with_capacity(plain_threads);
-            for handle in plain_handles {
-                out.push(handle.join().unwrap_or_default());
-            }
-            out
-        } else {
-            Vec::new()
-        };
-        for handle in valid_handles {
-            for (index, current) in handle.join().unwrap_or_default() {
-                stamps[index] = current;
+        let mut total_hashed = 0u64;
+        for h in valid_handles {
+            if let Ok((part, hashed)) = h.join() {
+                total_hashed += hashed;
+                for (index, current) in part {
+                    stamps[index] = current;
+                }
             }
         }
-        for handle in stage_handles {
-            let _ = handle.join();
+        for h in stage_handles {
+            let _ = h.join();
         }
-        (plain_parts, dir_ok)
+        ((plain_parts, total_hashed), dir_ok)
     });
-    let prestaged_results = batch.map(|b| b.finish(stale.load(Ordering::Relaxed) || !dir_ok));
-
+    let (plain_parts, hashed) = plain_parts;
+    let prestaged_results = batch.map(|b| b.finish(stale.load(Ordering::Relaxed)));
     if stale.load(Ordering::Relaxed) || !dir_ok {
-        if can_prestage {
-            for spec in &relocated_outputs {
-                let _ = fs::remove_file(&spec.staging);
-            }
+        for spec in &relocated_outputs {
+            let _ = fs::remove_file(&spec.staging);
         }
         if let Some(dir) = &local_stage_dir {
             let _ = fs::remove_dir_all(dir);
-            if created_target_for_stage {
+            if !target_existed {
                 let _ = fs::remove_dir(&target);
             }
         }
@@ -1133,7 +1646,6 @@ fn restore_from_bytes(
     }
 
     let mut mat_parts: Vec<Vec<(usize, Stamp)>> = plain_parts;
-    let mut deferred_reloc_notes: Vec<(fs::Metadata, Digest)> = Vec::new();
     let shared_alias_tag: Option<String> = prestaged_results
         .as_ref()
         .and_then(|list| list.iter().find_map(Option::as_ref))
@@ -1142,29 +1654,28 @@ fn restore_from_bytes(
     if !relocated_outputs.is_empty() && !mat_failed.load(Ordering::Relaxed) {
         let reloc_threads = threads.min(32).min(relocated_outputs.len());
         let reloc_next = AtomicUsize::new(0);
-        type RelocPart = (Vec<(usize, Stamp)>, Vec<(fs::Metadata, Digest)>);
-        let reloc_parts: Vec<RelocPart> = std::thread::scope(|scope| {
+        let reloc_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(reloc_threads);
             for _ in 0..reloc_threads {
-                let (view, target, relocated_outputs, prestaged_results, ws_plain, reloc_next, mat_failed) = (
-                    &view,
+                let (view, target, relocated_outputs, prestaged_results, ws_plain, reloc_next, mat_failed, tag_ref) = (
+                    view,
                     &target,
                     &relocated_outputs,
                     &prestaged_results,
                     &ws_plain,
                     &reloc_next,
                     &mat_failed,
+                    shared_alias_tag.as_deref(),
                 );
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
-                    let mut notes = Vec::new();
                     loop {
                         if mat_failed.load(Ordering::Relaxed) {
-                            return (local, notes);
+                            return local;
                         }
                         let rpos = reloc_next.fetch_add(1, Ordering::Relaxed);
                         let Some(spec) = relocated_outputs.get(rpos) else {
-                            return (local, notes);
+                            return local;
                         };
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
                         let placed_meta = prestaged_results
@@ -1180,38 +1691,40 @@ fn restore_from_bytes(
                                 }
                             });
                         let mut current = if let Some(meta) = placed_meta {
-                            let s = stamp_from_file_metadata(&meta);
-                            if store_intact {
-                                notes.push((meta, spec.digest));
+                            if store_intact && let Some(tag) = tag_ref {
+                                store.note_written_relocated_with_meta(&meta, &spec.digest, tag);
                             }
-                            s
+                            stamp_from_file_metadata(&meta)
                         } else {
                             let _ = fs::remove_file(&spec.staging);
                             let _ = fs::remove_file(&path);
                             if store
-                                .restore_blob_for_ws(&spec.digest, spec.len, &path, spec.executable, Some(ws_plain))
+                                .restore_blob_for_ws(&spec.digest, spec.bytes, &path, spec.executable, Some(ws_plain))
                                 .is_err()
                             {
                                 mat_failed.store(true, Ordering::Relaxed);
-                                return (local, notes);
+                                return local;
                             }
                             stamp(&path)
                         };
+                        if current == Stamp::ABSENT {
+                            mat_failed.store(true, Ordering::Relaxed);
+                            return local;
+                        }
                         current.ctime = journal::CTIME_ANY;
                         local.push((spec.index, current));
                     }
                 }));
             }
             let mut out = Vec::with_capacity(reloc_threads);
-            for handle in handles {
-                out.push(handle.join().unwrap_or_default());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    out.push(part);
+                }
             }
             out
         });
-        for (part, notes) in reloc_parts {
-            mat_parts.push(part);
-            deferred_reloc_notes.extend(notes);
-        }
+        mat_parts.extend(reloc_parts);
     }
     if mat_failed.load(Ordering::Relaxed) {
         for spec in &relocated_outputs {
@@ -1229,119 +1742,206 @@ fn restore_from_bytes(
             restored += 1;
         }
     }
+    if restored == 0 {
+        if let Some(dir) = &local_stage_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(None);
+    }
 
-    let ws_prefix = ws.to_string_lossy();
-    let ws_base = ws_prefix.trim_end_matches('/').as_bytes();
-    let target_prefix = target.to_string_lossy();
-    let target_base = target_prefix.trim_end_matches('/').as_bytes();
-    let avg_prefix = ws_base.len().max(target_base.len()) + 48;
-    let mut arena: Vec<u8> = Vec::with_capacity(count * avg_prefix);
+    let ws_bytes = ws.as_os_str().as_bytes();
+    let ws_trimmed = ws_bytes.strip_suffix(b"/").unwrap_or(ws_bytes);
+    let target_bytes = target.as_os_str().as_bytes();
+    let target_trimmed = target_bytes.strip_suffix(b"/").unwrap_or(target_bytes);
+    let mut arena: Vec<u8> = Vec::with_capacity(count * 72);
     let mut entries: Vec<(u32, u32, Stamp)> = Vec::with_capacity(count);
-    let mut sorted = true;
-    let mut prev_span: Option<(usize, usize)> = None;
-    for (index, current) in stamps.into_iter().enumerate() {
-        let raw_bytes = view.path(index);
-        let start = arena.len();
-        if std::str::from_utf8(raw_bytes).is_ok() {
-            match view.kind(index) {
-                KIND_EXTERNAL => arena.extend_from_slice(raw_bytes),
-                KIND_OUTPUT | KIND_EXECUTABLE => {
-                    if raw_bytes.first() == Some(&b'/') {
-                        arena.extend_from_slice(raw_bytes);
-                    } else {
-                        arena.extend_from_slice(target_base);
-                        arena.push(b'/');
-                        arena.extend_from_slice(raw_bytes);
-                    }
+    let append_row = |arena: &mut Vec<u8>, index: usize| -> (u32, u32, Stamp) {
+        let rel = view.path(index);
+        let start = arena.len() as u32;
+        match view.kind(index) {
+            KIND_FILE | KIND_DIRECTORY | KIND_ABSENT => {
+                arena.extend_from_slice(ws_trimmed);
+                if !rel.is_empty() {
+                    arena.push(b'/');
+                    arena.extend_from_slice(rel);
+                }
+            }
+            KIND_EXTERNAL => {
+                arena.extend_from_slice(rel);
+            }
+            KIND_OUTPUT | KIND_EXECUTABLE => {
+                arena.extend_from_slice(target_trimmed);
+                if !rel.is_empty() {
+                    arena.push(b'/');
+                    arena.extend_from_slice(rel);
+                }
+            }
+            _ => {}
+        }
+        let len = (arena.len() as u32) - start;
+        (start, len, stamps[index])
+    };
+
+    if view.grouped() {
+        let ws_r = view.ws_range();
+        let ext_r = view.ext_range();
+        let out_r = view.out_range();
+        let mut ws_e: Vec<(u32, u32, Stamp)> = Vec::with_capacity(ws_r.len());
+        for i in ws_r {
+            ws_e.push(append_row(&mut arena, i));
+        }
+        let mut ext_e: Vec<(u32, u32, Stamp)> = Vec::with_capacity(ext_r.len());
+        for i in ext_r {
+            ext_e.push(append_row(&mut arena, i));
+        }
+        let mut out_e: Vec<(u32, u32, Stamp)> = Vec::with_capacity(out_r.len());
+        for i in out_r {
+            out_e.push(append_row(&mut arena, i));
+        }
+        let (mut i0, mut i1, mut i2) = (0usize, 0usize, 0usize);
+        fn slice_of(a: &[u8], e: (u32, u32, Stamp)) -> &[u8] {
+            &a[e.0 as usize..(e.0 + e.1) as usize]
+        }
+        while i0 < ws_e.len() || i1 < ext_e.len() || i2 < out_e.len() {
+            let mut pick = 3u8;
+            let mut best: &[u8] = &[];
+            if i0 < ws_e.len() {
+                pick = 0;
+                best = slice_of(&arena, ws_e[i0]);
+            }
+            if i1 < ext_e.len() {
+                let cand = slice_of(&arena, ext_e[i1]);
+                if pick == 3 || cand < best {
+                    pick = 1;
+                    best = cand;
+                }
+            }
+            if i2 < out_e.len() {
+                let cand = slice_of(&arena, out_e[i2]);
+                if pick == 3 || cand < best {
+                    pick = 2;
+                    best = cand;
+                }
+            }
+            let chosen = match pick {
+                0 => {
+                    let v = ws_e[i0];
+                    i0 += 1;
+                    v
+                }
+                1 => {
+                    let v = ext_e[i1];
+                    i1 += 1;
+                    v
                 }
                 _ => {
-                    if raw_bytes.first() == Some(&b'/') {
-                        arena.extend_from_slice(raw_bytes);
-                    } else {
-                        arena.extend_from_slice(ws_base);
-                        arena.push(b'/');
-                        arena.extend_from_slice(raw_bytes);
-                    }
+                    let v = out_e[i2];
+                    i2 += 1;
+                    v
+                }
+            };
+            if entries.last().is_none_or(|prev| slice_of(&arena, *prev) != best) {
+                entries.push(chosen);
+            }
+        }
+        let mut still_sorted = true;
+        for pair in entries.windows(2) {
+            if slice_of(&arena, pair[0]) >= slice_of(&arena, pair[1]) {
+                still_sorted = false;
+                break;
+            }
+        }
+        if !still_sorted {
+            entries.sort_by(|left, right| slice_of(&arena, *left).cmp(slice_of(&arena, *right)));
+            entries.dedup_by(|left, right| slice_of(&arena, *left) == slice_of(&arena, *right));
+        }
+    } else {
+        let mut sorted = true;
+        for index in 0..count {
+            let entry = append_row(&mut arena, index);
+            if sorted && let Some(&(ps, pl, _)) = entries.last() {
+                let prev = &arena[ps as usize..(ps + pl) as usize];
+                let cur = &arena[entry.0 as usize..(entry.0 + entry.1) as usize];
+                if prev >= cur {
+                    sorted = false;
                 }
             }
-        } else {
-            let raw = std::ffi::OsStr::from_bytes(raw_bytes);
-            let path = match view.kind(index) {
-                KIND_EXTERNAL => PathBuf::from(raw),
-                KIND_OUTPUT | KIND_EXECUTABLE => target.join(raw),
-                _ => ws.join(raw),
-            };
-            arena.extend_from_slice(path.to_string_lossy().as_bytes());
+            entries.push(entry);
         }
-        let len = arena.len() - start;
-        if sorted
-            && let Some((ps, pl)) = prev_span
-            && arena[ps..ps + pl] > arena[start..start + len]
-        {
-            sorted = false;
+        if !sorted {
+            entries.sort_by(|left, right| {
+                let lb = &arena[left.0 as usize..(left.0 + left.1) as usize];
+                let rb = &arena[right.0 as usize..(right.0 + right.1) as usize];
+                lb.cmp(rb)
+            });
+            entries.dedup_by(|left, right| {
+                let lb = &arena[left.0 as usize..(left.0 + left.1) as usize];
+                let rb = &arena[right.0 as usize..(right.0 + right.1) as usize];
+                lb == rb
+            });
         }
-        prev_span = Some((start, len));
-        entries.push((start as u32, len as u32, current));
     }
-    let hashed: u64 = (0..count)
-        .filter(|index| view.kind(*index) == KIND_FILE)
-        .map(|index| view.stamp(index).size)
-        .sum();
+
     let bound = u128::from(hashed) / (HASH_BYTES_PER_US * threads as u128) + (count / threads) as u128 + restored as u128 * LINK_US;
     crate::noop::component("worktree", clock.elapsed().as_micros(), bound);
-    std::thread::scope(|scope| {
-        let notes_ref = &deferred_reloc_notes;
-        let tag_ref = shared_alias_tag.as_deref();
-        let notes_handle = scope.spawn(move || {
-            if let Some(tag) = tag_ref {
-                for (meta, digest) in notes_ref {
-                    store.note_written_relocated_with_meta(meta, digest, tag);
-                }
-            }
-        });
-        let cleanup_handle = scope.spawn(|| {
-            if let Some(dir) = &local_stage_dir
-                && fs::remove_dir(dir).is_err()
-            {
-                let _ = fs::remove_dir_all(dir);
-            }
-        });
-        let neutral_handle = scope.spawn(|| {
-            if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
-                let units = crate::direct::units_path(plan);
-                let _ = fs::rename(&units, units.with_extension("units-held"));
-            }
-            let neutral_file = crate::noop::neutral_path(plan);
-            if crate::neutral::enabled()
-                && let Ok(raw_neutral) = fs::read(neutral_record)
-            {
-                let ws_norm = nanorust_syntax::crate_table::normalize(&ws.to_string_lossy());
-                if let Some(expanded) = crate::neutral::expand_relative_journal(&raw_neutral, &ws_norm) {
-                    let _ = write_atomic(&neutral_file, &expanded, 0o644);
+
+    let embedded_neutral = view.neutral();
+    let has_neutral = crate::neutral::enabled() && (embedded_neutral.is_some() || legacy_neutral.is_some_and(Path::is_file));
+    let journal_bytes = journal::encode_arena(&plan.environment, &arena, &entries);
+    if has_neutral || local_stage_dir.is_some() {
+        std::thread::scope(|scope| {
+            let cleanup_handle = local_stage_dir.as_ref().map(|dir| {
+                scope.spawn(move || {
+                    if fs::remove_dir(dir).is_err() {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                })
+            });
+            let neutral_handle = scope.spawn(|| {
+                let units_file = crate::direct::units_path(plan);
+                let _ = fs::remove_file(&units_file);
+                let _ = fs::remove_file(crate::direct::index_path(&units_file));
+                let _ = fs::remove_file(units_file.with_extension("units-held"));
+                let neutral_file = crate::noop::neutral_path(plan);
+                let raw_owned;
+                let raw_opt = if let Some(bytes) = embedded_neutral {
+                    Some(bytes)
+                } else if let Some(path) = legacy_neutral
+                    && let Ok(bytes) = fs::read(path)
+                {
+                    raw_owned = bytes;
+                    Some(raw_owned.as_slice())
+                } else {
+                    None
+                };
+                if crate::neutral::enabled()
+                    && let Some(raw_neutral) = raw_opt
+                {
+                    let ws_norm = nanorust_syntax::crate_table::normalize(&ws.to_string_lossy());
+                    if let Some(expanded) = crate::neutral::expand_relative_journal(raw_neutral, &ws_norm) {
+                        let _ = write_atomic(&neutral_file, &expanded, 0o644);
+                    } else {
+                        let _ = fs::remove_file(&neutral_file);
+                    }
                 } else {
                     let _ = fs::remove_file(&neutral_file);
                 }
-            } else {
-                let _ = fs::remove_file(&neutral_file);
+            });
+            let _ = write_atomic(&plan.path, &journal_bytes, 0o644);
+            let _ = neutral_handle.join();
+            if let Some(h) = cleanup_handle {
+                let _ = h.join();
             }
         });
-        if !sorted {
-            entries.sort_by(|left, right| {
-                let a = &arena[left.0 as usize..(left.0 + left.1) as usize];
-                let b = &arena[right.0 as usize..(right.0 + right.1) as usize];
-                a.cmp(b)
-            });
-        }
-        entries.dedup_by(|right, left| {
-            let a = &arena[left.0 as usize..(left.0 + left.1) as usize];
-            let b = &arena[right.0 as usize..(right.0 + right.1) as usize];
-            a == b
-        });
-        let _ = write_atomic(&plan.path, &journal::encode_arena(&plan.environment, &arena, &entries), 0o644);
-        let _ = neutral_handle.join();
-        let _ = cleanup_handle.join();
-        let _ = notes_handle.join();
-    });
+    } else {
+        let units_file = crate::direct::units_path(plan);
+        let _ = fs::remove_file(&units_file);
+        let _ = fs::remove_file(crate::direct::index_path(&units_file));
+        let _ = fs::remove_file(units_file.with_extension("units-held"));
+        let _ = fs::remove_file(crate::noop::neutral_path(plan));
+        let _ = write_atomic(&plan.path, &journal_bytes, 0o644);
+    }
+
     Ok(format!(
         "    Finished nanorust: {restored} outputs restored from the store, {count} inputs checked, no cargo ({:.1} ms)",
         clock.elapsed().as_secs_f64() * 1000.0
