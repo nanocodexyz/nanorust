@@ -573,16 +573,31 @@ impl<'l, 'a> Image<'l, 'a> {
         for (&id, &index) in &self.dynsym_index {
             dynsym[id as usize] = index;
         }
-        let mut got_addr = vec![u32::MAX; count];
-        let mut got_tlsgd = vec![u32::MAX; count];
-        let mut got_tpoff = vec![u32::MAX; count];
+        let mut got_addr: Vec<u32> = Vec::new();
+        let mut got_tlsgd: Vec<u32> = Vec::new();
+        let mut got_tpoff: Vec<u32> = Vec::new();
         if !self.got_slot.is_empty() {
             for &key in &self.got_keys {
                 let slot = self.got_slot[&key];
                 match key {
-                    GotKey::Address(Target::Shared(id) | Target::Synthetic(id)) => got_addr[id as usize] = slot,
-                    GotKey::TlsGd(Target::Shared(id) | Target::Synthetic(id)) => got_tlsgd[id as usize] = slot,
-                    GotKey::TpOff(Target::Shared(id) | Target::Synthetic(id)) => got_tpoff[id as usize] = slot,
+                    GotKey::Address(Target::Shared(id) | Target::Synthetic(id)) => {
+                        if got_addr.is_empty() {
+                            got_addr = vec![0u32; count];
+                        }
+                        got_addr[id as usize] = slot + 1;
+                    }
+                    GotKey::TlsGd(Target::Shared(id) | Target::Synthetic(id)) => {
+                        if got_tlsgd.is_empty() {
+                            got_tlsgd = vec![0u32; count];
+                        }
+                        got_tlsgd[id as usize] = slot + 1;
+                    }
+                    GotKey::TpOff(Target::Shared(id) | Target::Synthetic(id)) => {
+                        if got_tpoff.is_empty() {
+                            got_tpoff = vec![0u32; count];
+                        }
+                        got_tpoff[id as usize] = slot + 1;
+                    }
                     _ => {}
                 }
             }
@@ -2892,9 +2907,13 @@ impl<'l, 'a> Image<'l, 'a> {
                 match relaxation(rela.kind, bytes, at as u64, local) {
                     Relaxation::None => {
                         let got_entry = if global_id != u32::MAX {
-                            let slot = self.global_got_addr[global_id as usize];
-                            if slot != u32::MAX {
-                                self.got_addr + slot as u64 * GOT_ENTRY_BYTES
+                            let raw = if self.global_got_addr.is_empty() {
+                                0
+                            } else {
+                                self.global_got_addr[global_id as usize]
+                            };
+                            if raw != 0 {
+                                self.got_addr + (raw - 1) as u64 * GOT_ENTRY_BYTES
                             } else {
                                 let target = match self.global_target(global_id) {
                                     Target::Undefined(_) => Target::Zero,
@@ -2926,9 +2945,13 @@ impl<'l, 'a> Image<'l, 'a> {
             }
             R_X86_64_TLSGD => {
                 let got_entry = if global_id != u32::MAX {
-                    let slot = self.global_got_tlsgd[global_id as usize];
-                    if slot != u32::MAX {
-                        self.got_addr + slot as u64 * GOT_ENTRY_BYTES
+                    let raw = if self.global_got_tlsgd.is_empty() {
+                        0
+                    } else {
+                        self.global_got_tlsgd[global_id as usize]
+                    };
+                    if raw != 0 {
+                        self.got_addr + (raw - 1) as u64 * GOT_ENTRY_BYTES
                     } else {
                         let target = match self.global_target(global_id) {
                             Target::Undefined(_) => Target::Zero,
@@ -2952,9 +2975,13 @@ impl<'l, 'a> Image<'l, 'a> {
             }
             R_X86_64_GOTTPOFF => {
                 let got_entry = if global_id != u32::MAX {
-                    let slot = self.global_got_tpoff[global_id as usize];
-                    if slot != u32::MAX {
-                        self.got_addr + slot as u64 * GOT_ENTRY_BYTES
+                    let raw = if self.global_got_tpoff.is_empty() {
+                        0
+                    } else {
+                        self.global_got_tpoff[global_id as usize]
+                    };
+                    if raw != 0 {
+                        self.got_addr + (raw - 1) as u64 * GOT_ENTRY_BYTES
                     } else {
                         let target = match self.global_target(global_id) {
                             Target::Undefined(_) => Target::Zero,
@@ -3753,7 +3780,7 @@ impl<'l, 'a> Image<'l, 'a> {
         let (is_mixed, has_data) = self.chunk_layout();
         let (note, note_bytes) = self.synthetic_address(Synthetic::BuildId);
         let want_build_id = note_bytes != 0;
-        let mut pure_members: Vec<Vec<(u32, u32)>> = (0..num_chunks).map(|_| Vec::new()).collect();
+        let mut pure_ranges: Vec<Vec<(usize, usize, usize)>> = (0..num_chunks).map(|_| Vec::new()).collect();
         let mut mixed_spans_def: Vec<(usize, usize)> = Vec::new();
         let mut idx = 0;
         while idx < num_chunks {
@@ -3780,42 +3807,76 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut last_job_span = usize::MAX;
         let mut straddlers: Vec<(u32, u32, bool)> = Vec::new();
         let mut straddler_map: FastMap<(u32, u32), usize> = FastMap::default();
-        for output in &self.outputs {
-            if output.synthetic != Synthetic::None {
+        for (out_idx, output) in self.outputs.iter().enumerate() {
+            if output.synthetic != Synthetic::None || output.kind == elf::SHT_NOBITS || output.size == 0 || output.members.is_empty() {
                 continue;
             }
+            let out_c0 = (output.address / DIGEST_CHUNK_BYTES as u64) as usize;
+            let out_c1 = ((output.address + output.size - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
             let mut span_cursor = 0usize;
-            for &(object, section) in &output.members {
-                let file = &linker.objects[object as usize];
-                let header = file.sections[section as usize];
-                if header.kind == elf::SHT_NOBITS || header.size == 0 {
+            for c in out_c0..=out_c1 {
+                let c_start = c as u64 * DIGEST_CHUNK_BYTES as u64;
+                let c_end = (c_start + DIGEST_CHUNK_BYTES as u64).min(self.file_bytes);
+                let lo = output.members.partition_point(|&(object, section)| {
+                    let size = linker.objects[object as usize].sections[section as usize].size;
+                    self.sec_addr(object, section) + size <= c_start
+                });
+                let hi = output
+                    .members
+                    .partition_point(|&(object, section)| self.sec_addr(object, section) < c_end);
+                if lo >= hi {
                     continue;
                 }
-                let start = self.sec_addr(object, section);
-                let end = start + header.size;
-                let c0 = (start / DIGEST_CHUNK_BYTES as u64) as usize;
-                let c1 = ((end - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
-                let mut any_mixed = false;
-                let mut any_pure = false;
-                for c in c0..=c1 {
-                    if is_mixed[c] {
-                        any_mixed = true;
-                    } else {
-                        any_pure = true;
-                        pure_members[c].push((object, section));
+                if !is_mixed[c] {
+                    pure_ranges[c].push((out_idx, lo, hi));
+                    for &member_idx in &[lo, hi - 1] {
+                        let (object, section) = output.members[member_idx];
+                        let file = &linker.objects[object as usize];
+                        let header = file.sections[section as usize];
+                        if header.kind == elf::SHT_NOBITS || header.size == 0 {
+                            continue;
+                        }
+                        let start = self.sec_addr(object, section);
+                        let end = start + header.size;
+                        let mc0 = (start / DIGEST_CHUNK_BYTES as u64) as usize;
+                        let mc1 = ((end - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
+                        if mc0 != mc1 && !file.relocations(section).is_empty() {
+                            straddler_map.entry((object, section)).or_insert_with(|| {
+                                let any_mixed = (mc0..=mc1).any(|cc| is_mixed[cc]);
+                                let si = straddlers.len();
+                                straddlers.push((object, section, any_mixed));
+                                si
+                            });
+                        }
                     }
-                }
-                if c0 != c1 && any_pure && !file.relocations(section).is_empty() {
-                    let idx = straddlers.len();
-                    straddlers.push((object, section, any_mixed));
-                    straddler_map.insert((object, section), idx);
                     continue;
                 }
-                if any_mixed {
+                for &(object, section) in &output.members[lo..hi] {
+                    let file = &linker.objects[object as usize];
+                    let header = file.sections[section as usize];
+                    if header.kind == elf::SHT_NOBITS || header.size == 0 {
+                        continue;
+                    }
+                    let start = self.sec_addr(object, section);
+                    let end = start + header.size;
+                    let mc0 = (start / DIGEST_CHUNK_BYTES as u64) as usize;
+                    let mc1 = ((end - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
+                    if mc0 < c {
+                        continue;
+                    }
+                    let any_pure = (mc0..=mc1).any(|cc| !is_mixed[cc]);
+                    if mc0 != mc1 && any_pure && !file.relocations(section).is_empty() {
+                        straddler_map.entry((object, section)).or_insert_with(|| {
+                            let si = straddlers.len();
+                            straddlers.push((object, section, true));
+                            si
+                        });
+                        continue;
+                    }
                     while span_cursor < spans.0.len() && spans.0[span_cursor].start + spans.0[span_cursor].bytes.len() as u64 <= start {
                         span_cursor += 1;
                     }
-                    if c0 == c1 || !any_pure {
+                    if mc0 == mc1 || !any_pure {
                         match mixed_jobs.last_mut() {
                             Some(WriteJob {
                                 start: job_start,
@@ -3837,13 +3898,13 @@ impl<'l, 'a> Image<'l, 'a> {
                     } else {
                         for span in &mut spans.0 {
                             let span_end = span.start + span.bytes.len() as u64;
-                            let lo = start.max(span.start);
-                            let hi = end.min(span_end);
-                            if lo < hi {
+                            let mlo = start.max(span.start);
+                            let mhi = end.min(span_end);
+                            if mlo < mhi {
                                 let source = file.data(section);
-                                let dst_lo = (lo - span.start) as usize;
-                                let src_lo = (lo - start) as usize;
-                                let len = (hi - lo) as usize;
+                                let dst_lo = (mlo - span.start) as usize;
+                                let src_lo = (mlo - start) as usize;
+                                let len = (mhi - mlo) as usize;
                                 span.bytes[dst_lo..dst_lo + len].copy_from_slice(&source[src_lo..src_lo + len]);
                             }
                         }
@@ -3887,7 +3948,7 @@ impl<'l, 'a> Image<'l, 'a> {
             }
         }
         let pure_chunks: Vec<usize> = (0..num_chunks)
-            .filter(|&c| !is_mixed[c] && has_data[c] && !pure_members[c].is_empty())
+            .filter(|&c| !is_mixed[c] && has_data[c] && !pure_ranges[c].is_empty())
             .collect();
         let mut parts: Vec<[u8; BUILD_ID_BYTES]> = if want_build_id {
             vec![[0u8; BUILD_ID_BYTES]; num_chunks]
@@ -3897,7 +3958,7 @@ impl<'l, 'a> Image<'l, 'a> {
         if want_build_id {
             let zero = zero_chunk_digest();
             for c in 0..num_chunks {
-                if !is_mixed[c] && (!has_data[c] || pure_members[c].is_empty()) {
+                if !is_mixed[c] && (!has_data[c] || pure_ranges[c].is_empty()) {
                     parts[c] = zero;
                 }
             }
@@ -3911,9 +3972,9 @@ impl<'l, 'a> Image<'l, 'a> {
             let chunk_start = c as u64 * DIGEST_CHUNK_BYTES as u64;
             let chunk_end = (chunk_start + DIGEST_CHUNK_BYTES as u64).min(self.file_bytes);
             let chunk_len = (chunk_end - chunk_start) as usize;
-            let members = &pure_members[c];
-            if members.len() == 1 {
-                let (object, section) = members[0];
+            let ranges = &pure_ranges[c];
+            if ranges.len() == 1 && ranges[0].2 - ranges[0].1 == 1 {
+                let (object, section) = self.outputs[ranges[0].0].members[ranges[0].1];
                 let file = &linker.objects[object as usize];
                 let start = self.sec_addr(object, section);
                 let end = start + file.sections[section as usize].size;
@@ -3941,31 +4002,39 @@ impl<'l, 'a> Image<'l, 'a> {
                 let slice = &mut buf[..chunk_len];
                 let mut cursor = 0usize;
                 let mut local = Dynamics::default();
-                for &(object, section) in members {
-                    let file = &linker.objects[object as usize];
-                    let header = file.sections[section as usize];
-                    let start = self.sec_addr(object, section);
-                    let end = start + header.size;
-                    let lo = start.max(chunk_start);
-                    let hi = end.min(chunk_end);
-                    let at = (lo - chunk_start) as usize;
-                    let len = (hi - lo) as usize;
-                    if at > cursor {
-                        slice[cursor..at].fill(0);
+                for &(out_idx, rlo, rhi) in ranges {
+                    for &(object, section) in &self.outputs[out_idx].members[rlo..rhi] {
+                        let file = &linker.objects[object as usize];
+                        let header = file.sections[section as usize];
+                        if header.kind == elf::SHT_NOBITS || header.size == 0 {
+                            continue;
+                        }
+                        let start = self.sec_addr(object, section);
+                        let end = start + header.size;
+                        let lo = start.max(chunk_start);
+                        let hi = end.min(chunk_end);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let at = (lo - chunk_start) as usize;
+                        let len = (hi - lo) as usize;
+                        if at > cursor {
+                            slice[cursor..at].fill(0);
+                        }
+                        if start == lo && end == hi {
+                            self.write_member(object, section, &mut slice[at..at + len], &mut local)?;
+                        } else if !straddlers.is_empty()
+                            && let Some(&si) = straddler_map.get(&(object, section))
+                        {
+                            let src_lo = (lo - start) as usize;
+                            slice[at..at + len].copy_from_slice(&straddler_bytes[si][src_lo..src_lo + len]);
+                        } else {
+                            let source = file.data(section);
+                            let src_lo = (lo - start) as usize;
+                            slice[at..at + len].copy_from_slice(&source[src_lo..src_lo + len]);
+                        }
+                        cursor = at + len;
                     }
-                    if start == lo && end == hi {
-                        self.write_member(object, section, &mut slice[at..at + len], &mut local)?;
-                    } else if !straddlers.is_empty()
-                        && let Some(&si) = straddler_map.get(&(object, section))
-                    {
-                        let src_lo = (lo - start) as usize;
-                        slice[at..at + len].copy_from_slice(&straddler_bytes[si][src_lo..src_lo + len]);
-                    } else {
-                        let source = file.data(section);
-                        let src_lo = (lo - start) as usize;
-                        slice[at..at + len].copy_from_slice(&source[src_lo..src_lo + len]);
-                    }
-                    cursor = at + len;
                 }
                 if cursor < chunk_len {
                     slice[cursor..chunk_len].fill(0);
@@ -4069,18 +4138,36 @@ impl<'l, 'a> Image<'l, 'a> {
                     c += 1;
                 }
             }
-            let mixed_hashes: Vec<[u8; BUILD_ID_BYTES]> = crate::par::map(mixed_chunk_list.len(), |i| {
+            let note_lo = note + NOTE_HEADER_BYTES as u64;
+            let note_hi = note_lo + BUILD_ID_BYTES as u64;
+            let mixed_results: Vec<Result<[u8; BUILD_ID_BYTES], LinkError>> = crate::par::map_unit(mixed_chunk_list.len(), |i| {
                 let (_, s_idx, pos, end) = mixed_chunk_list[i];
-                digest(&spans.0[s_idx].bytes[pos..end])
+                let span = &spans.0[s_idx];
+                let slice = &span.bytes[pos..end];
+                let hash = digest(slice);
+                let start = span.start + pos as u64;
+                let finish = start + slice.len() as u64;
+                if finish <= note_lo || start >= note_hi {
+                    sink.write_at(start, slice).map_err(LinkError::Output)?;
+                }
+                Ok(hash)
             });
-            for ((c, _, _, _), hash) in mixed_chunk_list.into_iter().zip(mixed_hashes) {
-                parts[c] = hash;
+            let mut note_slices: Vec<(usize, usize, usize)> = Vec::new();
+            for ((c, s_idx, pos, end), res) in mixed_chunk_list.into_iter().zip(mixed_results) {
+                parts[c] = res?;
+                let start = spans.0[s_idx].start + pos as u64;
+                let finish = start + (end - pos) as u64;
+                if !(finish <= note_lo || start >= note_hi) {
+                    note_slices.push((s_idx, pos, end));
+                }
             }
             let id = combine_digests(&parts);
-            spans
-                .range_mut(note + NOTE_HEADER_BYTES as u64, BUILD_ID_BYTES)
-                .copy_from_slice(&id);
-            write_spans_parallel(sink, &spans.0)?;
+            spans.range_mut(note_lo, BUILD_ID_BYTES).copy_from_slice(&id);
+            for (s_idx, pos, end) in note_slices {
+                let span = &spans.0[s_idx];
+                sink.write_at(span.start + pos as u64, &span.bytes[pos..end])
+                    .map_err(LinkError::Output)?;
+            }
         } else {
             write_spans_parallel(sink, &spans.0)?;
         }
@@ -4358,7 +4445,19 @@ impl<'l, 'a> Image<'l, 'a> {
                     if idx == 0 { state::NONE } else { idx }
                 };
                 let (got, tls_gd, tp_off) = if gk == GK_SHARED || gk == GK_SYNTHETIC {
-                    (self.global_got_addr[id], self.global_got_tlsgd[id], self.global_got_tpoff[id])
+                    let decode = |table: &[u32]| {
+                        if table.is_empty() {
+                            state::NONE
+                        } else {
+                            let raw = table[id];
+                            if raw == 0 { state::NONE } else { raw - 1 }
+                        }
+                    };
+                    (
+                        decode(&self.global_got_addr),
+                        decode(&self.global_got_tlsgd),
+                        decode(&self.global_got_tpoff),
+                    )
                 } else if !self.got_slot.is_empty() {
                     let target = match self.global_target(id as u32) {
                         Target::Undefined(_) => Target::Zero,
@@ -4886,9 +4985,14 @@ fn build_strtab_pool<'a>(
             bases[shard_idx] = total as u32;
             total += shard_sizes[shard_idx];
         }
-        let mut pool = vec![0u8; total];
-        let mut slabs: Vec<(usize, &mut [u8], &mut [u32])> = Vec::with_capacity(STRTAB_SHARDS);
-        let mut rest = &mut pool[1..];
+        let mut raw_pool: Vec<std::mem::MaybeUninit<u8>> = Vec::with_capacity(total);
+        unsafe {
+            raw_pool.set_len(total);
+        }
+        raw_pool[0].write(0);
+        type StrtabSlab<'s> = (usize, &'s mut [std::mem::MaybeUninit<u8>], &'s mut [u32]);
+        let mut slabs: Vec<StrtabSlab<'_>> = Vec::with_capacity(STRTAB_SHARDS);
+        let mut rest = &mut raw_pool[1..];
         for (shard_idx, table) in shard_offsets.iter_mut().enumerate() {
             let (head, tail) = rest.split_at_mut(shard_sizes[shard_idx]);
             slabs.push((shard_idx, head, table.as_mut_slice()));
@@ -4899,11 +5003,18 @@ fn build_strtab_pool<'a>(
             let mut at = 0usize;
             for (local_id, &bytes) in sharded[*shard_idx].uniques.iter().enumerate() {
                 table[local_id] = base + at as u32;
-                out[at..at + bytes.len()].copy_from_slice(bytes);
-                at += bytes.len() + 1;
+                let end = at + bytes.len();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().add(at) as *mut u8, bytes.len());
+                }
+                out[end].write(0);
+                at = end + 1;
             }
         });
-        pool
+        let ptr = raw_pool.as_mut_ptr() as *mut u8;
+        let cap = raw_pool.capacity();
+        std::mem::forget(raw_pool);
+        unsafe { Vec::from_raw_parts(ptr, total, cap) }
     };
     let name_offsets = if workers > 1 {
         let mut raw = vec![0u32; total_listed];
@@ -4974,10 +5085,31 @@ fn sort_fdes(fdes: &mut Vec<(u64, u64)>) {
 }
 
 fn write_spans_parallel(sink: &dyn crate::OutputSink, spans: &[MixedSpan]) -> Result<(), LinkError> {
+    const SLICE_BYTES: usize = 512 * 1024;
+    let mut slices: Vec<(u64, &[u8])> = Vec::new();
     for span in spans {
-        if !span.bytes.is_empty() {
-            sink.write_at(span.start, &span.bytes).map_err(LinkError::Output)?;
+        if span.bytes.is_empty() {
+            continue;
         }
+        let mut off = 0usize;
+        while off < span.bytes.len() {
+            let end = (off + SLICE_BYTES).min(span.bytes.len());
+            slices.push((span.start + off as u64, &span.bytes[off..end]));
+            off = end;
+        }
+    }
+    if slices.len() <= 1 || crate::par::threads() <= 1 {
+        for &(start, bytes) in &slices {
+            sink.write_at(start, bytes).map_err(LinkError::Output)?;
+        }
+        return Ok(());
+    }
+    let results: Vec<Result<(), LinkError>> = crate::par::map_unit(slices.len(), |idx| {
+        let (start, bytes) = slices[idx];
+        sink.write_at(start, bytes).map_err(LinkError::Output)
+    });
+    for res in results {
+        res?;
     }
     Ok(())
 }

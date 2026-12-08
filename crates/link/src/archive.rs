@@ -38,8 +38,25 @@ pub struct Member<'a> {
 }
 
 fn decimal(field: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(field).ok()?.trim();
-    text.parse().ok()
+    let mut i = 0usize;
+    while i < field.len() && field[i] == b' ' {
+        i += 1;
+    }
+    if i == field.len() || !field[i].is_ascii_digit() {
+        return None;
+    }
+    let mut value = 0u64;
+    while i < field.len() && field[i].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add((field[i] - b'0') as u64)?;
+        i += 1;
+    }
+    while i < field.len() {
+        if field[i] != b' ' {
+            return None;
+        }
+        i += 1;
+    }
+    Some(value)
 }
 
 impl<'a> Archive<'a> {
@@ -151,7 +168,7 @@ impl<'a> Iterator for SymtabIter<'a> {
             u64::from(u32::from_be_bytes(self.symtab.bytes[at..at + 4].try_into().ok()?))
         };
         let tail = self.symtab.bytes.get(self.cursor..)?;
-        let nul = tail.iter().position(|&byte| byte == 0)?;
+        let nul = crate::elf::find_nul(tail)?;
         let name = &tail[..nul];
         self.cursor += nul + 1;
         self.index += 1;

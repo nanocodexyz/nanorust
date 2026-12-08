@@ -54,13 +54,13 @@ impl IcfMap {
     fn set_folded(&mut self, sec_base: &[usize], total_sections: usize, obj: u32, sec: u32, rep_obj: u32, rep_sec: u32) {
         if self.folded.is_empty() {
             self.sec_base = sec_base.to_vec();
-            self.folded = vec![u64::MAX; total_sections];
+            self.folded = vec![0u64; total_sections];
         }
         let slot = self.sec_base[obj as usize] + sec as usize;
-        if self.folded[slot] == u64::MAX {
+        if self.folded[slot] == 0 {
             self.folded_list.push((obj, sec, rep_obj, rep_sec));
         }
-        self.folded[slot] = ((rep_obj as u64) << 32) | rep_sec as u64;
+        self.folded[slot] = ((rep_obj as u64) << 32) | (rep_sec as u64 + 1);
     }
 
     fn raise_align(&mut self, obj: u32, sec: u32, default: u64, align: u64) {
@@ -75,7 +75,7 @@ impl IcfMap {
         if self.folded.is_empty() {
             return false;
         }
-        self.folded[self.sec_base[object as usize] + section as usize] != u64::MAX
+        self.folded[self.sec_base[object as usize] + section as usize] != 0
     }
 
     pub fn section_align(&self, object: u32, section: u32, default: u64) -> u64 {
@@ -104,8 +104,8 @@ const DEF_OTHER: u8 = 3;
 
 impl GlobalDef {
     const NONE: GlobalDef = GlobalDef {
-        object: NONE,
-        section: NONE,
+        object: 0,
+        section: 0,
         value: 0,
         tag: DEF_NONE,
     };
@@ -302,7 +302,8 @@ fn lookup_cand(sec_base: &[usize], cand_of: &[u32], object: u32, section: u32) -
     if cand_of.is_empty() {
         u32::MAX
     } else {
-        cand_of[sec_base[object as usize] + section as usize]
+        let raw = cand_of[sec_base[object as usize] + section as usize];
+        if raw == 0 { u32::MAX } else { raw - 1 }
     }
 }
 
@@ -610,6 +611,123 @@ fn sections_equal(
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairCmp {
+    NotEqual,
+    EqualStatic,
+    EqualDynamic,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relas_compare_pair(
+    linker: &Linker,
+    global_defs: &[GlobalDef],
+    merge: &MergeTable,
+    hint: &MergeHint,
+    obj_a: u32,
+    ra: &[u8],
+    obj_b: u32,
+    rb: &[u8],
+    sec_base: &[usize],
+    cand_of: &[u32],
+) -> PairCmp {
+    if ra.len() != rb.len() {
+        return PairCmp::NotEqual;
+    }
+    if ra.is_empty() {
+        return PairCmp::EqualStatic;
+    }
+    let ca = ra.as_chunks::<{ elf::RELA_BYTES }>().0;
+    let cb = rb.as_chunks::<{ elf::RELA_BYTES }>().0;
+    let ma = linker.objects[obj_a as usize].machine;
+    let mb = linker.objects[obj_b as usize].machine;
+    let mut dynamic = false;
+    for (ea, eb) in ca.iter().zip(cb.iter()) {
+        let xa = elf::rela_at(ea, 0);
+        let xb = elf::rela_at(eb, 0);
+        if xa.offset != xb.offset || canonical_reloc_kind(ma, xa.kind) != canonical_reloc_kind(mb, xb.kind) {
+            return PairCmp::NotEqual;
+        }
+        let ta = reloc_target(linker, global_defs, merge, hint, obj_a, xa, sec_base, cand_of, &[]);
+        let tb = reloc_target(linker, global_defs, merge, hint, obj_b, xb, sec_base, cand_of, &[]);
+        if ta != tb {
+            return PairCmp::NotEqual;
+        }
+        if matches!(ta.0, RelocTarget::Candidate { .. }) {
+            dynamic = true;
+        }
+    }
+    if dynamic { PairCmp::EqualDynamic } else { PairCmp::EqualStatic }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sections_compare_pair(
+    linker: &Linker,
+    global_defs: &[GlobalDef],
+    merge: &MergeTable,
+    hint: &MergeHint,
+    a: Candidate,
+    b: Candidate,
+    sec_base: &[usize],
+    cand_of: &[u32],
+) -> PairCmp {
+    if a.kind_tag != b.kind_tag {
+        return PairCmp::NotEqual;
+    }
+    let oa = &linker.objects[a.object as usize];
+    let ob = &linker.objects[b.object as usize];
+    if oa.data(a.section) != ob.data(b.section) {
+        return PairCmp::NotEqual;
+    }
+    if (a.lsda != NONE) != (b.lsda != NONE) {
+        return PairCmp::NotEqual;
+    }
+    let mut dynamic = false;
+    if a.lsda != NONE {
+        if oa.data(a.lsda) != ob.data(b.lsda) {
+            return PairCmp::NotEqual;
+        }
+        match relas_compare_pair(
+            linker,
+            global_defs,
+            merge,
+            hint,
+            a.object,
+            oa.relocations(a.lsda),
+            b.object,
+            ob.relocations(b.lsda),
+            sec_base,
+            cand_of,
+        ) {
+            PairCmp::NotEqual => return PairCmp::NotEqual,
+            PairCmp::EqualDynamic => dynamic = true,
+            PairCmp::EqualStatic => {}
+        }
+    }
+    match relas_compare_pair(
+        linker,
+        global_defs,
+        merge,
+        hint,
+        a.object,
+        oa.relocations(a.section),
+        b.object,
+        ob.relocations(b.section),
+        sec_base,
+        cand_of,
+    ) {
+        PairCmp::NotEqual => PairCmp::NotEqual,
+        PairCmp::EqualDynamic => PairCmp::EqualDynamic,
+        PairCmp::EqualStatic => {
+            if dynamic {
+                PairCmp::EqualDynamic
+            } else {
+                PairCmp::EqualStatic
+            }
+        }
+    }
+}
+
 struct FlatGroups {
     items: Vec<u32>,
     starts: Vec<u32>,
@@ -686,13 +804,21 @@ fn shard_groups_from_hashes(mut items: Vec<(u64, u32)>) -> FlatGroups {
             offsets[s] = acc;
             acc += counts[s] as usize;
         }
-        let mut flat = vec![(0u64, 0u32); slice.len()];
+        let mut flat: Vec<std::mem::MaybeUninit<(u64, u32)>> = Vec::with_capacity(slice.len());
+        unsafe {
+            flat.set_len(slice.len());
+        }
         for &item in slice {
             let s = (item.0 >> 58) as usize;
             let pos = offsets[s];
             offsets[s] = pos + 1;
-            flat[pos] = item;
+            flat[pos].write(item);
         }
+        let ptr = flat.as_mut_ptr() as *mut (u64, u32);
+        let cap = flat.capacity();
+        let len = flat.len();
+        std::mem::forget(flat);
+        let flat: Vec<(u64, u32)> = unsafe { Vec::from_raw_parts(ptr, len, cap) };
         (counts, flat)
     });
     let mut chunk_starts: Vec<[usize; ICF_SHARDS]> = Vec::with_capacity(chunks);
@@ -817,22 +943,7 @@ fn fold_lsdas(
             }
             let data = object.data(section_index as u32);
             let relas = object.relocations(section_index as u32);
-            let mut hasher = FastHasher::default();
-            hasher.write_u64(data.len() as u64);
-            hasher.write(data);
-            hasher.write_u64(relas.len() as u64);
-            for chunk in relas.as_chunks::<{ elf::RELA_BYTES }>().0 {
-                let rela = elf::rela_at(chunk, 0);
-                hasher.write_u64(rela.offset);
-                hasher.write_u32(rela.kind);
-                let (target, addend) = reloc_target(linker, global_defs, merge, hint, object_index as u32, rela, sec_base, &[], &[]);
-                hash_target(&mut hasher, target);
-                hasher.write_u64(addend as u64);
-            }
-            let mut h = hasher.finish();
-            h ^= h >> 33;
-            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-            h ^= h >> 33;
+            let h = quick_signature(object.machine, 0, data, relas, &[], 0);
             found.push((object_index as u32, section_index as u32, h));
         }
         found
@@ -969,7 +1080,11 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
         total_sections += object.sections.len();
     }
     sec_base.push(total_sections);
-    let sec_flags: Vec<AtomicU8> = (0..total_sections).map(|_| AtomicU8::new(0)).collect();
+    let mut raw_sec_flags = vec![0u8; total_sections];
+    let sf_ptr = raw_sec_flags.as_mut_ptr() as *mut AtomicU8;
+    let sf_cap = raw_sec_flags.capacity();
+    std::mem::forget(raw_sec_flags);
+    let sec_flags: Vec<AtomicU8> = unsafe { Vec::from_raw_parts(sf_ptr, total_sections, sf_cap) };
     let (global_defs, mut synthetic_bounds) = build_global_defs_and_flags(linker, &sec_base, &sec_flags, mode == Icf::Safe || dedup_lsdas);
     let hint = MergeHint::build(&global_defs, merge);
     if mode == Icf::None {
@@ -994,7 +1109,11 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
     });
     synthetic_bounds.sort_unstable();
     synthetic_bounds.dedup();
-    let lsda_of: Vec<AtomicU32> = (0..total_sections).map(|_| AtomicU32::new(NONE)).collect();
+    let mut raw_lsda = vec![0u32; total_sections];
+    let lsda_ptr = raw_lsda.as_mut_ptr() as *mut AtomicU32;
+    let lsda_cap = raw_lsda.capacity();
+    std::mem::forget(raw_lsda);
+    let lsda_of: Vec<AtomicU32> = unsafe { Vec::from_raw_parts(lsda_ptr, total_sections, lsda_cap) };
     let frames_ref: &[EhFrame] = frames;
     crate::par::for_each_unit(frames_ref.len(), |fi| {
         let frame = &frames_ref[fi];
@@ -1020,7 +1139,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 if lsda_rela.symbol < object.first_global {
                     let sym = object.symbol(lsda_rela.symbol);
                     if sym.regular() && sym.value == 0 && lsda_rela.addend == 0 {
-                        lsdas[sec].store(sym.shndx, Ordering::Relaxed);
+                        lsdas[sec].store(sym.shndx + 1, Ordering::Relaxed);
                     } else {
                         flags[sec].fetch_or(SEC_EXCLUDED, Ordering::Relaxed);
                     }
@@ -1031,7 +1150,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     && global_defs[id as usize].object == frame.object
                     && global_defs[id as usize].value == 0
                 {
-                    lsdas[sec].store(global_defs[id as usize].section, Ordering::Relaxed);
+                    lsdas[sec].store(global_defs[id as usize].section + 1, Ordering::Relaxed);
                 } else {
                     flags[sec].fetch_or(SEC_EXCLUDED, Ordering::Relaxed);
                 }
@@ -1066,8 +1185,20 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             let own_flags = &sec_flags[base..base + object.sections.len()];
             let first_global = object.first_global;
             let globals = object.globals.as_slice();
-            if !only_lsda_taken && addrsig_sec[object_index] != NONE {
-                let data = object.data(addrsig_sec[object_index]);
+            let addrsig = if only_lsda_taken {
+                NONE
+            } else {
+                let mut found = NONE;
+                for (i, header) in object.sections.iter().enumerate() {
+                    if header.kind == elf::SHT_LLVM_ADDRSIG {
+                        found = i as u32;
+                        break;
+                    }
+                }
+                found
+            };
+            if addrsig != NONE {
+                let data = object.data(addrsig);
                 let sym_count = object.symbol_count();
                 let mut pos = 0usize;
                 while let Some(sym_index) = read_uleb128(data, &mut pos) {
@@ -1257,7 +1388,8 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 }
                 KIND_RODATA
             };
-            let lsda = lsdas[section_index].load(Ordering::Relaxed);
+            let lsda_raw = lsdas[section_index].load(Ordering::Relaxed);
+            let lsda = if lsda_raw == 0 { NONE } else { lsda_raw - 1 };
             let data = object.data(section_index as u32);
             let relas = object.relocations(section_index as u32);
             let (lsda_data, lsda_relas_len) = if lsda != NONE {
@@ -1289,37 +1421,87 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 quick_items.push((qh, idx));
             }
         }
-        let quick_groups = shard_groups_from_hashes(quick_items);
+        let mut quick_groups = shard_groups_from_hashes(quick_items);
         let surviving_count = quick_groups.items.len();
         if surviving_count >= 2 {
+            let mut order: Vec<u32> = quick_groups.items.clone();
+            order.sort_unstable();
             let mut candidates: Vec<Candidate> = Vec::with_capacity(surviving_count);
-            for &idx in &quick_groups.items {
-                candidates.push(all_cands[idx as usize]);
+            let mut cand_of: Vec<u32> = vec![0u32; total_sections];
+            for (ci, &old_idx) in order.iter().enumerate() {
+                let cand = all_cands[old_idx as usize];
+                candidates.push(cand);
+                cand_of[sec_base[cand.object as usize] + cand.section as usize] = ci as u32 + 1;
+            }
+            for idx in &mut quick_groups.items {
+                let cand = all_cands[*idx as usize];
+                *idx = cand_of[sec_base[cand.object as usize] + cand.section as usize] - 1;
             }
             drop(all_cands);
-            candidates.sort_unstable_by_key(|c| (c.object, c.section));
-            let mut cand_of: Vec<u32> = vec![u32::MAX; total_sections];
-            for (ci, cand) in candidates.iter().enumerate() {
-                cand_of[sec_base[cand.object as usize] + cand.section as usize] = ci as u32;
+            drop(order);
+            enum QuickOut {
+                Empty,
+                StaticPair(u32, u32),
+                RefinePair(u32, u32),
+                Multi(Vec<Vec<u32>>, Vec<Vec<u32>>),
             }
             let cand_count = candidates.len();
-            let stage2: Vec<(u64, bool)> = crate::par::map(cand_count, |ci| {
-                let cand = candidates[ci];
-                let object = &linker.objects[cand.object as usize];
-                let mut hasher = FastHasher::default();
-                hasher.write_u8(cand.kind_tag);
-                let data = object.data(cand.section);
-                hasher.write_u64(data.len() as u64);
-                hasher.write(data);
-                let mut has_cand_reloc = false;
-                if cand.lsda != NONE {
-                    let lsda_data = object.data(cand.lsda);
-                    hasher.write_u8(1);
-                    hasher.write_u64(lsda_data.len() as u64);
-                    hasher.write(lsda_data);
-                    let lsda_relas = object.relocations(cand.lsda);
-                    hasher.write_u64(lsda_relas.len() as u64);
-                    for chunk in lsda_relas.as_chunks::<{ elf::RELA_BYTES }>().0 {
+            let quick_count = quick_groups.len();
+            let per_quick: Vec<QuickOut> = crate::par::map(quick_count, |gi| {
+                let slice = quick_groups.group(gi);
+                if slice.len() == 2 {
+                    let a = slice[0];
+                    let b = slice[1];
+                    return match sections_compare_pair(
+                        linker,
+                        &global_defs,
+                        merge,
+                        &hint,
+                        candidates[a as usize],
+                        candidates[b as usize],
+                        &sec_base,
+                        &cand_of,
+                    ) {
+                        PairCmp::NotEqual => QuickOut::Empty,
+                        PairCmp::EqualStatic => QuickOut::StaticPair(a, b),
+                        PairCmp::EqualDynamic => QuickOut::RefinePair(a, b),
+                    };
+                }
+                let mut local: Vec<(u64, u32, bool)> = Vec::with_capacity(slice.len());
+                for &ci in slice {
+                    let cand = candidates[ci as usize];
+                    let object = &linker.objects[cand.object as usize];
+                    let mut hasher = FastHasher::default();
+                    hasher.write_u8(cand.kind_tag);
+                    let data = object.data(cand.section);
+                    hasher.write_u64(data.len() as u64);
+                    hasher.write(data);
+                    let mut has_cand_reloc = false;
+                    if cand.lsda != NONE {
+                        let lsda_data = object.data(cand.lsda);
+                        hasher.write_u8(1);
+                        hasher.write_u64(lsda_data.len() as u64);
+                        hasher.write(lsda_data);
+                        let lsda_relas = object.relocations(cand.lsda);
+                        hasher.write_u64(lsda_relas.len() as u64);
+                        for chunk in lsda_relas.as_chunks::<{ elf::RELA_BYTES }>().0 {
+                            let rela = elf::rela_at(chunk, 0);
+                            hasher.write_u64(rela.offset);
+                            hasher.write_u32(canonical_reloc_kind(object.machine, rela.kind));
+                            let (target, addend) =
+                                reloc_target(linker, &global_defs, merge, &hint, cand.object, rela, &sec_base, &cand_of, &[]);
+                            if matches!(target, RelocTarget::Candidate { .. }) {
+                                has_cand_reloc = true;
+                            }
+                            hash_target(&mut hasher, target);
+                            hasher.write_u64(addend as u64);
+                        }
+                    } else {
+                        hasher.write_u8(0);
+                    }
+                    let table = object.relocations(cand.section);
+                    hasher.write_u64(table.len() as u64);
+                    for chunk in table.as_chunks::<{ elf::RELA_BYTES }>().0 {
                         let rela = elf::rela_at(chunk, 0);
                         hasher.write_u64(rela.offset);
                         hasher.write_u32(canonical_reloc_kind(object.machine, rela.kind));
@@ -1331,80 +1513,79 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                         hash_target(&mut hasher, target);
                         hasher.write_u64(addend as u64);
                     }
-                } else {
-                    hasher.write_u8(0);
+                    let mut h = hasher.finish();
+                    h ^= h >> 33;
+                    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+                    h ^= h >> 33;
+                    local.push((h, ci, has_cand_reloc));
                 }
-                let table = object.relocations(cand.section);
-                hasher.write_u64(table.len() as u64);
-                for chunk in table.as_chunks::<{ elf::RELA_BYTES }>().0 {
-                    let rela = elf::rela_at(chunk, 0);
-                    hasher.write_u64(rela.offset);
-                    hasher.write_u32(canonical_reloc_kind(object.machine, rela.kind));
-                    let (target, addend) = reloc_target(linker, &global_defs, merge, &hint, cand.object, rela, &sec_base, &cand_of, &[]);
-                    if matches!(target, RelocTarget::Candidate { .. }) {
-                        has_cand_reloc = true;
+                local.sort_unstable_by_key(|&(h, ci, _)| (h, ci));
+                let mut static_out = Vec::new();
+                let mut refine_out = Vec::new();
+                let mut i = 0usize;
+                while i < local.len() {
+                    let h = local[i].0;
+                    let mut j = i + 1;
+                    let mut any_dyn = local[i].2;
+                    while j < local.len() && local[j].0 == h {
+                        any_dyn |= local[j].2;
+                        j += 1;
                     }
-                    hash_target(&mut hasher, target);
-                    hasher.write_u64(addend as u64);
+                    if j - i > 1 {
+                        let members: Vec<u32> = local[i..j].iter().map(|&(_, ci, _)| ci).collect();
+                        if any_dyn {
+                            refine_out.push(members);
+                        } else {
+                            for bin in verify_group(linker, &global_defs, merge, &hint, &candidates, &members, &sec_base, &cand_of, &[]) {
+                                if bin.len() > 1 {
+                                    static_out.push(bin);
+                                }
+                            }
+                        }
+                    }
+                    i = j;
                 }
-                let mut h = hasher.finish();
-                h ^= h >> 33;
-                h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-                h ^= h >> 33;
-                (h, has_cand_reloc)
-            });
-            let full_items: Vec<(u64, u32)> = stage2.iter().enumerate().map(|(i, &(h, _))| (h, i as u32)).collect();
-            let initial_groups = shard_groups_from_hashes(full_items);
-            let mut static_group_ids: Vec<usize> = Vec::new();
-            let mut refine_groups: Vec<Vec<u32>> = Vec::new();
-            for gi in 0..initial_groups.len() {
-                let group = initial_groups.group(gi);
-                if group.iter().any(|&ci| stage2[ci as usize].1) {
-                    refine_groups.push(group.to_vec());
+                if static_out.is_empty() && refine_out.is_empty() {
+                    QuickOut::Empty
                 } else {
-                    static_group_ids.push(gi);
+                    QuickOut::Multi(static_out, refine_out)
                 }
-            }
+            });
             const SINGLETON_BIT: u32 = 0x8000_0000;
             let mut class_of: Vec<u32> = (0..cand_count as u32).map(|ci| SINGLETON_BIT | ci).collect();
             let mut final_groups: Vec<Vec<u32>> = Vec::new();
-            if !static_group_ids.is_empty() {
-                let verified_static: Vec<Vec<Vec<u32>>> = if static_group_ids.len() < 128 {
-                    static_group_ids
-                        .iter()
-                        .map(|&gi| {
-                            verify_group(
-                                linker,
-                                &global_defs,
-                                merge,
-                                &hint,
-                                &candidates,
-                                initial_groups.group(gi),
-                                &sec_base,
-                                &cand_of,
-                                &[],
-                            )
-                        })
-                        .collect()
-                } else {
-                    crate::par::map(static_group_ids.len(), |si| {
-                        verify_group(
-                            linker,
-                            &global_defs,
-                            merge,
-                            &hint,
-                            &candidates,
-                            initial_groups.group(static_group_ids[si]),
-                            &sec_base,
-                            &cand_of,
-                            &[],
-                        )
-                    })
-                };
-                let mut next_class = 0u32;
-                for bins in verified_static {
-                    for bin in bins {
-                        if bin.len() > 1 {
+            let mut refine_groups: Vec<Vec<u32>> = Vec::new();
+            let mut next_class = 0u32;
+            let mut any_folded = false;
+            for item in per_quick {
+                match item {
+                    QuickOut::Empty => {}
+                    QuickOut::StaticPair(a, b) => {
+                        let cid = next_class;
+                        next_class += 1;
+                        class_of[a as usize] = cid;
+                        class_of[b as usize] = cid;
+                        let rep = candidates[a as usize];
+                        let other = candidates[b as usize];
+                        let rep_align = linker.objects[rep.object as usize].sections[rep.section as usize].align;
+                        let other_align = linker.objects[other.object as usize].sections[other.section as usize].align;
+                        result.set_folded(&sec_base, total_sections, other.object, other.section, rep.object, rep.section);
+                        result.raise_align(rep.object, rep.section, rep_align, other_align);
+                        if other.lsda != NONE
+                            && rep.lsda != NONE
+                            && sec_flags[sec_base[other.object as usize] + other.lsda as usize].load(Ordering::Relaxed)
+                                & (SEC_TAKEN | SEC_GLOBAL | SEC_EXCLUDED)
+                                == 0
+                        {
+                            result.set_folded(&sec_base, total_sections, other.object, other.lsda, rep.object, rep.lsda);
+                        }
+                        any_folded = true;
+                    }
+                    QuickOut::RefinePair(a, b) => {
+                        refine_groups.push(vec![a, b]);
+                    }
+                    QuickOut::Multi(static_bins, refine_bins) => {
+                        for bin in static_bins {
                             let cid = next_class;
                             next_class += 1;
                             for &ci in &bin {
@@ -1412,11 +1593,11 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                             }
                             final_groups.push(bin);
                         }
+                        refine_groups.extend(refine_bins);
                     }
                 }
             }
             if !refine_groups.is_empty() {
-                let mut next_class = final_groups.len() as u32;
                 let mut refine_members: Vec<u32> = Vec::new();
                 for group in &refine_groups {
                     let cid = next_class;
@@ -1490,13 +1671,13 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     flat_edges.extend_from_slice(&edges);
                     edge_offsets.push(flat_edges.len() as u32);
                 }
-                let mut dirty_gen: Vec<u32> = vec![1; next_class as usize];
+                let mut dirty_cand: Vec<u32> = vec![1; cand_count];
                 let mut cur_gen = 1u32;
                 let mut groups = refine_groups;
                 for round in 0..REFINE_ROUNDS_MAX {
                     let prev_gen = cur_gen;
                     let class_ref = &class_of;
-                    let dirty_ref = &dirty_gen;
+                    let dirty_ref = &dirty_cand;
                     let member_slot_ref = &member_slot;
                     let offsets_ref = &edge_offsets;
                     let edges_ref = &flat_edges;
@@ -1509,8 +1690,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                                 let e0 = offsets_ref[slot] as usize;
                                 let e1 = offsets_ref[slot + 1] as usize;
                                 for edge in &edges_ref[e0..e1] {
-                                    let tc = class_ref[edge.target as usize] as usize;
-                                    if tc < dirty_ref.len() && dirty_ref[tc] == prev_gen {
+                                    if dirty_ref[edge.target as usize] == prev_gen {
                                         any_dirty = true;
                                         break 'outer;
                                     }
@@ -1568,25 +1748,25 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                             Some(parts) => {
                                 changed = true;
                                 let old_cid = class_of[group[0] as usize];
-                                if (old_cid as usize) < dirty_gen.len() {
-                                    dirty_gen[old_cid as usize] = cur_gen;
-                                }
                                 let mut first_multi = true;
                                 for part in parts {
                                     if part.len() == 1 {
                                         let ci = part[0];
                                         class_of[ci as usize] = SINGLETON_BIT | ci;
+                                        dirty_cand[ci as usize] = cur_gen;
                                     } else if first_multi {
                                         first_multi = false;
                                         for &ci in &part {
                                             class_of[ci as usize] = old_cid;
+                                            dirty_cand[ci as usize] = cur_gen;
                                         }
                                         next_groups.push(part);
                                     } else {
-                                        let new_cid = dirty_gen.len() as u32;
-                                        dirty_gen.push(cur_gen);
+                                        let new_cid = next_class;
+                                        next_class += 1;
                                         for &ci in &part {
                                             class_of[ci as usize] = new_cid;
+                                            dirty_cand[ci as usize] = cur_gen;
                                         }
                                         next_groups.push(part);
                                     }
@@ -1599,61 +1779,93 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                         break;
                     }
                 }
-                for _ in 0..4 {
+                let mut verify_round = 0usize;
+                loop {
                     if groups.is_empty() {
                         break;
                     }
+                    let prev_gen = cur_gen;
                     let class_ref = &class_of;
-                    let check_one = |gi: usize| -> Vec<Vec<u32>> {
-                        verify_group(
+                    let dirty_ref = &dirty_cand;
+                    let member_slot_ref = &member_slot;
+                    let offsets_ref = &edge_offsets;
+                    let edges_ref = &flat_edges;
+                    let check_one = |gi: usize| -> Option<Vec<Vec<u32>>> {
+                        let group = &groups[gi];
+                        if verify_round > 0 {
+                            let mut any_dirty = false;
+                            'outer: for &ci in group {
+                                let slot = member_slot_ref[ci as usize] as usize;
+                                let e0 = offsets_ref[slot] as usize;
+                                let e1 = offsets_ref[slot + 1] as usize;
+                                for edge in &edges_ref[e0..e1] {
+                                    if dirty_ref[edge.target as usize] == prev_gen {
+                                        any_dirty = true;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            if !any_dirty {
+                                return None;
+                            }
+                        }
+                        Some(verify_group(
                             linker,
                             &global_defs,
                             merge,
                             &hint,
                             &candidates,
-                            &groups[gi],
+                            group,
                             &sec_base,
                             &cand_of,
                             class_ref,
-                        )
+                        ))
                     };
-                    let checked: Vec<Vec<Vec<u32>>> = if groups.len() < 128 {
+                    let checked: Vec<Option<Vec<Vec<u32>>>> = if groups.len() < 128 {
                         (0..groups.len()).map(check_one).collect()
                     } else {
                         crate::par::map(groups.len(), check_one)
                     };
+                    cur_gen += 1;
                     let mut split = false;
                     let mut verified = Vec::with_capacity(groups.len());
-                    for bins in checked {
-                        if bins.len() > 1 {
-                            split = true;
-                            for bin in bins {
-                                if bin.len() == 1 {
-                                    let ci = bin[0];
-                                    class_of[ci as usize] = SINGLETON_BIT | ci;
-                                } else {
-                                    let new_cid = dirty_gen.len() as u32;
-                                    dirty_gen.push(cur_gen);
-                                    for &ci in &bin {
-                                        class_of[ci as usize] = new_cid;
+                    for (group, res) in groups.into_iter().zip(checked) {
+                        match res {
+                            None => verified.push(group),
+                            Some(bins) => {
+                                if bins.len() > 1 {
+                                    split = true;
+                                    for bin in bins {
+                                        if bin.len() == 1 {
+                                            let ci = bin[0];
+                                            class_of[ci as usize] = SINGLETON_BIT | ci;
+                                            dirty_cand[ci as usize] = cur_gen;
+                                        } else {
+                                            let new_cid = next_class;
+                                            next_class += 1;
+                                            for &ci in &bin {
+                                                class_of[ci as usize] = new_cid;
+                                                dirty_cand[ci as usize] = cur_gen;
+                                            }
+                                            verified.push(bin);
+                                        }
                                     }
+                                } else if let Some(bin) = bins.into_iter().next()
+                                    && bin.len() > 1
+                                {
                                     verified.push(bin);
                                 }
                             }
-                        } else if let Some(bin) = bins.into_iter().next()
-                            && bin.len() > 1
-                        {
-                            verified.push(bin);
                         }
                     }
                     groups = verified;
+                    verify_round += 1;
                     if !split {
                         break;
                     }
                 }
                 final_groups.extend(groups);
             }
-            let mut any_folded = false;
             for group in final_groups {
                 let rep = candidates[group[0] as usize];
                 let default_align = linker.objects[rep.object as usize].sections[rep.section as usize].align;

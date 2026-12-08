@@ -123,7 +123,32 @@ impl Hasher for FastHasher {
 
     fn write(&mut self, bytes: &[u8]) {
         let mut hash = self.0;
-        let (chunks, rest) = bytes.as_chunks::<8>();
+        let tail = if bytes.len() >= 32 {
+            let (blocks, rest) = bytes.as_chunks::<32>();
+            let mut h0 = hash;
+            let mut h1 = hash ^ 0x9e37_79b9_7f4a_7c15;
+            let mut h2 = hash ^ 0xc2b2_ae3d_27d4_eb4f;
+            let mut h3 = hash ^ 0x1656_67b1_9e37_79f9;
+            for block in blocks {
+                let w0 = u64::from_le_bytes([block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7]]);
+                let w1 = u64::from_le_bytes([block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15]]);
+                let w2 = u64::from_le_bytes([
+                    block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+                ]);
+                let w3 = u64::from_le_bytes([
+                    block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+                ]);
+                h0 = (h0.rotate_left(5) ^ w0).wrapping_mul(HASH_MULTIPLIER);
+                h1 = (h1.rotate_left(5) ^ w1).wrapping_mul(HASH_MULTIPLIER);
+                h2 = (h2.rotate_left(5) ^ w2).wrapping_mul(HASH_MULTIPLIER);
+                h3 = (h3.rotate_left(5) ^ w3).wrapping_mul(HASH_MULTIPLIER);
+            }
+            hash = (h0.rotate_left(7) ^ h1.rotate_left(13) ^ h2.rotate_left(19) ^ h3.rotate_left(29)).wrapping_mul(HASH_MULTIPLIER);
+            rest
+        } else {
+            bytes
+        };
+        let (chunks, rest) = tail.as_chunks::<8>();
         for chunk in chunks {
             hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(HASH_MULTIPLIER);
         }

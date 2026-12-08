@@ -468,19 +468,29 @@ fn build_tail_string_pool<'a>(
         bases.push(total_bytes as u32);
         total_bytes += bucket.bytes.len();
     }
-    let mut pool_bytes = vec![0u8; total_bytes];
+    let mut raw_pool: Vec<std::mem::MaybeUninit<u8>> = Vec::with_capacity(total_bytes);
+    unsafe {
+        raw_pool.set_len(total_bytes);
+    }
     if total_bytes > 0 {
-        let mut rest = pool_bytes.as_mut_slice();
-        let mut slabs: Vec<(usize, &mut [u8])> = Vec::with_capacity(active_buckets.len());
+        let mut rest = raw_pool.as_mut_slice();
+        let mut slabs: Vec<(usize, &mut [std::mem::MaybeUninit<u8>])> = Vec::with_capacity(active_buckets.len());
         for (idx, bucket) in active_buckets.iter().enumerate() {
             let (mine, tail) = rest.split_at_mut(bucket.bytes.len());
             rest = tail;
             slabs.push((idx, mine));
         }
         crate::par::for_each_mut(&mut slabs, |_, (idx, dst)| {
-            dst.copy_from_slice(&active_buckets[*idx].bytes);
+            let src = &active_buckets[*idx].bytes;
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr() as *mut u8, src.len());
+            }
         });
     }
+    let pool_ptr = raw_pool.as_mut_ptr() as *mut u8;
+    let pool_cap = raw_pool.capacity();
+    std::mem::forget(raw_pool);
+    let pool_bytes: Vec<u8> = unsafe { Vec::from_raw_parts(pool_ptr, total_bytes, pool_cap) };
     let shard_offsets: Vec<Vec<u32>> = sharded.iter().map(|s| vec![0u32; s.uniques.len()]).collect();
     let shard_ptrs: Vec<usize> = shard_offsets.iter().map(|v| v.as_ptr() as usize).collect();
     crate::par::for_each(active_buckets.len(), |idx| {
@@ -549,7 +559,7 @@ fn build_fixed_pool<'a>(
     align: u64,
     sections: &mut [MergedSection],
 ) -> MergePool {
-    if total_pieces < PAR_PIECE_THRESHOLD {
+    if total_pieces < PAR_PIECE_THRESHOLD || crate::par::threads() <= 1 {
         return build_fixed_pool_serial(linker, items, section_ids, total_pieces, align, sections);
     }
     let workers = crate::par::threads().max(1);
@@ -922,7 +932,7 @@ impl MergeTable {
             }
         }
 
-        let mut map = vec![u32::MAX; total_sections];
+        let mut map = vec![0u32; total_sections];
         let mut pool_keys: Vec<(bool, u64)> = Vec::new();
         let mut pool_members: Vec<Vec<u32>> = Vec::new();
         let mut pool_pieces: Vec<usize> = Vec::new();
@@ -945,7 +955,7 @@ impl MergeTable {
             };
             let starts: Vec<u32> = item.pieces.iter().map(|piece| piece.start).collect();
             let outputs = vec![0u32; item.pieces.len()];
-            map[sec_base[item.object as usize] + item.section as usize] = sid as u32;
+            map[sec_base[item.object as usize] + item.section as usize] = sid as u32 + 1;
             pool_members[pid].push(sid as u32);
             pool_pieces[pid] += item.pieces.len();
             section_pool.push(pid as u32);
@@ -1010,7 +1020,7 @@ impl MergeTable {
             return false;
         }
         let base = self.sec_base[object as usize];
-        self.map[base + section as usize] != u32::MAX
+        self.map[base + section as usize] != 0
     }
 
     #[inline]
@@ -1018,11 +1028,11 @@ impl MergeTable {
         if self.map.is_empty() {
             return None;
         }
-        let id = self.map[self.sec_base[object as usize] + section as usize];
-        if id == u32::MAX {
+        let raw = self.map[self.sec_base[object as usize] + section as usize];
+        if raw == 0 {
             return None;
         }
-        let merged = &self.sections[id as usize];
+        let merged = &self.sections[(raw - 1) as usize];
         let pos = merged.starts.partition_point(|&start| u64::from(start) <= offset);
         if pos == 0 {
             return None;

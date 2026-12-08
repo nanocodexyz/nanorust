@@ -66,8 +66,9 @@ const PROBE_SLOTS_MIN: usize = 16;
 const PARALLEL_STAT_MIN: usize = 2048;
 const PARALLEL_PREMAP_MIN: usize = 16;
 
+#[inline]
 fn split_version(name: &[u8]) -> (&[u8], &[u8]) {
-    match name.iter().position(|&byte| byte == b'@') {
+    match elf::find_byte(name, b'@') {
         Some(at) => {
             let version = &name[at + 1..];
             (&name[..at], version.strip_prefix(b"@").unwrap_or(version))
@@ -80,11 +81,14 @@ pub fn c_identifier(name: &[u8]) -> bool {
     !name.is_empty() && !name[0].is_ascii_digit() && name.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+#[inline]
 fn symbol_hash(name: &[u8], version: &[u8]) -> u64 {
     let mut hasher = FastHasher::default();
     hasher.write(name);
-    hasher.write_u8(0xff);
-    hasher.write(version);
+    if !version.is_empty() {
+        hasher.write_u8(0xff);
+        hasher.write(version);
+    }
     let hash = hasher.finish();
     hash ^ (hash >> 31)
 }
@@ -377,6 +381,7 @@ struct LoadedLazy<'a> {
     bytes: &'a [u8],
     order: (u32, u64),
     item: Parsed<'a>,
+    ids: Vec<u32>,
 }
 
 type ShardWork<'b, 'a> = (&'b mut Shard<'a>, Vec<(u32, &'b mut [u32])>);
@@ -427,15 +432,21 @@ pub struct ResolvedInput {
 
 fn object_entries<'a>(object: &Object<'a>) -> Result<Vec<Entry<'a>>, LinkError> {
     let count = object.symbol_count();
+    let first = object.first_global as usize;
+    let raw_syms = object.symtab.as_chunks::<{ elf::SYM_BYTES }>().0;
+    let strtab = object.strtab;
     let mut entries = Vec::with_capacity((count - object.first_global) as usize);
-    for symbol in object.first_global..count {
-        let sym = object.symbol(symbol);
-        if sym.binding() == elf::STB_LOCAL {
+    for (offset, raw) in raw_syms[first..].iter().enumerate() {
+        let binding = raw[4] >> 4;
+        if binding == elf::STB_LOCAL {
             continue;
         }
-        let name = object.symbol_name(&sym);
-        let weak = if sym.weak() { ENTRY_WEAK } else { 0 };
-        if sym.shndx == elf::SHN_UNDEF {
+        let name_off = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let name = elf::cstr(strtab, name_off).unwrap_or(b"");
+        let weak = if binding == elf::STB_WEAK { ENTRY_WEAK } else { 0 };
+        let raw_sh = u16::from_le_bytes([raw[6], raw[7]]) as u32;
+        let symbol = (first + offset) as u32;
+        if raw_sh == elf::SHN_UNDEF {
             let (base, version) = split_version(name);
             entries.push(Entry {
                 hash: symbol_hash(base, version),
@@ -444,7 +455,7 @@ fn object_entries<'a>(object: &Object<'a>) -> Result<Vec<Entry<'a>>, LinkError> 
                 symbol,
                 kind: weak,
             });
-        } else if sym.shndx == elf::SHN_COMMON {
+        } else if raw_sh == (elf::SHN_COMMON & 0xffff) {
             entries.push(Entry {
                 hash: symbol_hash(name, b""),
                 name,
@@ -525,7 +536,9 @@ fn by_shard<'a>(entries: Vec<Entry<'a>>) -> (Vec<Entry<'a>>, [u32; SHARDS + 1]) 
     }
     let mut cursor = starts;
     let mut sorted: Vec<MaybeUninit<Entry<'a>>> = Vec::with_capacity(count);
-    sorted.resize_with(count, MaybeUninit::uninit);
+    unsafe {
+        sorted.set_len(count);
+    }
     for entry in entries {
         let shard = shard_of(entry.hash);
         let at = cursor[shard] as usize;
@@ -550,7 +563,9 @@ fn lazy_by_shard<'a>(entries: Vec<LazyEntry<'a>>) -> (Vec<LazyEntry<'a>>, [u32; 
     }
     let mut cursor = starts;
     let mut sorted: Vec<MaybeUninit<LazyEntry<'a>>> = Vec::with_capacity(count);
-    sorted.resize_with(count, MaybeUninit::uninit);
+    unsafe {
+        sorted.set_len(count);
+    }
     for entry in entries {
         let shard = shard_of(entry.hash);
         let at = cursor[shard] as usize;
@@ -1106,7 +1121,7 @@ impl<'a> Linker<'a> {
                 *slots += (lazy.starts[shard + 1] - lazy.starts[shard]) as usize;
             }
         }
-        let mut shards: Vec<Shard<'a>> = crate::par::map(SHARDS, |index| Shard::new(capacity[index]));
+        let mut shards: Vec<Shard<'a>> = crate::par::map(SHARDS, |index| Shard::new(capacity[index] + (lazy_capacity[index] >> 3)));
         let mut lazy_shards: Vec<LazyShard<'a>> = crate::par::map(SHARDS, |index| LazyShard::new(lazy_capacity[index]));
         let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
         for (file, file_ids) in ids.iter_mut().enumerate() {
@@ -1230,16 +1245,20 @@ impl<'a> Linker<'a> {
                                 } else if state.strong == NONE {
                                     state.strong = file;
                                 }
-                            } else {
-                                state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
-                                shard.touched.push(id as u32);
+                            } else if entry.kind & ENTRY_WEAK != 0 {
+                                state.flags |= WEAK_REF;
+                            } else if state.flags & STRONG_REF == 0 {
+                                state.flags |= STRONG_REF;
+                                if state.strong == NONE && state.weak == NONE {
+                                    shard.touched.push(id as u32);
+                                }
                             }
                         }
                     }
                     let lazy_shard = &lazy_shards[shard_index];
-                    let touched = std::mem::take(&mut shard.touched);
-                    for id in touched {
-                        let id = id as usize;
+                    let mut touched = std::mem::take(&mut shard.touched);
+                    for &id_u32 in &touched {
+                        let id = id_u32 as usize;
                         let state = shard.res[id];
                         if state.flags & STRONG_REF == 0 || state.strong != NONE || state.weak != NONE {
                             continue;
@@ -1263,18 +1282,17 @@ impl<'a> Linker<'a> {
                             shard.requests.push(provider);
                         }
                     }
+                    touched.clear();
+                    shard.touched = touched;
                 });
             }
-            let mut next: Vec<u32> = shards.iter_mut().flat_map(|shard| std::mem::take(&mut shard.requests)).collect();
+            let mut next: Vec<u32> = shards.iter_mut().flat_map(|shard| shard.requests.drain(..)).collect();
             next.sort_unstable();
             next.dedup();
             for &file in &next {
                 live[file as usize] = true;
             }
-            let mut lazy_next: Vec<(u32, u64)> = shards
-                .iter_mut()
-                .flat_map(|shard| std::mem::take(&mut shard.lazy_requests))
-                .collect();
+            let mut lazy_next: Vec<(u32, u64)> = shards.iter_mut().flat_map(|shard| shard.lazy_requests.drain(..)).collect();
             lazy_next.sort_unstable();
             lazy_next.dedup();
             lazy_next.retain(|key| pulled_lazy.insert(*key));
@@ -1323,11 +1341,13 @@ impl<'a> Linker<'a> {
                                     }
                                 }
                             }
+                            let ids = vec![0u32; item.entries.len()];
                             LoadedLazy {
                                 name,
                                 bytes: member.data,
                                 order: (lazy.order, offset),
                                 item,
+                                ids,
                             }
                         }
                         Err(what) => {
@@ -1338,15 +1358,26 @@ impl<'a> Linker<'a> {
                                 bytes: &[][..],
                                 order: (lazy.order, offset),
                                 item,
+                                ids: Vec::new(),
                             }
                         }
                     }
                 });
                 let new_count = loaded.len();
                 let mut new_ids: Vec<Vec<u32>> = Vec::with_capacity(new_count);
-                for (index, LoadedLazy { name, bytes, order, item }) in loaded.drain(..).enumerate() {
+                for (
+                    index,
+                    LoadedLazy {
+                        name,
+                        bytes,
+                        order,
+                        item,
+                        ids: file_ids,
+                    },
+                ) in loaded.drain(..).enumerate()
+                {
                     let file_id = base_file + index as u32;
-                    new_ids.push(vec![0u32; item.entries.len()]);
+                    new_ids.push(file_ids);
                     self.names.push(name);
                     self.sources.push(Source::Object { bytes, member: true });
                     self.source_order.push(order);
@@ -1387,9 +1418,13 @@ impl<'a> Linker<'a> {
                                     } else if state.strong == NONE {
                                         state.strong = file;
                                     }
-                                } else {
-                                    state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
-                                    shard.touched.push(id as u32);
+                                } else if entry.kind & ENTRY_WEAK != 0 {
+                                    state.flags |= WEAK_REF;
+                                } else if state.flags & STRONG_REF == 0 {
+                                    state.flags |= STRONG_REF;
+                                    if state.strong == NONE && state.weak == NONE {
+                                        shard.touched.push(id as u32);
+                                    }
                                 }
                             }
                         }
@@ -1423,9 +1458,13 @@ impl<'a> Linker<'a> {
                                     } else if state.strong == NONE {
                                         state.strong = file;
                                     }
-                                } else {
-                                    state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
-                                    shard.touched.push(id);
+                                } else if entry.kind & ENTRY_WEAK != 0 {
+                                    state.flags |= WEAK_REF;
+                                } else if state.flags & STRONG_REF == 0 {
+                                    state.flags |= STRONG_REF;
+                                    if state.strong == NONE && state.weak == NONE {
+                                        shard.touched.push(id);
+                                    }
                                 }
                             }
                         }
@@ -1436,9 +1475,9 @@ impl<'a> Linker<'a> {
                         }
                         let shard = &mut shards[shard_index];
                         let lazy_shard = &lazy_shards[shard_index];
-                        let touched = std::mem::take(&mut shard.touched);
-                        for id in touched {
-                            let id = id as usize;
+                        let mut touched = std::mem::take(&mut shard.touched);
+                        for &id_u32 in &touched {
+                            let id = id_u32 as usize;
                             let state = shard.res[id];
                             if state.flags & STRONG_REF == 0 || state.strong != NONE || state.weak != NONE {
                                 continue;
@@ -1462,6 +1501,8 @@ impl<'a> Linker<'a> {
                                 shard.requests.push(provider);
                             }
                         }
+                        touched.clear();
+                        shard.touched = touched;
                     }
                 } else {
                     let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
@@ -1503,9 +1544,13 @@ impl<'a> Linker<'a> {
                                     } else if state.strong == NONE {
                                         state.strong = file;
                                     }
-                                } else {
-                                    state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
-                                    shard.touched.push(id as u32);
+                                } else if entry.kind & ENTRY_WEAK != 0 {
+                                    state.flags |= WEAK_REF;
+                                } else if state.flags & STRONG_REF == 0 {
+                                    state.flags |= STRONG_REF;
+                                    if state.strong == NONE && state.weak == NONE {
+                                        shard.touched.push(id as u32);
+                                    }
                                 }
                             }
                         }
@@ -1531,16 +1576,20 @@ impl<'a> Linker<'a> {
                                     } else if state.strong == NONE {
                                         state.strong = *file;
                                     }
-                                } else {
-                                    state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
-                                    shard.touched.push(id);
+                                } else if entry.kind & ENTRY_WEAK != 0 {
+                                    state.flags |= WEAK_REF;
+                                } else if state.flags & STRONG_REF == 0 {
+                                    state.flags |= STRONG_REF;
+                                    if state.strong == NONE && state.weak == NONE {
+                                        shard.touched.push(id);
+                                    }
                                 }
                             }
                         }
                         let lazy_shard = &lazy_shards[shard_index];
-                        let touched = std::mem::take(&mut shard.touched);
-                        for id in touched {
-                            let id = id as usize;
+                        let mut touched = std::mem::take(&mut shard.touched);
+                        for &id_u32 in &touched {
+                            let id = id_u32 as usize;
                             let state = shard.res[id];
                             if state.flags & STRONG_REF == 0 || state.strong != NONE || state.weak != NONE {
                                 continue;
@@ -1564,6 +1613,8 @@ impl<'a> Linker<'a> {
                                 shard.requests.push(provider);
                             }
                         }
+                        touched.clear();
+                        shard.touched = touched;
                     });
                 }
                 ids.extend(new_ids);
@@ -1790,7 +1841,9 @@ impl<'a> Linker<'a> {
             total += shard.entries.len() as u32;
         }
         let mut symbols: Vec<MaybeUninit<Symbol<'a>>> = Vec::with_capacity(total as usize);
-        symbols.resize_with(total as usize, MaybeUninit::uninit);
+        unsafe {
+            symbols.set_len(total as usize);
+        }
         let mut slices: Vec<(usize, &mut [MaybeUninit<Symbol<'a>>])> = Vec::with_capacity(SHARDS);
         let mut rest: &mut [MaybeUninit<Symbol<'a>>] = &mut symbols;
         for (shard_index, shard) in shards.iter().enumerate() {

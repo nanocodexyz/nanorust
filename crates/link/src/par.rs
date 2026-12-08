@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const MAX_WORKERS: usize = 128;
-const WORKER_SPIN_ITERS: usize = 512;
-const MAIN_SPIN_ITERS: usize = 384;
+const WORKER_SPIN_ITERS: usize = 96;
+const MAIN_SPIN_ITERS: usize = 96;
 const INPUT_BYTES_PER_THREAD: u64 = 1 << 20;
 
 static REQUESTED: AtomicUsize = AtomicUsize::new(0);

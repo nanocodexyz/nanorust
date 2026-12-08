@@ -166,6 +166,28 @@ pub fn find_nul(bytes: &[u8]) -> Option<usize> {
 }
 
 #[inline]
+pub fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk) ^ splat;
+        let mask = word.wrapping_sub(LO) & !word & HI;
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+        }
+    }
+    let base = chunks.len() * 8;
+    for (i, &b) in tail.iter().enumerate() {
+        if b == needle {
+            return Some(base + i);
+        }
+    }
+    None
+}
+
+#[inline]
 pub fn cstr(table: &[u8], at: usize) -> Option<&[u8]> {
     let rest = table.get(at..)?;
     let end = find_nul(rest)?;
@@ -321,21 +343,22 @@ pub fn header(bytes: &[u8]) -> Result<Header, &'static str> {
         return Err("section header table out of bounds");
     }
     let mut sections = Vec::with_capacity(count as usize);
-    for index in 0..count as usize {
-        let at = first + index * SHDR_BYTES;
+    let table = &bytes[first..first + table_bytes as usize];
+    let file_len = bytes.len() as u64;
+    for raw in table.as_chunks::<{ SHDR_BYTES }>().0 {
         let section = Section {
-            name: u32_at(bytes, at),
-            kind: u32_at(bytes, at + 4),
-            flags: u64_at(bytes, at + 8),
-            offset: u64_at(bytes, at + 24),
-            size: u64_at(bytes, at + 32),
-            link: u32_at(bytes, at + 40),
-            info: u32_at(bytes, at + 44),
-            align: u64_at(bytes, at + 48).max(1),
-            entsize: u64_at(bytes, at + 56),
+            name: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            kind: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+            flags: u64::from_le_bytes([raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]),
+            offset: u64::from_le_bytes([raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]]),
+            size: u64::from_le_bytes([raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39]]),
+            link: u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]),
+            info: u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]),
+            align: u64::from_le_bytes([raw[48], raw[49], raw[50], raw[51], raw[52], raw[53], raw[54], raw[55]]).max(1),
+            entsize: u64::from_le_bytes([raw[56], raw[57], raw[58], raw[59], raw[60], raw[61], raw[62], raw[63]]),
             relocations: 0,
         };
-        if section.kind != SHT_NOBITS && section.offset.checked_add(section.size).is_none_or(|end| end > bytes.len() as u64) {
+        if section.kind != SHT_NOBITS && section.offset.checked_add(section.size).is_none_or(|end| end > file_len) {
             return Err("section data out of bounds");
         }
         if !section.align.is_power_of_two() {

@@ -3,7 +3,8 @@ use crate::elf;
 use crate::input::{STATE_DEAD, STATE_DISCARDED, STATE_EH_FRAME, STATE_IGNORED, STATE_LIVE};
 use crate::resolve::{EXPORT, Linker, State};
 use crate::{FastMap, LinkError};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 const SHF_EXCLUDE: u64 = 0x8000_0000;
 
@@ -101,9 +102,12 @@ impl Marker<'_, '_> {
     #[inline]
     fn global(&self, id: u32, work: &mut Vec<(u32, u32)>) {
         let (object, section) = self.global_def[id as usize];
+        if section == 0 {
+            return;
+        }
         if object != u32::MAX {
             self.section(object, section, work);
-        } else if section == 0 {
+        } else {
             let name = self.linker.symbols[id as usize].name;
             let bounded = name.strip_prefix(b"__start_").or_else(|| name.strip_prefix(b"__stop_"));
             if let Some(sections) = bounded.and_then(|bounded| self.named.get(bounded)) {
@@ -150,10 +154,12 @@ impl Marker<'_, '_> {
                 let id = globals[(symbol - first_global) as usize];
                 if id != u32::MAX {
                     let (target_obj, target_sec) = global_def[id as usize];
-                    if target_obj != u32::MAX {
-                        self.section(target_obj, target_sec, work);
-                    } else if target_sec == 0 {
-                        self.global(id, work);
+                    if target_sec != 0 {
+                        if target_obj != u32::MAX {
+                            self.section(target_obj, target_sec, work);
+                        } else {
+                            self.global(id, work);
+                        }
                     }
                     continue;
                 }
@@ -260,7 +266,11 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
     }
 
     let words = total.div_ceil(64).max(1);
-    let atomic_fde: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+    let mut raw_fde = vec![0u64; words];
+    let fde_ptr = raw_fde.as_mut_ptr() as *mut AtomicU64;
+    let fde_cap = raw_fde.capacity();
+    std::mem::forget(raw_fde);
+    let atomic_fde: Vec<AtomicU64> = unsafe { Vec::from_raw_parts(fde_ptr, words, fde_cap) };
     crate::par::for_each(eh.len(), |frame_index| {
         let frame = &eh[frame_index];
         let obj_base = base[frame.object as usize];
@@ -273,9 +283,12 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             }
         }
     });
-    let has_fde: Vec<u64> = atomic_fde.into_iter().map(AtomicU64::into_inner).collect();
+    let has_fde_ptr = atomic_fde.as_ptr() as *mut u64;
+    let has_fde_cap = atomic_fde.capacity();
+    std::mem::forget(atomic_fde);
+    let has_fde: Vec<u64> = unsafe { Vec::from_raw_parts(has_fde_ptr, words, has_fde_cap) };
 
-    let mut global_def = vec![(u32::MAX, u32::MAX); shared.symbols.len()];
+    let mut global_def = vec![(0u32, 0u32); shared.symbols.len()];
     crate::par::for_each_mut(&mut global_def, |id, slot| {
         let sym = &shared.symbols[id];
         match sym.state {
@@ -286,31 +299,28 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
                 }
             }
             State::Synthetic if !wanted_ref.is_empty() && (sym.name.starts_with(b"__start_") || sym.name.starts_with(b"__stop_")) => {
-                *slot = (u32::MAX, 0);
+                *slot = (u32::MAX, 1);
             }
             _ => {}
         }
     });
 
     let mut named: FastMap<&[u8], Vec<(u32, u32)>> = FastMap::default();
-    let mut raw_flags = vec![2u8; total];
-    let mut flag_slices: Vec<(usize, &mut [u8])> = Vec::with_capacity(shared.objects.len());
-    let mut rest = raw_flags.as_mut_slice();
-    for (object_index, object) in shared.objects.iter().enumerate() {
-        let (mine, tail) = rest.split_at_mut(object.sections.len());
-        rest = tail;
-        flag_slices.push((object_index, mine));
-    }
-    crate::par::for_each_mut(&mut flag_slices, |_, (object_index, mine)| {
-        let object = &shared.objects[*object_index];
-        for (slot, &state) in mine.iter_mut().zip(object.state.iter()) {
-            *slot = if state == STATE_DEAD { 0 } else { 2 };
-        }
-    });
+    let mut raw_flags = vec![0u8; total];
     let raw_ptr = raw_flags.as_mut_ptr() as *mut AtomicU8;
     let raw_cap = raw_flags.capacity();
     std::mem::forget(raw_flags);
     let flags: Vec<AtomicU8> = unsafe { Vec::from_raw_parts(raw_ptr, total, raw_cap) };
+    crate::par::for_each(shared.objects.len(), |object_index| {
+        let object = &shared.objects[object_index];
+        let obj_base = base[object_index];
+        let mine = &flags[obj_base..obj_base + object.sections.len()];
+        for (slot, &state) in mine.iter().zip(object.state.iter()) {
+            if state != STATE_DEAD {
+                slot.store(2, Ordering::Relaxed);
+            }
+        }
+    });
 
     let mut work = Vec::with_capacity(1024);
     for (object_index, (roots, names)) in per_object.iter().enumerate() {
@@ -356,60 +366,75 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
         }
     }
 
-    let workers = crate::par::threads();
-    if workers <= 1 {
+    let workers = crate::par::threads().min(shared.objects.len()).max(1);
+    if workers <= 1 || work.is_empty() {
         while let Some((object, section)) = work.pop() {
             marker.visit(object, section, &mut work)?;
         }
     } else {
-        let mut frontier = work;
-        while !frontier.is_empty() {
-            if frontier.len() < 256 {
-                let mut steps = 0usize;
-                while frontier.len() < 256 && steps < 256 {
-                    let Some((object, section)) = frontier.pop() else {
+        struct WorkQueue {
+            items: Vec<(u32, u32)>,
+            active: usize,
+            err: Option<LinkError>,
+        }
+        let queue = Mutex::new(WorkQueue {
+            items: work,
+            active: workers,
+            err: None,
+        });
+        let cv = Condvar::new();
+        let idle_workers = AtomicUsize::new(0);
+        crate::par::for_each_unit(workers, |_| {
+            let mut local: Vec<(u32, u32)> = Vec::with_capacity(512);
+            loop {
+                let mut guard = queue.lock().unwrap();
+                loop {
+                    if guard.err.is_some() {
+                        guard.active -= 1;
+                        cv.notify_all();
+                        return;
+                    }
+                    if !guard.items.is_empty() {
+                        let avail = guard.items.len();
+                        let take = (avail / workers).clamp(16, 128).min(avail);
+                        let split = avail - take;
+                        local.extend_from_slice(&guard.items[split..]);
+                        guard.items.truncate(split);
                         break;
-                    };
-                    marker.visit(object, section, &mut frontier)?;
-                    steps += 1;
+                    }
+                    guard.active -= 1;
+                    if guard.active == 0 {
+                        cv.notify_all();
+                        return;
+                    }
+                    idle_workers.fetch_add(1, Ordering::Relaxed);
+                    guard = cv.wait(guard).unwrap();
+                    idle_workers.fetch_sub(1, Ordering::Relaxed);
+                    guard.active += 1;
                 }
-                if frontier.len() < 256 {
-                    continue;
-                }
-            }
-            let target_chunks = (workers * 4).min(frontier.len().div_ceil(64)).max(1);
-            let step = frontier.len().div_ceil(target_chunks).max(1);
-            let chunks = frontier.len().div_ceil(step);
-            let frontier_ref: &[(u32, u32)] = &frontier;
-            let results: Vec<Result<Vec<(u32, u32)>, LinkError>> = crate::par::map(chunks, |chunk| {
-                let start = (chunk * step).min(frontier_ref.len());
-                if start >= frontier_ref.len() {
-                    return Ok(Vec::new());
-                }
-                let end = (start + step).min(frontier_ref.len());
-                let mut local = Vec::new();
-                for &(object, section) in &frontier_ref[start..end] {
-                    marker.visit(object, section, &mut local)?;
-                    let mut burst = 0usize;
-                    while burst < 64 && local.len() < 512 {
-                        let Some((next_obj, next_sec)) = local.pop() else {
-                            break;
-                        };
-                        marker.visit(next_obj, next_sec, &mut local)?;
-                        burst += 1;
+                drop(guard);
+                while let Some((object, section)) = local.pop() {
+                    if let Err(error) = marker.visit(object, section, &mut local) {
+                        let mut guard = queue.lock().unwrap();
+                        if guard.err.is_none() {
+                            guard.err = Some(error);
+                        }
+                        guard.active -= 1;
+                        cv.notify_all();
+                        return;
+                    }
+                    if local.len() >= 128 && idle_workers.load(Ordering::Relaxed) > 0 {
+                        let half = local.len() >> 1;
+                        let mut guard = queue.lock().unwrap();
+                        guard.items.extend_from_slice(&local[half..]);
+                        local.truncate(half);
+                        cv.notify_all();
                     }
                 }
-                Ok(local)
-            });
-            frontier.clear();
-            let mut total_next = 0usize;
-            for list in results.iter().flatten() {
-                total_next += list.len();
             }
-            frontier.reserve(total_next);
-            for result in results {
-                frontier.extend(result?);
-            }
+        });
+        if let Some(error) = queue.into_inner().unwrap().err {
+            return Err(error);
         }
     }
 
