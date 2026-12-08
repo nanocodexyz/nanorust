@@ -6,11 +6,10 @@ use crate::{FastMap, LinkError};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 const SHF_EXCLUDE: u64 = 0x8000_0000;
-const PARALLEL_FRONTIER_MIN: usize = 512;
 
 pub fn classify(linker: &mut Linker) {
     let initial = if linker.options.gc_sections { STATE_DEAD } else { STATE_LIVE };
-    crate::par::for_each_mut(&mut linker.objects, |_, object| {
+    crate::par::for_each_mut_unit(&mut linker.objects, |_, object| {
         for index in 0..object.sections.len() {
             if object.state[index] == STATE_DISCARDED {
                 continue;
@@ -43,6 +42,7 @@ pub fn classify(linker: &mut Linker) {
     });
 }
 
+#[inline]
 fn root_section(object: &crate::input::Object, index: u32) -> bool {
     let section = object.sections[index as usize];
     if matches!(
@@ -51,6 +51,17 @@ fn root_section(object: &crate::input::Object, index: u32) -> bool {
     ) || section.flags & elf::SHF_GNU_RETAIN != 0
     {
         return true;
+    }
+    if section.flags & elf::SHF_EXECINSTR != 0 {
+        let start = section.name as usize;
+        if object.shstrtab.get(start).copied() != Some(b'.') {
+            return false;
+        }
+        return match object.shstrtab.get(start + 1).copied().unwrap_or(0) {
+            b'i' => object.name_is(index, b".init"),
+            b'f' => object.name_is(index, b".fini"),
+            _ => false,
+        };
     }
     let start = section.name as usize;
     if object.shstrtab.get(start).copied() != Some(b'.') {
@@ -79,6 +90,7 @@ struct Marker<'l, 'a> {
 }
 
 impl Marker<'_, '_> {
+    #[inline]
     fn section(&self, object: u32, section: u32, work: &mut Vec<(u32, u32)>) {
         let flag = &self.flags[self.base[object as usize] + section as usize];
         if flag.load(Ordering::Relaxed) == 0 && flag.swap(1, Ordering::Relaxed) == 0 {
@@ -86,6 +98,7 @@ impl Marker<'_, '_> {
         }
     }
 
+    #[inline]
     fn global(&self, id: u32, work: &mut Vec<(u32, u32)>) {
         let (object, section) = self.global_def[id as usize];
         if object != u32::MAX {
@@ -115,6 +128,10 @@ impl Marker<'_, '_> {
         let first_global = file.first_global;
         let globals = file.globals.as_slice();
         let global_def = self.global_def.as_slice();
+        let symtab = file.symtab;
+        let shndx_table = file.shndx;
+        let has_shndx = !shndx_table.is_empty();
+        let common_empty = file.common_syms.is_empty();
         for index in range.0..range.1 {
             if index == skip {
                 continue;
@@ -141,17 +158,33 @@ impl Marker<'_, '_> {
                     continue;
                 }
             }
-            let shndx = file.symbol_shndx(symbol);
-            if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+            let sym_at = symbol as usize * elf::SYM_BYTES;
+            let raw = elf::u16_at(symtab, sym_at + 6) as u32;
+            let shndx = if raw == elf::SHN_XINDEX && has_shndx {
+                elf::u32_at(shndx_table, symbol as usize * 4)
+            } else if raw >= elf::RAW_LORESERVE {
+                elf::RAW_SPECIAL | raw
+            } else {
+                raw
+            };
+            if shndx == elf::SHN_COMMON && !common_empty {
+                let resolved = file.symbol_shndx(symbol);
+                if resolved != elf::SHN_UNDEF && resolved < elf::SHN_LORESERVE {
+                    self.section(object, resolved, work);
+                }
+            } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
                 self.section(object, shndx, work);
             }
         }
         Ok(())
     }
 
+    #[inline]
     fn visit(&self, object: u32, section: u32, work: &mut Vec<(u32, u32)>) -> Result<(), LinkError> {
         let count = self.linker.objects[object as usize].relocations(section).len() / elf::RELA_BYTES;
-        self.relocations(object, section, (0, count), usize::MAX, work)?;
+        if count > 0 {
+            self.relocations(object, section, (0, count), usize::MAX, work)?;
+        }
         let bit = self.base[object as usize] + section as usize;
         if (self.has_fde[bit >> 6] >> (bit & 63)) & 1 != 0 {
             for &frame_index in &self.eh_of[object as usize] {
@@ -185,110 +218,101 @@ fn wanted_bounds<'a>(linker: &Linker<'a>) -> Vec<&'a [u8]> {
 }
 
 pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
-    let mut eh_of = vec![Vec::new(); linker.objects.len()];
-    for (index, frame) in eh.iter().enumerate() {
-        eh_of[frame.object as usize].push(index as u32);
+    if !linker.options.gc_sections {
+        return Ok(());
     }
-    let wanted = wanted_bounds(linker);
     let shared: &Linker = linker;
-    let per_object = crate::par::map(shared.objects.len(), |object_index| {
+    let wanted = wanted_bounds(shared);
+    let wanted_ref = wanted.as_slice();
+    let per_object = crate::par::map_unit(shared.objects.len(), |object_index| {
         let object = &shared.objects[object_index];
         let mut roots = Vec::new();
-        let mut named = Vec::new();
-        for index in 0..object.sections.len() as u32 {
-            if object.state[index as usize] != STATE_DEAD {
+        let mut names = Vec::new();
+        let need_bounds = !wanted_ref.is_empty();
+        for index in 0..object.sections.len() {
+            if object.state[index] != STATE_DEAD {
                 continue;
             }
-            if root_section(object, index) {
-                roots.push(index);
+            if need_bounds {
+                let name = object.section_name(index as u32);
+                if wanted_ref.binary_search(&name).is_ok() {
+                    names.push((name, index as u32));
+                }
             }
-            if !wanted.is_empty()
-                && let Some(&name) = wanted.iter().find(|name| object.name_is(index, name))
-            {
-                named.push((name, index));
+            if root_section(object, index as u32) {
+                roots.push(index as u32);
             }
         }
-        (roots, named)
+        (roots, names)
     });
-    let mut named: FastMap<&[u8], Vec<(u32, u32)>> = FastMap::default();
-    let mut base = Vec::with_capacity(shared.objects.len());
+
+    let mut base = Vec::with_capacity(shared.objects.len() + 1);
     let mut total = 0usize;
     for object in &shared.objects {
         base.push(total);
         total += object.sections.len();
     }
-    let fde_words = total.div_ceil(64).max(1);
-    let has_fde = if eh.len() >= 64 && crate::par::threads() > 1 {
-        let atomic_fde: Vec<AtomicU64> = (0..fde_words).map(|_| AtomicU64::new(0)).collect();
-        crate::par::for_each(eh.len(), |index| {
-            let frame = &eh[index];
-            let obj_base = base[frame.object as usize];
-            for &(target, _) in &frame.by_target {
-                let bit = obj_base + target as usize;
-                atomic_fde[bit >> 6].fetch_or(1u64 << (bit & 63), Ordering::Relaxed);
+    base.push(total);
+
+    let mut eh_of = vec![Vec::new(); shared.objects.len()];
+    for (index, frame) in eh.iter().enumerate() {
+        eh_of[frame.object as usize].push(index as u32);
+    }
+
+    let words = total.div_ceil(64).max(1);
+    let atomic_fde: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+    crate::par::for_each(eh.len(), |frame_index| {
+        let frame = &eh[frame_index];
+        let obj_base = base[frame.object as usize];
+        for &(target, _) in &frame.by_target {
+            let bit = obj_base + target as usize;
+            let word = bit >> 6;
+            let mask = 1u64 << (bit & 63);
+            if atomic_fde[word].load(Ordering::Relaxed) & mask == 0 {
+                atomic_fde[word].fetch_or(mask, Ordering::Relaxed);
             }
-        });
-        let raw_ptr = atomic_fde.as_ptr() as *mut u64;
-        let raw_cap = atomic_fde.capacity();
-        std::mem::forget(atomic_fde);
-        unsafe { Vec::from_raw_parts(raw_ptr, fde_words, raw_cap) }
-    } else {
-        let mut raw = vec![0u64; fde_words];
-        for frame in eh {
-            let obj_base = base[frame.object as usize];
-            for &(target, _) in &frame.by_target {
-                let bit = obj_base + target as usize;
-                raw[bit >> 6] |= 1u64 << (bit & 63);
-            }
-        }
-        raw
-    };
-    const SYM_CHUNK: usize = 1 << 14;
-    let sym_count = shared.symbols.len();
-    let mut global_def = vec![(u32::MAX, u32::MAX); sym_count];
-    let mut sym_slices: Vec<(usize, &mut [(u32, u32)])> = global_def
-        .chunks_mut(SYM_CHUNK)
-        .enumerate()
-        .map(|(part, slice)| (part * SYM_CHUNK, slice))
-        .collect();
-    crate::par::for_each_mut(&mut sym_slices, |_, (start, out)| {
-        for (offset, slot) in out.iter_mut().enumerate() {
-            let id = *start + offset;
-            *slot = match shared.symbols[id].state {
-                State::Defined { object, index } => {
-                    let shndx = shared.objects[object as usize].symbol_shndx(index);
-                    if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
-                        (object, shndx)
-                    } else {
-                        (u32::MAX, u32::MAX)
-                    }
-                }
-                State::Synthetic => (u32::MAX, 0),
-                _ => (u32::MAX, u32::MAX),
-            };
         }
     });
+    let has_fde: Vec<u64> = atomic_fde.into_iter().map(AtomicU64::into_inner).collect();
+
+    let mut global_def = vec![(u32::MAX, u32::MAX); shared.symbols.len()];
+    crate::par::for_each_mut(&mut global_def, |id, slot| {
+        let sym = &shared.symbols[id];
+        match sym.state {
+            State::Defined { object, index } => {
+                let shndx = shared.objects[object as usize].symbol_shndx(index);
+                if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                    *slot = (object, shndx);
+                }
+            }
+            State::Synthetic if !wanted_ref.is_empty() && (sym.name.starts_with(b"__start_") || sym.name.starts_with(b"__stop_")) => {
+                *slot = (u32::MAX, 0);
+            }
+            _ => {}
+        }
+    });
+
+    let mut named: FastMap<&[u8], Vec<(u32, u32)>> = FastMap::default();
     let mut raw_flags = vec![2u8; total];
     let mut flag_slices: Vec<(usize, &mut [u8])> = Vec::with_capacity(shared.objects.len());
-    let mut rest: &mut [u8] = &mut raw_flags;
+    let mut rest = raw_flags.as_mut_slice();
     for (object_index, object) in shared.objects.iter().enumerate() {
-        let (head, tail) = rest.split_at_mut(object.sections.len());
-        flag_slices.push((object_index, head));
+        let (mine, tail) = rest.split_at_mut(object.sections.len());
         rest = tail;
+        flag_slices.push((object_index, mine));
     }
-    crate::par::for_each_mut(&mut flag_slices, |_, (object_index, out)| {
-        let state = &shared.objects[*object_index].state;
-        for (dst, &st) in out.iter_mut().zip(state.iter()) {
-            if st == STATE_DEAD {
-                *dst = 0;
-            }
+    crate::par::for_each_mut(&mut flag_slices, |_, (object_index, mine)| {
+        let object = &shared.objects[*object_index];
+        for (slot, &state) in mine.iter_mut().zip(object.state.iter()) {
+            *slot = if state == STATE_DEAD { 0 } else { 2 };
         }
     });
     let raw_ptr = raw_flags.as_mut_ptr() as *mut AtomicU8;
     let raw_cap = raw_flags.capacity();
     std::mem::forget(raw_flags);
     let flags: Vec<AtomicU8> = unsafe { Vec::from_raw_parts(raw_ptr, total, raw_cap) };
-    let mut work = Vec::new();
+
+    let mut work = Vec::with_capacity(1024);
     for (object_index, (roots, names)) in per_object.iter().enumerate() {
         for &(name, section) in names {
             named.entry(name).or_default().push((object_index as u32, section));
@@ -298,6 +322,7 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             work.push((object_index as u32, section));
         }
     }
+
     let options = shared.options;
     let marker = Marker {
         linker: shared,
@@ -330,73 +355,70 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             }
         }
     }
+
     let workers = crate::par::threads();
-    let mut frontier = work;
-    while !frontier.is_empty() {
-        if workers <= 1 {
-            while let Some((object, section)) = frontier.pop() {
-                marker.visit(object, section, &mut frontier)?;
-            }
-            break;
+    if workers <= 1 {
+        while let Some((object, section)) = work.pop() {
+            marker.visit(object, section, &mut work)?;
         }
-        if frontier.len() < PARALLEL_FRONTIER_MIN {
-            let mut steps = 0usize;
-            while frontier.len() < PARALLEL_FRONTIER_MIN && steps < PARALLEL_FRONTIER_MIN {
-                let Some((object, section)) = frontier.pop() else {
-                    break;
-                };
-                marker.visit(object, section, &mut frontier)?;
-                steps += 1;
-            }
-            if frontier.len() < PARALLEL_FRONTIER_MIN {
-                continue;
-            }
-        }
-        let chunks = (workers * 4).min(frontier.len().div_ceil(64)).max(1);
-        let step = frontier.len().div_ceil(chunks);
-        let frontier_ref: &[(u32, u32)] = &frontier;
-        let marker_ref = &marker;
-        let parts: Vec<Result<Vec<(u32, u32)>, LinkError>> = crate::par::map(chunks, |chunk| {
-            let start = chunk * step;
-            if start >= frontier_ref.len() {
-                return Ok(Vec::new());
-            }
-            let end = (start + step).min(frontier_ref.len());
-            let mut local = Vec::new();
-            for &(object, section) in &frontier_ref[start..end] {
-                marker_ref.visit(object, section, &mut local)?;
-                let mut burst = 0usize;
-                while burst < 64 && local.len() < 512 {
-                    let Some((next_obj, next_sec)) = local.pop() else {
+    } else {
+        let mut frontier = work;
+        while !frontier.is_empty() {
+            if frontier.len() < 256 {
+                let mut steps = 0usize;
+                while frontier.len() < 256 && steps < 256 {
+                    let Some((object, section)) = frontier.pop() else {
                         break;
                     };
-                    marker_ref.visit(next_obj, next_sec, &mut local)?;
-                    burst += 1;
+                    marker.visit(object, section, &mut frontier)?;
+                    steps += 1;
+                }
+                if frontier.len() < 256 {
+                    continue;
                 }
             }
-            Ok(local)
-        });
-        let mut total_next = 0usize;
-        let mut ready = Vec::with_capacity(parts.len());
-        for part in parts {
-            let local = part?;
-            total_next += local.len();
-            if !local.is_empty() {
-                ready.push(local);
+            let target_chunks = (workers * 4).min(frontier.len().div_ceil(64)).max(1);
+            let step = frontier.len().div_ceil(target_chunks).max(1);
+            let chunks = frontier.len().div_ceil(step);
+            let frontier_ref: &[(u32, u32)] = &frontier;
+            let results: Vec<Result<Vec<(u32, u32)>, LinkError>> = crate::par::map(chunks, |chunk| {
+                let start = (chunk * step).min(frontier_ref.len());
+                if start >= frontier_ref.len() {
+                    return Ok(Vec::new());
+                }
+                let end = (start + step).min(frontier_ref.len());
+                let mut local = Vec::new();
+                for &(object, section) in &frontier_ref[start..end] {
+                    marker.visit(object, section, &mut local)?;
+                    let mut burst = 0usize;
+                    while burst < 64 && local.len() < 512 {
+                        let Some((next_obj, next_sec)) = local.pop() else {
+                            break;
+                        };
+                        marker.visit(next_obj, next_sec, &mut local)?;
+                        burst += 1;
+                    }
+                }
+                Ok(local)
+            });
+            frontier.clear();
+            let mut total_next = 0usize;
+            for list in results.iter().flatten() {
+                total_next += list.len();
+            }
+            frontier.reserve(total_next);
+            for result in results {
+                frontier.extend(result?);
             }
         }
-        frontier.clear();
-        frontier.reserve(total_next);
-        for local in ready {
-            frontier.extend_from_slice(&local);
-        }
     }
+
     let Marker { base, flags, .. } = marker;
     crate::par::for_each_mut(&mut linker.objects, |object_index, object| {
-        let start = base[object_index];
-        for (index, state) in object.state.iter_mut().enumerate() {
-            if *state == STATE_DEAD && flags[start + index].load(Ordering::Relaxed) == 1 {
-                *state = STATE_LIVE;
+        let obj_base = base[object_index];
+        for index in 0..object.sections.len() {
+            if object.state[index] == STATE_DEAD && flags[obj_base + index].load(Ordering::Relaxed) == 1 {
+                object.state[index] = STATE_LIVE;
             }
         }
     });

@@ -271,6 +271,107 @@ struct ParsedLazy<'a> {
     starts: [u32; SHARDS + 1],
 }
 
+#[derive(Clone, Copy)]
+struct LazyProvider<'a> {
+    hash: u64,
+    name: &'a [u8],
+    archive: u32,
+    offset: u64,
+    order: u32,
+}
+
+struct LazyShard<'a> {
+    slots: Vec<u64>,
+    entries: Vec<LazyProvider<'a>>,
+}
+
+impl<'a> LazyShard<'a> {
+    fn new(expected: usize) -> LazyShard<'a> {
+        let cap = expected.saturating_mul(2).next_power_of_two().max(16);
+        LazyShard {
+            slots: vec![0u64; cap],
+            entries: Vec::with_capacity(expected.min(1 << 20)),
+        }
+    }
+
+    #[inline]
+    fn insert_first(&mut self, hash: u64, name: &'a [u8], archive: u32, offset: u64, order: u32) {
+        if (self.entries.len() + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let tag = hash & !0xffff_ffff;
+        let mask = self.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                let id = self.entries.len() as u32;
+                self.entries.push(LazyProvider {
+                    hash,
+                    name,
+                    archive,
+                    offset,
+                    order,
+                });
+                self.slots[slot] = tag | (u64::from(id) + 1);
+                return;
+            }
+            if (val & !0xffff_ffff) == tag {
+                let id = (val as u32 - 1) as usize;
+                let existing = &mut self.entries[id];
+                if existing.hash == hash && existing.name == name {
+                    if (order, offset) < (existing.order, existing.offset) {
+                        existing.archive = archive;
+                        existing.offset = offset;
+                        existing.order = order;
+                    }
+                    return;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find(&self, hash: u64, name: &[u8]) -> Option<LazyProvider<'a>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let tag = hash & !0xffff_ffff;
+        let mask = self.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let val = self.slots[slot];
+            if val == 0 {
+                return None;
+            }
+            if (val & !0xffff_ffff) == tag {
+                let id = (val as u32 - 1) as usize;
+                let existing = self.entries[id];
+                if existing.hash == hash && existing.name == name {
+                    return Some(existing);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let cap = (self.slots.len() * 2).max(16);
+        let mask = cap - 1;
+        let mut slots = vec![0u64; cap];
+        for (id, entry) in self.entries.iter().enumerate() {
+            let tag = entry.hash & !0xffff_ffff;
+            let mut slot = entry.hash as usize & mask;
+            while slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            slots[slot] = tag | (id as u64 + 1);
+        }
+        self.slots = slots;
+    }
+}
+
 struct LoadedLazy<'a> {
     name: Name<'a>,
     bytes: &'a [u8],
@@ -758,7 +859,7 @@ impl<'a> Linker<'a> {
     }
 
     fn parse_sources(&self) -> Vec<Parsed<'a>> {
-        crate::par::map(self.sources.len(), |index| {
+        crate::par::map_unit(self.sources.len(), |index| {
             let mut parsed = Parsed {
                 object: None,
                 shared: None,
@@ -795,7 +896,7 @@ impl<'a> Linker<'a> {
     }
 
     fn parse_lazy_archives(&self) -> Vec<ParsedLazy<'a>> {
-        crate::par::map(self.lazy_archives.len(), |index| {
+        crate::par::map_unit(self.lazy_archives.len(), |index| {
             let lazy = &self.lazy_archives[index];
             let mut entries = Vec::with_capacity(lazy.symtab.len());
             for (offset, name) in lazy.symtab.iter() {
@@ -829,7 +930,7 @@ impl<'a> Linker<'a> {
             return Ok(());
         }
         let files = self.files;
-        let pre: Vec<ArchiveMembers<'a>> = crate::par::map(options.inputs.len(), |index| {
+        let pre: Vec<ArchiveMembers<'a>> = crate::par::map_unit(options.inputs.len(), |index| {
             let input = &options.inputs[index];
             let path = match &input.kind {
                 InputKind::Path(path) => path.clone(),
@@ -959,7 +1060,7 @@ impl<'a> Linker<'a> {
             }
         }
         let mut ids: Vec<Vec<u32>> = crate::par::map(parsed.len(), |index| vec![0u32; parsed[index].entries.len()]);
-        let mut shards = self.intern(&parsed, &lazy_parsed, &mut ids);
+        let (mut shards, lazy_shards) = self.intern(&parsed, &lazy_parsed, &mut ids);
         drop(lazy_parsed);
         mark("load_intern");
         let mut live = vec![false; self.sources.len()];
@@ -970,7 +1071,8 @@ impl<'a> Linker<'a> {
                 frontier.push(index as u32);
             }
         }
-        self.fetch_members(&mut parsed, &mut ids, &mut shards, &mut live, frontier);
+        self.fetch_members(&mut parsed, &mut ids, &mut shards, &lazy_shards, &mut live, frontier);
+        drop(lazy_shards);
         mark("load_fetch");
         for (index, file) in parsed.iter_mut().enumerate() {
             if live[index]
@@ -990,20 +1092,22 @@ impl<'a> Linker<'a> {
 }
 
 impl<'a> Linker<'a> {
-    fn intern(&self, parsed: &[Parsed<'a>], lazy_parsed: &[ParsedLazy<'a>], ids: &mut [Vec<u32>]) -> Vec<Shard<'a>> {
+    fn intern(&self, parsed: &[Parsed<'a>], lazy_parsed: &[ParsedLazy<'a>], ids: &mut [Vec<u32>]) -> (Vec<Shard<'a>>, Vec<LazyShard<'a>>) {
         let undefined = &self.options.undefined;
-        let mut capacity = vec![undefined.len(); SHARDS];
+        let mut capacity = [undefined.len(); SHARDS];
         for file in parsed {
             for (shard, slots) in capacity.iter_mut().enumerate() {
                 *slots += (file.starts[shard + 1] - file.starts[shard]) as usize;
             }
         }
+        let mut lazy_capacity = [0usize; SHARDS];
         for lazy in lazy_parsed {
-            for (shard, slots) in capacity.iter_mut().enumerate() {
-                *slots += ((lazy.starts[shard + 1] - lazy.starts[shard]) as usize) * 3;
+            for (shard, slots) in lazy_capacity.iter_mut().enumerate() {
+                *slots += (lazy.starts[shard + 1] - lazy.starts[shard]) as usize;
             }
         }
         let mut shards: Vec<Shard<'a>> = crate::par::map(SHARDS, |index| Shard::new(capacity[index]));
+        let mut lazy_shards: Vec<LazyShard<'a>> = crate::par::map(SHARDS, |index| LazyShard::new(lazy_capacity[index]));
         let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
         for (file, file_ids) in ids.iter_mut().enumerate() {
             let starts = &parsed[file].starts;
@@ -1017,8 +1121,13 @@ impl<'a> Linker<'a> {
                 }
             }
         }
-        let mut work: Vec<ShardWork<'_, 'a>> = shards.iter_mut().zip(per_shard).collect();
-        crate::par::for_each_mut(&mut work, |shard_index, (shard, files)| {
+        let mut work: Vec<_> = shards
+            .iter_mut()
+            .zip(lazy_shards.iter_mut())
+            .zip(per_shard)
+            .map(|((s, l), f)| (s, l, f))
+            .collect();
+        crate::par::for_each_mut(&mut work, |shard_index, (shard, lazy_shard, files)| {
             for (file, out) in files.iter_mut() {
                 let file_parsed = &parsed[*file as usize];
                 let start = file_parsed.starts[shard_index] as usize;
@@ -1053,15 +1162,7 @@ impl<'a> Linker<'a> {
                 }
                 let order = self.lazy_archives[lazy_index].order;
                 for entry in &lazy.entries[start..end] {
-                    let id = shard.intern(entry.hash, entry.name, b"");
-                    let m = &mut shard.meta[id as usize];
-                    if (order, entry.offset) < (m.provider_order, m.provider_offset) {
-                        m.provider = lazy_index as u32;
-                        m.provider_symbol = NONE;
-                        m.provider_order = order;
-                        m.provider_offset = entry.offset;
-                        m.bits |= META_LAZY_PROVIDER;
-                    }
+                    lazy_shard.insert_first(entry.hash, entry.name, lazy_index as u32, entry.offset, order);
                 }
             }
         });
@@ -1071,7 +1172,7 @@ impl<'a> Linker<'a> {
             shards[shard_of(hash)].intern(hash, name, b"");
         }
         crate::par::for_each_mut(&mut shards, |_, shard| shard.reset_resolution());
-        shards
+        (shards, lazy_shards)
     }
 
     fn mark_undefined_options(&self, shard_index: usize, shard: &mut Shard<'a>) {
@@ -1091,6 +1192,7 @@ impl<'a> Linker<'a> {
         parsed: &mut Vec<Parsed<'a>>,
         ids: &mut Vec<Vec<u32>>,
         shards: &mut [Shard<'a>],
+        lazy_shards: &[LazyShard<'a>],
         live: &mut Vec<bool>,
         mut frontier: Vec<u32>,
     ) {
@@ -1134,20 +1236,31 @@ impl<'a> Linker<'a> {
                             }
                         }
                     }
+                    let lazy_shard = &lazy_shards[shard_index];
                     let touched = std::mem::take(&mut shard.touched);
                     for id in touched {
                         let id = id as usize;
                         let state = shard.res[id];
+                        if state.flags & STRONG_REF == 0 || state.strong != NONE || state.weak != NONE {
+                            continue;
+                        }
                         let meta = shard.meta[id];
                         let provider = meta.provider;
-                        if state.flags & STRONG_REF != 0 && state.strong == NONE && state.weak == NONE && provider != NONE {
-                            if meta.bits & META_LAZY_PROVIDER != 0 {
-                                shard.lazy_requests.push((provider, meta.provider_offset));
-                            } else if matches!(sources[provider as usize], Source::Object { member: true, .. })
-                                && !current[provider as usize]
-                            {
-                                shard.requests.push(provider);
-                            }
+                        let entry = shard.entries[id];
+                        let lazy_hit = if entry.version.is_empty() {
+                            lazy_shard.find(entry.hash, entry.name)
+                        } else {
+                            None
+                        };
+                        if let Some(lp) = lazy_hit
+                            && (provider == NONE || (lp.order, lp.offset) < (meta.provider_order, meta.provider_offset))
+                        {
+                            shard.lazy_requests.push((lp.archive, lp.offset));
+                        } else if provider != NONE
+                            && matches!(sources[provider as usize], Source::Object { member: true, .. })
+                            && !current[provider as usize]
+                        {
+                            shard.requests.push(provider);
                         }
                     }
                 });
@@ -1241,101 +1354,218 @@ impl<'a> Linker<'a> {
                     live.push(true);
                     next.push(file_id);
                 }
-                let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
-                for (offset, file_ids) in new_ids.iter_mut().enumerate() {
-                    let file_id = base_file + offset as u32;
-                    let starts = &parsed[file_id as usize].starts;
-                    let mut rest: &mut [u32] = file_ids;
-                    for (shard, list) in per_shard.iter_mut().enumerate() {
-                        let count = (starts[shard + 1] - starts[shard]) as usize;
-                        let (mine, tail) = std::mem::take(&mut rest).split_at_mut(count);
-                        rest = tail;
-                        if count > 0 {
-                            list.push((file_id, mine));
-                        }
-                    }
-                }
                 let eager_files = &next[..eager_count];
                 let current_live: &[bool] = live.as_slice();
                 let sources_slice: &[Source<'a>] = self.sources.as_slice();
                 let parsed_slice: &[Parsed<'a>] = parsed.as_slice();
                 let ids_slice: &[Vec<u32>] = ids.as_slice();
-                let mut work: Vec<ShardWork<'_, 'a>> = shards.iter_mut().zip(per_shard).collect();
-                crate::par::for_each_mut(&mut work, |shard_index, (shard, files)| {
+                let batch_entries: usize = eager_files.iter().map(|&f| parsed_slice[f as usize].entries.len()).sum::<usize>()
+                    + new_ids.iter().map(Vec::len).sum::<usize>();
+                if batch_entries < 1024 || crate::par::threads() <= 1 {
                     for &file in eager_files {
                         let file_parsed = &parsed_slice[file as usize];
                         if file_parsed.object.is_none() {
                             continue;
                         }
-                        let start = file_parsed.starts[shard_index] as usize;
-                        let end = file_parsed.starts[shard_index + 1] as usize;
-                        if start == end {
-                            continue;
-                        }
                         let file_ids = &ids_slice[file as usize];
-                        for at in start..end {
-                            let entry = file_parsed.entries[at];
-                            let id = file_ids[at] as usize;
-                            let state = &mut shard.res[id];
-                            if entry.kind & ENTRY_DEFINED != 0 {
-                                if entry.kind & ENTRY_WEAK != 0 {
-                                    if state.weak == NONE {
-                                        state.weak = file;
+                        for shard_index in 0..SHARDS {
+                            let start = file_parsed.starts[shard_index] as usize;
+                            let end = file_parsed.starts[shard_index + 1] as usize;
+                            if start == end {
+                                continue;
+                            }
+                            let shard = &mut shards[shard_index];
+                            for at in start..end {
+                                let entry = file_parsed.entries[at];
+                                let id = file_ids[at] as usize;
+                                let state = &mut shard.res[id];
+                                if entry.kind & ENTRY_DEFINED != 0 {
+                                    if entry.kind & ENTRY_WEAK != 0 {
+                                        if state.weak == NONE {
+                                            state.weak = file;
+                                        }
+                                    } else if state.strong == NONE {
+                                        state.strong = file;
                                     }
-                                } else if state.strong == NONE {
-                                    state.strong = file;
+                                } else {
+                                    state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                                    shard.touched.push(id as u32);
                                 }
-                            } else {
-                                state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
-                                shard.touched.push(id as u32);
                             }
                         }
                     }
-                    for (file, out) in files.iter_mut() {
-                        let file_parsed = &parsed_slice[*file as usize];
+                    for (offset, file_ids) in new_ids.iter_mut().enumerate() {
+                        let file = base_file + offset as u32;
+                        let file_parsed = &parsed_slice[file as usize];
                         if file_parsed.object.is_none() {
                             continue;
                         }
-                        let start = file_parsed.starts[shard_index] as usize;
-                        for (offset, slot) in out.iter_mut().enumerate() {
-                            let entry = file_parsed.entries[start + offset];
-                            let id = shard.intern(entry.hash, entry.name, entry.version);
-                            *slot = id;
-                            if id as usize >= shard.res.len() {
-                                shard.res.resize(shard.entries.len(), EMPTY_RESOLVE);
+                        for shard_index in 0..SHARDS {
+                            let start = file_parsed.starts[shard_index] as usize;
+                            let end = file_parsed.starts[shard_index + 1] as usize;
+                            if start == end {
+                                continue;
                             }
-                            let state = &mut shard.res[id as usize];
-                            if entry.kind & ENTRY_DEFINED != 0 {
-                                if entry.kind & ENTRY_WEAK != 0 {
-                                    if state.weak == NONE {
-                                        state.weak = *file;
-                                    }
-                                } else if state.strong == NONE {
-                                    state.strong = *file;
+                            let shard = &mut shards[shard_index];
+                            for at in start..end {
+                                let entry = file_parsed.entries[at];
+                                let id = shard.intern(entry.hash, entry.name, entry.version);
+                                file_ids[at] = id;
+                                if id as usize >= shard.res.len() {
+                                    shard.res.resize(shard.entries.len(), EMPTY_RESOLVE);
                                 }
-                            } else {
-                                state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
-                                shard.touched.push(id);
+                                let state = &mut shard.res[id as usize];
+                                if entry.kind & ENTRY_DEFINED != 0 {
+                                    if entry.kind & ENTRY_WEAK != 0 {
+                                        if state.weak == NONE {
+                                            state.weak = file;
+                                        }
+                                    } else if state.strong == NONE {
+                                        state.strong = file;
+                                    }
+                                } else {
+                                    state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                                    shard.touched.push(id);
+                                }
                             }
                         }
                     }
-                    let touched = std::mem::take(&mut shard.touched);
-                    for id in touched {
-                        let id = id as usize;
-                        let state = shard.res[id];
-                        let meta = shard.meta[id];
-                        let provider = meta.provider;
-                        if state.flags & STRONG_REF != 0 && state.strong == NONE && state.weak == NONE && provider != NONE {
-                            if meta.bits & META_LAZY_PROVIDER != 0 {
-                                shard.lazy_requests.push((provider, meta.provider_offset));
-                            } else if matches!(sources_slice[provider as usize], Source::Object { member: true, .. })
+                    for shard_index in 0..SHARDS {
+                        if shards[shard_index].touched.is_empty() {
+                            continue;
+                        }
+                        let shard = &mut shards[shard_index];
+                        let lazy_shard = &lazy_shards[shard_index];
+                        let touched = std::mem::take(&mut shard.touched);
+                        for id in touched {
+                            let id = id as usize;
+                            let state = shard.res[id];
+                            if state.flags & STRONG_REF == 0 || state.strong != NONE || state.weak != NONE {
+                                continue;
+                            }
+                            let meta = shard.meta[id];
+                            let provider = meta.provider;
+                            let entry = shard.entries[id];
+                            let lazy_hit = if entry.version.is_empty() {
+                                lazy_shard.find(entry.hash, entry.name)
+                            } else {
+                                None
+                            };
+                            if let Some(lp) = lazy_hit
+                                && (provider == NONE || (lp.order, lp.offset) < (meta.provider_order, meta.provider_offset))
+                            {
+                                shard.lazy_requests.push((lp.archive, lp.offset));
+                            } else if provider != NONE
+                                && matches!(sources_slice[provider as usize], Source::Object { member: true, .. })
                                 && !current_live[provider as usize]
                             {
                                 shard.requests.push(provider);
                             }
                         }
                     }
-                });
+                } else {
+                    let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
+                    for (offset, file_ids) in new_ids.iter_mut().enumerate() {
+                        let file_id = base_file + offset as u32;
+                        let starts = &parsed_slice[file_id as usize].starts;
+                        let mut rest: &mut [u32] = file_ids;
+                        for (shard, list) in per_shard.iter_mut().enumerate() {
+                            let count = (starts[shard + 1] - starts[shard]) as usize;
+                            let (mine, tail) = std::mem::take(&mut rest).split_at_mut(count);
+                            rest = tail;
+                            if count > 0 {
+                                list.push((file_id, mine));
+                            }
+                        }
+                    }
+                    let mut work: Vec<ShardWork<'_, 'a>> = shards.iter_mut().zip(per_shard).collect();
+                    crate::par::for_each_mut(&mut work, |shard_index, (shard, files)| {
+                        for &file in eager_files {
+                            let file_parsed = &parsed_slice[file as usize];
+                            if file_parsed.object.is_none() {
+                                continue;
+                            }
+                            let start = file_parsed.starts[shard_index] as usize;
+                            let end = file_parsed.starts[shard_index + 1] as usize;
+                            if start == end {
+                                continue;
+                            }
+                            let file_ids = &ids_slice[file as usize];
+                            for at in start..end {
+                                let entry = file_parsed.entries[at];
+                                let id = file_ids[at] as usize;
+                                let state = &mut shard.res[id];
+                                if entry.kind & ENTRY_DEFINED != 0 {
+                                    if entry.kind & ENTRY_WEAK != 0 {
+                                        if state.weak == NONE {
+                                            state.weak = file;
+                                        }
+                                    } else if state.strong == NONE {
+                                        state.strong = file;
+                                    }
+                                } else {
+                                    state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                                    shard.touched.push(id as u32);
+                                }
+                            }
+                        }
+                        for (file, out) in files.iter_mut() {
+                            let file_parsed = &parsed_slice[*file as usize];
+                            if file_parsed.object.is_none() {
+                                continue;
+                            }
+                            let start = file_parsed.starts[shard_index] as usize;
+                            for (offset, slot) in out.iter_mut().enumerate() {
+                                let entry = file_parsed.entries[start + offset];
+                                let id = shard.intern(entry.hash, entry.name, entry.version);
+                                *slot = id;
+                                if id as usize >= shard.res.len() {
+                                    shard.res.resize(shard.entries.len(), EMPTY_RESOLVE);
+                                }
+                                let state = &mut shard.res[id as usize];
+                                if entry.kind & ENTRY_DEFINED != 0 {
+                                    if entry.kind & ENTRY_WEAK != 0 {
+                                        if state.weak == NONE {
+                                            state.weak = *file;
+                                        }
+                                    } else if state.strong == NONE {
+                                        state.strong = *file;
+                                    }
+                                } else {
+                                    state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                                    shard.touched.push(id);
+                                }
+                            }
+                        }
+                        let lazy_shard = &lazy_shards[shard_index];
+                        let touched = std::mem::take(&mut shard.touched);
+                        for id in touched {
+                            let id = id as usize;
+                            let state = shard.res[id];
+                            if state.flags & STRONG_REF == 0 || state.strong != NONE || state.weak != NONE {
+                                continue;
+                            }
+                            let meta = shard.meta[id];
+                            let provider = meta.provider;
+                            let entry = shard.entries[id];
+                            let lazy_hit = if entry.version.is_empty() {
+                                lazy_shard.find(entry.hash, entry.name)
+                            } else {
+                                None
+                            };
+                            if let Some(lp) = lazy_hit
+                                && (provider == NONE || (lp.order, lp.offset) < (meta.provider_order, meta.provider_offset))
+                            {
+                                shard.lazy_requests.push((lp.archive, lp.offset));
+                            } else if provider != NONE
+                                && matches!(sources_slice[provider as usize], Source::Object { member: true, .. })
+                                && !current_live[provider as usize]
+                            {
+                                shard.requests.push(provider);
+                            }
+                        }
+                    });
+                }
                 ids.extend(new_ids);
             } else {
                 first_wave = true;
@@ -1409,12 +1639,13 @@ impl<'a> Linker<'a> {
             return Ok(());
         }
         let workers = crate::par::threads().min(live_files.len()).max(1);
-        let chunk = live_files.len().div_ceil(workers);
+        let chunk = live_files.len().div_ceil(workers).max(1);
+        let chunks = live_files.len().div_ceil(chunk);
         let extracted_ref: &[Vec<(&'a [u8], u32)>] = &extracted;
         type GroupEntry<'b> = (u32, u32, &'b [u8]);
         type GroupBuckets<'b> = Vec<Vec<GroupEntry<'b>>>;
-        let tiled: Vec<GroupBuckets<'a>> = crate::par::map(workers, |worker| {
-            let start = worker * chunk;
+        let tiled: Vec<GroupBuckets<'a>> = crate::par::map(chunks, |worker| {
+            let start = (worker * chunk).min(live_files.len());
             let end = (start + chunk).min(live_files.len());
             let mut buckets: GroupBuckets<'a> = (0..SHARDS).map(|_| Vec::new()).collect();
             for pos in start..end {
@@ -1686,11 +1917,11 @@ impl<'a> Linker<'a> {
         let sym_count = self.symbols.len();
         let workers = crate::par::threads().max(1);
         let undef_parts: Vec<Vec<u32>> = if sym_count >= 4096 && workers > 1 {
-            let chunk = sym_count.div_ceil(workers * 4);
+            let chunk = sym_count.div_ceil(workers * 4).max(1);
             let chunks = sym_count.div_ceil(chunk);
             let syms_ref: &[Symbol<'a>] = &self.symbols;
             crate::par::map(chunks, |c| {
-                let start = c * chunk;
+                let start = (c * chunk).min(sym_count);
                 let end = (start + chunk).min(sym_count);
                 let mut found = Vec::new();
                 for (offset, symbol) in syms_ref[start..end].iter().enumerate() {

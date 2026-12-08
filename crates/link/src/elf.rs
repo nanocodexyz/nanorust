@@ -110,40 +110,69 @@ pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
 
+#[inline]
 pub fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
+#[inline]
 pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
     let mut word = [0u8; 4];
     word.copy_from_slice(&bytes[at..at + 4]);
     u32::from_le_bytes(word)
 }
 
+#[inline]
 pub fn u64_at(bytes: &[u8], at: usize) -> u64 {
     let mut word = [0u8; 8];
     word.copy_from_slice(&bytes[at..at + 8]);
     u64::from_le_bytes(word)
 }
 
+#[inline]
 pub fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
     bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
 }
 
+#[inline]
 pub fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+#[inline]
 pub fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
     bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+#[inline]
+pub fn find_nul(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        let mask = word.wrapping_sub(LO) & !word & HI;
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+        }
+    }
+    let base = chunks.len() * 8;
+    for (i, &b) in tail.iter().enumerate() {
+        if b == 0 {
+            return Some(base + i);
+        }
+    }
+    None
+}
+
+#[inline]
 pub fn cstr(table: &[u8], at: usize) -> Option<&[u8]> {
     let rest = table.get(at..)?;
-    let end = rest.iter().position(|&byte| byte == 0)?;
+    let end = find_nul(rest)?;
     Some(&rest[..end])
 }
 
+#[inline]
 pub fn align_up(value: u64, align: u64) -> u64 {
     assert!(align.is_power_of_two());
     (value + align - 1) & !(align - 1)
@@ -203,6 +232,7 @@ pub struct Rela {
     pub addend: i64,
 }
 
+#[inline]
 pub fn rela_at(table: &[u8], index: usize) -> Rela {
     let at = index * RELA_BYTES;
     let info = u64_at(table, at + 8);
@@ -214,6 +244,7 @@ pub fn rela_at(table: &[u8], index: usize) -> Rela {
     }
 }
 
+#[inline]
 pub fn sym_at(table: &[u8], shndx_table: &[u8], index: usize) -> Sym {
     let at = index * SYM_BYTES;
     let raw = u16_at(table, at + 6) as u32;

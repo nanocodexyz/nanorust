@@ -143,7 +143,7 @@ pub fn drop_folded(frames: &mut [EhFrame], icf: &crate::icf::IcfMap) {
     if icf.folded.is_empty() {
         return;
     }
-    crate::par::for_each_mut(frames, |_, frame| {
+    crate::par::for_each_mut_unit(frames, |_, frame| {
         let obj = frame.object;
         for record in &mut frame.records {
             if record.cie == NONE || (record.live && record.target != NONE && icf.is_folded(obj, record.target)) {
