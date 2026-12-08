@@ -366,9 +366,10 @@ pub fn check_invoke_unwind_live_values(seed: u64, settings: &crate::programs::Se
             )
         })?;
     }
-    let cases: [(&Module, [u64; 4], u64, u64, OptLevel); 3] = [
+    let cases: [(&Module, [u64; 4], u64, u64, OptLevel); 4] = [
         (&module, args, expect_norm, expect_catch, OptLevel::None),
         (&module, args, expect_norm, expect_catch, OptLevel::Template),
+        (&module, args, expect_norm, expect_catch, OptLevel::Speed),
         (&speed_module, speed_args, speed_norm, speed_catch, OptLevel::Speed),
     ];
     for (case_module, case_args, case_norm, case_catch, opt) in cases {
