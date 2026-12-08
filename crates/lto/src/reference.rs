@@ -61,31 +61,33 @@ fn body_refs(body: &Body, mut on_ref: impl FnMut(SymbolRef)) {
 }
 
 fn remap_body_to_final(body: &mut Body, func_of_m: &[u32], data_of_m: &[u32]) {
-    for inst in &mut body.insts {
-        match inst {
-            InstData::FuncAddr { func } => {
-                let id = func_of_m[func.index()];
-                assert!(id != DEAD, "live body refers only to live functions");
-                *func = FuncId(id);
+    for &block in &body.layout {
+        for &inst_id in &body.blocks[block.index()].insts {
+            match &mut body.insts[inst_id.index()] {
+                InstData::FuncAddr { func } => {
+                    let id = func_of_m[func.index()];
+                    assert!(id != DEAD, "live body refers only to live functions");
+                    *func = FuncId(id);
+                }
+                InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
+                    let id = data_of_m[data.index()];
+                    assert!(id != DEAD, "live body refers only to live datas");
+                    *data = DataId(id);
+                }
+                InstData::Call {
+                    callee: Callee::Direct(func),
+                    ..
+                }
+                | InstData::Invoke {
+                    callee: Callee::Direct(func),
+                    ..
+                } => {
+                    let id = func_of_m[func.index()];
+                    assert!(id != DEAD, "live body refers only to live functions");
+                    *func = FuncId(id);
+                }
+                _ => {}
             }
-            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                let id = data_of_m[data.index()];
-                assert!(id != DEAD, "live body refers only to live datas");
-                *data = DataId(id);
-            }
-            InstData::Call {
-                callee: Callee::Direct(func),
-                ..
-            }
-            | InstData::Invoke {
-                callee: Callee::Direct(func),
-                ..
-            } => {
-                let id = func_of_m[func.index()];
-                assert!(id != DEAD, "live body refers only to live functions");
-                *func = FuncId(id);
-            }
-            _ => {}
         }
     }
 }
@@ -217,7 +219,7 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
     let mut thin_inlined = 0usize;
     let mut thin_devirtualized = 0usize;
     let mut thin_specialized = 0usize;
-    if input.context.opt == OptLevel::Speed && !inline_bodies.is_empty() && !own_func_ids.is_empty() {
+    if input.context.opt == OptLevel::Speed && !own_func_ids.is_empty() {
         let (thin_stats, _specialized_ids) = optimize_cross_cgu(CrossCguInput {
             funcs: &mut linked.funcs,
             datas: &mut linked.datas,
@@ -229,9 +231,9 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
             upstream_active: &upstream_active,
             threads,
         });
-        thin_inlined = thin_stats.inlined as usize;
-        thin_devirtualized = thin_stats.devirtualized as usize;
-        thin_specialized = thin_stats.specialized as usize;
+        thin_inlined = thin_stats.inlined;
+        thin_devirtualized = thin_stats.devirtualized;
+        thin_specialized = thin_stats.specialized;
     }
 
     let mut by_name: HashMap<&str, SymbolRef, FxBuild> =
@@ -324,19 +326,18 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
                 body_hash: h.body_hash,
                 refs: &h.refs,
                 addr_taken: &h.addr_taken,
-                linkage: linked.funcs[idx].linkage,
                 is_image,
-                defined: true,
             })
         })
         .collect();
 
     let dedup_res = deduplicate(
-        &func_infos,
+        &linked.funcs,
         &mut linked.datas,
+        &func_infos,
         &mut live_funcs,
-        &mut live_datas,
         &pinned_funcs,
+        &mut live_datas,
         &pinned_datas,
     );
     drop(func_infos);

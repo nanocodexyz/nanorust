@@ -70,23 +70,60 @@ impl<'a> Pack<'a> {
         self.count == 0
     }
 
+    #[inline(always)]
     fn key(&self, index: usize) -> Key {
         let at = self.keys_at + index * 16;
         Key::from_bytes(self.bytes[at..at + 16].try_into().expect("sixteen bytes"))
     }
 
+    #[inline(always)]
+    fn slice_at(&self, index: usize) -> &'a [u8] {
+        let start = u64_at(self.bytes, self.offsets_at + index * 8) as usize;
+        let end = u64_at(self.bytes, self.offsets_at + (index + 1) * 8) as usize;
+        &self.bytes[self.data_at + start..self.data_at + end]
+    }
+
     pub fn get(&self, key: Key) -> Option<&'a [u8]> {
+        if self.count == 0 {
+            return None;
+        }
         let (mut low, mut high) = (0usize, self.count);
+        for _ in 0..2 {
+            if high - low <= 16 {
+                break;
+            }
+            let k_lo = self.key(low);
+            match k_lo.cmp(&key) {
+                std::cmp::Ordering::Equal => return Some(self.slice_at(low)),
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less => {}
+            }
+            let last = high - 1;
+            let k_hi = self.key(last);
+            match k_hi.cmp(&key) {
+                std::cmp::Ordering::Equal => return Some(self.slice_at(last)),
+                std::cmp::Ordering::Less => return None,
+                std::cmp::Ordering::Greater => {}
+            }
+            let span = k_hi.0[0].saturating_sub(k_lo.0[0]);
+            if span == 0 {
+                break;
+            }
+            let delta = key.0[0].saturating_sub(k_lo.0[0]);
+            let step = ((u128::from(delta) * u128::from((last - low) as u64)) / u128::from(span)) as usize;
+            let middle = low + step.clamp(1, last - low - 1);
+            match self.key(middle).cmp(&key) {
+                std::cmp::Ordering::Equal => return Some(self.slice_at(middle)),
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+            }
+        }
         while low < high {
-            let middle = (low + high) / 2;
+            let middle = low + ((high - low) >> 1);
             match self.key(middle).cmp(&key) {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
-                std::cmp::Ordering::Equal => {
-                    let start = u64_at(self.bytes, self.offsets_at + middle * 8) as usize;
-                    let end = u64_at(self.bytes, self.offsets_at + (middle + 1) * 8) as usize;
-                    return Some(&self.bytes[self.data_at + start..self.data_at + end]);
-                }
+                std::cmp::Ordering::Equal => return Some(self.slice_at(middle)),
             }
         }
         None
@@ -94,7 +131,7 @@ impl<'a> Pack<'a> {
 }
 
 pub fn build_pack(entries: &mut Vec<(Key, Vec<u8>)>) -> Vec<u8> {
-    entries.sort_by_key(|entry| entry.0);
+    entries.sort_unstable_by_key(|entry| entry.0);
     entries.dedup_by(|a, b| a.0 == b.0);
     let total: usize = entries.iter().map(|(_, bytes)| bytes.len()).sum();
     let mut out = Vec::with_capacity(HEADER_BYTES + entries.len() * 24 + 8 + total);

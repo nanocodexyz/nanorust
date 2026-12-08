@@ -3,8 +3,10 @@ use crate::dedup::{FuncDedupInfo, deduplicate, rewrite_body_symbols};
 use crate::image::Image;
 use crate::pack::Pack;
 use crate::thin::{CrossCguInput, optimize_cross_cgu};
-use nanorust_backend::{BackendError, CodeGenerator, CodeReloc, CodeTarget, CompiledFunction, OptLevel, Precompiled};
-use nanorust_fncache::{Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode, encode, encode_fnids, link_id};
+use nanorust_backend::{BackendError, CodeGenerator, CodeTarget, CompiledFunction, OptLevel, Precompiled};
+use nanorust_fncache::{
+    Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode, encode, encode_fnids, link_id, remap_compiled,
+};
 use nanorust_ir::{
     Body, CallConv, Callee, Data, DataId, DataInit, FuncId, Function, InstData, LinkError, Linkage, Module, SigId, Signature, SymbolRef,
 };
@@ -386,7 +388,6 @@ impl MiniScratch {
 }
 
 struct Worker {
-    keyer: Keyer,
     record: Vec<u8>,
     refs: Vec<SymbolRef>,
     generator: Option<Box<dyn CodeGenerator>>,
@@ -400,45 +401,54 @@ struct Worker {
 
 type Done = (usize, Result<(CompiledFunction, Key, Key), LtoError>);
 
+fn fill_final_refs<'a>(fin: &'a Final<'_>, index: usize, out: &mut Vec<SymbolRef>) -> (Key, &'a [bool]) {
+    out.clear();
+    match fin.srcs[index] {
+        Src::Image(source) => {
+            let source = source as usize;
+            for &target in fin.image.refs_of(source) {
+                out.push(fin.to_final(target));
+            }
+            (fin.image.funcs[source].body_hash, fin.image.ref_addr_taken_of(source))
+        }
+        Src::Local(slot) => {
+            let hashed = &fin.local_hashed[slot as usize];
+            out.extend_from_slice(&hashed.refs);
+            (hashed.body_hash, &hashed.addr_taken)
+        }
+        Src::None => unreachable!("worker generates only defined functions"),
+    }
+}
+
+struct GenGroup {
+    key: Key,
+    primary: usize,
+    dups_start: u32,
+    dups_end: u32,
+}
+
 impl Worker {
-    fn generate(
+    #[allow(clippy::too_many_arguments)]
+    fn generate_group(
         &mut self,
         fin: &Final<'_>,
         input: &LtoInput<'_>,
-        index: usize,
+        group: &GenGroup,
+        dups: &[usize],
         scratch: &mut Vec<u8>,
-    ) -> Result<(CompiledFunction, Key, Key), LtoError> {
+        dup_refs: &mut Vec<SymbolRef>,
+        done: &mut Vec<Done>,
+    ) {
+        let index = group.primary;
+        let key = group.key;
         let src = fin.srcs[index];
-        let (body_hash, addr_taken): (Key, &[bool]) = match src {
-            Src::Image(source) => {
-                let source = source as usize;
-                self.refs.clear();
-                for &target in fin.image.refs_of(source) {
-                    self.refs.push(fin.to_final(target));
-                }
-                (fin.image.funcs[source].body_hash, fin.image.ref_addr_taken_of(source))
-            }
-            Src::Local(slot) => {
-                let hashed = &fin.local_hashed[slot as usize];
-                self.refs.clear();
-                self.refs.extend_from_slice(&hashed.refs);
-                (hashed.body_hash, &hashed.addr_taken)
-            }
-            Src::None => unreachable!("worker generates only defined functions"),
-        };
-
-        let key = self.keyer.finish(
-            body_hash,
-            self.refs
-                .iter()
-                .zip(addr_taken.iter())
-                .map(|(target, taken)| fin.decl(*target, *taken)),
-        );
+        let _ = fill_final_refs(fin, index, &mut self.refs);
         let link = if input.identities {
             link_id(&fin.shell, key, &self.refs, scratch)
         } else {
             Key([0, 0])
         };
+        let group_dups = &dups[group.dups_start as usize..group.dups_end as usize];
 
         if matches!(src, Src::Image(_))
             && let Some(pack) = input.pack
@@ -446,67 +456,164 @@ impl Worker {
             if let Some(bytes) = pack.get(key)
                 && let Ok(code) = decode(key, bytes, &self.refs)
             {
-                self.hits += 1;
+                self.hits += 1 + group_dups.len();
                 self.pack_hits += 1;
-                return Ok((code, key, link));
+                for &dup_idx in group_dups {
+                    let _ = fill_final_refs(fin, dup_idx, dup_refs);
+                    let dup_link = if input.identities {
+                        link_id(&fin.shell, key, dup_refs, scratch)
+                    } else {
+                        Key([0, 0])
+                    };
+                    if matches!(fin.srcs[dup_idx], Src::Image(_)) {
+                        self.pack_hits += 1;
+                    }
+                    let dup_code = decode(key, bytes, dup_refs).expect("validated pack record decodes for dup");
+                    done.push((dup_idx, Ok((dup_code, key, dup_link))));
+                }
+                done.push((index, Ok((code, key, link))));
+                return;
             }
             self.pack_misses += 1;
+            for &dup_idx in group_dups {
+                if matches!(fin.srcs[dup_idx], Src::Image(_)) {
+                    self.pack_misses += 1;
+                }
+            }
         }
 
         if input.store.get(key, &mut self.record)
             && let Ok(code) = decode(key, &self.record, &self.refs)
         {
-            self.hits += 1;
-            return Ok((code, key, link));
+            self.hits += 1 + group_dups.len();
+            for &dup_idx in group_dups {
+                let _ = fill_final_refs(fin, dup_idx, dup_refs);
+                let dup_link = if input.identities {
+                    link_id(&fin.shell, key, dup_refs, scratch)
+                } else {
+                    Key([0, 0])
+                };
+                let dup_code = decode(key, &self.record, dup_refs).expect("validated store record decodes for dup");
+                done.push((dup_idx, Ok((dup_code, key, dup_link))));
+            }
+            done.push((index, Ok((code, key, link))));
+            return;
         }
 
-        let code = match (src, input.upstream) {
+        let code_res = match (src, input.upstream) {
             (Src::Local(slot), _) => {
                 self.own_misses += 1;
-                self.compile_local_miss(fin, input, index, slot as usize, key)?
+                self.compile_local_miss(fin, input, index, slot as usize, key)
             }
             (Src::Image(source), Some(upstream)) => {
                 self.image_misses += 1;
-                self.compile_image_miss(fin, input, index, source as usize, upstream, key)?
+                self.compile_image_miss(fin, input, index, source as usize, upstream, key)
             }
             _ => {
-                return Err(LtoError::Miss {
-                    symbol: fin.shell.funcs[index].name.clone(),
-                });
+                if let Some(&local_dup) = group_dups.iter().find(|&&d| matches!(fin.srcs[d], Src::Local(_))) {
+                    let Src::Local(slot) = fin.srcs[local_dup] else {
+                        unreachable!();
+                    };
+                    let _ = fill_final_refs(fin, local_dup, &mut self.refs);
+                    self.own_misses += 1;
+                    match self.compile_local_miss(fin, input, local_dup, slot as usize, key) {
+                        Ok(local_code) => {
+                            self.mini.prepare_mini_pos();
+                            let mini_ref = &self.mini;
+                            let encoded_ok = encode(key, &local_code, |target| mini_ref.mini_pos_of(target), &mut self.record);
+                            if encoded_ok {
+                                input.store.put(key, &self.record);
+                            }
+                            let mut local_code = local_code;
+                            for reloc in &mut local_code.relocs {
+                                if let CodeTarget::Symbol(symbol) = &mut reloc.target {
+                                    let pos = mini_ref.mini_pos_of(*symbol).expect("mini code refers to its references") as usize;
+                                    *symbol = self.refs[pos];
+                                }
+                            }
+                            if let Some(CodeTarget::Symbol(symbol)) = &mut local_code.personality {
+                                let pos = mini_ref.mini_pos_of(*symbol).expect("mini code refers to its references") as usize;
+                                *symbol = self.refs[pos];
+                            }
+                            let _ = fill_final_refs(fin, index, dup_refs);
+                            let primary_code = if encoded_ok {
+                                decode(key, &self.record, dup_refs).expect("fresh record decodes")
+                            } else {
+                                remap_compiled(&local_code, &self.refs, dup_refs).expect("same-key remap")
+                            };
+                            self.hits += group_dups.len();
+                            for &dup_idx in group_dups {
+                                let _ = fill_final_refs(fin, dup_idx, dup_refs);
+                                let dup_link = if input.identities {
+                                    link_id(&fin.shell, key, dup_refs, scratch)
+                                } else {
+                                    Key([0, 0])
+                                };
+                                if dup_idx == local_dup {
+                                    done.push((dup_idx, Ok((local_code.clone(), key, dup_link))));
+                                } else {
+                                    let dup_code = if encoded_ok {
+                                        decode(key, &self.record, dup_refs).expect("fresh record decodes")
+                                    } else {
+                                        remap_compiled(&local_code, &self.refs, dup_refs).expect("same-key remap")
+                                    };
+                                    done.push((dup_idx, Ok((dup_code, key, dup_link))));
+                                }
+                            }
+                            done.push((index, Ok((primary_code, key, link))));
+                            return;
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Err(LtoError::Miss {
+                        symbol: fin.shell.funcs[index].name.clone(),
+                    })
+                }
+            }
+        };
+
+        let mut code = match code_res {
+            Ok(c) => c,
+            Err(err) => {
+                done.push((index, Err(err)));
+                return;
             }
         };
 
         self.mini.prepare_mini_pos();
         let mini_ref = &self.mini;
-        if encode(key, &code, |target| mini_ref.mini_pos_of(target), &mut self.record) {
+        let encoded_ok = encode(key, &code, |target| mini_ref.mini_pos_of(target), &mut self.record);
+        if encoded_ok {
             input.store.put(key, &self.record);
         }
         let refs_slice = &self.refs;
-        let to_final = |target: &CodeTarget| match target {
-            CodeTarget::Symbol(symbol) => {
+        for reloc in &mut code.relocs {
+            if let CodeTarget::Symbol(symbol) = &mut reloc.target {
                 let pos = mini_ref.mini_pos_of(*symbol).expect("mini code refers to its references") as usize;
-                CodeTarget::Symbol(refs_slice[pos])
+                *symbol = refs_slice[pos];
             }
-            CodeTarget::Extern(name) => CodeTarget::Extern(name.clone()),
-        };
-        let mapped = CompiledFunction {
-            relocs: code
-                .relocs
-                .iter()
-                .map(|reloc| CodeReloc {
-                    offset: reloc.offset,
-                    kind: reloc.kind,
-                    target: to_final(&reloc.target),
-                    addend: reloc.addend,
-                })
-                .collect(),
-            personality: code.personality.as_ref().map(to_final),
-            code: code.code,
-            align: code.align,
-            cfi: code.cfi,
-            call_sites: code.call_sites,
-        };
-        Ok((mapped, key, link))
+        }
+        if let Some(CodeTarget::Symbol(symbol)) = &mut code.personality {
+            let pos = mini_ref.mini_pos_of(*symbol).expect("mini code refers to its references") as usize;
+            *symbol = refs_slice[pos];
+        }
+        self.hits += group_dups.len();
+        for &dup_idx in group_dups {
+            let _ = fill_final_refs(fin, dup_idx, dup_refs);
+            let dup_link = if input.identities {
+                link_id(&fin.shell, key, dup_refs, scratch)
+            } else {
+                Key([0, 0])
+            };
+            let dup_code = if encoded_ok {
+                decode(key, &self.record, dup_refs).expect("fresh record decodes for dup")
+            } else {
+                remap_compiled(&code, &self.refs, dup_refs).expect("same-key remap")
+            };
+            done.push((dup_idx, Ok((dup_code, key, dup_link))));
+        }
+        done.push((index, Ok((code, key, link))));
     }
 
     fn compile_local_miss(
@@ -527,15 +634,17 @@ impl Worker {
         });
         self.mini.seed_refs(fin, index, &self.refs);
         let mut body = fin.local_bodies[slot].clone();
-        for inst in &mut body.insts {
-            match inst {
-                InstData::FuncAddr { func } => *func = self.mini.lookup_func(*func),
-                InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = self.mini.lookup_data(*data),
-                InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
-                    Callee::Direct(func) => *func = self.mini.lookup_func(*func),
-                    Callee::Indirect(sig) => *sig = self.mini.map_sig(&fin.local_sigs, *sig),
-                },
-                _ => {}
+        for &block in &body.layout {
+            for &inst_id in &body.blocks[block.index()].insts {
+                match &mut body.insts[inst_id.index()] {
+                    InstData::FuncAddr { func } => *func = self.mini.lookup_func(*func),
+                    InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = self.mini.lookup_data(*data),
+                    InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                        Callee::Direct(func) => *func = self.mini.lookup_func(*func),
+                        Callee::Indirect(sig) => *sig = self.mini.map_sig(&fin.local_sigs, *sig),
+                    },
+                    _ => {}
+                }
             }
         }
         self.mini.mini.funcs[0].body = Some(body);
@@ -561,30 +670,32 @@ impl Worker {
         });
         self.mini.seed_refs(fin, index, &self.refs);
         let mut body = upstream.funcs[source].body.clone().expect("upstream source has a body");
-        for inst in &mut body.insts {
-            match inst {
-                InstData::FuncAddr { func } => {
-                    let SymbolRef::Func(target) = fin.to_final(SymbolRef::Func(*func)) else {
-                        unreachable!();
-                    };
-                    *func = self.mini.lookup_func(target);
-                }
-                InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                    let SymbolRef::Data(target) = fin.to_final(SymbolRef::Data(*data)) else {
-                        unreachable!();
-                    };
-                    *data = self.mini.lookup_data(target);
-                }
-                InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
-                    Callee::Direct(func) => {
+        for &block in &body.layout {
+            for &inst_id in &body.blocks[block.index()].insts {
+                match &mut body.insts[inst_id.index()] {
+                    InstData::FuncAddr { func } => {
                         let SymbolRef::Func(target) = fin.to_final(SymbolRef::Func(*func)) else {
                             unreachable!();
                         };
                         *func = self.mini.lookup_func(target);
                     }
-                    Callee::Indirect(sig) => *sig = self.mini.map_sig(&upstream.sigs, *sig),
-                },
-                _ => {}
+                    InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
+                        let SymbolRef::Data(target) = fin.to_final(SymbolRef::Data(*data)) else {
+                            unreachable!();
+                        };
+                        *data = self.mini.lookup_data(target);
+                    }
+                    InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                        Callee::Direct(func) => {
+                            let SymbolRef::Func(target) = fin.to_final(SymbolRef::Func(*func)) else {
+                                unreachable!();
+                            };
+                            *func = self.mini.lookup_func(target);
+                        }
+                        Callee::Indirect(sig) => *sig = self.mini.map_sig(&upstream.sigs, *sig),
+                    },
+                    _ => {}
+                }
             }
         }
         self.mini.mini.funcs[0].body = Some(body);
@@ -690,31 +801,33 @@ fn remap_body(body: &mut Body, func_map: &[FuncId], data_map: &[DataId]) {
 }
 
 fn remap_body_to_final(body: &mut Body, func_of_m: &[u32], data_of_m: &[u32]) {
-    for inst in &mut body.insts {
-        match inst {
-            InstData::FuncAddr { func } => {
-                let id = func_of_m[func.index()];
-                assert!(id != DEAD, "live body refers only to live functions");
-                *func = FuncId(id);
+    for &block in &body.layout {
+        for &inst_id in &body.blocks[block.index()].insts {
+            match &mut body.insts[inst_id.index()] {
+                InstData::FuncAddr { func } => {
+                    let id = func_of_m[func.index()];
+                    assert!(id != DEAD, "live body refers only to live functions");
+                    *func = FuncId(id);
+                }
+                InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
+                    let id = data_of_m[data.index()];
+                    assert!(id != DEAD, "live body refers only to live datas");
+                    *data = DataId(id);
+                }
+                InstData::Call {
+                    callee: Callee::Direct(func),
+                    ..
+                }
+                | InstData::Invoke {
+                    callee: Callee::Direct(func),
+                    ..
+                } => {
+                    let id = func_of_m[func.index()];
+                    assert!(id != DEAD, "live body refers only to live functions");
+                    *func = FuncId(id);
+                }
+                _ => {}
             }
-            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                let id = data_of_m[data.index()];
-                assert!(id != DEAD, "live body refers only to live datas");
-                *data = DataId(id);
-            }
-            InstData::Call {
-                callee: Callee::Direct(func),
-                ..
-            }
-            | InstData::Invoke {
-                callee: Callee::Direct(func),
-                ..
-            } => {
-                let id = func_of_m[func.index()];
-                assert!(id != DEAD, "live body refers only to live functions");
-                *func = FuncId(id);
-            }
-            _ => {}
         }
     }
 }
@@ -1013,7 +1126,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
 
     let mut sigs = own.sigs.clone();
-    if input.context.opt == OptLevel::Speed && !image.inline_bodies.is_empty() && !own_func_ids.is_empty() {
+    if input.context.opt == OptLevel::Speed && !own_func_ids.is_empty() {
         let (thin_stats, specialized_ids) = optimize_cross_cgu(CrossCguInput {
             funcs: &mut funcs,
             datas: &mut datas,
@@ -1025,9 +1138,9 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             upstream_active: &upstream_active,
             threads,
         });
-        stats.thin_inlined = thin_stats.inlined as usize;
-        stats.thin_devirtualized = thin_stats.devirtualized as usize;
-        stats.thin_specialized = thin_stats.specialized as usize;
+        stats.thin_inlined = thin_stats.inlined;
+        stats.thin_devirtualized = thin_stats.devirtualized;
+        stats.thin_specialized = thin_stats.specialized;
         for _ in specialized_ids {
             srcs.push(Src::Local(u32::MAX));
         }
@@ -1144,9 +1257,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                     body_hash: image.funcs[u as usize].body_hash,
                     refs: image.refs_of(u as usize),
                     addr_taken: image.ref_addr_taken_of(u as usize),
-                    linkage: funcs[idx].linkage,
                     is_image: true,
-                    defined: true,
                 }),
                 Src::Local(_) => {
                     let slot = local_hash_slot[idx] as usize;
@@ -1155,9 +1266,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                         body_hash: hashed.body_hash,
                         refs: &hashed.refs,
                         addr_taken: &hashed.addr_taken,
-                        linkage: funcs[idx].linkage,
                         is_image: false,
-                        defined: true,
                     })
                 }
                 Src::None => None,
@@ -1166,11 +1275,12 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
         .collect();
 
     let dedup_res = deduplicate(
-        &func_infos,
+        &funcs,
         &mut datas,
+        &func_infos,
         &mut live_funcs,
-        &mut live_datas,
         &pinned_funcs,
+        &mut live_datas,
         &pinned_datas,
     );
     drop(func_infos);
@@ -1390,18 +1500,157 @@ fn finish_prepare<'a>(
     Ok(Prepared { fin, precompiled, stats })
 }
 
+fn group_for_generate(fin: &Final<'_>, threads: usize) -> (Vec<GenGroup>, Vec<usize>) {
+    let count = fin.shell.funcs.len();
+    let keyed: Vec<(usize, Key)> = if threads <= 1 || count <= 256 {
+        let keyer = Keyer::new();
+        let mut refs = Vec::new();
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            if !fin.defined[index] {
+                continue;
+            }
+            let (body_hash, addr_taken) = fill_final_refs(fin, index, &mut refs);
+            let key = keyer.finish(
+                body_hash,
+                refs.iter().zip(addr_taken.iter()).map(|(target, taken)| fin.decl(*target, *taken)),
+            );
+            out.push((index, key));
+        }
+        out
+    } else {
+        let chunk_size = (count / (threads * 4)).max(64);
+        let chunks = count.div_ceil(chunk_size);
+        let next = AtomicUsize::new(0);
+        let mut parts: Vec<Option<Vec<(usize, Key)>>> = (0..chunks).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.min(chunks))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let keyer = Keyer::new();
+                        let mut refs = Vec::new();
+                        let mut done = Vec::new();
+                        loop {
+                            let cid = next.fetch_add(1, Ordering::Relaxed);
+                            if cid >= chunks {
+                                break;
+                            }
+                            let start = cid * chunk_size;
+                            let end = (start + chunk_size).min(count);
+                            let mut local = Vec::with_capacity(end - start);
+                            for index in start..end {
+                                if !fin.defined[index] {
+                                    continue;
+                                }
+                                let (body_hash, addr_taken) = fill_final_refs(fin, index, &mut refs);
+                                let key = keyer.finish(
+                                    body_hash,
+                                    refs.iter().zip(addr_taken.iter()).map(|(target, taken)| fin.decl(*target, *taken)),
+                                );
+                                local.push((index, key));
+                            }
+                            done.push((cid, local));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for w in workers {
+                for (cid, local) in w.join().expect("LTO key worker panicked") {
+                    parts[cid] = Some(local);
+                }
+            }
+        });
+        let total: usize = parts.iter().filter_map(|p| p.as_ref()).map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for part in parts.into_iter().flatten() {
+            out.extend(part);
+        }
+        out
+    };
+
+    let mut key_to_group: HashMap<Key, usize, FxBuild> = HashMap::with_capacity_and_hasher(keyed.len(), FxBuild);
+    let mut group_first: Vec<usize> = Vec::with_capacity(keyed.len());
+    let mut group_keys: Vec<Key> = Vec::with_capacity(keyed.len());
+    let mut group_next: Vec<usize> = vec![usize::MAX; keyed.len()];
+    let mut group_tail: Vec<usize> = Vec::with_capacity(keyed.len());
+    for (pos, &(func_idx, key)) in keyed.iter().enumerate() {
+        if let Some(&gid) = key_to_group.get(&key) {
+            let prev = group_tail[gid];
+            group_next[prev] = pos;
+            group_tail[gid] = pos;
+        } else {
+            let gid = group_first.len();
+            key_to_group.insert(key, gid);
+            group_first.push(pos);
+            group_keys.push(key);
+            group_tail.push(pos);
+        }
+        let _ = func_idx;
+    }
+
+    let mut groups: Vec<GenGroup> = Vec::with_capacity(group_first.len());
+    let mut dups: Vec<usize> = Vec::with_capacity(keyed.len().saturating_sub(group_first.len()));
+    for (gid, &first_pos) in group_first.iter().enumerate() {
+        let mut primary = keyed[first_pos].0;
+        let d_start = dups.len() as u32;
+        let mut cur = group_next[first_pos];
+        if cur != usize::MAX && !matches!(fin.srcs[primary], Src::Image(_)) {
+            let mut img_pos = None;
+            let mut scan = cur;
+            while scan != usize::MAX {
+                if matches!(fin.srcs[keyed[scan].0], Src::Image(_)) {
+                    img_pos = Some(keyed[scan].0);
+                    break;
+                }
+                scan = group_next[scan];
+            }
+            if let Some(img_idx) = img_pos {
+                dups.push(primary);
+                primary = img_idx;
+                while cur != usize::MAX {
+                    let f = keyed[cur].0;
+                    if f != img_idx {
+                        dups.push(f);
+                    }
+                    cur = group_next[cur];
+                }
+            } else {
+                while cur != usize::MAX {
+                    dups.push(keyed[cur].0);
+                    cur = group_next[cur];
+                }
+            }
+        } else {
+            while cur != usize::MAX {
+                dups.push(keyed[cur].0);
+                cur = group_next[cur];
+            }
+        }
+        let d_end = dups.len() as u32;
+        groups.push(GenGroup {
+            key: group_keys[gid],
+            primary,
+            dups_start: d_start,
+            dups_end: d_end,
+        });
+    }
+    (groups, dups)
+}
+
 pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Generated, LtoError> {
     let fin = &prepared.fin;
     let stats = &mut prepared.stats;
     let count = fin.shell.funcs.len();
+    let (groups, dups) = group_for_generate(fin, input.threads);
+    let group_count = groups.len();
     let next = AtomicUsize::new(0);
     let mut parts: Vec<(Vec<Done>, [usize; 5])> = Vec::new();
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..input.threads.clamp(1, count.max(1)))
+        let workers: Vec<_> = (0..input.threads.clamp(1, group_count.max(1)))
             .map(|_| {
                 scope.spawn(|| {
                     let mut worker = Worker {
-                        keyer: Keyer::new(),
                         record: Vec::new(),
                         refs: Vec::new(),
                         generator: None,
@@ -1413,17 +1662,15 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                         pack_misses: 0,
                     };
                     let mut scratch: Vec<u8> = Vec::new();
+                    let mut dup_refs: Vec<SymbolRef> = Vec::new();
                     let mut done: Vec<Done> = Vec::new();
                     loop {
                         let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
-                        if start >= count {
+                        if start >= group_count {
                             break;
                         }
-                        for index in start..(start + CHUNK_FUNCTIONS).min(count) {
-                            if !fin.defined[index] {
-                                continue;
-                            }
-                            done.push((index, worker.generate(fin, input, index, &mut scratch)));
+                        for group in &groups[start..(start + CHUNK_FUNCTIONS).min(group_count)] {
+                            worker.generate_group(fin, input, group, &dups, &mut scratch, &mut dup_refs, &mut done);
                         }
                     }
                     (

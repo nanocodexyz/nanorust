@@ -1,4 +1,4 @@
-use crate::thin::ThinSummary;
+use crate::thin::{RetInfo, THIN_FLAG_HAS_BODY, ThinSummary};
 use nanorust_backend::{ObjectRelocKind, Precompiled, PrecompiledReloc};
 use nanorust_fncache::Key;
 use nanorust_ir::{
@@ -91,6 +91,7 @@ impl Writer {
         self.bytes.extend_from_slice(&key.to_bytes());
     }
 
+    #[inline(always)]
     pub fn symbol(&mut self, target: SymbolRef) {
         match target {
             SymbolRef::Func(func) => {
@@ -104,13 +105,28 @@ impl Writer {
         }
     }
 
+    #[inline(always)]
+    pub fn symbol_with_flag(&mut self, target: SymbolRef, flag: bool) {
+        let bit = u8::from(flag) << 1;
+        match target {
+            SymbolRef::Func(func) => {
+                self.u8(bit);
+                self.uv32(func.0);
+            }
+            SymbolRef::Data(data) => {
+                self.u8(1 | bit);
+                self.uv32(data.0);
+            }
+        }
+    }
+
     pub fn index_of<T: PartialEq>(&mut self, slice: &[T], value: &T) {
         let index = slice.iter().position(|candidate| candidate == value).expect("enum value in ALL");
         self.u8(index as u8);
     }
 
     pub fn signature(&mut self, sig: &Signature) {
-        self.index_of(CallConv::ALL, &sig.call_conv);
+        self.u8(sig.call_conv as u8);
         self.uv32(sig.params.len() as u32);
         for param in &sig.params {
             self.abi_param(param);
@@ -129,7 +145,7 @@ impl Writer {
     }
 
     fn abi_param(&mut self, param: &AbiParam) {
-        self.index_of(Type::ALL, &param.ty);
+        self.u8(param.ty as u8);
         match param.kind {
             ParamKind::Plain => self.u8(0),
             ParamKind::Zext => self.u8(1),
@@ -150,8 +166,8 @@ impl Writer {
 
     pub fn data(&mut self, data: &Data) {
         self.bytes(data.name.as_bytes());
-        self.index_of(Linkage::ALL, &data.linkage);
-        self.index_of(Visibility::ALL, &data.visibility);
+        self.u8(data.linkage as u8);
+        self.u8(data.visibility as u8);
         self.uv32(data.align);
         self.u8((u8::from(data.mutable)) | (u8::from(data.tls) << 1));
         match &data.section {
@@ -198,7 +214,31 @@ impl Writer {
         self.uv32(summary.cost);
         self.u8(summary.flags);
         self.uv(summary.const_param_mask);
-        self.body(&summary.body);
+        self.uv(summary.unused_param_mask);
+        match summary.ret_info {
+            RetInfo::None => self.u8(0),
+            RetInfo::ConstInt(ty, imm) => {
+                self.u8(1);
+                self.u8(ty as u8);
+                self.u128(imm);
+            }
+            RetInfo::ConstFunc(func) => {
+                self.u8(2);
+                self.uv32(func.0);
+            }
+            RetInfo::ConstData(data, offset) => {
+                self.u8(3);
+                self.uv32(data.0);
+                self.iv(i64::from(offset));
+            }
+            RetInfo::Param(idx) => {
+                self.u8(4);
+                self.u8(idx);
+            }
+        }
+        if (summary.flags & THIN_FLAG_HAS_BODY) != 0 {
+            self.body(&summary.body);
+        }
     }
 
     fn values(&mut self, values: &[Value]) {
@@ -228,8 +268,7 @@ impl Writer {
 
     #[inline(always)]
     fn mem_flags(&mut self, flags: MemFlags) {
-        self.u8(flags.align_log2);
-        self.u8(u8::from(flags.volatile));
+        self.u8((flags.align_log2 & 0x7f) | (u8::from(flags.volatile) << 7));
     }
 
     fn inst(&mut self, inst: &InstData) {
@@ -661,10 +700,22 @@ impl<'a> Reader<'a> {
         Ok(Key::from_bytes(bytes))
     }
 
+    #[inline(always)]
     pub fn symbol(&mut self) -> Result<SymbolRef, String> {
         match self.u8()? {
             0 => Ok(SymbolRef::Func(FuncId(self.uv32()?))),
             1 => Ok(SymbolRef::Data(DataId(self.uv32()?))),
+            other => Err(format!("LTO image bad symbol tag {other}")),
+        }
+    }
+
+    #[inline(always)]
+    pub fn symbol_with_flag(&mut self) -> Result<(SymbolRef, bool), String> {
+        let tag = self.u8()?;
+        let flag = (tag & 2) != 0;
+        match tag & !2 {
+            0 => Ok((SymbolRef::Func(FuncId(self.uv32()?)), flag)),
+            1 => Ok((SymbolRef::Data(DataId(self.uv32()?)), flag)),
             other => Err(format!("LTO image bad symbol tag {other}")),
         }
     }
@@ -792,12 +843,27 @@ impl<'a> Reader<'a> {
         let cost = self.uv32()?;
         let flags = self.u8()?;
         let const_param_mask = self.uv()?;
-        let body = self.body()?;
+        let unused_param_mask = self.uv()?;
+        let ret_info = match self.u8()? {
+            0 => RetInfo::None,
+            1 => RetInfo::ConstInt(self.read_index(Type::ALL, "type")?, self.u128()?),
+            2 => RetInfo::ConstFunc(FuncId(self.uv32()?)),
+            3 => RetInfo::ConstData(DataId(self.uv32()?), self.i32()?),
+            4 => RetInfo::Param(self.u8()?),
+            other => return Err(format!("LTO image bad ret_info tag {other}")),
+        };
+        let body = if (flags & THIN_FLAG_HAS_BODY) != 0 {
+            self.body()?
+        } else {
+            Body::default()
+        };
         Ok(ThinSummary {
             func,
             cost,
             flags,
             const_param_mask,
+            unused_param_mask,
+            ret_info,
             body,
         })
     }
@@ -831,14 +897,13 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline(always)]
     fn mem_flags(&mut self) -> Result<MemFlags, String> {
-        let align_log2 = self.u8()?;
-        let volatile = match self.u8()? {
-            0 => false,
-            1 => true,
-            other => return Err(format!("LTO image bad mem flag {other}")),
-        };
-        Ok(MemFlags { align_log2, volatile })
+        let byte = self.u8()?;
+        Ok(MemFlags {
+            align_log2: byte & 0x7f,
+            volatile: (byte & 0x80) != 0,
+        })
     }
 
     fn inst(&mut self) -> Result<InstData, String> {

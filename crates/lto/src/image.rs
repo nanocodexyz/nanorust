@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const IMAGE_MAGIC: &[u8; 8] = b"NRLTOIMG";
-pub const IMAGE_VERSION: u32 = 6;
+pub const IMAGE_VERSION: u32 = 7;
 pub const CHUNK_ITEMS: usize = 512;
 pub const EMPTY_SLOT: u32 = u32::MAX;
 const DATA_TAG: u32 = 1 << 31;
@@ -18,8 +18,25 @@ fn table_size(symbols: usize) -> usize {
     (symbols * 2).max(2).next_power_of_two()
 }
 
+#[inline(always)]
 fn name_hash(name: &str) -> u64 {
-    nanorust_fncache::digest(name.as_bytes()).0[0]
+    let mut h = 0x517cc1b727220a95u64 ^ (name.len() as u64);
+    let bytes = name.as_bytes();
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        h = (h ^ word).wrapping_mul(0x9e3779b97f4a7c15);
+        h ^= h >> 31;
+    }
+    if !rest.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rest.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = (h ^ tail).wrapping_mul(0x9e3779b97f4a7c15);
+        h ^= h >> 31;
+    }
+    h
 }
 
 fn encode_symbol(target: SymbolRef) -> u32 {
@@ -58,7 +75,9 @@ fn lookup_in<'a>(names: &[u32], name: &str, name_of: impl Fn(SymbolRef) -> &'a s
 }
 
 fn build_name_table(funcs: &[ShellFunc], datas: &[Data]) -> Vec<u32> {
-    let mut table = vec![EMPTY_SLOT; table_size(funcs.len() + datas.len())];
+    let non_local =
+        funcs.iter().filter(|f| f.linkage != Linkage::Local).count() + datas.iter().filter(|d| d.linkage != Linkage::Local).count();
+    let mut table = vec![EMPTY_SLOT; table_size(non_local)];
     let mask = table.len() - 1;
     let mut insert = |name: &str, target: SymbolRef| {
         let mut slot = name_hash(name) as usize & mask;
@@ -328,18 +347,17 @@ pub fn encode_image(image: &Image, chunk_items: usize, threads: usize) -> Vec<u8
             let func = &image.funcs[index];
             writer.bytes(func.name.as_bytes());
             writer.uv32(func.sig);
-            writer.index_of(Linkage::ALL, &func.linkage);
-            writer.index_of(Visibility::ALL, &func.visibility);
+            writer.u8(func.linkage as u8);
+            writer.u8(func.visibility as u8);
             writer.uv(func.target_features);
-            writer.index_of(InlineHint::ALL, &func.inline);
+            writer.u8(func.inline as u8);
             writer.u8((u8::from(func.cold)) | (u8::from(func.has_body) << 1));
             writer.key(func.body_hash);
             let refs = image.refs_of(index);
             let taken = image.ref_addr_taken_of(index);
             writer.uv32(refs.len() as u32);
             for (target, &addr) in refs.iter().zip(taken) {
-                writer.symbol(*target);
-                writer.u8(u8::from(addr));
+                writer.symbol_with_flag(*target, addr);
             }
         }
     });
@@ -418,8 +436,9 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
             let body_hash = chunk.key()?;
             let refs_len = chunk.uv32()?;
             for _ in 0..refs_len {
-                refs.push(chunk.symbol()?);
-                taken.push(chunk.u8()? != 0);
+                let (sym, addr) = chunk.symbol_with_flag()?;
+                refs.push(sym);
+                taken.push(addr);
             }
             funcs.push(ShellFunc {
                 name,
