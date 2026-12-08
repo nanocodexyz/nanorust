@@ -398,29 +398,43 @@ fn compile_and_install(
     verify_function(&state.module, func).map_err(JitError::Verify)?;
     let (code_addr, tier) = match mode {
         CompileMode::Lazy | CompileMode::Patch => {
+            let mut direct_addr: Option<Result<usize, JitError>> = None;
             let hit = {
                 let EngineState {
                     module,
+                    arena,
                     scratch_code,
                     scratch_relocs,
                     ..
                 } = state;
                 nanorust_template::compile_function_borrowed(module, func, |code, relocs| {
-                    scratch_code.clear();
-                    scratch_code.extend_from_slice(code);
-                    scratch_relocs.clear();
-                    scratch_relocs.extend_from_slice(relocs);
+                    if relocs.is_empty() {
+                        let res = arena.emit_code(code.len(), 16, |dst, _| {
+                            dst.copy_from_slice(code);
+                            Ok::<(), JitError>(())
+                        });
+                        direct_addr = Some(res);
+                    } else {
+                        scratch_code.clear();
+                        scratch_code.extend_from_slice(code);
+                        scratch_relocs.clear();
+                        scratch_relocs.extend_from_slice(relocs);
+                    }
                 })
                 .is_ok()
             };
             if hit {
                 state.template_hits += 1;
-                let scratch_code = std::mem::take(&mut state.scratch_code);
-                let scratch_relocs = std::mem::take(&mut state.scratch_relocs);
-                let addr_res = emit_relocated_slice(state, &inner.stub_addrs, &scratch_code, &scratch_relocs);
-                state.scratch_code = scratch_code;
-                state.scratch_relocs = scratch_relocs;
-                (addr_res?, Tier::Template)
+                if let Some(addr_res) = direct_addr {
+                    (addr_res?, Tier::Template)
+                } else {
+                    let scratch_code = std::mem::take(&mut state.scratch_code);
+                    let scratch_relocs = std::mem::take(&mut state.scratch_relocs);
+                    let addr_res = emit_relocated_slice(state, &inner.stub_addrs, &scratch_code, &scratch_relocs);
+                    state.scratch_code = scratch_code;
+                    state.scratch_relocs = scratch_relocs;
+                    (addr_res?, Tier::Template)
+                }
             } else {
                 let code = state
                     .x86
@@ -496,46 +510,48 @@ fn compile_and_install(
 
 fn optimize_body(module: &Module, func: FuncId, body: &mut Body) {
     let noalias = noalias_params(module, func);
-    let early_passes = [
-        Pass::Cfg,
-        Pass::Fold,
-        Pass::Sroa,
-        Pass::Fold,
-        Pass::Gvn,
-        Pass::Dce,
-        Pass::Cfg,
-        Pass::Compact,
-    ];
-    for pass in early_passes {
-        run_function_pass(module, body, pass, &noalias);
+    run_function_pass(module, body, Pass::Cfg, &noalias);
+    let mut dirty = run_function_pass(module, body, Pass::Fold, &noalias);
+    if !body.slots.is_empty() && run_function_pass(module, body, Pass::Sroa, &noalias) {
+        dirty |= run_function_pass(module, body, Pass::Fold, &noalias);
+    }
+    dirty |= run_function_pass(module, body, Pass::Gvn, &noalias);
+    dirty |= run_function_pass(module, body, Pass::Dce, &noalias);
+    if dirty {
+        run_function_pass(module, body, Pass::Cfg, &noalias);
     }
     if body.layout.len() > 1 {
-        let mut changed = run_function_pass(module, body, Pass::Cond, &noalias);
+        let mut need_cleanup = run_function_pass(module, body, Pass::Cond, &noalias);
         if run_function_pass(module, body, Pass::Thread, &noalias) {
-            for pass in early_passes {
+            for pass in [Pass::Cfg, Pass::Fold, Pass::Gvn, Pass::Dce, Pass::Cfg] {
                 run_function_pass(module, body, pass, &noalias);
             }
-            run_function_pass(module, body, Pass::Cond, &noalias);
-            changed = true;
-        }
-        if run_function_pass(module, body, Pass::Unroll, &noalias) {
-            for pass in early_passes {
-                run_function_pass(module, body, pass, &noalias);
-            }
-            changed |= run_function_pass(module, body, Pass::Cond, &noalias);
+            need_cleanup = run_function_pass(module, body, Pass::Cond, &noalias);
         }
         let hoisted = run_function_pass(module, body, Pass::Licm, &noalias);
-        changed |= hoisted;
-        changed |= run_function_pass(module, body, Pass::Fill, &noalias);
         if hoisted {
-            run_function_pass(module, body, Pass::Sroa, &noalias);
+            need_cleanup = true;
+            if !body.slots.is_empty() {
+                run_function_pass(module, body, Pass::Sroa, &noalias);
+            }
         }
-        if changed {
-            for pass in [Pass::Fold, Pass::Gvn, Pass::Dce, Pass::Cfg, Pass::Compact] {
+        if run_function_pass(module, body, Pass::Unroll, &noalias) {
+            for pass in [Pass::Fold, Pass::Gvn, Pass::Dce, Pass::Cfg] {
+                run_function_pass(module, body, pass, &noalias);
+            }
+            need_cleanup = run_function_pass(module, body, Pass::Cond, &noalias);
+        }
+        let has_store = body.insts.iter().any(|inst| matches!(inst, nanorust_ir::InstData::Store { .. }));
+        if has_store {
+            need_cleanup |= run_function_pass(module, body, Pass::Fill, &noalias);
+        }
+        if need_cleanup {
+            for pass in [Pass::Fold, Pass::Gvn, Pass::Dce, Pass::Cfg] {
                 run_function_pass(module, body, pass, &noalias);
             }
         }
     }
+    run_function_pass(module, body, Pass::Compact, &noalias);
 }
 
 fn emit_relocated_slice(state: &mut EngineState, stub_addrs: &[usize], code: &[u8], relocs: &[CodeReloc]) -> Result<usize, JitError> {
@@ -1028,6 +1044,7 @@ impl Engine {
     }
 
     pub fn with_config(module: Module, custom_symbols: BTreeMap<String, usize>, config: JitConfig) -> Result<Engine, JitError> {
+        nanorust_template::prewarm_hot_stencils();
         verify_decls(&module).map_err(JitError::Verify)?;
         let engine_id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         let funcs_len = module.funcs.len();
@@ -1092,7 +1109,7 @@ impl Engine {
             state: Mutex::new(EngineState {
                 module,
                 arena,
-                x86: None,
+                x86: Some(X86Compiler::new()),
                 scratch_code: Vec::new(),
                 scratch_relocs: Vec::new(),
                 custom_symbols,

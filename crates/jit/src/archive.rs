@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use crate::JitError;
 use crate::table::{IntMap, find_nul, fx_hash_bytes};
 
@@ -29,6 +31,38 @@ const EMPTY_SLOT: SymSlot = SymSlot {
     member_off: 0,
 };
 
+const ARCHIVE_CACHE_MAX: usize = 8;
+
+struct CachedSymIndex {
+    raw_len: usize,
+    table_len: usize,
+    sym_count: usize,
+    is_64: bool,
+    digest: (u64, u64),
+    slots: Arc<[SymSlot]>,
+}
+
+static ARCHIVE_INDEX_CACHE: Mutex<Vec<CachedSymIndex>> = Mutex::new(Vec::new());
+
+#[inline]
+fn fast_table_digest(bytes: &[u8]) -> (u64, u64) {
+    let mut h0 = 0x517cc1b727220a95u64 ^ (bytes.len() as u64);
+    let mut h1 = 0x9e3779b97f4a7c15u64 ^ ((bytes.len() as u64).rotate_left(17));
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let a = u64::from_le_bytes(chunk[0..8].try_into().expect("8"));
+        let b = u64::from_le_bytes(chunk[8..16].try_into().expect("8"));
+        h0 = (h0.rotate_left(5) ^ a).wrapping_mul(0x517cc1b727220a95);
+        h1 = (h1.rotate_left(7) ^ b).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    for &b in rem {
+        h0 = (h0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+    }
+    h0 ^= h1.rotate_left(23);
+    h1 ^= h0.rotate_right(19);
+    (h0, h1)
+}
+
 pub struct Archive<'a> {
     pub members: Vec<ArchiveMember<'a>>,
     pub indexed: bool,
@@ -38,7 +72,7 @@ pub struct Archive<'a> {
     sym_count: usize,
     lazy: bool,
     built: bool,
-    slots: Vec<SymSlot>,
+    slots: Arc<[SymSlot]>,
     manual_entries: Vec<(&'a [u8], usize)>,
     manual_slots: Vec<u32>,
     member_by_off: IntMap<usize>,
@@ -95,6 +129,19 @@ impl<'a> Archive<'a> {
         if count == 0 {
             return;
         }
+        let digest = fast_table_digest(table);
+        if let Ok(cache) = ARCHIVE_INDEX_CACHE.lock()
+            && let Some(hit) = cache.iter().find(|entry| {
+                entry.raw_len == self.raw.len()
+                    && entry.table_len == table.len()
+                    && entry.sym_count == count
+                    && entry.is_64 == is_64
+                    && entry.digest == digest
+            })
+        {
+            self.slots = Arc::clone(&hit.slots);
+            return;
+        }
         let entry_bytes = if is_64 { 8 } else { 4 };
         let offsets_start = entry_bytes;
         let strings = &table[self.sym_strings_start..];
@@ -137,7 +184,21 @@ impl<'a> Archive<'a> {
                 slot = (slot + 1) & mask;
             }
         }
-        self.slots = slots;
+        let shared: Arc<[SymSlot]> = Arc::from(slots);
+        if let Ok(mut cache) = ARCHIVE_INDEX_CACHE.lock() {
+            if cache.len() >= ARCHIVE_CACHE_MAX {
+                cache.remove(0);
+            }
+            cache.push(CachedSymIndex {
+                raw_len: self.raw.len(),
+                table_len: table.len(),
+                sym_count: count,
+                is_64,
+                digest,
+                slots: Arc::clone(&shared),
+            });
+        }
+        self.slots = shared;
     }
 
     fn materialize_member(&mut self, header_offset: usize) -> Option<usize> {
@@ -345,7 +406,7 @@ pub fn parse_archive_indexed(bytes: &[u8]) -> Result<Archive<'_>, JitError> {
             sym_count,
             lazy: true,
             built: false,
-            slots: Vec::new(),
+            slots: Arc::from([] as [SymSlot; 0]),
             manual_entries: Vec::new(),
             manual_slots: Vec::new(),
             member_by_off: IntMap::new(),
@@ -469,7 +530,7 @@ fn parse_archive_eager(bytes: &[u8]) -> Result<Archive<'_>, JitError> {
         sym_count,
         lazy: false,
         built: false,
-        slots: Vec::new(),
+        slots: Arc::from([] as [SymSlot; 0]),
         manual_entries: Vec::new(),
         manual_slots: Vec::new(),
         member_by_off,

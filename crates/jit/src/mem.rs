@@ -2,6 +2,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use crate::JitError;
@@ -19,6 +20,13 @@ const MAP_SHARED: i32 = 0x01;
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_POPULATE: i32 = 0x08000;
+const RECYCLE_POOL_MAX: usize = 4;
+const RECYCLE_ARENA_MAX_BYTES: usize = 4 * 1024 * 1024;
+const RECYCLE_SLAB_MAX_BYTES: usize = 1024 * 1024;
+
+static RECYCLED_ARENAS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static RECYCLED_SLABS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 const SC_PAGESIZE: i32 = 30;
 const SYS_MEMFD_CREATE: i64 = 319;
 const MFD_CLOEXEC: u32 = 1;
@@ -151,7 +159,31 @@ impl Arena {
     pub fn reserve_rw(capacity_bytes: usize) -> Result<Arena, JitError> {
         let page = page_bytes();
         let capacity = capacity_bytes.max(page).next_multiple_of(page);
-        let base = unsafe { mmap(null_mut(), capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+        if capacity <= RECYCLE_ARENA_MAX_BYTES
+            && let Ok(mut pool) = RECYCLED_ARENAS.lock()
+            && let Some(pos) = pool
+                .iter()
+                .position(|&(_, cap)| cap >= capacity && cap <= capacity.saturating_mul(4).max(256 * 1024))
+        {
+            let (addr, cap) = pool.swap_remove(pos);
+            return Ok(Arena {
+                base: addr as *mut u8,
+                capacity_bytes: cap,
+                used_bytes: 0,
+                page_bytes: page,
+                already_rw: true,
+                dual_disabled: false,
+                slabs: Vec::new(),
+                rw_bump_ptr: null_mut(),
+                rw_bump_used: 0,
+                rw_bump_cap: 0,
+            });
+        }
+        let mut flags = MAP_PRIVATE | MAP_ANONYMOUS;
+        if capacity <= 512 * 1024 {
+            flags |= MAP_POPULATE;
+        }
+        let base = unsafe { mmap(null_mut(), capacity, PROT_READ | PROT_WRITE, flags, -1, 0) };
         if base.is_null() || base as usize == usize::MAX {
             return Err(JitError::MmapFailed { bytes: capacity });
         }
@@ -167,6 +199,94 @@ impl Arena {
             rw_bump_used: 0,
             rw_bump_cap: 0,
         })
+    }
+
+    pub fn from_dual_slab(bytes: usize) -> Result<(Arena, *mut u8, usize), JitError> {
+        let page = page_bytes();
+        let slab_len = bytes.max(page).next_multiple_of(page);
+        if slab_len <= RECYCLE_SLAB_MAX_BYTES
+            && let Ok(mut pool) = RECYCLED_SLABS.lock()
+            && let Some(pos) = pool
+                .iter()
+                .position(|&(_, _, cap)| cap >= slab_len && cap <= slab_len.saturating_mul(4).max(256 * 1024))
+        {
+            let (rw_addr, rx_addr, cap) = pool.swap_remove(pos);
+            let arena = Arena {
+                base: null_mut(),
+                capacity_bytes: 0,
+                used_bytes: 0,
+                page_bytes: page,
+                already_rw: false,
+                dual_disabled: false,
+                slabs: vec![DualSlab {
+                    rw_base: rw_addr as *mut u8,
+                    rx_base: rx_addr,
+                    len: cap,
+                    used: bytes,
+                }],
+                rw_bump_ptr: null_mut(),
+                rw_bump_used: 0,
+                rw_bump_cap: 0,
+            };
+            return Ok((arena, rw_addr as *mut u8, rx_addr));
+        }
+        let fd = unsafe { syscall(SYS_MEMFD_CREATE, c"nanorust-elf".as_ptr(), MFD_CLOEXEC) as i32 };
+        if fd < 0 {
+            return Err(JitError::MmapFailed { bytes: slab_len });
+        }
+        if unsafe { ftruncate(fd, slab_len as i64) } != 0 {
+            unsafe { close(fd) };
+            return Err(JitError::MmapFailed { bytes: slab_len });
+        }
+        let rw_flags = if slab_len <= 512 * 1024 {
+            MAP_SHARED | MAP_POPULATE
+        } else {
+            MAP_SHARED
+        };
+        let rw = unsafe { mmap(null_mut(), slab_len, PROT_READ | PROT_WRITE, rw_flags, fd, 0) };
+        if rw.is_null() || rw as usize == usize::MAX {
+            unsafe { close(fd) };
+            return Err(JitError::MmapFailed { bytes: slab_len });
+        }
+        let rx = unsafe { mmap(null_mut(), slab_len, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) };
+        unsafe { close(fd) };
+        if rx.is_null() || rx as usize == usize::MAX {
+            unsafe { munmap(rw, slab_len) };
+            return Err(JitError::MmapFailed { bytes: slab_len });
+        }
+        let rx_addr = rx as usize;
+        let arena = Arena {
+            base: null_mut(),
+            capacity_bytes: 0,
+            used_bytes: 0,
+            page_bytes: page,
+            already_rw: false,
+            dual_disabled: false,
+            slabs: vec![DualSlab {
+                rw_base: rw,
+                rx_base: rx_addr,
+                len: slab_len,
+                used: bytes,
+            }],
+            rw_bump_ptr: null_mut(),
+            rw_bump_used: 0,
+            rw_bump_cap: 0,
+        };
+        Ok((arena, rw, rx_addr))
+    }
+
+    pub fn prewarm_patch_slab(&mut self) -> Result<(), JitError> {
+        if !self.dual_disabled && self.slabs.is_empty() {
+            let _ = self.alloc_dual_slab(64 * 1024)?;
+        }
+        if self.rw_bump_cap == 0 {
+            let ptr = self.alloc_rw_bump(8, 8)?;
+            unsafe {
+                ptr.write_volatile(0);
+            }
+            self.rw_bump_used = 0;
+        }
+        Ok(())
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -245,6 +365,12 @@ impl Arena {
         if rw.is_null() || rw as usize == usize::MAX {
             self.dual_disabled = true;
             return Ok(false);
+        }
+        unsafe {
+            rw.write_volatile(0);
+            if slab_len > page {
+                rw.add(page).write_volatile(0);
+            }
         }
         self.used_bytes = start + slab_len;
         self.slabs.push(DualSlab {
@@ -357,6 +483,46 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        if self.base.is_null() && self.slabs.len() == 1 {
+            let slab = &self.slabs[0];
+            if !slab.rw_base.is_null()
+                && slab.rx_base != 0
+                && slab.len > 0
+                && slab.len <= RECYCLE_SLAB_MAX_BYTES
+                && let Ok(mut pool) = RECYCLED_SLABS.lock()
+                && pool.len() < RECYCLE_POOL_MAX
+            {
+                pool.push((slab.rw_base as usize, slab.rx_base, slab.len));
+                self.slabs.clear();
+                return;
+            }
+            if !slab.rw_base.is_null() && slab.len > 0 {
+                let _ = unsafe { munmap(slab.rw_base, slab.len) };
+            }
+            if slab.rx_base != 0 && slab.len > 0 {
+                let _ = unsafe { munmap(slab.rx_base as *mut u8, slab.len) };
+            }
+            self.slabs.clear();
+            return;
+        }
+        if self.already_rw
+            && self.slabs.is_empty()
+            && !self.base.is_null()
+            && self.capacity_bytes <= RECYCLE_ARENA_MAX_BYTES
+            && let Ok(mut pool) = RECYCLED_ARENAS.lock()
+            && pool.len() < RECYCLE_POOL_MAX
+        {
+            let reset_ok = if self.used_bytes > 0 {
+                unsafe { mprotect(self.base, self.used_bytes, PROT_READ | PROT_WRITE) == 0 }
+            } else {
+                true
+            };
+            if reset_ok {
+                pool.push((self.base as usize, self.capacity_bytes));
+                self.base = null_mut();
+                return;
+            }
+        }
         for slab in &self.slabs {
             if !slab.rw_base.is_null() && slab.len > 0 {
                 let _ = unsafe { munmap(slab.rw_base, slab.len) };

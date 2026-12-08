@@ -136,6 +136,7 @@ pub(crate) struct ParsedGroup<'a> {
     pub members: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ParsedSection {
     pub name_off: u32,
     pub kind: u32,
@@ -153,6 +154,7 @@ pub(crate) struct ParsedSection {
     pub priority: u32,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ParsedSymbol<'a> {
     pub name: &'a str,
     pub name_off: u32,
@@ -163,6 +165,7 @@ pub(crate) struct ParsedSymbol<'a> {
     pub size: u64,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ParsedRela {
     pub offset: usize,
     pub sym_idx: usize,
@@ -173,6 +176,7 @@ pub(crate) struct ParsedRela {
 pub(crate) struct ParsedObject<'a> {
     pub sections: Vec<ParsedSection>,
     pub symbols: Vec<ParsedSymbol<'a>>,
+    pub first_global: usize,
     pub shstrtab: &'a [u8],
     pub strtab: &'a [u8],
     pub rela_for_sec: Vec<u32>,
@@ -424,9 +428,11 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
         &[]
     };
     let mut symbols = Vec::new();
+    let mut first_global = 0usize;
     let mut strtab_slice: &[u8] = &[];
     if let Some(symtab_idx) = sections.iter().position(|s| s.kind == SHT_SYMTAB) {
         let symtab = &sections[symtab_idx];
+        first_global = symtab.info as usize;
         let strtab = sections
             .get(symtab.link as usize)
             .ok_or_else(|| elf_err("missing strtab for symtab"))?;
@@ -515,9 +521,14 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
             extra_rela_secs.push((target_section as u32, sec_idx as u32));
         }
     }
+    first_global = first_global.min(symbols.len());
+    if first_global > 0 && symbols[..first_global].iter().any(|s| s.bind != STB_LOCAL) {
+        first_global = 0;
+    }
     Ok(ParsedObject {
         sections,
         symbols,
+        first_global,
         shstrtab,
         strtab: strtab_slice,
         rela_for_sec,
@@ -991,24 +1002,41 @@ impl ElfModule {
         let plt_cap = plt_need.max(1);
         let plt_off = align_up(rx_size, 16);
         let rx_total = plt_off + plt_cap * PLT_STUB_BYTES;
-        let mut arena = if patchable {
-            Arena::reserve(ARENA_BYTES_DEFAULT)?
-        } else {
-            let page = page_bytes();
-            let rx_pages = rx_total.max(1).next_multiple_of(page);
-            let ro_pages = if ro_size > 0 { ro_size.next_multiple_of(page) } else { 0 };
-            let rw_pages = rw_size.max(1).next_multiple_of(page);
-            let tls_pages = if tls_size > 0 && !has_tpoff32 {
-                tls_size.next_multiple_of(page)
+        let dual_mode = !patchable && !has_tpoff32 && got_off == 0 && common_offsets.is_empty() && tls_size == 0 && tls_desc_need == 0;
+        let (mut arena, rx_ptr, rx_aligned, ro_region, rw_ptr, rw_delta) = if dual_mode {
+            let rx_part = align_up(rx_total.max(1), 16);
+            let ro_part = align_up(ro_size, 16);
+            let got_part = align_up(rw_size.max(1), 16);
+            let (arena, slab_rw, slab_rx) = Arena::from_dual_slab(rx_part + ro_part + got_part)?;
+            let ro_reg = if ro_size > 0 {
+                Some((unsafe { slab_rw.add(rx_part) }, ro_part))
             } else {
-                0
+                None
             };
-            Arena::reserve_rw(rx_pages + ro_pages + rw_pages + tls_pages)?
+            let rw_p = unsafe { slab_rw.add(rx_part + ro_part) };
+            let delta = (slab_rw as usize).wrapping_sub(slab_rx);
+            (arena, slab_rw, rx_part, ro_reg, rw_p, delta)
+        } else {
+            let mut arena = if patchable {
+                Arena::reserve(ARENA_BYTES_DEFAULT)?
+            } else {
+                let page = page_bytes();
+                let rx_pages = rx_total.max(1).next_multiple_of(page);
+                let ro_pages = if ro_size > 0 { ro_size.next_multiple_of(page) } else { 0 };
+                let rw_pages = rw_size.max(1).next_multiple_of(page);
+                let tls_pages = if tls_size > 0 && !has_tpoff32 {
+                    tls_size.next_multiple_of(page)
+                } else {
+                    0
+                };
+                Arena::reserve_rw(rx_pages + ro_pages + rw_pages + tls_pages)?
+            };
+            let (rx_p, rx_al) = arena.alloc_rw(rx_total.max(1))?;
+            let ro_reg = if ro_size > 0 { Some(arena.alloc_rw(ro_size)?) } else { None };
+            let (rw_p, _) = arena.alloc_rw(rw_size.max(1))?;
+            (arena, rx_p, rx_al, ro_reg, rw_p, 0usize)
         };
-        let (rx_ptr, rx_aligned) = arena.alloc_rw(rx_total.max(1))?;
         let plt_ptr = unsafe { rx_ptr.add(plt_off) };
-        let ro_region = if ro_size > 0 { Some(arena.alloc_rw(ro_size)?) } else { None };
-        let (rw_ptr, _) = arena.alloc_rw(rw_size.max(1))?;
         let got_ptr = unsafe { rw_ptr.add(got_off) };
         let tp = current_thread_pointer();
         let mut near_tls: Vec<NearAllocation> = Vec::new();
@@ -1028,7 +1056,7 @@ impl ElfModule {
         unsafe {
             std::ptr::copy_nonoverlapping(invoke_code.as_ptr(), rx_ptr, invoke_code.len());
         }
-        let invoke_fn: extern "C" fn(*mut CallFrame) = unsafe { std::mem::transmute(rx_ptr as usize) };
+        let invoke_fn: extern "C" fn(*mut CallFrame) = unsafe { std::mem::transmute((rx_ptr as usize).wrapping_sub(rw_delta)) };
         let mut section_addrs: Vec<Vec<usize>> = Vec::with_capacity(parsed.len());
         let mut eh_sections: Vec<(usize, usize)> = Vec::new();
         let mut init_arrays: Vec<(u32, usize, usize, usize, usize)> = Vec::new();
@@ -1052,7 +1080,7 @@ impl ElfModule {
                         data_bytes += sec.size;
                         let ptr = unsafe { ro_region.expect("ro region").0.add(off) };
                         if sec.is_eh_frame && sec.size >= 4 {
-                            eh_sections.push((ptr as usize, sec.size + 4));
+                            eh_sections.push(((ptr as usize).wrapping_sub(rw_delta), sec.size + 4));
                         }
                         ptr
                     }
@@ -1065,9 +1093,15 @@ impl ElfModule {
                         unsafe { (tls_base as *mut u8).add(off) }
                     }
                 };
-                if sec.kind != SHT_NOBITS && sec.size > 0 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(raw.as_ptr().add(sec.offset), dst, sec.size);
+                if sec.size > 0 {
+                    if sec.kind != SHT_NOBITS {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(raw.as_ptr().add(sec.offset), dst, sec.size);
+                        }
+                    } else {
+                        unsafe {
+                            std::ptr::write_bytes(dst, 0, sec.size);
+                        }
                     }
                 }
                 if sec.is_eh_frame && sec.size >= 4 {
@@ -1075,12 +1109,13 @@ impl ElfModule {
                         std::ptr::write_bytes(dst.add(sec.size), 0, 4);
                     }
                 }
-                addrs[sec_idx] = dst as usize;
+                let exec_addr = (dst as usize).wrapping_sub(rw_delta);
+                addrs[sec_idx] = exec_addr;
                 if sec.is_init_array && sec.size > 0 {
-                    init_arrays.push((sec.priority, obj_idx, sec_idx, dst as usize, sec.size));
+                    init_arrays.push((sec.priority, obj_idx, sec_idx, exec_addr, sec.size));
                 }
                 if sec.is_fini_array && sec.size > 0 {
-                    fini_arrays.push((sec.priority, obj_idx, sec_idx, dst as usize, sec.size));
+                    fini_arrays.push((sec.priority, obj_idx, sec_idx, exec_addr, sec.size));
                 }
             }
             section_addrs.push(addrs);
@@ -1089,6 +1124,11 @@ impl ElfModule {
         let sym_cap_hint: usize = parsed.iter().map(|obj| obj.symbols.len()).sum();
         let mut global_symbols: StrMap<'a, ElfSymbolInfo> = StrMap::with_capacity(sym_cap_hint / 2 + 16);
         for (&name, &(off, size)) in &common_offsets {
+            if size > 0 {
+                unsafe {
+                    std::ptr::write_bytes(rw_ptr.add(off), 0, size as usize);
+                }
+            }
             global_symbols.insert(
                 name,
                 ElfSymbolInfo {
@@ -1145,7 +1185,9 @@ impl ElfModule {
             }
         }
         let mut patch_table = if patchable {
-            Some(PatchTable::new(&mut arena, (global_func_count * 2 + 128).max(256))?)
+            let pt = PatchTable::new(&mut arena, (global_func_count * 2 + 128).max(256))?;
+            arena.prewarm_patch_slab()?;
+            Some(pt)
         } else {
             None
         };
@@ -1193,7 +1235,7 @@ impl ElfModule {
         let mut plt_used = 0usize;
         let mut tls_used = 0usize;
         let mut relocs_applied = 0usize;
-        let got_base_addr = got_ptr as usize;
+        let got_base_addr = (got_ptr as usize).wrapping_sub(rw_delta);
 
         let mut alloc_got_word = |word: usize| -> usize {
             let slot_ptr = unsafe { (got_ptr as *mut usize).add(got_used) };
@@ -1222,12 +1264,13 @@ impl ElfModule {
                         return Err(elf_err("relocation offset out of section bounds"));
                     }
                     let place = target_base + rela.offset;
+                    let write_place = place.wrapping_add(rw_delta);
                     let sym = obj
                         .symbols
                         .get(rela.sym_idx)
                         .ok_or_else(|| elf_err("relocation symbol index out of bounds"))?;
                     if target_sec.is_eh_frame && !symbol_live(sym, &live[obj_idx]) {
-                        write_dead_frame_pointer(rela.r_type, place);
+                        write_dead_frame_pointer(rela.r_type, write_place);
                         relocs_applied += 1;
                         return Ok(());
                     }
@@ -1276,7 +1319,7 @@ impl ElfModule {
                         }
                         let got_slot = get_got(target_addr);
                         let stub_ptr = unsafe { plt_ptr.add(plt_used * PLT_STUB_BYTES) };
-                        let stub_addr = stub_ptr as usize;
+                        let stub_addr = (stub_ptr as usize).wrapping_sub(rw_delta);
                         let buf = unsafe { std::slice::from_raw_parts_mut(stub_ptr, PLT_STUB_BYTES) };
                         write_plt_stub(buf, stub_addr, got_slot);
                         plt_used += 1;
@@ -1287,13 +1330,13 @@ impl ElfModule {
                         R_X86_64_64 => {
                             let val = (sym_addr as i64).wrapping_add(rela.addend) as u64;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                             }
                         }
                         R_X86_64_PC64 => {
                             let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                             }
                         }
                         R_X86_64_32 => {
@@ -1303,7 +1346,7 @@ impl ElfModule {
                                 delta: full,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_32S => {
@@ -1313,7 +1356,7 @@ impl ElfModule {
                                 delta: full,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_SIZE32 => {
@@ -1323,13 +1366,13 @@ impl ElfModule {
                                 delta: full,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_SIZE64 => {
                             let val = (sym.size as i64).wrapping_add(rela.addend) as u64;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                             }
                         }
                         R_X86_64_PC32 => {
@@ -1350,7 +1393,7 @@ impl ElfModule {
                                 });
                             };
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_PLT32 => {
@@ -1366,7 +1409,7 @@ impl ElfModule {
                                 delta,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
@@ -1377,7 +1420,7 @@ impl ElfModule {
                                 delta,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_TLSGD => {
@@ -1469,7 +1512,7 @@ impl ElfModule {
                                 delta: full,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 2);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 2);
                             }
                         }
                         R_X86_64_PC16 => {
@@ -1479,7 +1522,7 @@ impl ElfModule {
                                 delta,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 2);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 2);
                             }
                         }
                         R_X86_64_8 => {
@@ -1488,7 +1531,7 @@ impl ElfModule {
                                 offset: rela.offset as u32,
                                 delta: full,
                             })?;
-                            unsafe { *(place as *mut u8) = val };
+                            unsafe { *(write_place as *mut u8) = val };
                         }
                         R_X86_64_PC8 => {
                             let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
@@ -1496,13 +1539,13 @@ impl ElfModule {
                                 offset: rela.offset as u32,
                                 delta,
                             })?;
-                            unsafe { *(place as *mut u8) = val as u8 };
+                            unsafe { *(write_place as *mut u8) = val as u8 };
                         }
                         R_X86_64_GOTPCREL64 => {
                             let slot_addr = get_got(sym_addr);
                             let val = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64) as u64;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                             }
                         }
                         R_X86_64_GOT32 => {
@@ -1513,20 +1556,20 @@ impl ElfModule {
                                 delta,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_GOT64 => {
                             let slot_addr = get_got(sym_addr);
                             let val = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(got_base_addr as i64) as u64;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                             }
                         }
                         R_X86_64_GOTOFF64 => {
                             let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(got_base_addr as i64) as u64;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                             }
                         }
                         R_X86_64_GOTPC32 => {
@@ -1536,13 +1579,13 @@ impl ElfModule {
                                 delta,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_GOTPC64 => {
                             let val = (got_base_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64) as u64;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                             }
                         }
                         R_X86_64_GOTTPOFF => {
@@ -1560,7 +1603,7 @@ impl ElfModule {
                                 delta,
                             })?;
                             unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                             }
                         }
                         R_X86_64_TPOFF32 => {
@@ -1588,10 +1631,12 @@ impl ElfModule {
                 })?;
             }
         }
-        if let Some((ro_ptr, ro_aligned)) = ro_region {
-            arena.seal_ro(ro_ptr, ro_aligned)?;
+        if !dual_mode {
+            if let Some((ro_ptr, ro_aligned)) = ro_region {
+                arena.seal_ro(ro_ptr, ro_aligned)?;
+            }
+            arena.seal_rx(rx_ptr, rx_aligned)?;
         }
-        arena.seal_rx(rx_ptr, rx_aligned)?;
         let eh_frames = if eh_sections.is_empty() {
             Vec::new()
         } else {
@@ -1603,7 +1648,12 @@ impl ElfModule {
             sym_table.insert(name, info);
         }
         for (obj_idx, obj) in parsed.iter().enumerate() {
-            for sym in &obj.symbols {
+            let local_end = if obj.first_global > 0 {
+                obj.first_global
+            } else {
+                obj.symbols.len()
+            };
+            for sym in &obj.symbols[..local_end] {
                 if sym.bind != STB_LOCAL || sym.shndx == SHN_UNDEF || sym.name_off == 0 {
                     continue;
                 }
@@ -1688,10 +1738,11 @@ impl ElfModule {
         let parsed = parse_elf(obj_bytes)?;
         let mut keep = vec![false; parsed.sections.len()];
         let mut target_global_funcs: Vec<(&str, usize, u64, u64)> = Vec::new();
+        let mut filtered_eh_secs: Vec<usize> = Vec::new();
         if let Some(filter) = changed_symbols {
             let mut worklist: VecDeque<usize> = VecDeque::new();
             let mut global_func_secs = vec![false; parsed.sections.len()];
-            for sym in &parsed.symbols {
+            for sym in &parsed.symbols[parsed.first_global..] {
                 if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
                     && sym.kind == STT_FUNC
                     && sym.shndx != SHN_UNDEF
@@ -1733,7 +1784,25 @@ impl ElfModule {
             }
             for (idx, sec) in parsed.sections.iter().enumerate() {
                 if sec.is_eh_frame && sec.group.is_some() {
-                    keep[idx] = true;
+                    let mut has_ext64 = false;
+                    let data = obj_bytes.get(sec.offset..sec.offset + sec.size).unwrap_or(&[]);
+                    let mut pos = 0usize;
+                    while pos + 4 <= data.len() {
+                        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().expect("u32")) as usize;
+                        if len == 0 {
+                            break;
+                        }
+                        if len == 0xffff_ffff || pos + 4 + len > data.len() {
+                            has_ext64 = true;
+                            break;
+                        }
+                        pos += 4 + len;
+                    }
+                    if has_ext64 {
+                        keep[idx] = true;
+                    } else {
+                        filtered_eh_secs.push(idx);
+                    }
                 }
             }
         } else {
@@ -1742,7 +1811,7 @@ impl ElfModule {
                     keep[idx] = true;
                 }
             }
-            for sym in &parsed.symbols {
+            for sym in &parsed.symbols[parsed.first_global..] {
                 if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
                     && sym.kind == STT_FUNC
                     && sym.shndx != SHN_UNDEF
@@ -2059,6 +2128,161 @@ impl ElfModule {
                 relocs_applied += 1;
                 Ok(())
             })?;
+        }
+        for eh_idx in filtered_eh_secs {
+            let sec = &parsed.sections[eh_idx];
+            let data = obj_bytes.get(sec.offset..sec.offset + sec.size).unwrap_or(&[]);
+            if data.len() < 4 {
+                continue;
+            }
+            let mut eh_relas: Vec<ParsedRela> = Vec::with_capacity(parsed.section_rela_count(eh_idx));
+            let _ = parsed.for_each_section_rela(obj_bytes, eh_idx, |r| {
+                if r.r_type != R_X86_64_NONE {
+                    eh_relas.push(r);
+                }
+                Ok::<(), JitError>(())
+            });
+            eh_relas.sort_unstable_by_key(|r| r.offset);
+            let mut live_fdes: Vec<(usize, usize, usize)> = Vec::new();
+            let mut needed_cies: Vec<usize> = Vec::new();
+            let mut cie_spans: Vec<(usize, usize)> = Vec::new();
+            let mut pos = 0usize;
+            while pos + 8 <= data.len() {
+                let len = u32::from_le_bytes(data[pos..pos + 4].try_into().expect("u32")) as usize;
+                if len == 0 {
+                    break;
+                }
+                let end = pos + 4 + len;
+                if end > data.len() {
+                    break;
+                }
+                let cie_id = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().expect("u32")) as usize;
+                if cie_id == 0 {
+                    cie_spans.push((pos, end));
+                } else if let Some(cie_pos) = (pos + 4).checked_sub(cie_id) {
+                    let r_start = eh_relas.partition_point(|r| r.offset < pos);
+                    let r_end = eh_relas.partition_point(|r| r.offset < end);
+                    let pc_live = eh_relas[r_start..r_end]
+                        .iter()
+                        .any(|r| r.offset == pos + 8 && parsed.symbols.get(r.sym_idx).is_some_and(|sym| symbol_live(sym, &keep)));
+                    if pc_live {
+                        live_fdes.push((pos, end, cie_pos));
+                        if !needed_cies.contains(&cie_pos) {
+                            needed_cies.push(cie_pos);
+                        }
+                    }
+                }
+                pos = end;
+            }
+            if live_fdes.is_empty() {
+                continue;
+            }
+            let mut out_bytes: Vec<u8> = Vec::with_capacity(needed_cies.len() * 32 + live_fdes.len() * 48 + 4);
+            let mut out_relas: Vec<(usize, ParsedRela)> = Vec::with_capacity(live_fdes.len() * 2 + 2);
+            let mut cie_new_off: Vec<(usize, usize)> = Vec::with_capacity(needed_cies.len());
+            for &cie_pos in &needed_cies {
+                if let Some(&(_, cie_end)) = cie_spans.iter().find(|&&(s, _)| s == cie_pos) {
+                    let new_off = out_bytes.len();
+                    cie_new_off.push((cie_pos, new_off));
+                    out_bytes.extend_from_slice(&data[cie_pos..cie_end]);
+                    let r_start = eh_relas.partition_point(|r| r.offset < cie_pos);
+                    let r_end = eh_relas.partition_point(|r| r.offset < cie_end);
+                    for &r in &eh_relas[r_start..r_end] {
+                        out_relas.push((new_off + (r.offset - cie_pos), r));
+                    }
+                }
+            }
+            for &(fde_pos, fde_end, cie_pos) in &live_fdes {
+                let Some(&(_, new_cie)) = cie_new_off.iter().find(|&&(old, _)| old == cie_pos) else {
+                    continue;
+                };
+                let new_fde = out_bytes.len();
+                out_bytes.extend_from_slice(&data[fde_pos..fde_end]);
+                let new_cie_id = ((new_fde + 4) - new_cie) as u32;
+                out_bytes[new_fde + 4..new_fde + 8].copy_from_slice(&new_cie_id.to_le_bytes());
+                let r_start = eh_relas.partition_point(|r| r.offset < fde_pos);
+                let r_end = eh_relas.partition_point(|r| r.offset < fde_end);
+                for &r in &eh_relas[r_start..r_end] {
+                    out_relas.push((new_fde + (r.offset - fde_pos), r));
+                }
+            }
+            out_bytes.extend_from_slice(&0u32.to_le_bytes());
+            let eh_dst = self.arena.alloc_rw_bump(out_bytes.len(), 8)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(out_bytes.as_ptr(), eh_dst, out_bytes.len());
+            }
+            let eh_base = eh_dst as usize;
+            for (new_off, rela) in out_relas {
+                let place = eh_base + new_off;
+                let write_ptr = place as *mut u8;
+                let sym = parsed
+                    .symbols
+                    .get(rela.sym_idx)
+                    .ok_or_else(|| elf_err("relocation symbol index out of bounds"))?;
+                let (sym_addr, _, _) = resolve_elf_symbol(
+                    sym,
+                    &section_addrs,
+                    &parsed.sections,
+                    |name| overlay.get(name).or_else(|| self.sym_table.get(name)).copied(),
+                    &self.custom_symbols,
+                    &self.shared_libs,
+                    &mut ext_cache,
+                )?;
+                match rela.r_type {
+                    R_X86_64_PC32 => {
+                        let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: new_off as u32,
+                            delta,
+                        })?;
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
+                    }
+                    R_X86_64_PC64 => {
+                        let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64) as u64;
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 8) };
+                    }
+                    R_X86_64_64 => {
+                        let val = (sym_addr as i64).wrapping_add(rela.addend) as u64;
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 8) };
+                    }
+                    R_X86_64_32 => {
+                        let full = (sym_addr as i64).wrapping_add(rela.addend);
+                        let val = u32::try_from(full).map_err(|_| JitError::RelocOutOfRange {
+                            offset: new_off as u32,
+                            delta: full,
+                        })?;
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
+                    }
+                    R_X86_64_32S => {
+                        let full = (sym_addr as i64).wrapping_add(rela.addend);
+                        let val = i32::try_from(full).map_err(|_| JitError::RelocOutOfRange {
+                            offset: new_off as u32,
+                            delta: full,
+                        })?;
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
+                    }
+                    R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+                        let slot_addr = if let Some(&slot) = got_map.get(sym_addr as u64) {
+                            slot
+                        } else {
+                            let slot = alloc_got_word(sym_addr);
+                            got_map.insert(sym_addr as u64, slot);
+                            slot
+                        };
+                        let delta = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: new_off as u32,
+                            delta,
+                        })?;
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
+                    }
+                    other => {
+                        return Err(elf_err(format!("unsupported filtered eh_frame reloc {other}")));
+                    }
+                }
+                relocs_applied += 1;
+            }
+            eh_sections.push((eh_base, out_bytes.len()));
         }
         self.arena.commit_code(rx_res)?;
         if !eh_sections.is_empty() {

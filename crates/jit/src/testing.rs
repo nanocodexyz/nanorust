@@ -2,6 +2,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nanorust_backend::{OptLevel, Target};
@@ -12,10 +13,10 @@ use std::hash::Hasher;
 use crate::archive::{self, Archive};
 use crate::eh::catch_jit_call;
 use crate::elf::{
-    ELF_MAGIC, ElfModule, LoadUnit, ParsedObject, ParsedRela, PatchReport, SHN_COMMON, SHN_UNDEF, SHT_NOBITS, STB_GLOBAL, STB_LOCAL,
-    STB_WEAK, STT_FUNC, parse_elf,
+    ELF_MAGIC, ElfModule, LoadUnit, ParsedGroup, ParsedObject, ParsedRela, ParsedSection, ParsedSymbol, PatchReport, SHN_COMMON, SHN_UNDEF,
+    SHT_NOBITS, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FUNC, parse_elf,
 };
-use crate::table::{StrMap, StrSet};
+use crate::table::{StrMap, StrSet, fx_hash_bytes};
 use crate::{Engine, JitError};
 
 pub const CACHE_HEADER: &str = "nanorust-jit-test-cache v1";
@@ -443,9 +444,257 @@ enum Edge<'a> {
     Leaf(&'a str),
 }
 
+const UNIT_CACHE_MIN_BYTES: usize = 8 * 1024;
+const UNIT_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Clone, Copy)]
+struct CachedSym {
+    name_off: u32,
+    name_len: u32,
+    bind: u8,
+    kind: u8,
+    shndx: u32,
+    value: u64,
+    size: u64,
+}
+
+#[derive(Clone)]
+struct CachedGroup {
+    sig_off: u32,
+    sig_len: u32,
+    is_comdat: bool,
+    members: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct GlobalSlot {
+    hash: u64,
+    name_off: u32,
+    name_len: u32,
+    shndx: u32,
+    strong: bool,
+}
+
+const EMPTY_GLOBAL_SLOT: GlobalSlot = GlobalSlot {
+    hash: 0,
+    name_off: u32::MAX,
+    name_len: 0,
+    shndx: 0,
+    strong: false,
+};
+
+struct CachedUnitMeta {
+    bytes_len: usize,
+    shoff: usize,
+    shnum: usize,
+    digest: (u64, u64),
+    sections: Vec<ParsedSection>,
+    symbols: Vec<CachedSym>,
+    first_global: usize,
+    shstrtab_range: (usize, usize),
+    strtab_range: (usize, usize),
+    rela_for_sec: Vec<u32>,
+    extra_rela_secs: Vec<(u32, u32)>,
+    rela_secs: Vec<u32>,
+    groups: Vec<CachedGroup>,
+    eh_extra_offsets: Vec<u32>,
+    eh_extra_syms: Vec<u32>,
+    sec_syms: (Vec<u32>, Vec<u32>),
+    global_slots: Vec<GlobalSlot>,
+}
+
+static UNIT_META_CACHE: Mutex<Vec<Arc<CachedUnitMeta>>> = Mutex::new(Vec::new());
+
+#[inline]
+fn hash_slice_into(bytes: &[u8], h0: &mut u64, h1: &mut u64) {
+    let mut a0 = *h0;
+    let mut a1 = *h1;
+    let mut a2 = a0 ^ 0xbf58476d1ce4e5b9;
+    let mut a3 = a1 ^ 0x94d049bb133111eb;
+    let (chunks, mut rem) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let w0 = u64::from_le_bytes(chunk[0..8].try_into().expect("8"));
+        let w1 = u64::from_le_bytes(chunk[8..16].try_into().expect("8"));
+        let w2 = u64::from_le_bytes(chunk[16..24].try_into().expect("8"));
+        let w3 = u64::from_le_bytes(chunk[24..32].try_into().expect("8"));
+        a0 = (a0.rotate_left(5) ^ w0).wrapping_mul(0x517cc1b727220a95);
+        a1 = (a1.rotate_left(7) ^ w1).wrapping_mul(0x9e3779b97f4a7c15);
+        a2 = (a2.rotate_left(11) ^ w2).wrapping_mul(0xbf58476d1ce4e5b9);
+        a3 = (a3.rotate_left(13) ^ w3).wrapping_mul(0x94d049bb133111eb);
+    }
+    while rem.len() >= 8 {
+        let w = u64::from_le_bytes(rem[0..8].try_into().expect("8"));
+        a0 = (a0.rotate_left(5) ^ w).wrapping_mul(0x517cc1b727220a95);
+        rem = &rem[8..];
+    }
+    for &b in rem {
+        a1 = (a1.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    *h0 = a0 ^ a2.rotate_left(17);
+    *h1 = a1 ^ a3.rotate_right(19);
+}
+
+fn fast_elf_meta_key(bytes: &[u8]) -> Option<(usize, usize, usize, (u64, u64))> {
+    if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC {
+        return None;
+    }
+    let shoff = u64::from_le_bytes(bytes[40..48].try_into().expect("8")) as usize;
+    let shentsize = u16::from_le_bytes(bytes[58..60].try_into().expect("2")) as usize;
+    let mut shnum = u16::from_le_bytes(bytes[60..62].try_into().expect("2")) as usize;
+    if shentsize < 64 || shoff == 0 || shoff + 64 > bytes.len() {
+        return None;
+    }
+    if shnum == 0 {
+        shnum = u64::from_le_bytes(bytes[shoff + 32..shoff + 40].try_into().expect("8")) as usize;
+    }
+    let sht_end = shoff.checked_add(shnum.checked_mul(shentsize)?)?;
+    if sht_end > bytes.len() {
+        return None;
+    }
+    let mut h0 = 0x517cc1b727220a95u64 ^ (bytes.len() as u64);
+    let mut h1 = 0x9e3779b97f4a7c15u64 ^ (shnum as u64);
+    hash_slice_into(&bytes[..64], &mut h0, &mut h1);
+    hash_slice_into(&bytes[shoff..sht_end], &mut h0, &mut h1);
+    for idx in 0..shnum {
+        let base = shoff + idx * shentsize;
+        let kind = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().expect("4"));
+        if kind == 2 {
+            let off = u64::from_le_bytes(bytes[base + 24..base + 32].try_into().expect("8")) as usize;
+            let sz = u64::from_le_bytes(bytes[base + 32..base + 40].try_into().expect("8")) as usize;
+            let link = u32::from_le_bytes(bytes[base + 40..base + 44].try_into().expect("4")) as usize;
+            if let Some(s) = bytes.get(off..off.saturating_add(sz)) {
+                hash_slice_into(s, &mut h0, &mut h1);
+            }
+            if link < shnum {
+                let lb = shoff + link * shentsize;
+                let loff = u64::from_le_bytes(bytes[lb + 24..lb + 32].try_into().expect("8")) as usize;
+                let lsz = u64::from_le_bytes(bytes[lb + 32..lb + 40].try_into().expect("8")) as usize;
+                if let Some(s) = bytes.get(loff..loff.saturating_add(lsz)) {
+                    hash_slice_into(s, &mut h0, &mut h1);
+                }
+            }
+        }
+    }
+    h0 ^= h1.rotate_left(23);
+    h1 ^= h0.rotate_right(19);
+    Some((bytes.len(), shoff, shnum, (h0, h1)))
+}
+
+fn build_sec_global_syms(parsed: &ParsedObject<'_>) -> (Vec<u32>, Vec<u32>) {
+    let sec_count = parsed.sections.len();
+    let mut counts = vec![0u32; sec_count];
+    let mut total_syms = 0usize;
+    for sym in &parsed.symbols[parsed.first_global..] {
+        if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
+            && sym.shndx != SHN_UNDEF
+            && sym.shndx < SHN_LORESERVE
+            && !sym.name.is_empty()
+            && let Some(c) = counts.get_mut(sym.shndx as usize)
+        {
+            *c += 1;
+            total_syms += 1;
+        }
+    }
+    let mut offsets = Vec::with_capacity(sec_count + 1);
+    let mut sum = 0u32;
+    for &c in &counts {
+        offsets.push(sum);
+        sum += c;
+    }
+    offsets.push(sum);
+    let mut data = vec![0u32; total_syms];
+    counts.copy_from_slice(&offsets[..sec_count]);
+    for (rel_idx, sym) in parsed.symbols[parsed.first_global..].iter().enumerate() {
+        let idx = parsed.first_global + rel_idx;
+        if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
+            && sym.shndx != SHN_UNDEF
+            && sym.shndx < SHN_LORESERVE
+            && !sym.name.is_empty()
+            && let Some(pos) = counts.get_mut(sym.shndx as usize)
+        {
+            data[*pos as usize] = idx as u32;
+            *pos += 1;
+        }
+    }
+    (offsets, data)
+}
+
+fn build_global_slots(parsed: &ParsedObject<'_>) -> Vec<GlobalSlot> {
+    let globals = &parsed.symbols[parsed.first_global..];
+    let mut count = 0usize;
+    for sym in globals {
+        if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
+            && sym.shndx != SHN_UNDEF
+            && sym.shndx != SHN_COMMON
+            && sym.shndx < SHN_LORESERVE
+            && !sym.name.is_empty()
+        {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Vec::new();
+    }
+    let cap = (count * 2).next_power_of_two().max(16);
+    let mask = cap - 1;
+    let mut slots = vec![EMPTY_GLOBAL_SLOT; cap];
+    let strtab_base = parsed.strtab.as_ptr() as usize;
+    for sym in globals {
+        if !matches!(sym.bind, STB_GLOBAL | STB_WEAK)
+            || sym.shndx == SHN_UNDEF
+            || sym.shndx == SHN_COMMON
+            || sym.shndx >= SHN_LORESERVE
+            || sym.name.is_empty()
+        {
+            continue;
+        }
+        let name_bytes = sym.name.as_bytes();
+        let name_off = (name_bytes.as_ptr() as usize).saturating_sub(strtab_base) as u32;
+        let name_len = name_bytes.len() as u32;
+        let hash = fx_hash_bytes(name_bytes);
+        let strong = sym.bind == STB_GLOBAL;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = &mut slots[idx];
+            if slot.name_off == u32::MAX {
+                *slot = GlobalSlot {
+                    hash,
+                    name_off,
+                    name_len,
+                    shndx: sym.shndx,
+                    strong,
+                };
+                break;
+            }
+            if slot.hash == hash && slot.name_len == name_len {
+                let s = slot.name_off as usize;
+                if &parsed.strtab[s..s + slot.name_len as usize] == name_bytes {
+                    if !slot.strong && strong {
+                        slot.shndx = sym.shndx;
+                        slot.strong = true;
+                    }
+                    break;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    slots
+}
+
+enum UnitParsed<'a> {
+    Owned(ParsedObject<'a>),
+    Cached {
+        meta: Arc<CachedUnitMeta>,
+        shstrtab: &'a [u8],
+        strtab: &'a [u8],
+    },
+}
+
 struct Unit<'a> {
     bytes: &'a [u8],
-    parsed: ParsedObject<'a>,
+    storage: UnitParsed<'a>,
+    materialized: OnceCell<ParsedObject<'a>>,
     sec_syms: OnceCell<(Vec<u32>, Vec<u32>)>,
     eh_indexed: bool,
     eh_extra_offsets: Vec<u32>,
@@ -454,10 +703,126 @@ struct Unit<'a> {
 
 impl<'a> Unit<'a> {
     fn new(bytes: &'a [u8]) -> Result<Unit<'a>, JitError> {
+        if bytes.len() >= UNIT_CACHE_MIN_BYTES
+            && let Some((blen, shoff, shnum, digest)) = fast_elf_meta_key(bytes)
+        {
+            if let Ok(cache) = UNIT_META_CACHE.lock()
+                && let Some(hit) = cache
+                    .iter()
+                    .find(|m| m.bytes_len == blen && m.shoff == shoff && m.shnum == shnum && m.digest == digest)
+            {
+                let meta = Arc::clone(hit);
+                let shstrtab = &bytes[meta.shstrtab_range.0..meta.shstrtab_range.1];
+                let strtab = &bytes[meta.strtab_range.0..meta.strtab_range.1];
+                return Ok(Unit {
+                    bytes,
+                    storage: UnitParsed::Cached { meta, shstrtab, strtab },
+                    materialized: OnceCell::new(),
+                    sec_syms: OnceCell::new(),
+                    eh_indexed: true,
+                    eh_extra_offsets: Vec::new(),
+                    eh_extra_syms: Vec::new(),
+                });
+            }
+            let parsed = parse_elf(bytes)?;
+            let mut unit = Unit {
+                bytes,
+                storage: UnitParsed::Owned(parsed),
+                materialized: OnceCell::new(),
+                sec_syms: OnceCell::new(),
+                eh_indexed: false,
+                eh_extra_offsets: Vec::new(),
+                eh_extra_syms: Vec::new(),
+            };
+            unit.ensure_eh_indexed();
+            let UnitParsed::Owned(parsed) = unit.storage else { unreachable!() };
+            let sec_syms = build_sec_global_syms(&parsed);
+            let global_slots = build_global_slots(&parsed);
+            let base_ptr = bytes.as_ptr() as usize;
+            let shstrtab_start = if parsed.shstrtab.is_empty() {
+                0
+            } else {
+                (parsed.shstrtab.as_ptr() as usize) - base_ptr
+            };
+            let strtab_start = if parsed.strtab.is_empty() {
+                0
+            } else {
+                (parsed.strtab.as_ptr() as usize) - base_ptr
+            };
+            let strtab_ptr = parsed.strtab.as_ptr() as usize;
+            let cached_syms: Vec<CachedSym> = parsed
+                .symbols
+                .iter()
+                .map(|s| CachedSym {
+                    name_off: if s.name.is_empty() {
+                        s.name_off
+                    } else {
+                        ((s.name.as_ptr() as usize) - strtab_ptr) as u32
+                    },
+                    name_len: s.name.len() as u32,
+                    bind: s.bind,
+                    kind: s.kind,
+                    shndx: s.shndx,
+                    value: s.value,
+                    size: s.size,
+                })
+                .collect();
+            let cached_groups: Vec<CachedGroup> = parsed
+                .groups
+                .iter()
+                .map(|g| CachedGroup {
+                    sig_off: if g.signature.is_empty() {
+                        0
+                    } else {
+                        ((g.signature.as_ptr() as usize) - strtab_ptr) as u32
+                    },
+                    sig_len: g.signature.len() as u32,
+                    is_comdat: g.is_comdat,
+                    members: g.members.clone(),
+                })
+                .collect();
+            let shstrtab = parsed.shstrtab;
+            let strtab = parsed.strtab;
+            let meta = Arc::new(CachedUnitMeta {
+                bytes_len: blen,
+                shoff,
+                shnum,
+                digest,
+                sections: parsed.sections,
+                symbols: cached_syms,
+                first_global: parsed.first_global,
+                shstrtab_range: (shstrtab_start, shstrtab_start + shstrtab.len()),
+                strtab_range: (strtab_start, strtab_start + strtab.len()),
+                rela_for_sec: parsed.rela_for_sec,
+                extra_rela_secs: parsed.extra_rela_secs,
+                rela_secs: parsed.rela_secs,
+                groups: cached_groups,
+                eh_extra_offsets: unit.eh_extra_offsets,
+                eh_extra_syms: unit.eh_extra_syms,
+                sec_syms,
+                global_slots,
+            });
+            if let Ok(mut cache) = UNIT_META_CACHE.lock() {
+                if cache.len() >= UNIT_CACHE_MAX_ENTRIES {
+                    cache.remove(0);
+                }
+                cache.push(Arc::clone(&meta));
+            }
+            return Ok(Unit {
+                bytes,
+                storage: UnitParsed::Cached { meta, shstrtab, strtab },
+                materialized: OnceCell::new(),
+                sec_syms: OnceCell::new(),
+                eh_indexed: true,
+                eh_extra_offsets: Vec::new(),
+                eh_extra_syms: Vec::new(),
+            });
+        }
         let parsed = parse_elf(bytes)?;
         Ok(Unit {
             bytes,
-            parsed,
+            storage: UnitParsed::Owned(parsed),
+            materialized: OnceCell::new(),
             sec_syms: OnceCell::new(),
             eh_indexed: false,
             eh_extra_offsets: Vec::new(),
@@ -465,45 +830,278 @@ impl<'a> Unit<'a> {
         })
     }
 
+    fn parsed_for_load(&self) -> &ParsedObject<'a> {
+        match &self.storage {
+            UnitParsed::Owned(p) => p,
+            UnitParsed::Cached { meta, shstrtab, strtab } => self.materialized.get_or_init(|| {
+                let mut symbols = Vec::with_capacity(meta.symbols.len());
+                for s in &meta.symbols {
+                    let name = if s.name_len == 0 {
+                        ""
+                    } else {
+                        let start = s.name_off as usize;
+                        unsafe { std::str::from_utf8_unchecked(&strtab[start..start + s.name_len as usize]) }
+                    };
+                    symbols.push(ParsedSymbol {
+                        name,
+                        name_off: s.name_off,
+                        bind: s.bind,
+                        kind: s.kind,
+                        shndx: s.shndx,
+                        value: s.value,
+                        size: s.size,
+                    });
+                }
+                let mut groups = Vec::with_capacity(meta.groups.len());
+                for g in &meta.groups {
+                    let signature = if g.sig_len == 0 {
+                        ""
+                    } else {
+                        let start = g.sig_off as usize;
+                        unsafe { std::str::from_utf8_unchecked(&strtab[start..start + g.sig_len as usize]) }
+                    };
+                    groups.push(ParsedGroup {
+                        signature,
+                        is_comdat: g.is_comdat,
+                        members: g.members.clone(),
+                    });
+                }
+                ParsedObject {
+                    sections: meta.sections.clone(),
+                    symbols,
+                    first_global: meta.first_global,
+                    shstrtab,
+                    strtab,
+                    rela_for_sec: meta.rela_for_sec.clone(),
+                    extra_rela_secs: meta.extra_rela_secs.clone(),
+                    rela_secs: meta.rela_secs.clone(),
+                    groups,
+                }
+            }),
+        }
+    }
+
+    #[inline]
+    fn has_lazy_index(&self) -> bool {
+        matches!(self.storage, UnitParsed::Cached { .. })
+    }
+
+    #[inline]
+    fn sections(&self) -> &[ParsedSection] {
+        match &self.storage {
+            UnitParsed::Owned(p) => &p.sections,
+            UnitParsed::Cached { meta, .. } => &meta.sections,
+        }
+    }
+
+    #[inline]
+    fn first_global(&self) -> usize {
+        match &self.storage {
+            UnitParsed::Owned(p) => p.first_global,
+            UnitParsed::Cached { meta, .. } => meta.first_global,
+        }
+    }
+
+    #[inline]
+    fn sym_count(&self) -> usize {
+        match &self.storage {
+            UnitParsed::Owned(p) => p.symbols.len(),
+            UnitParsed::Cached { meta, .. } => meta.symbols.len(),
+        }
+    }
+
+    #[inline]
+    fn sym_at(&self, idx: usize) -> Option<ParsedSymbol<'a>> {
+        match &self.storage {
+            UnitParsed::Owned(p) => p.symbols.get(idx).copied(),
+            UnitParsed::Cached { meta, strtab, .. } => {
+                let s = meta.symbols.get(idx)?;
+                let name = if s.name_len == 0 {
+                    ""
+                } else {
+                    let start = s.name_off as usize;
+                    unsafe { std::str::from_utf8_unchecked(&strtab[start..start + s.name_len as usize]) }
+                };
+                Some(ParsedSymbol {
+                    name,
+                    name_off: s.name_off,
+                    bind: s.bind,
+                    kind: s.kind,
+                    shndx: s.shndx,
+                    value: s.value,
+                    size: s.size,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn sym_name_of(&self, sym: &ParsedSymbol<'a>) -> &'a str {
+        if !sym.name.is_empty() || sym.name_off == 0 {
+            return sym.name;
+        }
+        let table = match &self.storage {
+            UnitParsed::Owned(p) => p.strtab,
+            UnitParsed::Cached { strtab, .. } => strtab,
+        };
+        let off = sym.name_off as usize;
+        if off >= table.len() {
+            return "";
+        }
+        let rest = &table[off..];
+        let len = crate::table::find_nul(rest).unwrap_or(rest.len());
+        std::str::from_utf8(&rest[..len]).unwrap_or("")
+    }
+
+    #[inline]
+    fn section_name(&self, sec_idx: usize) -> &'a str {
+        match &self.storage {
+            UnitParsed::Owned(p) => p.section_name(sec_idx),
+            UnitParsed::Cached { meta, shstrtab, .. } => {
+                let off = meta.sections[sec_idx].name_off as usize;
+                if off == 0 || off >= shstrtab.len() {
+                    return "";
+                }
+                let rest = &shstrtab[off..];
+                let len = crate::table::find_nul(rest).unwrap_or(rest.len());
+                std::str::from_utf8(&rest[..len]).unwrap_or("")
+            }
+        }
+    }
+
+    #[inline]
+    fn rela_secs(&self) -> &[u32] {
+        match &self.storage {
+            UnitParsed::Owned(p) => &p.rela_secs,
+            UnitParsed::Cached { meta, .. } => &meta.rela_secs,
+        }
+    }
+
+    #[inline]
+    fn for_each_rela_in_sec<E>(&self, rela_sec_idx: usize, mut f: impl FnMut(ParsedRela) -> Result<(), E>) -> Result<(), E> {
+        let sec = &self.sections()[rela_sec_idx];
+        let count = sec.size / 24;
+        let base = sec.offset;
+        for entry in 0..count {
+            let at = base + entry * 24;
+            let offset = u64::from_le_bytes(self.bytes[at..at + 8].try_into().expect("u64")) as usize;
+            let r_info = u64::from_le_bytes(self.bytes[at + 8..at + 16].try_into().expect("u64"));
+            let addend = u64::from_le_bytes(self.bytes[at + 16..at + 24].try_into().expect("u64")) as i64;
+            let sym_idx = (r_info >> 32) as usize;
+            let r_type = (r_info & 0xffff_ffff) as u32;
+            f(ParsedRela {
+                offset,
+                sym_idx,
+                r_type,
+                addend,
+            })?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn for_each_section_rela<E>(&self, target_sec: usize, mut f: impl FnMut(ParsedRela) -> Result<(), E>) -> Result<(), E> {
+        let (rela_for_sec, extra_rela_secs) = match &self.storage {
+            UnitParsed::Owned(p) => (&p.rela_for_sec[..], &p.extra_rela_secs[..]),
+            UnitParsed::Cached { meta, .. } => (&meta.rela_for_sec[..], &meta.extra_rela_secs[..]),
+        };
+        let primary = rela_for_sec.get(target_sec).copied().unwrap_or(u32::MAX);
+        if primary == u32::MAX {
+            return Ok(());
+        }
+        self.for_each_rela_in_sec(primary as usize, &mut f)?;
+        if !extra_rela_secs.is_empty() {
+            for &(t, r) in extra_rela_secs {
+                if t as usize == target_sec {
+                    self.for_each_rela_in_sec(r as usize, &mut f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn section_rela_count(&self, target_sec: usize) -> usize {
+        let (sections, rela_for_sec, extra_rela_secs) = match &self.storage {
+            UnitParsed::Owned(p) => (&p.sections[..], &p.rela_for_sec[..], &p.extra_rela_secs[..]),
+            UnitParsed::Cached { meta, .. } => (&meta.sections[..], &meta.rela_for_sec[..], &meta.extra_rela_secs[..]),
+        };
+        let primary = rela_for_sec.get(target_sec).copied().unwrap_or(u32::MAX);
+        if primary == u32::MAX {
+            return 0;
+        }
+        let mut total = sections[primary as usize].size / 24;
+        if !extra_rela_secs.is_empty() {
+            for &(t, r) in extra_rela_secs {
+                if t as usize == target_sec {
+                    total += sections[r as usize].size / 24;
+                }
+            }
+        }
+        total
+    }
+
+    #[inline]
+    fn for_each_comdat_group(&self, mut f: impl FnMut(&'a str, &[usize])) {
+        match &self.storage {
+            UnitParsed::Owned(p) => {
+                for g in &p.groups {
+                    if g.is_comdat && !g.signature.is_empty() {
+                        f(g.signature, &g.members);
+                    }
+                }
+            }
+            UnitParsed::Cached { meta, strtab, .. } => {
+                for g in &meta.groups {
+                    if g.is_comdat && g.sig_len > 0 {
+                        let s = g.sig_off as usize;
+                        let sig = unsafe { std::str::from_utf8_unchecked(&strtab[s..s + g.sig_len as usize]) };
+                        f(sig, &g.members);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn find_global_def(&self, name: &str) -> Option<(&'a str, u32, bool)> {
+        let UnitParsed::Cached { meta, strtab, .. } = &self.storage else {
+            return None;
+        };
+        let slots = &meta.global_slots;
+        if slots.is_empty() {
+            return None;
+        }
+        let target = name.as_bytes();
+        let hash = fx_hash_bytes(target);
+        let mask = slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = slots[idx];
+            if slot.name_off == u32::MAX {
+                return None;
+            }
+            if slot.hash == hash && slot.name_len as usize == target.len() {
+                let s = slot.name_off as usize;
+                let slice = &strtab[s..s + target.len()];
+                if slice == target {
+                    let sym_name = unsafe { std::str::from_utf8_unchecked(slice) };
+                    return Some((sym_name, slot.shndx, slot.strong));
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     #[inline]
     fn sec_global_syms(&self, sec: usize) -> &[u32] {
-        let (offsets, data) = self.sec_syms.get_or_init(|| {
-            let sec_count = self.parsed.sections.len();
-            let mut counts = vec![0u32; sec_count];
-            let mut total_syms = 0usize;
-            for sym in &self.parsed.symbols {
-                if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
-                    && sym.shndx != SHN_UNDEF
-                    && sym.shndx < SHN_LORESERVE
-                    && !sym.name.is_empty()
-                    && let Some(c) = counts.get_mut(sym.shndx as usize)
-                {
-                    *c += 1;
-                    total_syms += 1;
-                }
+        let (offsets, data) = match &self.storage {
+            UnitParsed::Cached { meta, .. } => (&meta.sec_syms.0, &meta.sec_syms.1),
+            UnitParsed::Owned(parsed) => {
+                let pair = self.sec_syms.get_or_init(|| build_sec_global_syms(parsed));
+                (&pair.0, &pair.1)
             }
-            let mut offsets = Vec::with_capacity(sec_count + 1);
-            let mut sum = 0u32;
-            for &c in &counts {
-                offsets.push(sum);
-                sum += c;
-            }
-            offsets.push(sum);
-            let mut data = vec![0u32; total_syms];
-            counts.copy_from_slice(&offsets[..sec_count]);
-            for (idx, sym) in self.parsed.symbols.iter().enumerate() {
-                if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
-                    && sym.shndx != SHN_UNDEF
-                    && sym.shndx < SHN_LORESERVE
-                    && !sym.name.is_empty()
-                    && let Some(pos) = counts.get_mut(sym.shndx as usize)
-                {
-                    data[*pos as usize] = idx as u32;
-                    *pos += 1;
-                }
-            }
-            (offsets, data)
-        });
+        };
         let start = offsets[sec] as usize;
         let end = offsets[sec + 1] as usize;
         &data[start..end]
@@ -511,16 +1109,20 @@ impl<'a> Unit<'a> {
 
     #[inline]
     fn eh_extra_for(&self, sec: usize) -> &[u32] {
-        if self.eh_extra_offsets.is_empty() {
+        let (offsets, syms) = match &self.storage {
+            UnitParsed::Cached { meta, .. } => (&meta.eh_extra_offsets, &meta.eh_extra_syms),
+            UnitParsed::Owned(_) => (&self.eh_extra_offsets, &self.eh_extra_syms),
+        };
+        if offsets.is_empty() {
             return &[];
         }
-        let start = self.eh_extra_offsets[sec] as usize;
-        let end = self.eh_extra_offsets[sec + 1] as usize;
-        &self.eh_extra_syms[start..end]
+        let start = offsets[sec] as usize;
+        let end = offsets[sec + 1] as usize;
+        &syms[start..end]
     }
 
     fn section_bytes(&self, sec: usize) -> &'a [u8] {
-        let section = &self.parsed.sections[sec];
+        let section = &self.sections()[sec];
         if section.kind == SHT_NOBITS {
             return &[];
         }
@@ -528,11 +1130,14 @@ impl<'a> Unit<'a> {
     }
 
     fn symbol_section(&self, sym_idx: usize) -> Option<usize> {
-        let sym = self.parsed.symbols.get(sym_idx)?;
-        if sym.shndx == SHN_UNDEF || sym.shndx >= SHN_LORESERVE {
+        let shndx = match &self.storage {
+            UnitParsed::Owned(p) => p.symbols.get(sym_idx)?.shndx,
+            UnitParsed::Cached { meta, .. } => meta.symbols.get(sym_idx)?.shndx,
+        };
+        if shndx == SHN_UNDEF || shndx >= SHN_LORESERVE {
             return None;
         }
-        Some(sym.shndx as usize)
+        Some(shndx as usize)
     }
 
     fn ensure_eh_indexed(&mut self) {
@@ -540,18 +1145,18 @@ impl<'a> Unit<'a> {
             return;
         }
         self.eh_indexed = true;
-        let sec_count = self.parsed.sections.len();
+        let sec_count = self.sections().len();
         let mut pairs: Vec<(u32, u32)> = Vec::new();
         let mut eh_relas: Vec<(usize, u32)> = Vec::new();
         for sec in 0..sec_count {
-            if !self.parsed.sections[sec].is_eh_frame {
+            if !self.sections()[sec].is_eh_frame {
                 continue;
             }
-            if self.parsed.section_rela_count(sec) == 0 {
+            if self.section_rela_count(sec) == 0 {
                 continue;
             }
             eh_relas.clear();
-            let _: Result<(), ()> = self.parsed.for_each_section_rela(self.bytes, sec, |rela| {
+            let _: Result<(), ()> = self.for_each_section_rela(sec, |rela| {
                 eh_relas.push((rela.offset, rela.sym_idx as u32));
                 Ok(())
             });
@@ -658,6 +1263,7 @@ pub struct ElfTestSuite<'a> {
     archive_labels: Vec<String>,
     shared_libs: Vec<PathBuf>,
     pulled: Vec<Vec<Option<usize>>>,
+    pulled_archive_units: Vec<usize>,
     pulled_count: usize,
     defs: StrMap<'a, Def>,
     comdat_seen: StrSet<'a>,
@@ -751,12 +1357,12 @@ fn demangle_rust_leaf(sym: &str) -> String {
 
 fn first_text_target(unit: &Unit<'_>, sec: usize, skip_assert: bool) -> Option<usize> {
     let mut found = None;
-    let _: Result<(), ()> = unit.parsed.for_each_section_rela(unit.bytes, sec, |rela| {
+    let _: Result<(), ()> = unit.for_each_section_rela(sec, |rela| {
         if found.is_some() {
             return Ok(());
         }
         if let Some(target) = unit.symbol_section(rela.sym_idx) {
-            let name = unit.parsed.section_name(target);
+            let name = unit.section_name(target);
             if name.starts_with(".text.") && (!skip_assert || !name.contains("assert_test_result")) {
                 found = Some(target);
             }
@@ -767,24 +1373,26 @@ fn first_text_target(unit: &Unit<'_>, sec: usize, skip_assert: bool) -> Option<u
 }
 
 fn discover_rustc_tests(unit: &Unit<'_>, unit_idx: usize) -> Vec<(String, String, Node)> {
-    let has_test_main_sym = unit
-        .parsed
-        .symbols
-        .iter()
-        .any(|sym| sym.name.contains("test_main_env_args") || sym.name.contains("test_main_static"));
+    let mut has_test_main_sym = false;
+    for idx in unit.first_global()..unit.sym_count() {
+        if let Some(sym) = unit.sym_at(idx)
+            && (sym.name.contains("test_main_env_args") || sym.name.contains("test_main_static"))
+        {
+            has_test_main_sym = true;
+            break;
+        }
+    }
     if !has_test_main_sym {
         return Vec::new();
     }
     let mut main_secs = Vec::new();
-    for &rela_sec_idx in &unit.parsed.rela_secs {
-        let target_sec = unit.parsed.sections[rela_sec_idx as usize].info as usize;
+    for &rela_sec_idx in unit.rela_secs() {
+        let target_sec = unit.sections()[rela_sec_idx as usize].info as usize;
         let mut is_test_main = false;
-        let _: Result<(), ()> = unit.parsed.for_each_rela_in_sec(unit.bytes, rela_sec_idx as usize, |rela| {
+        let _: Result<(), ()> = unit.for_each_rela_in_sec(rela_sec_idx as usize, |rela| {
             if !is_test_main
                 && unit
-                    .parsed
-                    .symbols
-                    .get(rela.sym_idx)
+                    .sym_at(rela.sym_idx)
                     .is_some_and(|sym| sym.name.contains("test_main_env_args") || sym.name.contains("test_main_static"))
             {
                 is_test_main = true;
@@ -798,8 +1406,9 @@ fn discover_rustc_tests(unit: &Unit<'_>, unit_idx: usize) -> Vec<(String, String
     if main_secs.is_empty() {
         return Vec::new();
     }
-    let mut sec_func_sym: Vec<Option<&str>> = vec![None; unit.parsed.sections.len()];
-    for sym in &unit.parsed.symbols {
+    let mut sec_func_sym: Vec<Option<&str>> = vec![None; unit.sections().len()];
+    for idx in 0..unit.sym_count() {
+        let Some(sym) = unit.sym_at(idx) else { continue };
         if sym.kind == STT_FUNC
             && sym.shndx != SHN_UNDEF
             && sym.shndx < SHN_LORESERVE
@@ -807,7 +1416,7 @@ fn discover_rustc_tests(unit: &Unit<'_>, unit_idx: usize) -> Vec<(String, String
             && sym.value == 0
             && sec_func_sym[sym.shndx as usize].is_none()
         {
-            let name = unit.parsed.sym_name(sym);
+            let name = unit.sym_name_of(&sym);
             if !name.is_empty() {
                 sec_func_sym[sym.shndx as usize] = Some(name);
             }
@@ -815,11 +1424,11 @@ fn discover_rustc_tests(unit: &Unit<'_>, unit_idx: usize) -> Vec<(String, String
     }
     let mut found = Vec::new();
     for main_sec in main_secs {
-        let _: Result<(), ()> = unit.parsed.for_each_section_rela(unit.bytes, main_sec, |rela| {
+        let _: Result<(), ()> = unit.for_each_section_rela(main_sec, |rela| {
             let Some(desc_sec) = unit.symbol_section(rela.sym_idx) else {
                 return Ok(());
             };
-            let desc_name = unit.parsed.section_name(desc_sec);
+            let desc_name = unit.section_name(desc_sec);
             if !desc_name.starts_with(".data.rel.ro.") && !desc_name.starts_with(".rodata.") {
                 return Ok(());
             }
@@ -857,6 +1466,7 @@ impl<'a> ElfTestSuite<'a> {
             archive_labels: Vec::with_capacity(archives.len()),
             shared_libs: shared_libs.to_vec(),
             pulled: Vec::with_capacity(archives.len()),
+            pulled_archive_units: Vec::new(),
             pulled_count: 0,
             defs: StrMap::with_capacity(256),
             comdat_seen: StrSet::new(),
@@ -911,7 +1521,7 @@ impl<'a> ElfTestSuite<'a> {
         }
         let mut init_roots: Vec<Node> = Vec::new();
         for (unit_idx, unit) in suite.units.iter().enumerate().take(objects.len()) {
-            for (sec_idx, sec) in unit.parsed.sections.iter().enumerate() {
+            for (sec_idx, sec) in unit.sections().iter().enumerate() {
                 if !suite.discarded[unit_idx][sec_idx] && (sec.is_init_array || sec.is_fini_array) && sec.size > 0 {
                     init_roots.push((unit_idx as u32, sec_idx as u32));
                 }
@@ -920,7 +1530,8 @@ impl<'a> ElfTestSuite<'a> {
         suite.init_nodes = init_roots;
         let mut roots: Vec<(String, String, Node)> = Vec::new();
         for (unit_idx, unit) in suite.units.iter().enumerate().take(objects.len()) {
-            for sym in &unit.parsed.symbols {
+            for idx in unit.first_global()..unit.sym_count() {
+                let Some(sym) = unit.sym_at(idx) else { continue };
                 if sym.bind == STB_GLOBAL
                     && sym.kind == STT_FUNC
                     && is_test_name(sym.name)
@@ -974,7 +1585,9 @@ impl<'a> ElfTestSuite<'a> {
                 for &(u, sec) in nodes {
                     let unit = &self.units[u as usize];
                     for &sym_idx in unit.sec_global_syms(sec as usize) {
-                        scratch.push(unit.parsed.symbols[sym_idx as usize].name);
+                        if let Some(sym) = unit.sym_at(sym_idx as usize) {
+                            scratch.push(sym.name);
+                        }
                     }
                 }
                 scratch.sort_unstable();
@@ -1022,7 +1635,7 @@ impl<'a> ElfTestSuite<'a> {
             'nodes: for &(u, sec) in nodes {
                 let unit = &self.units[u as usize];
                 for &sym_idx in unit.sec_global_syms(sec as usize) {
-                    if changed.contains(unit.parsed.symbols[sym_idx as usize].name) {
+                    if unit.sym_at(sym_idx as usize).is_some_and(|sym| changed.contains(sym.name)) {
                         hit = true;
                         break 'nodes;
                     }
@@ -1035,8 +1648,8 @@ impl<'a> ElfTestSuite<'a> {
         out
     }
 
-    fn push_unit(&mut self, unit: Unit<'a>, label: String) -> usize {
-        let sec_count = unit.parsed.sections.len();
+    fn push_unit_storage(&mut self, unit: Unit<'a>, label: String) -> usize {
+        let sec_count = unit.sections().len();
         let base = self.seen_stamp.len();
         self.unit_sec_base.push(base);
         self.seen_stamp.resize(base + sec_count, 0);
@@ -1045,7 +1658,11 @@ impl<'a> ElfTestSuite<'a> {
         self.own.resize(base + sec_count, None);
         self.units.push(unit);
         self.unit_labels.push(label);
-        let unit_idx = self.units.len() - 1;
+        self.units.len() - 1
+    }
+
+    fn push_unit(&mut self, unit: Unit<'a>, label: String) -> usize {
+        let unit_idx = self.push_unit_storage(unit, label);
         self.register_unit_comdat_and_defs(unit_idx);
         unit_idx
     }
@@ -1058,24 +1675,27 @@ impl<'a> ElfTestSuite<'a> {
         }
     }
 
-    fn register_unit_comdat_and_defs(&mut self, unit_idx: usize) {
-        let sec_count = self.units[unit_idx].parsed.sections.len();
+    fn register_unit_comdat_only(&mut self, unit_idx: usize) {
+        let sec_count = self.units[unit_idx].sections().len();
         let mut disc = vec![false; sec_count];
-        for group in &self.units[unit_idx].parsed.groups {
-            if !group.is_comdat || group.signature.is_empty() {
-                continue;
-            }
-            if !self.comdat_seen.insert(group.signature) {
-                for &member in &group.members {
+        let comdat_seen = &mut self.comdat_seen;
+        self.units[unit_idx].for_each_comdat_group(|sig, members| {
+            if !comdat_seen.insert(sig) {
+                for &member in members {
                     if let Some(slot) = disc.get_mut(member) {
                         *slot = true;
                     }
                 }
             }
-        }
+        });
         self.discarded.push(disc);
+    }
+
+    fn register_unit_comdat_and_defs(&mut self, unit_idx: usize) {
+        self.register_unit_comdat_only(unit_idx);
         let unit = &self.units[unit_idx];
-        for sym in &unit.parsed.symbols {
+        for idx in unit.first_global()..unit.sym_count() {
+            let Some(sym) = unit.sym_at(idx) else { continue };
             if !matches!(sym.bind, STB_GLOBAL | STB_WEAK) || sym.name.is_empty() {
                 continue;
             }
@@ -1103,6 +1723,15 @@ impl<'a> ElfTestSuite<'a> {
         if let Some(def) = self.defs.get(name) {
             return Ok(Some(def.node));
         }
+        for &unit_idx in &self.pulled_archive_units {
+            if let Some((sym_name, shndx, strong)) = self.units[unit_idx].find_global_def(name)
+                && !self.discarded[unit_idx].get(shndx as usize).copied().unwrap_or(false)
+            {
+                let node = (unit_idx as u32, shndx);
+                self.defs.insert(sym_name, Def { node, strong });
+                return Ok(Some(node));
+            }
+        }
         for archive_idx in 0..self.archives.len() {
             let Some(member_idx) = self.archives[archive_idx].lookup(name) else {
                 continue;
@@ -1119,11 +1748,26 @@ impl<'a> ElfTestSuite<'a> {
                 continue;
             }
             let label = self.archive_labels[archive_idx].clone();
-            let unit_idx = self.push_unit(Unit::new(bytes)?, label);
+            let unit = Unit::new(bytes)?;
+            let has_lazy = unit.has_lazy_index();
+            let unit_idx = self.push_unit_storage(unit, label);
             self.pulled[archive_idx][member_idx] = Some(unit_idx);
             self.pulled_count += 1;
-            if let Some(def) = self.defs.get(name) {
-                return Ok(Some(def.node));
+            if has_lazy {
+                self.register_unit_comdat_only(unit_idx);
+                self.pulled_archive_units.push(unit_idx);
+                if let Some((sym_name, shndx, strong)) = self.units[unit_idx].find_global_def(name)
+                    && !self.discarded[unit_idx].get(shndx as usize).copied().unwrap_or(false)
+                {
+                    let node = (unit_idx as u32, shndx);
+                    self.defs.insert(sym_name, Def { node, strong });
+                    return Ok(Some(node));
+                }
+            } else {
+                self.register_unit_comdat_and_defs(unit_idx);
+                if let Some(def) = self.defs.get(name) {
+                    return Ok(Some(def.node));
+                }
             }
         }
         Ok(None)
@@ -1146,8 +1790,8 @@ impl<'a> ElfTestSuite<'a> {
         targets.clear();
         {
             let unit = &self.units[unit_idx];
-            let _: Result<(), ()> = unit.parsed.for_each_section_rela(unit.bytes, sec, |rela| {
-                if let Some(sym) = unit.parsed.symbols.get(rela.sym_idx) {
+            let _: Result<(), ()> = unit.for_each_section_rela(sec, |rela| {
+                if let Some(sym) = unit.sym_at(rela.sym_idx) {
                     let local_sec = unit.symbol_section(rela.sym_idx);
                     let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
                     if sym.shndx == SHN_COMMON {
@@ -1162,7 +1806,7 @@ impl<'a> ElfTestSuite<'a> {
             });
             for &sym_idx in unit.eh_extra_for(sec) {
                 let sym_idx = sym_idx as usize;
-                if let Some(sym) = unit.parsed.symbols.get(sym_idx) {
+                if let Some(sym) = unit.sym_at(sym_idx) {
                     let local_sec = unit.symbol_section(sym_idx);
                     let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
                     if sym.shndx == SHN_COMMON {
@@ -1186,7 +1830,7 @@ impl<'a> ElfTestSuite<'a> {
                     },
                 }
             } else if let Some(local) = local {
-                if self.units[unit_idx].parsed.sections.get(local).is_some_and(|s| s.group.is_some()) {
+                if self.units[unit_idx].sections().get(local).is_some_and(|s| s.group.is_some()) {
                     self.edge_pool.push(Edge::Node((node.0, local as u32)));
                 }
             } else {
@@ -1207,7 +1851,7 @@ impl<'a> ElfTestSuite<'a> {
         let u = node.0 as usize;
         let s = node.1 as usize;
         let unit = &self.units[u];
-        let section = &unit.parsed.sections[s];
+        let section = &unit.sections()[s];
         let mut hdr = [0u8; 28];
         hdr[0..8].copy_from_slice(&section.flags.to_le_bytes());
         hdr[8..12].copy_from_slice(&section.kind.to_le_bytes());
@@ -1223,15 +1867,14 @@ impl<'a> ElfTestSuite<'a> {
 
     fn is_merge(&self, node: Node) -> bool {
         self.units[node.0 as usize]
-            .parsed
-            .sections
+            .sections()
             .get(node.1 as usize)
             .is_some_and(|section| section.flags & SHF_MERGE != 0)
     }
 
     fn merge_element(&self, node: Node, offset: i64) -> Option<&'a [u8]> {
         let unit = &self.units[node.0 as usize];
-        let section = unit.parsed.sections.get(node.1 as usize)?;
+        let section = unit.sections().get(node.1 as usize)?;
         let bytes = unit.section_bytes(node.1 as usize);
         let start = usize::try_from(offset).ok().filter(|&start| start < bytes.len())?;
         let rest = &bytes[start..];
@@ -1257,7 +1900,7 @@ impl<'a> ElfTestSuite<'a> {
         let u = node.0 as usize;
         let s = node.1 as usize;
         if self.is_merge(node) {
-            let flags = self.units[u].parsed.sections[s].flags;
+            let flags = self.units[u].sections()[s].flags;
             let mut buf = [0u8; 13];
             buf[..5].copy_from_slice(b"merge");
             buf[5..13].copy_from_slice(&flags.to_le_bytes());
@@ -1271,7 +1914,7 @@ impl<'a> ElfTestSuite<'a> {
         relas.clear();
         {
             let unit = &self.units[u];
-            let _: Result<(), ()> = unit.parsed.for_each_section_rela(unit.bytes, s, |rela| {
+            let _: Result<(), ()> = unit.for_each_section_rela(s, |rela| {
                 relas.push(rela);
                 Ok(())
             });
@@ -1288,7 +1931,7 @@ impl<'a> ElfTestSuite<'a> {
             rhdr[8..12].copy_from_slice(&r_type.to_le_bytes());
             hasher.write(&rhdr);
             let unit = &self.units[u];
-            let Some(sym) = unit.parsed.symbols.get(sym_idx) else { continue };
+            let Some(sym) = unit.sym_at(sym_idx) else { continue };
             let local = unit.symbol_section(sym_idx);
             if sym.bind != STB_LOCAL && !sym.name.is_empty() {
                 let mut tmp = [0u8; 9];
@@ -1402,7 +2045,7 @@ impl<'a> ElfTestSuite<'a> {
     }
 
     fn load_ext(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>, patchable: bool) -> Result<ElfModule, JitError> {
-        let mut keep: Vec<Vec<bool>> = self.units.iter().map(|unit| vec![false; unit.parsed.sections.len()]).collect();
+        let mut keep: Vec<Vec<bool>> = self.units.iter().map(|unit| vec![false; unit.sections().len()]).collect();
         let mut used = vec![false; self.units.len()];
         for &idx in selected {
             for &(unit, sec) in &self.reached[idx] {
@@ -1418,7 +2061,7 @@ impl<'a> ElfTestSuite<'a> {
             .filter(|(_, used)| **used)
             .map(|((unit, keep), _)| LoadUnit {
                 bytes: unit.bytes,
-                parsed: &unit.parsed,
+                parsed: unit.parsed_for_load(),
                 keep: Some(keep.as_slice()),
             })
             .collect();
