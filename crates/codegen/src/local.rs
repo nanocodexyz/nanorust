@@ -48,6 +48,9 @@ pub struct LocalAllocator {
     ranked: Vec<(u32, u32)>,
     order_sets: [PRegSet; REG_CLASSES.len()],
     order_ascending: [bool; REG_CLASSES.len()],
+    cached_order: [[PReg; PREG_COUNT]; REG_CLASSES.len()],
+    cached_order_len: [usize; REG_CLASSES.len()],
+    targets: Vec<u32>,
     touched: PRegSet,
     calls: bool,
     any_global: bool,
@@ -77,6 +80,9 @@ impl Default for LocalAllocator {
             ranked: Vec::new(),
             order_sets: [PRegSet::EMPTY; REG_CLASSES.len()],
             order_ascending: [false; REG_CLASSES.len()],
+            cached_order: [[PReg::from_index(0); PREG_COUNT]; REG_CLASSES.len()],
+            cached_order_len: [0; REG_CLASSES.len()],
+            targets: Vec::new(),
             touched: PRegSet::EMPTY,
             calls: false,
             any_global: false,
@@ -101,23 +107,36 @@ impl LocalAllocator {
     }
 
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
+        let mut cache_hit = true;
         for class in REG_CLASSES {
             let ci = class.index();
-            let scratch = env.scratch[ci].expect("the local allocator needs scratch registers");
-            assert!(!env.order[ci].contains(&scratch));
-            let mut set = PRegSet::EMPTY;
-            let mut ascending = true;
-            let mut prev = 0usize;
-            for (i, &preg) in env.order[ci].iter().enumerate() {
-                set.insert(preg);
-                let idx = preg.index();
-                if i > 0 && idx <= prev {
-                    ascending = false;
-                }
-                prev = idx;
+            let order = &env.order[ci];
+            if order.len() != self.cached_order_len[ci] || self.cached_order[ci][..order.len()] != *order {
+                cache_hit = false;
+                break;
             }
-            self.order_sets[ci] = set;
-            self.order_ascending[ci] = ascending;
+        }
+        if !cache_hit {
+            for class in REG_CLASSES {
+                let ci = class.index();
+                let scratch = env.scratch[ci].expect("the local allocator needs scratch registers");
+                assert!(!env.order[ci].contains(&scratch));
+                let mut set = PRegSet::EMPTY;
+                let mut ascending = true;
+                let mut prev = 0usize;
+                for (i, &preg) in env.order[ci].iter().enumerate() {
+                    set.insert(preg);
+                    let idx = preg.index();
+                    if i > 0 && idx <= prev {
+                        ascending = false;
+                    }
+                    prev = idx;
+                    self.cached_order[ci][i] = preg;
+                }
+                self.cached_order_len[ci] = env.order[ci].len();
+                self.order_sets[ci] = set;
+                self.order_ascending[ci] = ascending;
+            }
         }
         out.edits.clear();
         out.spill_slots = 0;
@@ -137,8 +156,12 @@ impl LocalAllocator {
                 }
             }
         }
-        self.occupant = [NONE; PREG_COUNT];
-        self.occupied = PRegSet::EMPTY;
+        if !self.occupied.is_empty() {
+            for preg in bits(self.occupied) {
+                self.occupant[preg.index()] = NONE;
+            }
+            self.occupied = PRegSet::EMPTY;
+        }
         if out.operand_pregs.capacity() < self.operands.len() {
             out.operand_pregs.reserve(self.operands.len());
         }
@@ -519,6 +542,35 @@ impl LocalAllocator {
                             locked.insert(PReg::from_index(h as usize));
                         } else {
                             any_virtual_use_unhomed = true;
+                        }
+                    }
+                }
+            }
+            if multi_block && inst != terminator && !written.is_empty() && !self.occupied.is_empty() {
+                self.targets.clear();
+                func.insts[inst as usize].branch_targets(&mut self.targets);
+                if !self.targets.is_empty() {
+                    for preg in bits(self.occupied) {
+                        let vreg = self.occupant[preg.index()];
+                        if vreg != NONE
+                            && self.vregs[vreg as usize].block_of == BLOCK_MANY
+                            && self.vregs[vreg as usize].pin == HOME_NONE
+                            && self.vregs[vreg as usize].dirty
+                        {
+                            let slot = self.slot_of(vreg);
+                            let class = preg.class();
+                            self.push_edit(
+                                out,
+                                Edit {
+                                    inst,
+                                    after: false,
+                                    stage: EDIT_STAGE_OPERAND,
+                                    class,
+                                    from: Location::Reg(preg),
+                                    to: Location::Slot(slot),
+                                },
+                            );
+                            self.vregs[vreg as usize].dirty = false;
                         }
                     }
                 }
