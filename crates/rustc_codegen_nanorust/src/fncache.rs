@@ -1070,13 +1070,10 @@ pub fn compile_owned_with_mono(
     result
 }
 
-const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v4";
+const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v5";
 const PREOPT_CALLEES_MAX: usize = 256;
 const PREOPT_DATA_MAX: usize = 256;
 const PREOPT_DATA_BYTES_MAX: usize = 64 * 1024;
-const PREOPT_INLINE_NONE_INSTS_MAX: usize = 144;
-const PREOPT_INLINE_HINT_INSTS_MAX: usize = 240;
-const PREOPT_INLINE_SINGLE_OR_ALWAYS_INSTS_MAX: usize = 512;
 
 pub struct PreoptPending {
     pub func: usize,
@@ -1265,7 +1262,7 @@ pub fn preopt_prepare(
     }
     let mut candidates: Vec<usize> = Vec::with_capacity(count);
     for (index, function) in module.funcs.iter().enumerate() {
-        if function.body.is_none() || function.linkage == Linkage::Import {
+        if function.body.is_none() || function.linkage == Linkage::Import || function.linkage == Linkage::Local {
             continue;
         }
         candidates.push(index);
@@ -1519,112 +1516,158 @@ pub fn preopt_prepare(
         };
     }
     let mut needs_body = vec![false; count];
-    let mut referenced_by_live = vec![false; count];
     let mut needs_queue: VecDeque<usize> = VecDeque::new();
+    let mut visited_needs_data = vec![false; data_count];
+    let mut needs_data_queue: VecDeque<usize> = VecDeque::new();
     for (idx, function) in module.funcs.iter().enumerate() {
-        if function.body.is_some() && raw_hits[idx].is_none() {
+        if function.body.is_none() || function.linkage == Linkage::Import {
+            continue;
+        }
+        let is_live_root = if function.linkage == Linkage::Local {
+            data_referenced[idx]
+        } else {
+            raw_hits[idx].is_none()
+        };
+        if is_live_root {
             needs_body[idx] = true;
             needs_queue.push_back(idx);
         }
     }
-    let maybe_inlinable = |idx: usize, function: &nanorust_ir::Function| -> bool {
-        let Some(body) = &function.body else {
-            return false;
-        };
-        let insts = body.insts.len();
-        let single_local = function.linkage == Linkage::Local && direct_callers[idx] == 1 && !address_taken[idx];
-        match function.inline {
-            InlineHint::Never => false,
-            InlineHint::Always => insts <= PREOPT_INLINE_SINGLE_OR_ALWAYS_INSTS_MAX,
-            InlineHint::Hint => {
-                let limit = if single_local {
-                    PREOPT_INLINE_SINGLE_OR_ALWAYS_INSTS_MAX
-                } else {
-                    PREOPT_INLINE_HINT_INSTS_MAX
-                };
-                insts <= limit
+    let mut hit_traced = vec![false; count];
+    let mut visited_hit_data = vec![false; data_count];
+    let mut hit_sym_queue: VecDeque<SymbolRef> = VecDeque::new();
+    loop {
+        while !needs_queue.is_empty() || !needs_data_queue.is_empty() {
+            while let Some(u) = needs_queue.pop_front() {
+                if let Some((_, frefs)) = &func_keys[u] {
+                    for &sym in frefs {
+                        match sym {
+                            SymbolRef::Func(v) => {
+                                let vi = v.index();
+                                if vi < count && module.funcs[vi].body.is_some() && !needs_body[vi] {
+                                    needs_body[vi] = true;
+                                    needs_queue.push_back(vi);
+                                }
+                            }
+                            SymbolRef::Data(d) => {
+                                let di = d.index();
+                                if di < data_count && !visited_needs_data[di] {
+                                    visited_needs_data[di] = true;
+                                    needs_data_queue.push_back(di);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            InlineHint::None => {
-                let limit = if single_local {
-                    PREOPT_INLINE_SINGLE_OR_ALWAYS_INSTS_MAX
-                } else {
-                    PREOPT_INLINE_NONE_INSTS_MAX
-                };
-                insts <= limit
-            }
-        }
-    };
-    while let Some(u) = needs_queue.pop_front() {
-        if let Some((_, frefs)) = &func_keys[u] {
-            for &sym in frefs {
-                if let SymbolRef::Func(v) = sym {
-                    let vi = v.index();
-                    if vi < count && module.funcs[vi].body.is_some() {
-                        referenced_by_live[vi] = true;
-                        if !needs_body[vi] && maybe_inlinable(vi, &module.funcs[vi]) {
-                            needs_body[vi] = true;
-                            needs_queue.push_back(vi);
+            while let Some(di) = needs_data_queue.pop_front() {
+                if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
+                    for reloc in relocs {
+                        match reloc.target {
+                            SymbolRef::Func(v) => {
+                                let vi = v.index();
+                                if vi < count && module.funcs[vi].body.is_some() && !needs_body[vi] {
+                                    needs_body[vi] = true;
+                                    needs_queue.push_back(vi);
+                                }
+                            }
+                            SymbolRef::Data(d) => {
+                                let ndi = d.index();
+                                if ndi < data_count && !visited_needs_data[ndi] {
+                                    visited_needs_data[ndi] = true;
+                                    needs_data_queue.push_back(ndi);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        let mut grew = false;
+        for idx in 0..count {
+            if raw_hits[idx].is_some() && !needs_body[idx] && !hit_traced[idx] {
+                hit_traced[idx] = true;
+                if let Some(hit) = &raw_hits[idx] {
+                    if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+                        hit_sym_queue.push_back(sym);
+                    }
+                    for reloc in &hit.code.relocs {
+                        if let CodeTarget::Symbol(sym) = reloc.target {
+                            hit_sym_queue.push_back(sym);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(sym) = hit_sym_queue.pop_front() {
+            match sym {
+                SymbolRef::Func(g) => {
+                    let gi = g.index();
+                    if gi < count && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() && !needs_body[gi] {
+                        needs_body[gi] = true;
+                        needs_queue.push_back(gi);
+                        grew = true;
+                    }
+                }
+                SymbolRef::Data(d) => {
+                    let di = d.index();
+                    if di < data_count && !visited_hit_data[di] {
+                        visited_hit_data[di] = true;
+                        if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
+                            for reloc in relocs {
+                                hit_sym_queue.push_back(reloc.target);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
     }
     let mut stripped = vec![false; count];
-    let mut emit_hit = vec![false; count];
-    let mut keep_queue: VecDeque<usize> = VecDeque::new();
     for idx in 0..count {
         if raw_hits[idx].is_some() && !needs_body[idx] {
             stripped[idx] = true;
-            if module.funcs[idx].linkage != Linkage::Local || data_referenced[idx] || referenced_by_live[idx] {
-                emit_hit[idx] = true;
-                keep_queue.push_back(idx);
-            }
         }
     }
     let mut pinned_locals: Vec<usize> = Vec::new();
     let mut pinned_flag = vec![false; count];
     let mut visited_data = vec![false; data_count];
     let mut pin_queue: VecDeque<SymbolRef> = VecDeque::new();
-    while !keep_queue.is_empty() || !pin_queue.is_empty() {
-        while let Some(idx) = keep_queue.pop_front() {
-            if let Some(hit) = &raw_hits[idx] {
-                if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+    for idx in 0..count {
+        if !stripped[idx] {
+            continue;
+        }
+        if let Some(hit) = &raw_hits[idx] {
+            if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+                pin_queue.push_back(sym);
+            }
+            for reloc in &hit.code.relocs {
+                if let CodeTarget::Symbol(sym) = reloc.target {
                     pin_queue.push_back(sym);
-                }
-                for reloc in &hit.code.relocs {
-                    if let CodeTarget::Symbol(sym) = reloc.target {
-                        pin_queue.push_back(sym);
-                    }
                 }
             }
         }
-        while let Some(sym) = pin_queue.pop_front() {
-            match sym {
-                SymbolRef::Func(g) => {
-                    let gi = g.index();
-                    if gi >= count {
-                        continue;
-                    }
-                    if stripped[gi] {
-                        if !emit_hit[gi] {
-                            emit_hit[gi] = true;
-                            keep_queue.push_back(gi);
-                        }
-                    } else if !pinned_flag[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
-                        pinned_flag[gi] = true;
-                        pinned_locals.push(gi);
-                        module.funcs[gi].linkage = Linkage::Export;
-                    }
+    }
+    while let Some(sym) = pin_queue.pop_front() {
+        match sym {
+            SymbolRef::Func(g) => {
+                let gi = g.index();
+                if gi < count && !pinned_flag[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
+                    pinned_flag[gi] = true;
+                    pinned_locals.push(gi);
+                    module.funcs[gi].linkage = Linkage::Export;
                 }
-                SymbolRef::Data(d) => {
-                    let di = d.index();
-                    if di < data_count && !visited_data[di] {
-                        visited_data[di] = true;
-                        if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
-                            for reloc in relocs {
-                                pin_queue.push_back(reloc.target);
-                            }
+            }
+            SymbolRef::Data(d) => {
+                let di = d.index();
+                if di < data_count && !visited_data[di] {
+                    visited_data[di] = true;
+                    if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
+                        for reloc in relocs {
+                            pin_queue.push_back(reloc.target);
                         }
                     }
                 }
@@ -1659,9 +1702,7 @@ pub fn preopt_prepare(
     for idx in 0..count {
         if stripped[idx] {
             module.funcs[idx].body = None;
-            if emit_hit[idx]
-                && let Some(hit) = raw_hits[idx].take()
-            {
+            if let Some(hit) = raw_hits[idx].take() {
                 hits.push(hit);
             }
         }
