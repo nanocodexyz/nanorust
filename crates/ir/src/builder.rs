@@ -16,6 +16,7 @@ fn def_key(block: Block, var: Variable) -> u64 {
 #[derive(Default)]
 pub struct FunctionBuilderScratch {
     variables: Vec<Type>,
+    last_def: Vec<(u32, Value)>,
     defs: FastMap<u64, Value>,
     sealed: Vec<bool>,
     preds: Vec<Vec<(Block, BlockCall, u32)>>,
@@ -30,6 +31,7 @@ pub struct FunctionBuilder {
     current: Option<Block>,
     blocks_used: usize,
     variables: Vec<Type>,
+    last_def: Vec<(u32, Value)>,
     defs: FastMap<u64, Value>,
     sealed: Vec<bool>,
     preds: Vec<Vec<(Block, BlockCall, u32)>>,
@@ -46,6 +48,7 @@ impl FunctionBuilder {
 
     pub fn new_with_scratch(sig: &Signature, mut scratch: FunctionBuilderScratch) -> FunctionBuilder {
         scratch.variables.clear();
+        scratch.last_def.clear();
         scratch.defs.clear();
         scratch.sealed.clear();
         scratch.variable_params.clear();
@@ -56,6 +59,7 @@ impl FunctionBuilder {
             current: None,
             blocks_used: 0,
             variables: scratch.variables,
+            last_def: scratch.last_def,
             defs: scratch.defs,
             sealed: scratch.sealed,
             preds: scratch.preds,
@@ -155,6 +159,7 @@ impl FunctionBuilder {
     pub fn declare_var(&mut self, ty: Type) -> Variable {
         let var = Variable(self.variables.len() as u32);
         self.variables.push(ty);
+        self.last_def.push((u32::MAX, Value(0)));
         var
     }
 
@@ -162,10 +167,34 @@ impl FunctionBuilder {
         self.variables[var.0 as usize]
     }
 
+    #[inline(always)]
+    fn write_def(&mut self, block: Block, var: Variable, value: Value) {
+        let slot = &mut self.last_def[var.0 as usize];
+        if slot.0 == block.0 || slot.0 == u32::MAX {
+            *slot = (block.0, value);
+        } else {
+            let (prev_block, prev_value) = *slot;
+            self.defs.insert(def_key(Block(prev_block), var), prev_value);
+            *slot = (block.0, value);
+        }
+    }
+
+    #[inline(always)]
+    fn lookup_def(&self, block: Block, var: Variable) -> Option<Value> {
+        let slot = self.last_def[var.0 as usize];
+        if slot.0 == block.0 {
+            return Some(slot.1);
+        }
+        if slot.0 == u32::MAX {
+            return None;
+        }
+        self.defs.get(&def_key(block, var)).copied()
+    }
+
     pub fn def_var(&mut self, var: Variable, value: Value) {
         let block = self.current.expect("def_var outside a block");
         assert!(self.body.value_type(value) == self.var_type(var), "def_var type mismatch");
-        self.defs.insert(def_key(block, var), value);
+        self.write_def(block, var, value);
     }
 
     pub fn use_var(&mut self, var: Variable) -> Value {
@@ -174,13 +203,13 @@ impl FunctionBuilder {
     }
 
     fn read_var(&mut self, var: Variable, block: Block) -> Value {
-        if let Some(&value) = self.defs.get(&def_key(block, var)) {
+        if let Some(value) = self.lookup_def(block, var) {
             return self.body.resolve(value);
         }
         let start = self.chain.len();
         let mut at = block;
         let found = loop {
-            if let Some(&value) = self.defs.get(&def_key(at, var)) {
+            if let Some(value) = self.lookup_def(at, var) {
                 break self.body.resolve(value);
             }
             if !self.sealed[at.index()] {
@@ -203,7 +232,7 @@ impl FunctionBuilder {
         };
         for index in start..self.chain.len() {
             let visited = self.chain[index];
-            self.defs.insert(def_key(visited, var), found);
+            self.write_def(visited, var, found);
         }
         self.chain.truncate(start);
         found
@@ -219,7 +248,7 @@ impl FunctionBuilder {
         let inst = self.body.make_inst(data, &[ty]);
         self.body.blocks[block.index()].insts.insert(0, inst);
         let value = self.body.inst_results(inst)[0];
-        self.defs.insert(def_key(block, var), value);
+        self.write_def(block, var, value);
         value
     }
 
@@ -227,7 +256,7 @@ impl FunctionBuilder {
         let ty = self.var_type(var);
         let param = self.body.append_block_param(block, ty);
         self.variable_params[block.index()] += 1;
-        self.defs.insert(def_key(block, var), param);
+        self.write_def(block, var, param);
         param
     }
 
@@ -336,6 +365,7 @@ impl FunctionBuilder {
         self.body.resolve_aliases();
         let scratch = FunctionBuilderScratch {
             variables: self.variables,
+            last_def: self.last_def,
             defs: self.defs,
             sealed: self.sealed,
             preds: self.preds,
@@ -350,6 +380,7 @@ impl FunctionBuilder {
     pub fn into_scratch(self) -> FunctionBuilderScratch {
         FunctionBuilderScratch {
             variables: self.variables,
+            last_def: self.last_def,
             defs: self.defs,
             sealed: self.sealed,
             preds: self.preds,

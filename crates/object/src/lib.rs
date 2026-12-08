@@ -643,44 +643,72 @@ impl Object {
     }
 
     pub fn validate(&self) -> Result<(), ObjectError> {
-        let mut defined: HashMap<&str, usize, BuildHasherDefault<FastHasher>> =
-            HashMap::with_capacity_and_hasher(self.symbols.len(), BuildHasherDefault::default());
-        for (index, symbol) in self.symbols.iter().enumerate() {
-            if symbol.name.is_empty() {
-                return Err(ObjectError::EmptySymbolName);
-            }
-            match symbol.definition {
-                Definition::Defined {
-                    section,
-                    offset_bytes,
-                    size_bytes,
-                } => {
-                    let limit = self.sections[section.index()].size_bytes();
-                    if offset_bytes.checked_add(size_bytes).is_none_or(|end| end > limit) {
-                        return Err(ObjectError::SymbolOutsideSection {
-                            name: symbol.name.clone(),
-                            offset_bytes,
-                            size_bytes,
-                        });
-                    }
-                }
-                Definition::Common { align_bytes, .. } => {
-                    if !align_bytes.is_power_of_two() {
-                        return Err(ObjectError::BadAlignment {
-                            what: symbol.name.clone(),
-                            align_bytes,
-                        });
-                    }
-                }
-                Definition::Undefined | Definition::Absolute { .. } => {}
-            }
-            if symbol.binding != Binding::Local
-                && symbol.definition != Definition::Undefined
-                && defined.insert(&symbol.name, index).is_some()
-            {
-                return Err(ObjectError::DuplicateSymbol { name: symbol.name.clone() });
-            }
+        std::thread_local! {
+            static VALIDATE_BUCKETS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        let defined_count = self
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.binding != Binding::Local && symbol.definition != Definition::Undefined)
+            .count();
+        VALIDATE_BUCKETS.with(|cell| -> Result<(), ObjectError> {
+            let mut buckets = cell.borrow_mut();
+            let table_len = if defined_count == 0 {
+                0
+            } else {
+                (defined_count.saturating_mul(2)).next_power_of_two().max(16)
+            };
+            buckets.clear();
+            if table_len > 0 {
+                buckets.resize(table_len, u32::MAX);
+            }
+            let mask = table_len.saturating_sub(1);
+            for (index, symbol) in self.symbols.iter().enumerate() {
+                if symbol.name.is_empty() {
+                    return Err(ObjectError::EmptySymbolName);
+                }
+                match symbol.definition {
+                    Definition::Defined {
+                        section,
+                        offset_bytes,
+                        size_bytes,
+                    } => {
+                        let limit = self.sections[section.index()].size_bytes();
+                        if offset_bytes.checked_add(size_bytes).is_none_or(|end| end > limit) {
+                            return Err(ObjectError::SymbolOutsideSection {
+                                name: symbol.name.clone(),
+                                offset_bytes,
+                                size_bytes,
+                            });
+                        }
+                    }
+                    Definition::Common { align_bytes, .. } => {
+                        if !align_bytes.is_power_of_two() {
+                            return Err(ObjectError::BadAlignment {
+                                what: symbol.name.clone(),
+                                align_bytes,
+                            });
+                        }
+                    }
+                    Definition::Undefined | Definition::Absolute { .. } => {}
+                }
+                if symbol.binding != Binding::Local && symbol.definition != Definition::Undefined {
+                    let mut slot = (name_hash(b"", symbol.name.as_bytes()) as usize) & mask;
+                    loop {
+                        let existing = buckets[slot];
+                        if existing == u32::MAX {
+                            buckets[slot] = index as u32;
+                            break;
+                        }
+                        if self.symbols[existing as usize].name == symbol.name {
+                            return Err(ObjectError::DuplicateSymbol { name: symbol.name.clone() });
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                }
+            }
+            Ok(())
+        })?;
         for section in &self.sections {
             if section.size_bytes() > SECTION_SIZE_MAX_BYTES {
                 return Err(ObjectError::TooLarge {
@@ -800,7 +828,8 @@ impl Out {
 
 pub(crate) struct StringTable {
     pub bytes: Vec<u8>,
-    offsets: HashMap<u64, u32, BuildHasherDefault<FastHasher>>,
+    buckets: Vec<(u64, u32)>,
+    used: usize,
 }
 
 #[derive(Default)]
@@ -836,17 +865,38 @@ impl StringTable {
     pub fn new() -> StringTable {
         StringTable {
             bytes: vec![0],
-            offsets: HashMap::default(),
+            buckets: Vec::new(),
+            used: 0,
         }
     }
 
-    pub fn with_capacity(names: usize, bytes: usize) -> StringTable {
-        let mut table = StringTable {
-            bytes: Vec::with_capacity(bytes),
-            offsets: HashMap::with_capacity_and_hasher(names, BuildHasherDefault::default()),
-        };
-        table.bytes.push(0);
-        table
+    pub fn reset(&mut self, reserve_bytes: usize) {
+        self.bytes.clear();
+        if self.bytes.capacity() < reserve_bytes {
+            self.bytes.reserve(reserve_bytes);
+        }
+        self.bytes.push(0);
+        if self.used > 0 {
+            self.buckets.fill((0, 0));
+            self.used = 0;
+        }
+    }
+
+    fn grow_buckets(&mut self) {
+        let next_cap = if self.buckets.is_empty() { 64 } else { self.buckets.len() * 2 };
+        let mut next = vec![(0u64, 0u32); next_cap];
+        let mask = next_cap - 1;
+        for &(h, off) in &self.buckets {
+            if off == 0 {
+                continue;
+            }
+            let mut slot = (h as usize) & mask;
+            while next[slot].1 != 0 {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = (h, off);
+        }
+        self.buckets = next;
     }
 
     pub fn add(&mut self, name: &[u8]) -> u32 {
@@ -858,19 +908,41 @@ impl StringTable {
             return 0;
         }
         let hash = name_hash(prefix, name);
-        if let Some(&offset) = self.offsets.get(&hash) {
-            let at = offset as usize;
-            let length = prefix.len() + name.len();
-            let stored = &self.bytes[at..at + length];
-            if stored[..prefix.len()] == *prefix && stored[prefix.len()..] == *name && self.bytes[at + length] == 0 {
-                return offset;
+        let length = prefix.len() + name.len();
+        if !self.buckets.is_empty() {
+            let mask = self.buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let (h, off) = self.buckets[slot];
+                if off == 0 {
+                    break;
+                }
+                if h == hash {
+                    let at = off as usize;
+                    if at + length < self.bytes.len() && self.bytes[at + length] == 0 {
+                        let stored = &self.bytes[at..at + length];
+                        if stored[..prefix.len()] == *prefix && stored[prefix.len()..] == *name {
+                            return off;
+                        }
+                    }
+                }
+                slot = (slot + 1) & mask;
             }
+        }
+        if self.used * 2 >= self.buckets.len() {
+            self.grow_buckets();
         }
         let offset = self.bytes.len() as u32;
         self.bytes.extend_from_slice(prefix);
         self.bytes.extend_from_slice(name);
         self.bytes.push(0);
-        self.offsets.entry(hash).or_insert(offset);
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.buckets[slot].1 != 0 {
+            slot = (slot + 1) & mask;
+        }
+        self.buckets[slot] = (hash, offset);
+        self.used += 1;
         offset
     }
 

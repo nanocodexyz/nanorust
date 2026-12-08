@@ -43,9 +43,11 @@ pub struct LocalAllocator {
     vregs: Vec<LocalVReg>,
     occupant: [u32; PREG_COUNT],
     pending: Vec<PRegSet>,
+    block_has_phys: Vec<bool>,
     sole_pred: Vec<u32>,
     ranked: Vec<(u32, u32)>,
     order_sets: [PRegSet; REG_CLASSES.len()],
+    order_ascending: [bool; REG_CLASSES.len()],
     touched: PRegSet,
     calls: bool,
     any_global: bool,
@@ -70,9 +72,11 @@ impl Default for LocalAllocator {
             vregs: Vec::new(),
             occupant: [NONE; PREG_COUNT],
             pending: Vec::new(),
+            block_has_phys: Vec::new(),
             sole_pred: Vec::new(),
             ranked: Vec::new(),
             order_sets: [PRegSet::EMPTY; REG_CLASSES.len()],
+            order_ascending: [false; REG_CLASSES.len()],
             touched: PRegSet::EMPTY,
             calls: false,
             any_global: false,
@@ -102,10 +106,18 @@ impl LocalAllocator {
             let scratch = env.scratch[ci].expect("the local allocator needs scratch registers");
             assert!(!env.order[ci].contains(&scratch));
             let mut set = PRegSet::EMPTY;
-            for &preg in &env.order[ci] {
+            let mut ascending = true;
+            let mut prev = 0usize;
+            for (i, &preg) in env.order[ci].iter().enumerate() {
                 set.insert(preg);
+                let idx = preg.index();
+                if i > 0 && idx <= prev {
+                    ascending = false;
+                }
+                prev = idx;
             }
             self.order_sets[ci] = set;
+            self.order_ascending[ci] = ascending;
         }
         out.edits.clear();
         out.spill_slots = 0;
@@ -128,9 +140,14 @@ impl LocalAllocator {
         }
         self.occupant = [NONE; PREG_COUNT];
         self.occupied = PRegSet::EMPTY;
-        out.operand_pregs.reserve(self.operands.len());
+        if out.operand_pregs.capacity() < self.operands.len() {
+            out.operand_pregs.reserve(self.operands.len());
+        }
         for block in 0..func.blocks.len() as u32 {
             self.allocate_block(func, env, block, out);
+        }
+        if out.operand_starts.capacity() < self.starts.len() {
+            out.operand_starts.reserve(self.starts.len());
         }
         out.operand_starts.extend_from_slice(&self.starts);
         out.spill_slots = self.next_slot;
@@ -138,9 +155,15 @@ impl LocalAllocator {
     }
 
     fn collect<I: MachInst>(&mut self, func: &MachFunction<I>) {
+        let inst_count = func.insts.len();
         self.operands.clear();
+        if self.operands.capacity() < inst_count.saturating_mul(3) {
+            self.operands.reserve(inst_count.saturating_mul(3));
+        }
         self.starts.clear();
-        self.starts.reserve(func.insts.len() + 1);
+        if self.starts.capacity() < inst_count + 1 {
+            self.starts.reserve(inst_count + 1);
+        }
         for inst in &func.insts {
             self.starts.push(self.operands.len() as u32);
             inst.collect_operands(&mut self.operands);
@@ -148,7 +171,7 @@ impl LocalAllocator {
         self.starts.push(self.operands.len() as u32);
         let vregs = func.vreg_classes.len();
         reset(&mut self.vregs, vregs, LocalVReg::EMPTY);
-        reset(&mut self.pending, func.insts.len(), PRegSet::EMPTY);
+        reset(&mut self.block_has_phys, func.blocks.len(), false);
         if func.blocks.len() > 1 {
             reset(&mut self.sole_pred, func.blocks.len(), NONE);
         } else {
@@ -277,6 +300,10 @@ impl LocalAllocator {
                 }
             }
             if block_has_phys {
+                self.block_has_phys[index as usize] = true;
+                if self.pending.len() < func.insts.len() {
+                    self.pending.resize(func.insts.len(), PRegSet::EMPTY);
+                }
                 let mut pending = PRegSet::EMPTY;
                 for inst in (block.insts_start..block.insts_end).rev() {
                     let mut defined = PRegSet::EMPTY;
@@ -398,7 +425,11 @@ impl LocalAllocator {
         let order = &env.order[ci];
         let blocked = PRegSet(blocked.0 | self.reserved.0);
         let taken = PRegSet(blocked.0 | self.occupied.0);
-        if (self.order_sets[ci].0 & !taken.0) != 0 {
+        let avail = self.order_sets[ci].0 & !taken.0;
+        if avail != 0 {
+            if self.order_ascending[ci] {
+                return PReg::from_index(avail.trailing_zeros() as usize);
+            }
             for &preg in order {
                 if !taken.contains(preg) {
                     return preg;
@@ -445,6 +476,7 @@ impl LocalAllocator {
         let scratch = PRegSet::EMPTY
             .with(env.scratch[0].expect("the local allocator needs scratch registers"))
             .with(env.scratch[1].expect("the local allocator needs scratch registers"));
+        let has_phys = self.block_has_phys[block as usize];
         for inst in data.insts_start..data.insts_end {
             if inst == terminator && (multi_block || self.any_global) {
                 self.edge_moves(func, env, block, inst, out);
@@ -456,7 +488,8 @@ impl LocalAllocator {
             } else {
                 PRegSet::EMPTY
             };
-            let mut locked = PRegSet(scratch.0 | self.pending[inst as usize].0);
+            let pending_mask = if has_phys { self.pending[inst as usize].0 } else { 0 };
+            let mut locked = PRegSet(scratch.0 | pending_mask);
             let mut any_virtual_use_unhomed = false;
             if self.any_phys_or_clobber {
                 for position in first..last {
