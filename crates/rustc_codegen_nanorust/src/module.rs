@@ -1843,14 +1843,18 @@ impl<'tcx> ModuleCx<'tcx> {
         let mut mono_miss_keys: Vec<Option<(FuncId, nanorust_fncache::Key)>> = Vec::new();
         let mut mono_ir_deferred: Vec<(FuncId, Instance<'tcx>, FnAttrSummary, Linkage, Visibility)> = Vec::new();
         let mut mono_ir_misses: Vec<(FuncId, nanorust_fncache::Key)> = Vec::new();
-        let mono_ir_mode = mono_cfg.as_ref().is_some_and(|cfg| cfg.crate_info.ir_only);
+        let use_compiled = mono_cfg.as_ref().is_some_and(|cfg| !cfg.crate_info.ir_only);
+        let use_ir = mono_cfg
+            .as_ref()
+            .is_some_and(|cfg| cfg.crate_info.ir_enabled && (cfg.crate_info.opt_speed || cfg.crate_info.ir_only));
         if let Some(cfg) = mono_cfg.as_ref() {
             mono_hit_mask.resize(items.len(), false);
             mono_miss_keys.resize(items.len(), None);
-            let check_hits = !mono_ir_mode || crate::monoprelower::ir_store_has_entries(cfg);
+            let check_compiled = use_compiled && (!cfg.crate_info.opt_speed || crate::monoprelower::ir_store_has_entries(cfg));
+            let check_ir = use_ir && crate::monoprelower::ir_store_has_entries(cfg);
             for &(index, func, linkage, visibility, summary) in &fn_meta {
                 if let MonoItem::Fn(instance) = &items[index].0 {
-                    if mono_ir_mode && !check_hits {
+                    if !check_compiled && !check_ir {
                         if !summary.naked && !instance.def_id().is_local() {
                             mono_ir_deferred.push((func, *instance, summary, linkage, visibility));
                         }
@@ -1858,15 +1862,20 @@ impl<'tcx> ModuleCx<'tcx> {
                         continue;
                     }
                     if let Some(key) = crate::monoprelower::mono_key(self, *instance, summary, linkage, visibility, &cfg.crate_info) {
-                        if mono_ir_mode {
-                            if crate::monoprelower::try_hit_ir(self, cfg, func, key)? {
-                                mono_hit_mask[index] = true;
-                                continue;
-                            }
-                        } else if let Some(hit) = crate::monoprelower::try_hit(self, cfg, func, key)? {
+                        if check_compiled && let Some(hit) = crate::monoprelower::try_hit(self, cfg, func, key, cfg.crate_info.opt_speed)? {
                             self.mono_hits.push(hit);
                             mono_hit_mask[index] = true;
                             continue;
+                        }
+                        if check_ir {
+                            let ir_key = crate::monoprelower::ir_key_from_mono(key);
+                            if crate::monoprelower::try_hit_ir(self, cfg, func, ir_key)? {
+                                mono_hit_mask[index] = true;
+                                if use_compiled {
+                                    self.mono_misses.push((func, key));
+                                }
+                                continue;
+                            }
                         }
                         mono_miss_keys[index] = Some((func, key));
                     }
@@ -1888,9 +1897,10 @@ impl<'tcx> ModuleCx<'tcx> {
                         if res.is_ok()
                             && let Some(Some((func, key))) = mono_miss_keys.get(index)
                         {
-                            if mono_ir_mode {
-                                mono_ir_misses.push((*func, *key));
-                            } else {
+                            if use_ir && crate::monoprelower::should_record_ir(&self.module, *func) {
+                                mono_ir_misses.push((*func, crate::monoprelower::ir_key_from_mono(*key)));
+                            }
+                            if use_compiled {
                                 self.mono_misses.push((*func, *key));
                             }
                         }
@@ -1920,13 +1930,22 @@ impl<'tcx> ModuleCx<'tcx> {
         }
         crate::shims::maybe_create_entry_wrapper(self, primary)?;
         crate::constant::define_all(self)?;
-        if mono_ir_mode && let Some(cfg) = self.mono_prelower.as_ref() {
+        if (use_ir || use_compiled)
+            && let Some(cfg) = self.mono_prelower.as_ref()
+        {
             if !mono_ir_deferred.is_empty() {
                 for (func, instance, summary, linkage, visibility) in mono_ir_deferred {
-                    if crate::monoprelower::should_record_ir(&self.module, func)
+                    let record_ir = use_ir && crate::monoprelower::should_record_ir(&self.module, func);
+                    let record_compiled = use_compiled && self.module.funcs[func.index()].body.is_some();
+                    if (record_ir || record_compiled)
                         && let Some(key) = crate::monoprelower::mono_key(self, instance, summary, linkage, visibility, &cfg.crate_info)
                     {
-                        mono_ir_misses.push((func, key));
+                        if record_ir {
+                            mono_ir_misses.push((func, crate::monoprelower::ir_key_from_mono(key)));
+                        }
+                        if record_compiled {
+                            self.mono_misses.push((func, key));
+                        }
                     }
                 }
             }

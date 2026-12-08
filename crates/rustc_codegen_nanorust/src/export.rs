@@ -754,6 +754,7 @@ fn export_crate<'tcx>(
             exported += 1;
         }
     }
+    cx.export_concrete_layouts(&defs);
     let modules: Vec<DefId> = defs
         .iter()
         .copied()
@@ -782,12 +783,12 @@ fn export_crate<'tcx>(
     }
     if cnum == LOCAL_CRATE && shard_mode(tcx) {
         if !crate::env_flag("NANORUST_EXPORT_SHARDS") && tcx.crate_types().iter().any(|ct| ct.to_string() != "bin") {
-            cx.extern_monos(LOCAL_CRATE);
+            cx.extern_monos(LOCAL_CRATE, &defs);
         }
     } else if cnum == LOCAL_CRATE && all_monos() {
         cx.monos();
     } else {
-        cx.extern_monos(cnum);
+        cx.extern_monos(cnum, &defs);
     }
     if timing {
         eprintln!(
@@ -1976,10 +1977,81 @@ impl<'tcx> Cx<'tcx> {
         self.emit_monos(items, true);
     }
 
-    fn extern_monos(&mut self, cnum: CrateNum) {
+    fn export_concrete_layouts(&mut self, defs: &[DefId]) {
+        use rustc_middle::ty::TypeVisitableExt;
+        let tcx = self.tcx;
+        let typing_env = TypingEnv::fully_monomorphized();
+        let mut roots: Vec<Ty<'tcx>> = Vec::new();
+        for &def in defs {
+            let kind = tcx.def_kind(def);
+            if !matches!(
+                kind,
+                DefKind::Struct
+                    | DefKind::Union
+                    | DefKind::Enum
+                    | DefKind::TyAlias
+                    | DefKind::Const
+                    | DefKind::AssocConst
+                    | DefKind::Static { .. }
+                    | DefKind::Impl { .. }
+                    | DefKind::Fn
+                    | DefKind::AssocFn
+            ) {
+                continue;
+            }
+            if tcx.generics_of(def).count() != 0 {
+                continue;
+            }
+            match kind {
+                DefKind::Struct
+                | DefKind::Union
+                | DefKind::Enum
+                | DefKind::TyAlias
+                | DefKind::Const
+                | DefKind::AssocConst
+                | DefKind::Static { .. }
+                | DefKind::Impl { .. } => {
+                    let raw = tcx.type_of(def).instantiate_identity();
+                    let ty = tcx
+                        .try_normalize_erasing_regions(typing_env, raw)
+                        .unwrap_or_else(|_| raw.skip_normalization());
+                    if !ty.has_param() && !ty.has_escaping_bound_vars() {
+                        roots.push(ty);
+                    }
+                }
+                DefKind::Fn | DefKind::AssocFn => {
+                    if tcx.intrinsic(def).is_some() {
+                        continue;
+                    }
+                    let raw_sig = tcx.fn_sig(def).instantiate_identity();
+                    let poly_sig = tcx
+                        .try_normalize_erasing_regions(typing_env, raw_sig)
+                        .unwrap_or_else(|_| raw_sig.skip_normalization());
+                    if let Some(sig) = poly_sig.no_bound_vars() {
+                        for ty in sig.inputs().iter().copied().chain(std::iter::once(sig.output())) {
+                            if !ty.has_param() && !ty.has_escaping_bound_vars() {
+                                roots.push(ty);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if roots.is_empty() {
+            return;
+        }
+        self.prefetch_layouts(roots.clone());
+        for ty in roots {
+            self.layout(ty);
+        }
+    }
+
+    fn extern_monos(&mut self, cnum: CrateNum, defs: &[DefId]) {
         use rustc_middle::middle::exported_symbols::ExportedSymbol;
         let tcx = self.tcx;
         let mut items: Vec<MonoItem<'tcx>> = Vec::new();
+        let mut seen: std::collections::HashSet<MonoItem<'tcx>> = std::collections::HashSet::new();
         let symbols = tcx
             .exported_non_generic_symbols(cnum)
             .iter()
@@ -1999,7 +2071,63 @@ impl<'tcx> Cx<'tcx> {
                 }),
                 _ => continue,
             };
-            items.push(item);
+            if seen.insert(item) {
+                items.push(item);
+            }
+        }
+        for &def in defs {
+            let kind = tcx.def_kind(def);
+            match kind {
+                DefKind::Fn | DefKind::AssocFn => {
+                    if tcx.generics_of(def).count() != 0 || tcx.intrinsic(def).is_some() {
+                        continue;
+                    }
+                    let sig = tcx.fn_sig(def).instantiate_identity().skip_normalization().skip_binder();
+                    if sig.c_variadic()
+                        || !matches!(
+                            sig.abi(),
+                            rustc_abi::ExternAbi::Rust
+                                | rustc_abi::ExternAbi::C { .. }
+                                | rustc_abi::ExternAbi::System { .. }
+                                | rustc_abi::ExternAbi::SysV64 { .. }
+                                | rustc_abi::ExternAbi::Win64 { .. }
+                                | rustc_abi::ExternAbi::Aapcs { .. }
+                                | rustc_abi::ExternAbi::RustCold
+                        )
+                    {
+                        continue;
+                    }
+                    let is_foreign = tcx.is_foreign_item(def);
+                    if !is_foreign {
+                        if cnum != LOCAL_CRATE && !tcx.visibility(def).is_public() {
+                            continue;
+                        }
+                        if kind == DefKind::AssocFn && !self.defaultness(def).0 {
+                            continue;
+                        }
+                        if !tcx.is_mir_available(def) {
+                            continue;
+                        }
+                    }
+                    let item = MonoItem::Fn(Instance::mono(tcx, def));
+                    if seen.insert(item) {
+                        items.push(item);
+                    }
+                }
+                DefKind::Static { nested: false, .. } => {
+                    if tcx.generics_of(def).count() != 0 {
+                        continue;
+                    }
+                    if !tcx.is_foreign_item(def) && cnum != LOCAL_CRATE && !tcx.visibility(def).is_public() {
+                        continue;
+                    }
+                    let item = MonoItem::Static(def);
+                    if seen.insert(item) {
+                        items.push(item);
+                    }
+                }
+                _ => {}
+            }
         }
         self.emit_monos(items, false);
     }
@@ -2208,14 +2336,21 @@ pub struct Prepared<'tcx> {
 }
 
 fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool, timing: bool) -> Prepared<'tcx> {
-    use rustc_middle::ty::layout::FnAbiOf;
     let typing_env = TypingEnv::fully_monomorphized();
     match item {
         MonoItem::Fn(instance) => {
             let clock = timing.then(Instant::now);
             let symbol = tcx.symbol_name(instance).name;
             let after_symbol = clock.map(|c| c.elapsed());
-            let fn_abi = crate::module::LayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
+            let Ok(fn_abi) = tcx.fn_abi_of_instance(typing_env.as_query_input((instance, ty::List::empty()))) else {
+                return Prepared {
+                    symbol,
+                    item,
+                    fn_abi: None,
+                    sig: String::new(),
+                    locals: Vec::new(),
+                };
+            };
             let after_abi = clock.map(|c| c.elapsed());
             let sig = abi::signature(tcx, fn_abi).map(|sig| sig_text(&sig)).unwrap_or_default();
             let after_sig = clock.map(|c| c.elapsed());

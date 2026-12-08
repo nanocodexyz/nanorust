@@ -618,7 +618,9 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 opt,
                 precompiled,
                 mono_hits,
+                mono_misses,
                 preopt_pending,
+                local_crate_suffix,
                 threads,
                 merged_sections,
                 ..
@@ -649,7 +651,18 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / thread_count);
                 }
                 let start = std::time::Instant::now();
-                let compiled = crate::fncache::generate_with_preopt(&name, &ir, target, opt, threads, mono_hits, preopt_pending)?;
+                let compiled = crate::fncache::generate_with_preopt(
+                    &name,
+                    &ir,
+                    &precompiled,
+                    local_crate_suffix.as_deref(),
+                    target,
+                    opt,
+                    threads,
+                    mono_hits,
+                    preopt_pending,
+                    mono_misses,
+                )?;
                 timing(&format!("generate {name} ({} functions)", ir.funcs.len()), start);
                 if components() {
                     component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
@@ -955,7 +968,7 @@ fn ir_only(cgcx: &CodegenContext, target: Target) -> bool {
         && std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0")
 }
 
-fn dedup_local_rodata(module: &mut Module) {
+fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_structures::fx::FxHashSet<String>) {
     use rustc_data_structures::fx::{FxHashMap, FxHasher};
     use std::hash::{Hash, Hasher};
 
@@ -973,7 +986,12 @@ fn dedup_local_rodata(module: &mut Module) {
                 continue;
             }
             let data = &module.datas[idx];
-            if data.linkage != nanorust_ir::Linkage::Local || data.mutable || data.tls || data.section.is_some() {
+            if data.linkage != nanorust_ir::Linkage::Local
+                || data.mutable
+                || data.tls
+                || data.section.is_some()
+                || pinned_data_names.contains(data.name.as_str())
+            {
                 continue;
             }
             let Some(init) = &data.init else {
@@ -1129,28 +1147,174 @@ pub(crate) fn merge_for_lto(
     since_start("crate modules lowered");
     let mut precompiled = std::collections::BTreeMap::new();
     let mut own: Vec<Module> = Vec::with_capacity(parts.len());
+    let thin_local = each_linked_rlib_for_lto.is_empty();
+    struct DetachedMonoHit {
+        func_name: String,
+        code: nanorust_backend::CompiledFunction,
+        code_key: nanorust_fncache::Key,
+        link_key: nanorust_fncache::Key,
+        reloc_names: Vec<(usize, bool, String)>,
+        pers_name: Option<(bool, String)>,
+    }
+    let mut detached_hits: Vec<DetachedMonoHit> = Vec::new();
+    let mut named_misses: Vec<(String, nanorust_fncache::Key)> = Vec::new();
+    let mut hit_got_keep: rustc_data_structures::fx::FxHashSet<String> = rustc_data_structures::fx::FxHashSet::default();
+    let mut hit_extra_roots: Vec<String> = Vec::new();
+    let mut pinned_data_names: rustc_data_structures::fx::FxHashSet<String> = rustc_data_structures::fx::FxHashSet::default();
     for part in parts {
+        if thin_local {
+            for hit in part.mono_hits {
+                let func_name = part.module.func(hit.func).name.clone();
+                let mut reloc_names = Vec::with_capacity(hit.code.relocs.len());
+                for (ridx, reloc) in hit.code.relocs.iter().enumerate() {
+                    if let nanorust_backend::CodeTarget::Symbol(sym) = reloc.target {
+                        let is_got = crate::monoprelower::reloc_is_got(reloc.kind);
+                        match sym {
+                            nanorust_ir::SymbolRef::Func(id) => {
+                                let tname = part.module.func(id).name.clone();
+                                if is_got {
+                                    hit_got_keep.insert(tname.clone());
+                                }
+                                hit_extra_roots.push(tname.clone());
+                                reloc_names.push((ridx, true, tname));
+                            }
+                            nanorust_ir::SymbolRef::Data(id) => {
+                                let tname = part.module.data(id).name.clone();
+                                if is_got {
+                                    hit_got_keep.insert(tname.clone());
+                                }
+                                hit_extra_roots.push(tname.clone());
+                                pinned_data_names.insert(tname.clone());
+                                reloc_names.push((ridx, false, tname));
+                            }
+                        }
+                    }
+                }
+                let pers_name = match hit.code.personality {
+                    Some(nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Func(id))) => {
+                        let tname = part.module.func(id).name.clone();
+                        hit_extra_roots.push(tname.clone());
+                        Some((true, tname))
+                    }
+                    Some(nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Data(id))) => {
+                        let tname = part.module.data(id).name.clone();
+                        hit_extra_roots.push(tname.clone());
+                        pinned_data_names.insert(tname.clone());
+                        Some((false, tname))
+                    }
+                    _ => None,
+                };
+                detached_hits.push(DetachedMonoHit {
+                    func_name,
+                    code: hit.code,
+                    code_key: hit.code_key,
+                    link_key: hit.link_key,
+                    reloc_names,
+                    pers_name,
+                });
+            }
+            for (id, key) in part.mono_misses {
+                named_misses.push((part.module.func(id).name.clone(), key));
+            }
+        }
         own.push(part.module);
         precompiled.extend(part.precompiled);
     }
     let start = std::time::Instant::now();
     let mut own =
         nanorust_ir::link_modules_owned(own).map_err(|error| format!("nanorust: linking the crate's modules for -C lto: {error}"))?;
-    if each_linked_rlib_for_lto.is_empty() {
+    if thin_local {
         if std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
             let prune_start = std::time::Instant::now();
             let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
-            let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
-            let roots: Vec<String> = precompiled
+            let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name) || hit_got_keep.contains(name);
+            let mut roots: Vec<String> = precompiled
                 .iter()
                 .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
                 .map(|(name, _)| name.clone())
                 .collect();
+            roots.extend(hit_extra_roots);
             let insts = if components() { instructions(&own) } else { 0 };
             nanorust_ir::internalize_and_prune(&mut own, &keep, &roots);
             component("lto-prune", prune_start, insts * BOUND_NS_PER_INST_LINK);
         }
-        dedup_local_rodata(&mut own);
+        dedup_local_rodata(&mut own, &pinned_data_names);
+        let mut pre_lowered_hits: Vec<crate::monoprelower::MonoHit> = Vec::new();
+        let mut linked_mono_misses: Vec<(nanorust_ir::FuncId, nanorust_fncache::Key)> = Vec::new();
+        if !detached_hits.is_empty() || !named_misses.is_empty() {
+            let mut func_by_name: rustc_data_structures::fx::FxHashMap<&str, nanorust_ir::FuncId> =
+                rustc_data_structures::fx::FxHashMap::with_capacity_and_hasher(own.funcs.len(), Default::default());
+            for (idx, func) in own.funcs.iter().enumerate() {
+                func_by_name.insert(func.name.as_str(), nanorust_ir::FuncId::new(idx));
+            }
+            let mut data_by_name: rustc_data_structures::fx::FxHashMap<&str, nanorust_ir::DataId> =
+                rustc_data_structures::fx::FxHashMap::with_capacity_and_hasher(own.datas.len(), Default::default());
+            if !detached_hits.is_empty() {
+                for (idx, data) in own.datas.iter().enumerate() {
+                    data_by_name.insert(data.name.as_str(), nanorust_ir::DataId::new(idx));
+                }
+            }
+            let mut attached = vec![false; own.funcs.len()];
+            for DetachedMonoHit {
+                func_name,
+                mut code,
+                code_key,
+                link_key,
+                reloc_names,
+                pers_name,
+            } in detached_hits
+            {
+                let Some(&fid) = func_by_name.get(func_name.as_str()) else {
+                    continue;
+                };
+                if attached[fid.index()] || !own.funcs[fid.index()].body.as_ref().is_some_and(|b| b.blocks.is_empty()) {
+                    continue;
+                }
+                let mut ok = true;
+                for (ridx, is_func, tname) in reloc_names {
+                    let mapped = if is_func {
+                        func_by_name.get(tname.as_str()).copied().map(nanorust_ir::SymbolRef::Func)
+                    } else {
+                        data_by_name.get(tname.as_str()).copied().map(nanorust_ir::SymbolRef::Data)
+                    };
+                    if let Some(sym) = mapped {
+                        code.relocs[ridx].target = nanorust_backend::CodeTarget::Symbol(sym);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && let Some((is_func, tname)) = pers_name {
+                    let mapped = if is_func {
+                        func_by_name.get(tname.as_str()).copied().map(nanorust_ir::SymbolRef::Func)
+                    } else {
+                        data_by_name.get(tname.as_str()).copied().map(nanorust_ir::SymbolRef::Data)
+                    };
+                    if let Some(sym) = mapped {
+                        code.personality = Some(nanorust_backend::CodeTarget::Symbol(sym));
+                    } else {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    attached[fid.index()] = true;
+                    pre_lowered_hits.push(crate::monoprelower::MonoHit {
+                        func: fid,
+                        code,
+                        code_key,
+                        link_key,
+                    });
+                }
+            }
+            for (func_name, key) in named_misses {
+                if let Some(&fid) = func_by_name.get(func_name.as_str())
+                    && !attached[fid.index()]
+                {
+                    linked_mono_misses.push((fid, key));
+                }
+            }
+        }
+        let pre_pinned = crate::fncache::prepare_prelowered_hits_for_opt(&mut own, &pre_lowered_hits);
         let initial_defined = own.funcs.iter().filter(|function| function.body.is_some()).count();
         let preopt_threads = if initial_defined < 64 {
             1
@@ -1163,7 +1327,7 @@ pub(crate) fn merge_for_lto(
         };
         let opt_start = std::time::Instant::now();
         let own_insts = if components() { instructions(&own) } else { 0 };
-        let (preopt_hits, preopt_pending, pinned_locals) = if opt == OptLevel::Speed
+        let (mut preopt_hits, preopt_pending, pinned_locals) = if opt == OptLevel::Speed
             && !crate::lower::verify_ir_enabled()
             && let Some((store, salt)) = crate::fncache::open().filter(|_| !crate::gate::active())
         {
@@ -1201,6 +1365,8 @@ pub(crate) fn merge_for_lto(
             nanorust_backend::optimize_module_unchecked(&mut own, opt, thin_threads, &mut || {});
         }
         crate::fncache::restore_pinned_locals(&mut own, &pinned_locals);
+        crate::fncache::restore_pinned_locals(&mut own, &pre_pinned);
+        preopt_hits.extend(pre_lowered_hits);
         if preopt_hits.is_empty() && preopt_pending.is_empty() && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
             let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
             let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
@@ -1223,7 +1389,7 @@ pub(crate) fn merge_for_lto(
             codegen,
             precompiled,
             mono_hits: preopt_hits,
-            mono_misses: Vec::new(),
+            mono_misses: linked_mono_misses,
             preopt_pending,
             local_crate_suffix,
             threads: cg_threads,

@@ -357,7 +357,111 @@ impl<'a> Record<'a> {
         self.u128(S::TyHash, ty as usize)
     }
 
+    pub fn child_prim(&self, module: u32, name: &str) -> Option<u8> {
+        let row = self.child(module, name, schema::CHILD_NS_TYPE)?;
+        if self.u32(S::ChildRes, row) != NONE {
+            return None;
+        }
+        let prim = self.u8(S::ChildPrim, row);
+        (prim != 0).then_some(prim)
+    }
+
+    pub fn reexports(&self, module: u32) -> impl Iterator<Item = usize> + '_ {
+        self.children(module)
+            .filter(move |&row| self.u8(S::ChildFlags, row) & schema::CHILD_REEXPORT != 0)
+    }
+
+    pub fn const_value(&self, def: u32) -> Option<u32> {
+        let kind = self.def_kind(def);
+        if kind != schema::DefKind::Const as u8 && kind != schema::DefKind::AssocConst as u8 {
+            return None;
+        }
+        let extra = self.def_extra(def);
+        (extra != NONE).then_some(extra)
+    }
+
+    pub fn layout_for_ty(&self, ty_id: u32) -> Option<usize> {
+        (0..self.rows(S::LayTy)).find(|&row| self.u32(S::LayTy, row) == ty_id)
+    }
+
+    pub fn coverage(&self) -> CoverageStats {
+        let mut stats = CoverageStats {
+            bytes: self.bytes.len(),
+            defs: self.defs(),
+            adts: self.rows(S::AdtDef),
+            layouts: self.rows(S::LayTy),
+            monos: self.rows(S::MonoDef),
+            bodies: self.rows(S::MirDef),
+            ..CoverageStats::default()
+        };
+        let mut layout_tys: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(stats.layouts);
+        for row in 0..stats.layouts {
+            layout_tys.insert(self.u32(S::LayTy, row));
+        }
+        for def in 0..self.defs() as u32 {
+            if self.def_flags(def) & schema::DEF_FOREIGN != 0 {
+                continue;
+            }
+            let kind = self.def_kind(def);
+            if kind == schema::DefKind::Struct as u8 || kind == schema::DefKind::Union as u8 || kind == schema::DefKind::Enum as u8 {
+                let generics = self.def_generics(def);
+                let zero_params = generics == NONE
+                    || (self.u32(S::GenParent, generics as usize) == NONE && self.csr(S::GenParamStart, generics as usize).is_empty());
+                if zero_params {
+                    stats.concrete_adts += 1;
+                    let ty = self.def_type(def);
+                    if ty != NONE && layout_tys.contains(&ty) {
+                        stats.concrete_adts_with_layout += 1;
+                    }
+                }
+            } else if kind == schema::DefKind::AssocFn as u8 {
+                stats.assoc_fns += 1;
+            } else if kind == schema::DefKind::AssocTy as u8 {
+                stats.assoc_types += 1;
+            } else if kind == schema::DefKind::AssocConst as u8 {
+                stats.assoc_consts += 1;
+                if self.def_extra(def) != NONE {
+                    stats.evaluated_consts += 1;
+                }
+            } else if kind == schema::DefKind::Const as u8 && self.def_extra(def) != NONE {
+                stats.evaluated_consts += 1;
+            }
+        }
+        for row in 0..self.rows(S::ImplDef) {
+            if self.u32(S::ImplTrait, row) == NONE {
+                stats.inherent_impls += 1;
+            } else {
+                stats.trait_impls += 1;
+            }
+        }
+        for row in 0..self.rows(S::ChildFlags) {
+            if self.u8(S::ChildFlags, row) & schema::CHILD_REEXPORT != 0 {
+                stats.reexports += 1;
+            }
+        }
+        stats
+    }
+
     pub fn none() -> u32 {
         NONE
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CoverageStats {
+    pub bytes: usize,
+    pub defs: usize,
+    pub adts: usize,
+    pub concrete_adts: usize,
+    pub concrete_adts_with_layout: usize,
+    pub layouts: usize,
+    pub trait_impls: usize,
+    pub inherent_impls: usize,
+    pub assoc_fns: usize,
+    pub assoc_types: usize,
+    pub assoc_consts: usize,
+    pub evaluated_consts: usize,
+    pub reexports: usize,
+    pub monos: usize,
+    pub bodies: usize,
 }

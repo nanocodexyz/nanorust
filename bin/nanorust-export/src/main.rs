@@ -107,6 +107,28 @@ fn main() -> ExitCode {
                     println!("  {name:<16} {bytes}");
                 }
             }
+            "coverage" => {
+                let c = record.coverage();
+                println!(
+                    "{} bytes={} defs={} adts={} concrete_adts={}/{} layouts={} trait_impls={} inherent_impls={} assoc_fns={} assoc_types={} assoc_consts={} evaluated_consts={} reexports={} monos={} bodies={}",
+                    record.krate(),
+                    c.bytes,
+                    c.defs,
+                    c.adts,
+                    c.concrete_adts_with_layout,
+                    c.concrete_adts,
+                    c.layouts,
+                    c.trait_impls,
+                    c.inherent_impls,
+                    c.assoc_fns,
+                    c.assoc_types,
+                    c.assoc_consts,
+                    c.evaluated_consts,
+                    c.reexports,
+                    c.monos,
+                    c.bodies,
+                );
+            }
             "resolve" => resolve(&record, target),
             _ => return usage(),
         }
@@ -178,10 +200,16 @@ fn resolve_universe(path: &str, files: &[String]) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        None => {
-            println!("{path}: unresolved");
-            ExitCode::FAILURE
-        }
+        None => match universe.resolve_prim(path) {
+            Some(prim) => {
+                println!("{path} = primitive {prim} {:.1} us", elapsed.as_secs_f64() * 1e6);
+                ExitCode::SUCCESS
+            }
+            None => {
+                println!("{path}: unresolved");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

@@ -440,18 +440,18 @@ impl DirStore {
             return;
         }
         let clock = self.stats_enabled.then(Instant::now);
-        let mut pending = Vec::with_capacity(entries.len());
-        for (key, bytes) in entries {
-            if let Some(entry) = self.record_compiled(*key, bytes) {
-                pending.push(entry);
-            }
-        }
+        let raw: Vec<(Key, Arc<[u8]>)> = entries.iter().map(|(key, bytes)| (*key, Arc::from(bytes.as_slice()))).collect();
+        let pending = self.record_compiled_batch(raw);
         if !pending.is_empty() {
             if let Some(writer) = &self.writer {
                 writer.enqueue_batch(pending);
             } else {
+                let mut by_bucket: BTreeMap<usize, BucketItems> = BTreeMap::new();
                 for (bucket, key, bytes) in pending {
-                    append_bucket(&self.root, &self.disk_present, bucket, &[(key, bytes)]);
+                    by_bucket.entry(bucket).or_default().push((key, bytes));
+                }
+                for (bucket, items) in by_bucket {
+                    append_bucket(&self.root, &self.disk_present, bucket, &items);
                 }
             }
         }
@@ -733,10 +733,14 @@ pub fn compile_owned_with_mono(
     let cpu = if timing_on { thread_cpu_nanos() } else { 0 };
     let context = KeyContext { target, opt, salt };
     let mut stats = Stats::default();
-    let mut preopt_pending: Vec<Option<(Key, Vec<SymbolRef>)>> = Vec::new();
+    let mut preopt_pending: Vec<Option<(Key, Vec<SymbolRef>, bool)>> = Vec::new();
     let mut preopt_hits: Vec<crate::monoprelower::MonoHit> = Vec::new();
     if opt == OptLevel::Speed {
+        let pre_pinned = prepare_prelowered_hits_for_opt(module, &mono_hits);
         if verify {
+            nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
+            nanorust_backend::optimize_module_unchecked(module, opt, threads, &mut || {});
+            restore_pinned_locals(module, &pre_pinned);
             nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
         } else {
             let plan = preopt_prepare(store, salt, target, opt, module, threads);
@@ -746,7 +750,7 @@ pub fn compile_owned_with_mono(
                 preopt_pending.resize_with(module.funcs.len(), || None);
                 for item in plan.pending {
                     if item.func < preopt_pending.len() {
-                        preopt_pending[item.func] = Some((item.key, item.refs));
+                        preopt_pending[item.func] = Some((item.key, item.refs, item.mono_eligible));
                     }
                 }
             }
@@ -754,12 +758,7 @@ pub fn compile_owned_with_mono(
                 nanorust_backend::optimize_module_unchecked(module, opt, threads, &mut || {});
             }
             restore_pinned_locals(module, &pinned);
-        }
-        if verify {
-            nanorust_backend::optimize_module_unchecked(module, opt, threads, &mut || {});
-        }
-        if verify {
-            nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
+            restore_pinned_locals(module, &pre_pinned);
         }
     } else if verify {
         nanorust_ir::verify_decls(module).map_err(BackendError::Verify)?;
@@ -802,7 +801,9 @@ pub fn compile_owned_with_mono(
         let mut keyer = Keyer::new();
         let mut record = Vec::new();
         let mut scratch = Vec::new();
+        let mut mono_scratch = crate::monoprelower::MonoEncodeScratch::default();
         let mut pending_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
+        let mut recorded_mono = false;
         for (index, function) in module.funcs.iter().enumerate() {
             if let Some(hit) = pre_hit.get_mut(index).and_then(Option::take) {
                 check_code(&function.name, &hit.code)?;
@@ -825,7 +826,13 @@ pub fn compile_owned_with_mono(
             stats.functions += 1;
             let func = FuncId::new(index);
             let key = keyer.key(module, func, &context);
-            let mkey = miss_keys.get(index).copied().flatten();
+            let pentry = preopt_pending.get(index).and_then(Option::as_ref);
+            let allow_mono = opt != OptLevel::Speed || pentry.is_some_and(|(_, _, eligible)| *eligible);
+            let mkey = if allow_mono {
+                miss_keys.get(index).copied().flatten()
+            } else {
+                None
+            };
             if with_ids {
                 ids.push(FnId {
                     func: index,
@@ -837,7 +844,7 @@ pub fn compile_owned_with_mono(
                 match decoded {
                     Ok(code) => {
                         check_code(&function.name, &code)?;
-                        if let Some((pkey, prefs)) = preopt_pending.get(index).and_then(Option::as_ref)
+                        if let Some((pkey, prefs, _)) = pentry
                             && !store.null
                             && encode(*pkey, &code, |target| find_ref_index(prefs, target), &mut record)
                             && let Some(entry) = store.record_compiled(*pkey, &record)
@@ -845,10 +852,20 @@ pub fn compile_owned_with_mono(
                             pending_puts.push(entry);
                         }
                         if let Some(mkey) = mkey
-                            && let Some(bytes) =
-                                crate::monoprelower::encode_record(module, precompiled, local_crate_suffix, func, mkey, key, &code)
+                            && let Some(bytes) = crate::monoprelower::encode_record_with_scratch(
+                                module,
+                                precompiled,
+                                local_crate_suffix,
+                                func,
+                                mkey,
+                                key,
+                                crate::monoprelower::MONO_FLAG_NEVER_INLINABLE,
+                                &code,
+                                &mut mono_scratch,
+                            )
                             && let Some(entry) = store.record_compiled(mkey, &bytes)
                         {
+                            recorded_mono = true;
                             pending_puts.push(entry);
                         }
 
@@ -876,20 +893,34 @@ pub fn compile_owned_with_mono(
                 } else {
                     stats.unencodable += 1;
                 }
-                if let Some((pkey, prefs)) = preopt_pending.get(index).and_then(Option::as_ref)
+                if let Some((pkey, prefs, _)) = pentry
                     && encode(*pkey, &code, |target| find_ref_index(prefs, target), &mut record)
                     && let Some(entry) = store.record_compiled(*pkey, &record)
                 {
                     pending_puts.push(entry);
                 }
                 if let Some(mkey) = mkey
-                    && let Some(bytes) = crate::monoprelower::encode_record(module, precompiled, local_crate_suffix, func, mkey, key, &code)
+                    && let Some(bytes) = crate::monoprelower::encode_record_with_scratch(
+                        module,
+                        precompiled,
+                        local_crate_suffix,
+                        func,
+                        mkey,
+                        key,
+                        crate::monoprelower::MONO_FLAG_NEVER_INLINABLE,
+                        &code,
+                        &mut mono_scratch,
+                    )
                     && let Some(entry) = store.record_compiled(mkey, &bytes)
                 {
+                    recorded_mono = true;
                     pending_puts.push(entry);
                 }
             }
             compiled.push(Some(code));
+        }
+        if recorded_mono {
+            crate::monoprelower::mark_store_populated();
         }
         if let Some(writer) = &store.writer {
             writer.enqueue_batch(pending_puts);
@@ -906,8 +937,10 @@ pub fn compile_owned_with_mono(
                         let mut keyer = Keyer::new();
                         let mut record = Vec::new();
                         let mut scratch = Vec::new();
+                        let mut mono_scratch = crate::monoprelower::MonoEncodeScratch::default();
                         let mut local_stats = Stats::default();
                         let mut pending_puts: Vec<PutEntry> = Vec::new();
+                        let mut recorded_mono = false;
                         let mut done: Vec<(usize, Result<CompiledFunction, BackendError>, Option<FnId>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
@@ -925,7 +958,13 @@ pub fn compile_owned_with_mono(
                                 local_stats.functions += 1;
                                 let func = FuncId::new(index);
                                 let key = keyer.key(shared_module, func, &context);
-                                let mkey = miss_keys.get(index).copied().flatten();
+                                let pentry = preopt_pending.get(index).and_then(Option::as_ref);
+                                let allow_mono = opt != OptLevel::Speed || pentry.is_some_and(|(_, _, eligible)| *eligible);
+                                let mkey = if allow_mono {
+                                    miss_keys.get(index).copied().flatten()
+                                } else {
+                                    None
+                                };
                                 let fnid = with_ids.then(|| FnId {
                                     func: index,
                                     code: key,
@@ -938,7 +977,7 @@ pub fn compile_owned_with_mono(
                                                 done.push((index, Err(err), fnid));
                                                 continue;
                                             }
-                                            if let Some((pkey, prefs)) = preopt_pending.get(index).and_then(Option::as_ref)
+                                            if let Some((pkey, prefs, _)) = pentry
                                                 && !store.null
                                                 && encode(*pkey, &code, |target| find_ref_index(prefs, target), &mut record)
                                                 && let Some(entry) = store.record_compiled(*pkey, &record)
@@ -946,17 +985,20 @@ pub fn compile_owned_with_mono(
                                                 pending_puts.push(entry);
                                             }
                                             if let Some(mkey) = mkey
-                                                && let Some(bytes) = crate::monoprelower::encode_record(
+                                                && let Some(bytes) = crate::monoprelower::encode_record_with_scratch(
                                                     shared_module,
                                                     precompiled,
                                                     local_crate_suffix,
                                                     func,
                                                     mkey,
                                                     key,
+                                                    crate::monoprelower::MONO_FLAG_NEVER_INLINABLE,
                                                     &code,
+                                                    &mut mono_scratch,
                                                 )
                                                 && let Some(entry) = store.record_compiled(mkey, &bytes)
                                             {
+                                                recorded_mono = true;
                                                 pending_puts.push(entry);
                                             }
 
@@ -992,24 +1034,27 @@ pub fn compile_owned_with_mono(
                                             } else {
                                                 local_stats.unencodable += 1;
                                             }
-                                            if let Some((pkey, prefs)) = preopt_pending.get(index).and_then(Option::as_ref)
+                                            if let Some((pkey, prefs, _)) = pentry
                                                 && encode(*pkey, &code, |target| find_ref_index(prefs, target), &mut record)
                                                 && let Some(entry) = store.record_compiled(*pkey, &record)
                                             {
                                                 pending_puts.push(entry);
                                             }
                                             if let Some(mkey) = mkey
-                                                && let Some(bytes) = crate::monoprelower::encode_record(
+                                                && let Some(bytes) = crate::monoprelower::encode_record_with_scratch(
                                                     shared_module,
                                                     precompiled,
                                                     local_crate_suffix,
                                                     func,
                                                     mkey,
                                                     key,
+                                                    crate::monoprelower::MONO_FLAG_NEVER_INLINABLE,
                                                     &code,
+                                                    &mut mono_scratch,
                                                 )
                                                 && let Some(entry) = store.record_compiled(mkey, &bytes)
                                             {
+                                                recorded_mono = true;
                                                 pending_puts.push(entry);
                                             }
                                         }
@@ -1023,6 +1068,9 @@ pub fn compile_owned_with_mono(
                             {
                                 writer.enqueue_batch(std::mem::take(&mut pending_puts));
                             }
+                        }
+                        if recorded_mono {
+                            crate::monoprelower::mark_store_populated();
                         }
                         if let Some(writer) = &store.writer {
                             writer.enqueue_batch(pending_puts);
@@ -1114,6 +1162,7 @@ pub struct PreoptPending {
     pub func: usize,
     pub key: Key,
     pub refs: Vec<SymbolRef>,
+    pub mono_eligible: bool,
 }
 
 pub struct PreoptPlan {
@@ -1122,6 +1171,41 @@ pub struct PreoptPlan {
     pub pinned_locals: Vec<usize>,
     pub candidates: usize,
     pub eligible: usize,
+}
+
+pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monoprelower::MonoHit]) -> Vec<usize> {
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let count = module.funcs.len();
+    let mut pinned = Vec::new();
+    let mut seen = vec![false; count];
+    for hit in hits {
+        let idx = hit.func.index();
+        if idx < count {
+            module.funcs[idx].body = None;
+        }
+        if let Some(nanorust_backend::CodeTarget::Symbol(SymbolRef::Func(g))) = &hit.code.personality {
+            let gi = g.index();
+            if gi < count && !seen[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
+                seen[gi] = true;
+                module.funcs[gi].linkage = Linkage::Export;
+                pinned.push(gi);
+            }
+        }
+        for reloc in &hit.code.relocs {
+            if let nanorust_backend::CodeTarget::Symbol(SymbolRef::Func(g)) = &reloc.target {
+                let gi = g.index();
+                if gi < count && !seen[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
+                    seen[gi] = true;
+                    module.funcs[gi].linkage = Linkage::Export;
+                    pinned.push(gi);
+                }
+            }
+        }
+    }
+    pinned.sort_unstable();
+    pinned
 }
 
 pub fn restore_pinned_locals(module: &mut Module, pinned: &[usize]) {
@@ -1297,7 +1381,13 @@ pub fn preopt_prepare(
     }
     let mut candidates: Vec<usize> = Vec::with_capacity(count);
     for (index, function) in module.funcs.iter().enumerate() {
-        if function.body.is_none() || function.linkage == Linkage::Import || function.linkage == Linkage::Local {
+        let Some(body) = &function.body else {
+            continue;
+        };
+        if body.blocks.is_empty() || function.linkage == Linkage::Import {
+            continue;
+        }
+        if function.linkage == Linkage::Local && !(data_referenced[index] && direct_callers[index] == 0) {
             continue;
         }
         candidates.push(index);
@@ -1511,10 +1601,14 @@ pub fn preopt_prepare(
                                     code,
                                 });
                             } else {
+                                let never_inlinable = function.inline == InlineHint::Never
+                                    || function.cold
+                                    || function.body.as_ref().is_some_and(|b| b.insts.len() > 760);
                                 local_pending.push(PreoptPending {
                                     func: index,
                                     key: preopt_key,
                                     refs: unique_refs.clone(),
+                                    mono_eligible: seen_funcs.len() == 1 && never_inlinable,
                                 });
                             }
                         }
@@ -1559,7 +1653,7 @@ pub fn preopt_prepare(
             continue;
         }
         let is_live_root = if function.linkage == Linkage::Local {
-            data_referenced[idx]
+            data_referenced[idx] && raw_hits[idx].is_none()
         } else {
             raw_hits[idx].is_none()
         };
@@ -1751,14 +1845,18 @@ pub fn preopt_prepare(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_with_preopt(
     name: &str,
     module: &Module,
+    precompiled: &BTreeMap<String, Precompiled>,
+    local_crate_suffix: Option<&str>,
     target: Target,
     opt: OptLevel,
     threads: usize,
     preopt_hits: Vec<crate::monoprelower::MonoHit>,
     preopt_pending_in: Vec<PreoptPending>,
+    mono_misses: Vec<(FuncId, Key)>,
 ) -> Result<Vec<Option<nanorust_backend::CompiledFunction>>, BackendError> {
     let Some((store, salt)) = open() else {
         if preopt_hits.is_empty() {
@@ -1792,13 +1890,24 @@ pub fn generate_with_preopt(
         }
         map
     };
-    let preopt_pending: Vec<Option<(Key, Vec<SymbolRef>)>> = if preopt_pending_in.is_empty() || store.null {
+    let preopt_pending: Vec<Option<(Key, Vec<SymbolRef>, bool)>> = if preopt_pending_in.is_empty() || store.null {
         Vec::new()
     } else {
-        let mut map: Vec<Option<(Key, Vec<SymbolRef>)>> = (0..count).map(|_| None).collect();
+        let mut map: Vec<Option<(Key, Vec<SymbolRef>, bool)>> = (0..count).map(|_| None).collect();
         for item in preopt_pending_in {
             if item.func < count {
-                map[item.func] = Some((item.key, item.refs));
+                map[item.func] = Some((item.key, item.refs, item.mono_eligible));
+            }
+        }
+        map
+    };
+    let miss_keys: Vec<Option<Key>> = if mono_misses.is_empty() || store.null {
+        Vec::new()
+    } else {
+        let mut map = vec![None; count];
+        for (id, key) in mono_misses {
+            if id.index() < count {
+                map[id.index()] = Some(key);
             }
         }
         map
@@ -1809,7 +1918,9 @@ pub fn generate_with_preopt(
         let mut generator = nanorust_backend::code_generator(target);
         let mut keyer = Keyer::new();
         let mut record = Vec::new();
+        let mut mono_scratch = crate::monoprelower::MonoEncodeScratch::default();
         let mut local_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
+        let mut recorded_mono = false;
         let mut failure: Option<BackendError> = None;
         for (index, function) in module.funcs.iter().enumerate() {
             if let Some(hit) = pre_hit.get_mut(index).and_then(Option::take) {
@@ -1825,6 +1936,12 @@ pub fn generate_with_preopt(
             stats.functions += 1;
             let func = FuncId::new(index);
             let key = keyer.key(module, func, &context);
+            let pentry = preopt_pending.get(index).and_then(Option::as_ref);
+            let mkey = if pentry.is_some_and(|(_, _, eligible)| *eligible) {
+                miss_keys.get(index).copied().flatten()
+            } else {
+                None
+            };
             if let Some(decoded) = store.get_with(key, |bytes| decode(key, bytes, keyer.refs())) {
                 match decoded {
                     Ok(code) => {
@@ -1832,11 +1949,29 @@ pub fn generate_with_preopt(
                             failure = Some(err);
                             break;
                         }
-                        if let Some((pkey, prefs)) = preopt_pending.get(index).and_then(Option::as_ref)
+                        if let Some((pkey, prefs, _)) = pentry
                             && !store.null
                             && encode(*pkey, &code, |target| find_ref_index(prefs, target), &mut record)
                             && let Some(entry) = store.record_compiled(*pkey, &record)
                         {
+                            local_puts.push(entry);
+                        }
+                        if let Some(mkey) = mkey
+                            && !store.null
+                            && let Some(bytes) = crate::monoprelower::encode_record_with_scratch(
+                                module,
+                                precompiled,
+                                local_crate_suffix,
+                                func,
+                                mkey,
+                                key,
+                                crate::monoprelower::MONO_FLAG_NEVER_INLINABLE,
+                                &code,
+                                &mut mono_scratch,
+                            )
+                            && let Some(entry) = store.record_compiled(mkey, &bytes)
+                        {
+                            recorded_mono = true;
                             local_puts.push(entry);
                         }
                         stats.hits += 1;
@@ -1871,10 +2006,27 @@ pub fn generate_with_preopt(
                         } else {
                             stats.unencodable += 1;
                         }
-                        if let Some((pkey, prefs)) = preopt_pending.get(index).and_then(Option::as_ref)
+                        if let Some((pkey, prefs, _)) = pentry
                             && encode(*pkey, &code, |target| find_ref_index(prefs, target), &mut record)
                             && let Some(entry) = store.record_compiled(*pkey, &record)
                         {
+                            local_puts.push(entry);
+                        }
+                        if let Some(mkey) = mkey
+                            && let Some(bytes) = crate::monoprelower::encode_record_with_scratch(
+                                module,
+                                precompiled,
+                                local_crate_suffix,
+                                func,
+                                mkey,
+                                key,
+                                crate::monoprelower::MONO_FLAG_NEVER_INLINABLE,
+                                &code,
+                                &mut mono_scratch,
+                            )
+                            && let Some(entry) = store.record_compiled(mkey, &bytes)
+                        {
+                            recorded_mono = true;
                             local_puts.push(entry);
                         }
                     }
@@ -1885,6 +2037,9 @@ pub fn generate_with_preopt(
                     break;
                 }
             }
+        }
+        if recorded_mono {
+            crate::monoprelower::mark_store_populated();
         }
         if !local_puts.is_empty() {
             if let Some(writer) = &store.writer {
@@ -1913,8 +2068,10 @@ pub fn generate_with_preopt(
                         let mut generator = nanorust_backend::code_generator(target);
                         let mut keyer = Keyer::new();
                         let mut record = Vec::new();
+                        let mut mono_scratch = crate::monoprelower::MonoEncodeScratch::default();
                         let mut local_stats = Stats::default();
                         let mut local_raw: Vec<(Key, Arc<[u8]>)> = Vec::new();
+                        let mut recorded_mono = false;
                         let mut done: Vec<(usize, Result<CompiledFunction, BackendError>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
@@ -1932,6 +2089,12 @@ pub fn generate_with_preopt(
                                 local_stats.functions += 1;
                                 let func = FuncId::new(index);
                                 let key = keyer.key(module, func, &context);
+                                let pentry = preopt_pending.get(index).and_then(Option::as_ref);
+                                let mkey = if pentry.is_some_and(|(_, _, eligible)| *eligible) {
+                                    miss_keys.get(index).copied().flatten()
+                                } else {
+                                    None
+                                };
                                 if let Some(decoded) = store.get_with(key, |bytes| decode(key, bytes, keyer.refs())) {
                                     match decoded {
                                         Ok(code) => {
@@ -1939,11 +2102,28 @@ pub fn generate_with_preopt(
                                                 done.push((index, Err(err)));
                                                 continue;
                                             }
-                                            if let Some((pkey, prefs)) = preopt_pending.get(index).and_then(Option::as_ref)
+                                            if let Some((pkey, prefs, _)) = pentry
                                                 && !store.null
                                                 && encode(*pkey, &code, |target| find_ref_index(prefs, target), &mut record)
                                             {
                                                 local_raw.push((*pkey, Arc::from(record.as_slice())));
+                                            }
+                                            if let Some(mkey) = mkey
+                                                && !store.null
+                                                && let Some(bytes) = crate::monoprelower::encode_record_with_scratch(
+                                                    module,
+                                                    precompiled,
+                                                    local_crate_suffix,
+                                                    func,
+                                                    mkey,
+                                                    key,
+                                                    crate::monoprelower::MONO_FLAG_NEVER_INLINABLE,
+                                                    &code,
+                                                    &mut mono_scratch,
+                                                )
+                                            {
+                                                recorded_mono = true;
+                                                local_raw.push((mkey, Arc::from(bytes.as_slice())));
                                             }
                                             local_stats.hits += 1;
                                             done.push((index, Ok(code)));
@@ -1975,10 +2155,26 @@ pub fn generate_with_preopt(
                                             } else {
                                                 local_stats.unencodable += 1;
                                             }
-                                            if let Some((pkey, prefs)) = preopt_pending.get(index).and_then(Option::as_ref)
+                                            if let Some((pkey, prefs, _)) = pentry
                                                 && encode(*pkey, &code, |target| find_ref_index(prefs, target), &mut record)
                                             {
                                                 local_raw.push((*pkey, Arc::from(record.as_slice())));
+                                            }
+                                            if let Some(mkey) = mkey
+                                                && let Some(bytes) = crate::monoprelower::encode_record_with_scratch(
+                                                    module,
+                                                    precompiled,
+                                                    local_crate_suffix,
+                                                    func,
+                                                    mkey,
+                                                    key,
+                                                    crate::monoprelower::MONO_FLAG_NEVER_INLINABLE,
+                                                    &code,
+                                                    &mut mono_scratch,
+                                                )
+                                            {
+                                                recorded_mono = true;
+                                                local_raw.push((mkey, Arc::from(bytes.as_slice())));
                                             }
                                         }
                                         done.push((index, Ok(code)));
@@ -1986,6 +2182,9 @@ pub fn generate_with_preopt(
                                     Err(err) => done.push((index, Err(err))),
                                 }
                             }
+                        }
+                        if recorded_mono {
+                            crate::monoprelower::mark_store_populated();
                         }
                         let local_puts = store.record_compiled_batch(local_raw);
                         if !local_puts.is_empty() {

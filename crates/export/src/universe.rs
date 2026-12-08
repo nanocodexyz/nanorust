@@ -120,4 +120,18 @@ impl<'a> Universe<'a> {
         }
         Some(current)
     }
+
+    pub fn resolve_prim(&self, path: &str) -> Option<u8> {
+        let mut segments = path.split("::");
+        let krate = segments.next()?;
+        let record = self.records.iter().position(|record| record.krate() == krate)? as u32;
+        let mut current = self.crate_root(record)?;
+        let rest: Vec<&str> = segments.collect();
+        let (&last, prefix) = rest.split_last()?;
+        let namespaces = schema::CHILD_NS_TYPE | schema::CHILD_NS_VALUE | schema::CHILD_NS_MACRO;
+        for &segment in prefix {
+            current = self.child(current, segment, namespaces)?;
+        }
+        self.records[current.record as usize].child_prim(current.def, last)
+    }
 }

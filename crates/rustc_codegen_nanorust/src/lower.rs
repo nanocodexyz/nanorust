@@ -1828,19 +1828,49 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     self.b.call(func, &converted[..param_len], returns);
                 }
             }
-        } else {
-            let sig = self.mcx.module.func(func).sig.clone();
-            let mut heap_converted = Vec::with_capacity(args.len());
-            for (arg, param) in args.iter().zip(&sig.params) {
-                heap_converted.push(self.convert_int_or_bits(*arg, param.ty)?);
+        } else if param_len <= 16 {
+            let mut param_tys = [Type::I64; 16];
+            for (index, param) in self.mcx.module.func(func).sig.params.iter().enumerate() {
+                param_tys[index] = param.ty;
             }
-            let returns = sig.return_types();
+            let mut converted = [Value::new(0); 16];
+            for (index, &arg) in args.iter().enumerate() {
+                converted[index] = self.convert_int_or_bits(arg, param_tys[index])?;
+            }
+            let ret_empty = self.mcx.module.func(func).sig.returns.is_empty();
+            let returns_heap = if ret_empty {
+                None
+            } else {
+                Some(self.mcx.module.func(func).sig.return_types())
+            };
+            let returns: &[Type] = returns_heap.as_deref().unwrap_or(&[]);
             match pad {
                 Some(pad) => {
-                    self.invoke_exclusive(nanorust_ir::Callee::Direct(func), &heap_converted, &returns, pad, true);
+                    self.invoke_exclusive(nanorust_ir::Callee::Direct(func), &converted[..param_len], returns, pad, true);
                 }
                 None => {
-                    self.b.call(func, &heap_converted, &returns);
+                    self.b.call(func, &converted[..param_len], returns);
+                }
+            }
+        } else {
+            let mut converted = Vec::with_capacity(param_len);
+            for (index, &arg) in args.iter().enumerate() {
+                let ty = self.mcx.module.func(func).sig.params[index].ty;
+                converted.push(self.convert_int_or_bits(arg, ty)?);
+            }
+            let ret_empty = self.mcx.module.func(func).sig.returns.is_empty();
+            let returns_heap = if ret_empty {
+                None
+            } else {
+                Some(self.mcx.module.func(func).sig.return_types())
+            };
+            let returns: &[Type] = returns_heap.as_deref().unwrap_or(&[]);
+            match pad {
+                Some(pad) => {
+                    self.invoke_exclusive(nanorust_ir::Callee::Direct(func), &converted, returns, pad, true);
+                }
+                None => {
+                    self.b.call(func, &converted, returns);
                 }
             }
         }
