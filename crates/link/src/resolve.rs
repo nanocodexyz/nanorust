@@ -1121,8 +1121,6 @@ impl<'a> Linker<'a> {
                 *slots += (lazy.starts[shard + 1] - lazy.starts[shard]) as usize;
             }
         }
-        let mut shards: Vec<Shard<'a>> = crate::par::map(SHARDS, |index| Shard::new(capacity[index] + (lazy_capacity[index] >> 3)));
-        let mut lazy_shards: Vec<LazyShard<'a>> = crate::par::map(SHARDS, |index| LazyShard::new(lazy_capacity[index]));
         let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
         for (file, file_ids) in ids.iter_mut().enumerate() {
             let starts = &parsed[file].starts;
@@ -1136,22 +1134,20 @@ impl<'a> Linker<'a> {
                 }
             }
         }
-        let mut work: Vec<_> = shards
-            .iter_mut()
-            .zip(lazy_shards.iter_mut())
-            .zip(per_shard)
-            .map(|((s, l), f)| (s, l, f))
-            .collect();
-        crate::par::for_each_mut(&mut work, |shard_index, (shard, lazy_shard, files)| {
+        let mut results: Vec<Option<(Shard<'a>, LazyShard<'a>)>> = (0..SHARDS).map(|_| None).collect();
+        let mut work: Vec<_> = per_shard.into_iter().zip(results.iter_mut()).collect();
+        crate::par::for_each_mut(&mut work, |shard_index, (files, slot)| {
+            let mut shard = Shard::new(capacity[shard_index] + (lazy_capacity[shard_index] >> 3));
+            let mut lazy_shard = LazyShard::new(lazy_capacity[shard_index]);
             for (file, out) in files.iter_mut() {
                 let file_parsed = &parsed[*file as usize];
                 let start = file_parsed.starts[shard_index] as usize;
                 let member = self.is_member(*file);
                 let (order, file_offset) = self.source_order[*file as usize];
-                for (offset, slot) in out.iter_mut().enumerate() {
+                for (offset, out_id) in out.iter_mut().enumerate() {
                     let entry = file_parsed.entries[start + offset];
                     let id = shard.intern(entry.hash, entry.name, entry.version);
-                    *slot = id;
+                    *out_id = id;
                     let defined = entry.kind & ENTRY_DEFINED != 0;
                     let shared = entry.kind & ENTRY_SHARED != 0;
                     let m = &mut shard.meta[id as usize];
@@ -1180,13 +1176,24 @@ impl<'a> Linker<'a> {
                     lazy_shard.insert_first(entry.hash, entry.name, lazy_index as u32, entry.offset, order);
                 }
             }
+            for name in undefined {
+                let name: &'a [u8] = name.as_bytes();
+                let hash = symbol_hash(name, b"");
+                if shard_of(hash) == shard_index {
+                    shard.intern(hash, name, b"");
+                }
+            }
+            shard.reset_resolution();
+            self.mark_undefined_options(shard_index, &mut shard);
+            **slot = Some((shard, lazy_shard));
         });
-        for name in undefined {
-            let name: &'a [u8] = name.as_bytes();
-            let hash = symbol_hash(name, b"");
-            shards[shard_of(hash)].intern(hash, name, b"");
+        let mut shards = Vec::with_capacity(SHARDS);
+        let mut lazy_shards = Vec::with_capacity(SHARDS);
+        for pair in results {
+            let (s, l) = pair.expect("shard initialized");
+            shards.push(s);
+            lazy_shards.push(l);
         }
-        crate::par::for_each_mut(&mut shards, |_, shard| shard.reset_resolution());
         (shards, lazy_shards)
     }
 
@@ -1211,7 +1218,6 @@ impl<'a> Linker<'a> {
         live: &mut Vec<bool>,
         mut frontier: Vec<u32>,
     ) {
-        crate::par::for_each_mut(shards, |shard_index, shard| self.mark_undefined_options(shard_index, shard));
         let mut pulled_lazy: FastSet<(u32, u64)> = FastSet::default();
         let mut first_wave = true;
         while !frontier.is_empty() {

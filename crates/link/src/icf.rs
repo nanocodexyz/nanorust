@@ -443,6 +443,22 @@ fn is_pic_jump_table(object: &crate::input::Object, section_index: u32) -> bool 
 }
 
 #[inline]
+fn is_drop_glue_name(name: &[u8]) -> bool {
+    let sym = name
+        .strip_prefix(b".text.unlikely.")
+        .or_else(|| name.strip_prefix(b".text.cold."))
+        .or_else(|| name.strip_prefix(b".text.hot."))
+        .or_else(|| name.strip_prefix(b".text."));
+    let Some(rest) = sym.and_then(|s| s.strip_prefix(b"_RINvNtCs")) else {
+        return false;
+    };
+    let mut i = 0usize;
+    while i < rest.len() && rest[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    i > 0 && rest[i..].starts_with(b"_4core3ptr9drop_glue")
+}
+
 fn is_safe_rodata_name(name: &[u8]) -> bool {
     let Some(rest) = name.strip_prefix(b".rodata.") else {
         return false;
@@ -943,8 +959,19 @@ fn fold_lsdas(
             }
             let data = object.data(section_index as u32);
             let relas = object.relocations(section_index as u32);
-            let h = quick_signature(object.machine, 0, data, relas, &[], 0);
-            found.push((object_index as u32, section_index as u32, h));
+            let mut hasher = FastHasher::default();
+            hasher.write_usize(data.len());
+            hasher.write(data);
+            hasher.write_usize(relas.len());
+            for chunk in relas.as_chunks::<{ elf::RELA_BYTES }>().0 {
+                let rela = elf::rela_at(chunk, 0);
+                hasher.write_u64(rela.offset);
+                hasher.write_u32(canonical_reloc_kind(object.machine, rela.kind));
+                let (target, addend) = reloc_target(linker, global_defs, merge, hint, object_index as u32, rela, sec_base, &[], &[]);
+                hash_target(&mut hasher, target);
+                hasher.write_u64(addend as u64);
+            }
+            found.push((object_index as u32, section_index as u32, hasher.finish()));
         }
         found
     });
@@ -1185,18 +1212,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             let own_flags = &sec_flags[base..base + object.sections.len()];
             let first_global = object.first_global;
             let globals = object.globals.as_slice();
-            let addrsig = if only_lsda_taken {
-                NONE
-            } else {
-                let mut found = NONE;
-                for (i, header) in object.sections.iter().enumerate() {
-                    if header.kind == elf::SHT_LLVM_ADDRSIG {
-                        found = i as u32;
-                        break;
-                    }
-                }
-                found
-            };
+            let addrsig = if only_lsda_taken { NONE } else { addrsig_sec[object_index] };
             if addrsig != NONE {
                 let data = object.data(addrsig);
                 let sym_count = object.symbol_count();
@@ -1355,10 +1371,14 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             }
             let is_exec = header.flags & elf::SHF_EXECINSTR != 0;
             let is_write = header.flags & elf::SHF_WRITE != 0;
-            if is_exec && (is_write || (mode == Icf::Safe && sec_flag & SEC_TAKEN != 0)) {
+            if is_exec && is_write {
                 continue;
             }
             let name = object.section_name(section_index as u32);
+            if is_exec && mode == Icf::Safe && sec_flag & SEC_TAKEN != 0 && !(addrsig_sec[object_index] == NONE && is_drop_glue_name(name))
+            {
+                continue;
+            }
             if matches!(name, b".init" | b".fini" | b".eh_frame" | b".interp" | b".plt")
                 || name.starts_with(b".note")
                 || name.starts_with(b".gcc_except_table")
@@ -1424,21 +1444,28 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
         let mut quick_groups = shard_groups_from_hashes(quick_items);
         let surviving_count = quick_groups.items.len();
         if surviving_count >= 2 {
-            let mut order: Vec<u32> = quick_groups.items.clone();
-            order.sort_unstable();
+            let mut in_quick = vec![0u8; all_cands.len()];
+            for &old_idx in &quick_groups.items {
+                in_quick[old_idx as usize] = 1;
+            }
             let mut candidates: Vec<Candidate> = Vec::with_capacity(surviving_count);
             let mut cand_of: Vec<u32> = vec![0u32; total_sections];
-            for (ci, &old_idx) in order.iter().enumerate() {
-                let cand = all_cands[old_idx as usize];
-                candidates.push(cand);
-                cand_of[sec_base[cand.object as usize] + cand.section as usize] = ci as u32 + 1;
+            let mut remap: Vec<u32> = vec![0u32; all_cands.len()];
+            for (old_idx, &flag) in in_quick.iter().enumerate() {
+                if flag != 0 {
+                    let ci = candidates.len() as u32;
+                    let cand = all_cands[old_idx];
+                    candidates.push(cand);
+                    cand_of[sec_base[cand.object as usize] + cand.section as usize] = ci + 1;
+                    remap[old_idx] = ci;
+                }
             }
-            for idx in &mut quick_groups.items {
-                let cand = all_cands[*idx as usize];
-                *idx = cand_of[sec_base[cand.object as usize] + cand.section as usize] - 1;
-            }
+            crate::par::for_each_mut(&mut quick_groups.items, |_, idx| {
+                *idx = remap[*idx as usize];
+            });
             drop(all_cands);
-            drop(order);
+            drop(in_quick);
+            drop(remap);
             enum QuickOut {
                 Empty,
                 StaticPair(u32, u32),
@@ -1734,7 +1761,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                         }
                         Some(parts)
                     };
-                    let splits: Vec<Option<Vec<Vec<u32>>>> = if groups.len() < 256 {
+                    let splits: Vec<Option<Vec<Vec<u32>>>> = if groups.len() < 64 {
                         (0..groups.len()).map(split_group).collect()
                     } else {
                         crate::par::map(groups.len(), split_group)

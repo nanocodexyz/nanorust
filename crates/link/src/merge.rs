@@ -1,5 +1,5 @@
 use crate::elf::{self, align_up, find_nul};
-use crate::input::STATE_LIVE;
+use crate::input::{STATE_EH_FRAME, STATE_LIVE};
 use crate::resolve::Linker;
 use crate::{FastHasher, FastMap};
 use std::hash::Hasher;
@@ -7,8 +7,14 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const R_X86_64_NONE: u32 = 0;
 const R_X86_64_64: u32 = 1;
+const R_X86_64_PC32: u32 = 2;
+const R_X86_64_PLT32: u32 = 4;
+const R_X86_64_GOTPCREL: u32 = 9;
 const R_X86_64_32: u32 = 10;
 const R_X86_64_32S: u32 = 11;
+const R_X86_64_PC64: u32 = 24;
+const R_X86_64_GOTPCRELX: u32 = 41;
+const R_X86_64_REX_GOTPCRELX: u32 = 42;
 const R_AARCH64_ABS64: u32 = 257;
 const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
 const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
@@ -692,6 +698,7 @@ pub struct MergedSection {
     pub object: u32,
     pub section: u32,
     pub starts: Vec<u32>,
+    pub ends: Vec<u32>,
     pub outputs: Vec<u32>,
 }
 
@@ -762,7 +769,7 @@ fn is_candidate(object: &crate::input::Object, section_index: usize) -> Option<(
     }
 }
 
-fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: bool) -> Vec<Prepared> {
+fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: bool, gc_sections: bool) -> Vec<Prepared> {
     let sec_len = object.sections.len();
     let mut cand_list: Vec<(u32, bool, u64)> = Vec::new();
     for section_index in 0..sec_len {
@@ -773,12 +780,19 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
     if cand_list.is_empty() {
         return Vec::new();
     }
-    let mut eligible = vec![false; sec_len];
-    for &(sec, _, _) in &cand_list {
-        eligible[sec as usize] = true;
+    let cand_count = cand_list.len();
+    let mut sec_slot = vec![u32::MAX; sec_len];
+    let mut keep_all = vec![!gc_sections; cand_count];
+    for (slot, &(sec, _, _)) in cand_list.iter().enumerate() {
+        sec_slot[sec as usize] = slot as u32;
+        if gc_sections && !object.section_name(sec).starts_with(b".") {
+            keep_all[slot] = true;
+        }
     }
-    let mut sec_syms = vec![u32::MAX; object.first_global as usize];
-    let mut has_sec_sym = false;
+    let mut eligible = vec![true; cand_count];
+    let first_global = object.first_global;
+    let mut sym_target = vec![u32::MAX; first_global as usize];
+    let mut has_local_target = false;
     let count = object.symbol_count();
     let symtab = object.symtab;
     let shndx_table = object.shndx;
@@ -793,28 +807,39 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
         } else {
             raw
         };
-        if shndx == elf::SHN_UNDEF || (shndx as usize) >= sec_len || !eligible[shndx as usize] {
+        if shndx == elf::SHN_UNDEF || (shndx as usize) >= sec_len {
+            continue;
+        }
+        let slot = sec_slot[shndx as usize];
+        if slot == u32::MAX || !eligible[slot as usize] {
             continue;
         }
         let kind = symtab[at + 4] & 0xf;
         let value = elf::u64_at(symtab, at + 8);
         if kind == elf::STT_SECTION {
-            if sym_index < object.first_global && value == 0 {
-                sec_syms[sym_index as usize] = shndx;
-                has_sec_sym = true;
+            if sym_index < first_global && value == 0 {
+                sym_target[sym_index as usize] = (slot << 1) | 1;
+                has_local_target = true;
             } else {
-                eligible[shndx as usize] = false;
+                eligible[slot as usize] = false;
             }
             continue;
         }
         if value >= object.sections[shndx as usize].size {
-            eligible[shndx as usize] = false;
+            eligible[slot as usize] = false;
+            continue;
+        }
+        if sym_index < first_global {
+            sym_target[sym_index as usize] = slot << 1;
+            has_local_target = true;
+        } else {
+            keep_all[slot as usize] = true;
         }
     }
-    if has_sec_sym {
-        let first_global = object.first_global;
+    let mut live_refs: Vec<Vec<u32>> = vec![Vec::new(); cand_count];
+    if has_local_target {
         for (section_index, &state) in object.state.iter().enumerate() {
-            if state != STATE_LIVE {
+            if state != STATE_LIVE && state != STATE_EH_FRAME {
                 continue;
             }
             let table = object.relocations(section_index as u32);
@@ -829,68 +854,154 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
                 if sym >= first_global {
                     continue;
                 }
-                let target_sec = sec_syms[sym as usize];
-                if target_sec == u32::MAX || !eligible[target_sec as usize] {
+                let tag = sym_target[sym as usize];
+                if tag == u32::MAX {
+                    continue;
+                }
+                let slot = (tag >> 1) as usize;
+                if !eligible[slot] {
                     continue;
                 }
                 let kind = info as u32;
                 if kind == R_X86_64_NONE {
                     continue;
                 }
+                let target_sec = cand_list[slot].0;
+                let sec_size = object.sections[target_sec as usize].size;
                 let addend = elf::u64_at(table, at + 16) as i64;
-                let ok_kind = if aarch64 {
-                    matches!(
-                        kind,
-                        R_AARCH64_ABS64
-                            | R_AARCH64_ADR_PREL_PG_HI21
-                            | R_AARCH64_ADD_ABS_LO12_NC
-                            | R_AARCH64_LDST8_ABS_LO12_NC
-                            | R_AARCH64_LDST16_ABS_LO12_NC
-                            | R_AARCH64_LDST32_ABS_LO12_NC
-                            | R_AARCH64_LDST64_ABS_LO12_NC
-                            | R_AARCH64_LDST128_ABS_LO12_NC
-                    )
-                } else {
-                    matches!(kind, R_X86_64_64 | R_X86_64_32 | R_X86_64_32S)
-                };
-                if !ok_kind || addend < 0 || addend as u64 >= object.sections[target_sec as usize].size {
-                    eligible[target_sec as usize] = false;
+                if tag & 1 != 0 {
+                    let ok_kind = if aarch64 {
+                        matches!(
+                            kind,
+                            R_AARCH64_ABS64
+                                | R_AARCH64_ADR_PREL_PG_HI21
+                                | R_AARCH64_ADD_ABS_LO12_NC
+                                | R_AARCH64_LDST8_ABS_LO12_NC
+                                | R_AARCH64_LDST16_ABS_LO12_NC
+                                | R_AARCH64_LDST32_ABS_LO12_NC
+                                | R_AARCH64_LDST64_ABS_LO12_NC
+                                | R_AARCH64_LDST128_ABS_LO12_NC
+                        )
+                    } else {
+                        matches!(kind, R_X86_64_64 | R_X86_64_32 | R_X86_64_32S)
+                    };
+                    if !ok_kind || addend < 0 || addend as u64 >= sec_size {
+                        eligible[slot] = false;
+                    } else if !keep_all[slot] {
+                        live_refs[slot].push(addend as u32);
+                    }
+                } else if !keep_all[slot] {
+                    let value = elf::u64_at(symtab, sym as usize * elf::SYM_BYTES + 8);
+                    live_refs[slot].push(value as u32);
+                    if addend != 0 {
+                        let is_x86_pc = !aarch64
+                            && matches!(
+                                kind,
+                                R_X86_64_PC32
+                                    | R_X86_64_PLT32
+                                    | R_X86_64_PC64
+                                    | R_X86_64_GOTPCREL
+                                    | R_X86_64_GOTPCRELX
+                                    | R_X86_64_REX_GOTPCRELX
+                            );
+                        if is_x86_pc {
+                            if addend != -4 {
+                                let off = (value as i64).wrapping_add(addend).wrapping_add(4);
+                                if off >= 0 && (off as u64) < sec_size {
+                                    live_refs[slot].push(off as u32);
+                                } else {
+                                    keep_all[slot] = true;
+                                }
+                            }
+                        } else {
+                            let off = (value as i64).wrapping_add(addend);
+                            if off >= 0 && (off as u64) < sec_size {
+                                live_refs[slot].push(off as u32);
+                            } else {
+                                keep_all[slot] = true;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    let mut out = Vec::with_capacity(cand_list.len());
-    for (section, is_strings, align) in cand_list {
-        if !eligible[section as usize] {
+    let mut out = Vec::with_capacity(cand_count);
+    for (slot, &(section, is_strings, align)) in cand_list.iter().enumerate() {
+        if !eligible[slot] {
             continue;
         }
         let header = object.sections[section as usize];
         let data = object.data(section);
         let mut pieces = Vec::new();
-        if is_strings {
-            let mut at = 0usize;
-            while at < data.len() {
-                let rel = find_nul(&data[at..]).unwrap_or(data.len() - at - 1);
-                let end = at + rel + 1;
-                pieces.push(Piece {
-                    start: at as u32,
-                    end: end as u32,
-                    hash: hash_slice(&data[at..end]),
-                });
-                at = end;
+        if keep_all[slot] {
+            if is_strings {
+                let mut at = 0usize;
+                while at < data.len() {
+                    let rel = find_nul(&data[at..]).unwrap_or(data.len() - at - 1);
+                    let end = at + rel + 1;
+                    pieces.push(Piece {
+                        start: at as u32,
+                        end: end as u32,
+                        hash: hash_slice(&data[at..end]),
+                    });
+                    at = end;
+                }
+            } else {
+                let stride = header.entsize as usize;
+                let count = data.len() / stride;
+                pieces.reserve(count);
+                for idx in 0..count {
+                    let start = idx * stride;
+                    let end = start + stride;
+                    pieces.push(Piece {
+                        start: start as u32,
+                        end: end as u32,
+                        hash: hash_slice(&data[start..end]),
+                    });
+                }
             }
         } else {
-            let stride = header.entsize as usize;
-            let count = data.len() / stride;
-            pieces.reserve(count);
-            for idx in 0..count {
-                let start = idx * stride;
-                let end = start + stride;
-                pieces.push(Piece {
-                    start: start as u32,
-                    end: end as u32,
-                    hash: hash_slice(&data[start..end]),
-                });
+            let refs = &mut live_refs[slot];
+            refs.sort_unstable();
+            refs.dedup();
+            if !refs.is_empty() {
+                if is_strings {
+                    let mut r = 0usize;
+                    let mut at = 0usize;
+                    while at < data.len() && r < refs.len() {
+                        let rel = find_nul(&data[at..]).unwrap_or(data.len() - at - 1);
+                        let end = at + rel + 1;
+                        if (refs[r] as usize) < end {
+                            pieces.push(Piece {
+                                start: at as u32,
+                                end: end as u32,
+                                hash: hash_slice(&data[at..end]),
+                            });
+                            while r < refs.len() && (refs[r] as usize) < end {
+                                r += 1;
+                            }
+                        }
+                        at = end;
+                    }
+                } else {
+                    let stride = header.entsize as usize;
+                    pieces.reserve(refs.len());
+                    let mut last_start = usize::MAX;
+                    for &off in refs.iter() {
+                        let start = (off as usize / stride) * stride;
+                        if start == last_start || start + stride > data.len() {
+                            continue;
+                        }
+                        last_start = start;
+                        let end = start + stride;
+                        pieces.push(Piece {
+                            start: start as u32,
+                            end: end as u32,
+                            hash: hash_slice(&data[start..end]),
+                        });
+                    }
+                }
             }
         }
         out.push(Prepared {
@@ -915,9 +1026,10 @@ impl MergeTable {
         }
         sec_base.push(total_sections);
 
+        let gc_sections = linker.options.gc_sections;
         let per_obj: Vec<Vec<Prepared>> = crate::par::map_unit(obj_count, |object_index| {
             let object = &linker.objects[object_index];
-            prepare_object(object, object_index, object.machine != elf::EM_X86_64)
+            prepare_object(object, object_index, object.machine != elf::EM_X86_64, gc_sections)
         });
         let total_prepared: usize = per_obj.iter().map(Vec::len).sum();
         if total_prepared == 0 {
@@ -954,6 +1066,7 @@ impl MergeTable {
                 }
             };
             let starts: Vec<u32> = item.pieces.iter().map(|piece| piece.start).collect();
+            let ends: Vec<u32> = item.pieces.iter().map(|piece| piece.end).collect();
             let outputs = vec![0u32; item.pieces.len()];
             map[sec_base[item.object as usize] + item.section as usize] = sid as u32 + 1;
             pool_members[pid].push(sid as u32);
@@ -963,12 +1076,15 @@ impl MergeTable {
                 object: item.object,
                 section: item.section,
                 starts,
+                ends,
                 outputs,
             });
         }
         let mut pools: Vec<MergePool> = Vec::with_capacity(pool_keys.len());
         for (pid, &(is_strings, align)) in pool_keys.iter().enumerate() {
-            let pool = if is_strings && align == 1 {
+            let pool = if pool_pieces[pid] == 0 {
+                MergePool { align, bytes: Vec::new() }
+            } else if is_strings && align == 1 {
                 build_tail_string_pool(linker, &prepared, &pool_members[pid], pool_pieces[pid], &mut sections)
             } else {
                 build_fixed_pool(linker, &prepared, &pool_members[pid], pool_pieces[pid], align, &mut sections)
@@ -1038,6 +1154,9 @@ impl MergeTable {
             return None;
         }
         let index = pos - 1;
+        if offset >= u64::from(merged.ends[index]) {
+            return None;
+        }
         let delta = offset - u64::from(merged.starts[index]);
         Some(base_addr + u64::from(merged.outputs[index]) + delta)
     }

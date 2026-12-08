@@ -1323,9 +1323,9 @@ impl<'l, 'a> Image<'l, 'a> {
             Vec::new()
         };
         let mut member_counts: Vec<usize> = Vec::new();
-        let mut mapped_groups: Vec<Vec<(u32, Vec<u32>)>> = Vec::with_capacity(rows.len());
-        for (object_index, groups) in rows.into_iter().enumerate() {
-            let mut obj_groups = Vec::with_capacity(groups.len());
+        let mut placements: Vec<Vec<(u32, usize)>> = Vec::with_capacity(rows.len());
+        for groups in &rows {
+            let mut obj_places = Vec::with_capacity(groups.len());
             for group in groups {
                 let index = match by_name.get(group.name) {
                     Some(&index) => index,
@@ -1356,22 +1356,29 @@ impl<'l, 'a> Image<'l, 'a> {
                 if group.kind != elf::SHT_NOBITS && out.kind == elf::SHT_NOBITS {
                     out.kind = elf::SHT_PROGBITS;
                 }
-                member_counts[index as usize] += group.sections.len();
-                obj_groups.push((index, group.sections));
+                let at = member_counts[index as usize];
+                member_counts[index as usize] = at + group.sections.len();
+                obj_places.push((index, at));
             }
-            let _ = object_index;
-            mapped_groups.push(obj_groups);
+            placements.push(obj_places);
         }
         for (out, &count) in self.outputs.iter_mut().zip(member_counts.iter()) {
-            out.members.reserve(count);
+            out.members.resize(count, (0u32, 0u32));
         }
-        for (object_index, obj_groups) in mapped_groups.into_iter().enumerate() {
-            for (index, sections) in obj_groups {
-                let out = &mut self.outputs[index as usize];
-                out.members
-                    .extend(sections.into_iter().map(|section| (object_index as u32, section)));
+        let out_ptrs: Vec<usize> = self.outputs.iter_mut().map(|out| out.members.as_mut_ptr() as usize).collect();
+        crate::par::for_each(rows.len(), |object_index| {
+            let obj = object_index as u32;
+            let groups = &rows[object_index];
+            let places = &placements[object_index];
+            for (group, &(out_idx, at)) in groups.iter().zip(places.iter()) {
+                let dst = (out_ptrs[out_idx as usize] as *mut (u32, u32)).wrapping_add(at);
+                for (i, &section) in group.sections.iter().enumerate() {
+                    unsafe {
+                        dst.add(i).write((obj, section));
+                    }
+                }
             }
-        }
+        });
         for out in &mut self.outputs {
             if out.kind == elf::SHT_NOBITS && out.flags & elf::SHF_TLS == 0 && out.class != 3 {
                 out.kind = elf::SHT_PROGBITS;
@@ -2403,7 +2410,7 @@ impl<'l, 'a> Image<'l, 'a> {
     }
 }
 
-const WRITE_JOB_BYTES: u64 = 1 << 20;
+const WRITE_JOB_BYTES: u64 = 256 << 10;
 const GROWTH_ALIGN_BYTES: u64 = 4096;
 const GROWTH_FACTOR: u64 = 2;
 const GROWTH_TOTAL_DIVISOR: u64 = 16;
@@ -2532,6 +2539,7 @@ struct EhJob<'b> {
 type WriteWork<'b> = ((&'b mut [u8], &'b WriteJob), &'b mut Result<Dynamics, LinkError>);
 
 enum WriteJobKind {
+    Range { output: u32, start_idx: u32, end_idx: u32 },
     Members(Vec<(u32, u32)>),
     Slice { object: u32, section: u32, offset: usize },
 }
@@ -2732,6 +2740,42 @@ impl<'l, 'a> Image<'l, 'a> {
                         return write_i32(bytes, at, s.wrapping_add(rela.addend).wrapping_sub(place as i64))
                             .map(|()| s as u64)
                             .map_err(|()| self.overflow(object, rela));
+                    }
+                }
+            }
+        } else if rela.kind == R_X86_64_64 {
+            if let Some(id) = file.global(rela.symbol)
+                && id != u32::MAX
+            {
+                let kind = self.global_kinds[id as usize];
+                if kind == GK_SECTION || kind == GK_SYNTHETIC {
+                    let s = self.global_values[id as usize] as i64;
+                    let val = s.wrapping_add(rela.addend);
+                    dynamics.relative.push(Dyn {
+                        offset: place,
+                        info: R_X86_64_RELATIVE as u64,
+                        addend: val.wrapping_add(self.relative_skew),
+                    });
+                    put_u64(bytes, at, val as u64);
+                    return Ok(s as u64);
+                }
+            } else if rela.symbol != 0 {
+                let (shndx, value) = file.symbol_shndx_value(rela.symbol);
+                if shndx != elf::SHN_UNDEF
+                    && shndx < elf::SHN_LORESERVE
+                    && !(self.merge.object_has(object) && self.merge.is_merged(object, shndx))
+                {
+                    let base = self.sec_addr(object, shndx);
+                    if base != u64::MAX {
+                        let s = base.wrapping_add(value) as i64;
+                        let val = s.wrapping_add(rela.addend);
+                        dynamics.relative.push(Dyn {
+                            offset: place,
+                            info: R_X86_64_RELATIVE as u64,
+                            addend: val.wrapping_add(self.relative_skew),
+                        });
+                        put_u64(bytes, at, val as u64);
+                        return Ok(s as u64);
                     }
                 }
             }
@@ -3036,11 +3080,11 @@ impl<'l, 'a> Image<'l, 'a> {
     fn write_sections(&self, out: &mut [u8]) -> Result<Vec<Dynamics>, LinkError> {
         let linker = self.linker;
         let mut jobs: Vec<WriteJob> = Vec::new();
-        for output in &self.outputs {
+        for (out_idx, output) in self.outputs.iter().enumerate() {
             if output.synthetic != Synthetic::None {
                 continue;
             }
-            for &(object, section) in &output.members {
+            for (member_idx, &(object, section)) in output.members.iter().enumerate() {
                 let header = linker.objects[object as usize].sections[section as usize];
                 if header.kind == elf::SHT_NOBITS || header.size == 0 {
                     continue;
@@ -3063,19 +3107,25 @@ impl<'l, 'a> Image<'l, 'a> {
                     }
                     continue;
                 }
+                let mi = member_idx as u32;
+                let oi = out_idx as u32;
                 match jobs.last_mut() {
                     Some(WriteJob {
                         start,
                         end,
-                        kind: WriteJobKind::Members(members),
-                    }) if *end - *start < WRITE_JOB_BYTES && *end <= address => {
+                        kind: WriteJobKind::Range { output, end_idx, .. },
+                    }) if *output == oi && *end - *start < WRITE_JOB_BYTES && *end <= address => {
                         *end = address + header.size;
-                        members.push((object, section));
+                        *end_idx = mi + 1;
                     }
                     _ => jobs.push(WriteJob {
                         start: address,
                         end: address + header.size,
-                        kind: WriteJobKind::Members(vec![(object, section)]),
+                        kind: WriteJobKind::Range {
+                            output: oi,
+                            start_idx: mi,
+                            end_idx: mi + 1,
+                        },
                     }),
                 }
             }
@@ -3096,8 +3146,25 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut work: Vec<WriteWork> = slices.into_iter().zip(results.iter_mut()).collect();
         crate::par::for_each_mut_unit(&mut work, |_, ((bytes, job), result)| {
             let mut local = Dynamics::default();
-            match &job.kind {
-                WriteJobKind::Members(members) => {
+            match job.kind {
+                WriteJobKind::Range {
+                    output,
+                    start_idx,
+                    end_idx,
+                } => {
+                    for &(object, section) in &self.outputs[output as usize].members[start_idx as usize..end_idx as usize] {
+                        let header = linker.objects[object as usize].sections[section as usize];
+                        if header.kind == elf::SHT_NOBITS || header.size == 0 {
+                            continue;
+                        }
+                        let at = (self.sec_addr(object, section) - job.start) as usize;
+                        if let Err(error) = self.write_member(object, section, &mut bytes[at..at + header.size as usize], &mut local) {
+                            **result = Err(error);
+                            return;
+                        }
+                    }
+                }
+                WriteJobKind::Members(ref members) => {
                     for &(object, section) in members {
                         let header = linker.objects[object as usize].sections[section as usize];
                         let at = (self.sec_addr(object, section) - job.start) as usize;
@@ -3108,8 +3175,8 @@ impl<'l, 'a> Image<'l, 'a> {
                     }
                 }
                 WriteJobKind::Slice { object, section, offset } => {
-                    let source = linker.objects[*object as usize].data(*section);
-                    bytes.copy_from_slice(&source[*offset..*offset + bytes.len()]);
+                    let source = linker.objects[object as usize].data(section);
+                    bytes.copy_from_slice(&source[offset..offset + bytes.len()]);
                 }
             }
             **result = Ok(local);
