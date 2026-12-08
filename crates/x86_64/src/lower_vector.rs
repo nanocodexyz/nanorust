@@ -557,38 +557,188 @@ impl Lower<'_> {
     }
 
     pub fn lower_insert_lane(&mut self, inst: Inst, lanes: Lanes, lane: u8, args: [Value; 2]) -> Lowered<()> {
+        let dst = self.result(inst, 0).one();
+        if lanes == Lanes::I64x2 && lane == 1 {
+            let vec_val = self.body.resolve(args[0]);
+            if let nanorust_ir::ValueDef::Result(splat_inst, 0) = self.body.values[vec_val.index()].def
+                && self.is_absorbed(splat_inst)
+                && let nanorust_ir::InstData::Splat {
+                    lanes: Lanes::I64x2,
+                    arg: lo_val,
+                } = self.body.insts[splat_inst.index()]
+            {
+                let lo = self.get_one(lo_val)?;
+                let hi = self.get_one(args[1])?;
+                let tmp = self.float();
+                self.push(MInst::MovToXmm {
+                    width: Width::W64,
+                    dst: virt(dst),
+                    src: virt(lo),
+                });
+                self.push(MInst::MovToXmm {
+                    width: Width::W64,
+                    dst: virt(tmp),
+                    src: virt(hi),
+                });
+                self.push(MInst::Packed {
+                    op: PackedOp::Punpcklqdq,
+                    dst: virt(dst),
+                    src: virt(tmp),
+                });
+                return Ok(());
+            }
+        }
         let vector = self.get_one(args[0])?;
         let scalar = self.get_one(args[1])?;
-        let dst = self.result(inst, 0).one();
-        if lanes == Lanes::I16x8 {
-            self.copy(RegClass::Float, dst, vector);
-            self.push(MInst::Pinsrw {
-                dst: virt(dst),
-                src: virt(scalar),
-                imm: lane,
-            });
-            return Ok(());
+        match lanes {
+            Lanes::I16x8 => {
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsrw {
+                    dst: virt(dst),
+                    src: virt(scalar),
+                    imm: lane,
+                });
+                return Ok(());
+            }
+            Lanes::I64x2 => {
+                if lane == 1 {
+                    let tmp = self.float();
+                    self.copy(RegClass::Float, dst, vector);
+                    self.push(MInst::MovToXmm {
+                        width: Width::W64,
+                        dst: virt(tmp),
+                        src: virt(scalar),
+                    });
+                    self.push(MInst::Packed {
+                        op: PackedOp::Punpcklqdq,
+                        dst: virt(dst),
+                        src: virt(tmp),
+                    });
+                } else {
+                    self.push(MInst::MovToXmm {
+                        width: Width::W64,
+                        dst: virt(dst),
+                        src: virt(scalar),
+                    });
+                    self.push(MInst::PackedImm {
+                        op: PackedImmOp::Shufps,
+                        dst: virt(dst),
+                        src: virt(vector),
+                        imm: 0xe4,
+                    });
+                }
+                return Ok(());
+            }
+            Lanes::F64x2 => {
+                if lane == 1 {
+                    self.copy(RegClass::Float, dst, vector);
+                    self.push(MInst::Packed {
+                        op: PackedOp::Punpcklqdq,
+                        dst: virt(dst),
+                        src: virt(scalar),
+                    });
+                } else {
+                    self.copy(RegClass::Float, dst, scalar);
+                    self.push(MInst::PackedImm {
+                        op: PackedImmOp::Shufps,
+                        dst: virt(dst),
+                        src: virt(vector),
+                        imm: 0xe4,
+                    });
+                }
+                return Ok(());
+            }
+            Lanes::I32x4 | Lanes::F32x4 => {
+                let elem = if lanes == Lanes::I32x4 {
+                    let tmp = self.float();
+                    self.push(MInst::MovToXmm {
+                        width: Width::W32,
+                        dst: virt(tmp),
+                        src: virt(scalar),
+                    });
+                    tmp
+                } else {
+                    scalar
+                };
+                match lane {
+                    0 => {
+                        self.copy(RegClass::Float, dst, elem);
+                        self.push(MInst::PackedImm {
+                            op: PackedImmOp::Shufps,
+                            dst: virt(dst),
+                            src: virt(vector),
+                            imm: 0x10,
+                        });
+                        self.push(MInst::PackedImm {
+                            op: PackedImmOp::Shufps,
+                            dst: virt(dst),
+                            src: virt(vector),
+                            imm: 0xe8,
+                        });
+                    }
+                    1 => {
+                        self.copy(RegClass::Float, dst, vector);
+                        self.push(MInst::PackedImm {
+                            op: PackedImmOp::Shufps,
+                            dst: virt(dst),
+                            src: virt(elem),
+                            imm: 0x00,
+                        });
+                        self.push(MInst::PackedImm {
+                            op: PackedImmOp::Shufps,
+                            dst: virt(dst),
+                            src: virt(vector),
+                            imm: 0xe8,
+                        });
+                    }
+                    2 => {
+                        let tmp = self.float();
+                        self.copy(RegClass::Float, tmp, elem);
+                        self.push(MInst::PackedImm {
+                            op: PackedImmOp::Shufps,
+                            dst: virt(tmp),
+                            src: virt(vector),
+                            imm: 0xc0,
+                        });
+                        self.copy(RegClass::Float, dst, vector);
+                        self.push(MInst::PackedImm {
+                            op: PackedImmOp::Shufps,
+                            dst: virt(dst),
+                            src: virt(tmp),
+                            imm: 0xc4,
+                        });
+                    }
+                    3 => {
+                        let tmp = self.float();
+                        self.copy(RegClass::Float, tmp, vector);
+                        self.push(MInst::PackedImm {
+                            op: PackedImmOp::Shufps,
+                            dst: virt(tmp),
+                            src: virt(elem),
+                            imm: 0x0a,
+                        });
+                        self.copy(RegClass::Float, dst, vector);
+                        self.push(MInst::PackedImm {
+                            op: PackedImmOp::Shufps,
+                            dst: virt(dst),
+                            src: virt(tmp),
+                            imm: 0x84,
+                        });
+                    }
+                    _ => unreachable!("lane out of range"),
+                }
+                return Ok(());
+            }
+            Lanes::I8x16 => {}
         }
         let slot = self.vector_temp(vector);
         let offset = i32::from(lane) * (lanes.lane_bits() / 8) as i32;
         let at = Amode::Slot { slot, offset };
-        match lanes {
-            Lanes::F32x4 => self.push(MInst::FloatStore {
-                precision: crate::regs::Precision::F32,
-                src: virt(scalar),
-                dst: at,
-            }),
-            Lanes::F64x2 => self.push(MInst::FloatStore {
-                precision: crate::regs::Precision::F64,
-                src: virt(scalar),
-                dst: at,
-            }),
-            _ => self.push(MInst::Store {
-                width: crate::lower::int_width(lanes.lane()),
-                src: virt(scalar),
-                dst: at,
-            }),
-        }
+        self.push(MInst::Store {
+            width: crate::lower::int_width(lanes.lane()),
+            src: virt(scalar),
+            dst: at,
+        });
         self.push(MInst::VectorLoad {
             dst: virt(dst),
             src: Amode::Slot { slot, offset: 0 },

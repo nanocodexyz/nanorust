@@ -496,6 +496,7 @@ pub struct LowerScratch {
     block_insts: Vec<Inst>,
     address_uses: Vec<u32>,
     addresses: Vec<(Value, i32)>,
+    stack_addrs: Vec<(Inst, nanorust_ir::StackSlot)>,
     cand_insts: Vec<Inst>,
     pub(crate) cold_blocks: Vec<bool>,
     pub(crate) coalesced_copies: Vec<CoalescedCopy>,
@@ -558,6 +559,8 @@ pub struct Lower<'a> {
     pub has_landing_pads: bool,
     pub stack_addr_escapes: bool,
     pub features: u64,
+    fast: bool,
+    has_invoke: bool,
     inst_index: usize,
     current_block: u32,
     next_inst: Option<Inst>,
@@ -566,7 +569,7 @@ pub struct Lower<'a> {
 }
 
 impl<'a> Lower<'a> {
-    pub fn new(module: &'a Module, func: FuncId, scratch: &'a mut LowerScratch) -> Lowered<Lower<'a>> {
+    pub fn new(module: &'a Module, func: FuncId, scratch: &'a mut LowerScratch, fast: bool) -> Lowered<Lower<'a>> {
         let function = module.func(func);
         let Some(body) = function.body.as_ref() else {
             return unsupported("function without a body");
@@ -591,10 +594,8 @@ impl<'a> Lower<'a> {
         scratch.block_positions.clear();
         scratch.pending_edges.clear();
         scratch.pending_pads.clear();
-        refill(&mut scratch.empty_cleanup_pads, body.blocks.len(), BLOCK_NONE);
         scratch.keyed_cleanup_pads.clear();
         scratch.keyed_cleanup_args.clear();
-        refill(&mut scratch.cleanup_targets, body.blocks.len(), false);
         scratch.catch_pads.clear();
         refill(&mut scratch.incoming_call, body.blocks.len(), None);
         refill(&mut scratch.inst_flags, body.insts.len(), 0);
@@ -617,6 +618,8 @@ impl<'a> Lower<'a> {
             has_landing_pads: false,
             stack_addr_escapes: false,
             features: function.target_features,
+            fast,
+            has_invoke: false,
             inst_index: 0,
             current_block: BLOCK_NONE,
             next_inst: None,
@@ -630,14 +633,21 @@ impl<'a> Lower<'a> {
         }
         let mut addresses = std::mem::take(&mut lower.s.addresses);
         addresses.clear();
+        let mut stack_addrs = std::mem::take(&mut lower.s.stack_addrs);
+        stack_addrs.clear();
         let mut cand_insts = std::mem::take(&mut lower.s.cand_insts);
         cand_insts.clear();
         let mut has_expensive_const = false;
         let mut has_backedge = false;
-        let multi_block = body.blocks.len() > 1;
+        let multi_block = !fast && body.blocks.len() > 1;
         if multi_block {
             refill(&mut lower.s.hc_state, body.blocks.len(), 0);
         }
+        let mut push_addr = |addr: Value, offset: i32, address_uses: &mut [u32]| {
+            let resolved = body.resolve(addr);
+            address_uses[resolved.index()] += 1;
+            addresses.push((resolved, offset));
+        };
         for block in &body.layout {
             if multi_block {
                 lower.s.hc_state[block.index()] = 1;
@@ -648,17 +658,20 @@ impl<'a> Lower<'a> {
                     lower.s.use_counts[value.index()] += 1;
                 });
                 match body.insts[inst.index()] {
-                    InstData::Load { offset, addr, .. } => addresses.push((addr, offset)),
-                    InstData::Store { offset, args, .. } => addresses.push((args[1], offset)),
-                    InstData::AtomicLoad { addr, .. } => addresses.push((addr, 0)),
-                    InstData::AtomicStore { args, .. } => addresses.push((args[1], 0)),
-                    InstData::AtomicRmw { args, .. } => addresses.push((args[0], 0)),
-                    InstData::AtomicCas { args, .. } => addresses.push((args[0], 0)),
+                    InstData::Load { offset, addr, .. } => push_addr(addr, offset, &mut lower.s.address_uses),
+                    InstData::Store { offset, args, .. } => push_addr(args[1], offset, &mut lower.s.address_uses),
+                    InstData::AtomicLoad { addr, .. } => push_addr(addr, 0, &mut lower.s.address_uses),
+                    InstData::AtomicStore { args, .. } => push_addr(args[1], 0, &mut lower.s.address_uses),
+                    InstData::AtomicRmw { args, .. } => push_addr(args[0], 0, &mut lower.s.address_uses),
+                    InstData::AtomicCas { args, .. } => push_addr(args[0], 0, &mut lower.s.address_uses),
                     InstData::Memcpy { args } | InstData::Memmove { args } if lower.inlines(args[2], INLINE_UNROLL_BYTES_MAX) => {
-                        addresses.push((args[0], 0));
-                        addresses.push((args[1], 0));
+                        push_addr(args[0], 0, &mut lower.s.address_uses);
+                        push_addr(args[1], 0, &mut lower.s.address_uses);
                     }
-                    InstData::Memset { args } if lower.inlines(args[2], INLINE_UNROLL_BYTES_MAX) => addresses.push((args[0], 0)),
+                    InstData::Memset { args } if lower.inlines(args[2], INLINE_UNROLL_BYTES_MAX) => {
+                        push_addr(args[0], 0, &mut lower.s.address_uses);
+                    }
+                    InstData::StackAddr { slot, .. } => stack_addrs.push((*inst, slot)),
                     InstData::Binary {
                         op: nanorust_ir::BinaryOp::Iadd,
                         ..
@@ -667,7 +680,12 @@ impl<'a> Lower<'a> {
                         cond: nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne,
                         ..
                     }
-                    | InstData::Brif { .. } => cand_insts.push(*inst),
+                    | InstData::Brif { .. }
+                    | InstData::InsertLane {
+                        lanes: nanorust_ir::Lanes::I64x2,
+                        lane: 1,
+                        ..
+                    } if !fast => cand_insts.push(*inst),
                     InstData::Iconst { ty: Type::V128, imm } if multi_block && imm != 0 => has_expensive_const = true,
                     InstData::Iconst { ty, imm } if multi_block && ty != Type::I128 => {
                         if i32::try_from(ty.sign_extend(imm)).is_err() {
@@ -689,31 +707,30 @@ impl<'a> Lower<'a> {
                     lower.s.incoming_call[target.index()] = Some(call);
                 });
                 if let InstData::Invoke { cleanup, .. } = body.insts[terminator.index()] {
+                    if !lower.has_invoke {
+                        lower.has_invoke = true;
+                        refill(&mut lower.s.cleanup_targets, body.blocks.len(), false);
+                        refill(&mut lower.s.empty_cleanup_pads, body.blocks.len(), BLOCK_NONE);
+                    }
                     let target = body.block_call(cleanup).block;
                     lower.s.cleanup_targets[target.index()] = true;
                 }
             }
         }
         lower.assign_block_ids();
-        for &(addr, _) in &addresses {
-            let resolved = body.resolve(addr);
-            lower.s.address_uses[resolved.index()] += 1;
-        }
-        if !body.slots.is_empty() {
-            for (idx, data) in body.insts.iter().enumerate() {
-                if let InstData::StackAddr { slot, .. } = *data {
-                    let val = body.inst_results(Inst(idx as u32))[0];
-                    let resolved = body.resolve(val);
-                    if lower.s.use_counts[resolved.index()] != lower.s.address_uses[resolved.index()] {
-                        lower.s.slot_escapes[slot.index()] = true;
-                        lower.stack_addr_escapes = true;
-                    }
+        if !body.slots.is_empty() && !stack_addrs.is_empty() {
+            for &(inst, slot) in &stack_addrs {
+                let val = body.inst_results(inst)[0];
+                let resolved = body.resolve(val);
+                if lower.s.use_counts[resolved.index()] != lower.s.address_uses[resolved.index()] {
+                    lower.s.slot_escapes[slot.index()] = true;
+                    lower.stack_addr_escapes = true;
                 }
             }
         }
+        lower.s.stack_addrs = stack_addrs;
         let mut any_overflow = false;
-        for &(addr, offset) in &addresses {
-            let resolved = body.resolve(addr);
+        for &(resolved, offset) in &addresses {
             if matches!(
                 lower.defining(resolved),
                 Some(InstData::Binary {
@@ -739,8 +756,7 @@ impl<'a> Lower<'a> {
             }
         }
         if any_overflow {
-            for &(addr, offset) in &addresses {
-                let resolved = body.resolve(addr);
+            for &(resolved, offset) in &addresses {
                 if (lower.s.val_flags[resolved.index()] & VAL_ADDR_OVERFLOW) != 0 {
                     let plan = lower.fold_plan(resolved, offset);
                     lower.s.val_flags[body.resolve(plan.base).index()] |= VAL_PLAN_OPERAND;
@@ -755,6 +771,26 @@ impl<'a> Lower<'a> {
         }
         lower.s.addresses = addresses;
         for &inst in &cand_insts {
+            if let InstData::InsertLane {
+                lanes: nanorust_ir::Lanes::I64x2,
+                lane: 1,
+                args,
+            } = body.insts[inst.index()]
+            {
+                let vec = body.resolve(args[0]);
+                if lower.use_count(vec) == 1
+                    && let ValueDef::Result(splat_inst, 0) = body.values[vec.index()].def
+                    && let InstData::Splat {
+                        lanes: nanorust_ir::Lanes::I64x2,
+                        arg,
+                    } = body.insts[splat_inst.index()]
+                    && (lower.s.inst_flags[splat_inst.index()] & INST_ABSORBED) == 0
+                    && !matches!(lower.defining(arg), Some(InstData::Iconst { .. }))
+                {
+                    lower.s.inst_flags[splat_inst.index()] |= INST_ABSORBED;
+                }
+                continue;
+            }
             if let Some(m) = lower.scaled_add_of(inst) {
                 lower.s.inst_flags[inst.index()] |= INST_SCALED_ADD;
                 lower.s.scaled_adds.push((inst.0, m.base, m.index, m.pre_scale, m.scale, m.disp));
@@ -1063,7 +1099,7 @@ impl<'a> Lower<'a> {
             || !data.params.is_empty()
             || data.catch
             || data.insts.len() != 1
-            || self.s.cleanup_targets[block.index()]
+            || (self.has_invoke && self.s.cleanup_targets[block.index()])
         {
             return None;
         }
@@ -1785,7 +1821,7 @@ impl<'a> Lower<'a> {
         if is_entry {
             self.lower_entry_params(block)?;
         } else if !self.uses_machine_params(block)
-            && !self.s.cleanup_targets[block.index()]
+            && !(self.has_invoke && self.s.cleanup_targets[block.index()])
             && let Some(call) = self.s.incoming_call[block.index()]
         {
             self.copy_params_in(call)?;
@@ -1813,7 +1849,7 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
         }
-        if store_count > 0 {
+        if !self.fast && store_count > 0 {
             let store_slice = &insts[..=last_store_pos];
             if load_count > 0 {
                 self.detect_rmw_stores(store_slice);

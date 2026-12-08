@@ -240,7 +240,7 @@ impl Compiler {
 
     pub fn lower(&self, module: &Module, func: FuncId) -> Lowered<LoweredFunction> {
         let mut scratch = LowerScratch::default();
-        Lower::new(module, func, &mut scratch)?.lower_function()
+        Lower::new(module, func, &mut scratch, false)?.lower_function()
     }
 
     pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Lowered<CompiledCode> {
@@ -279,7 +279,8 @@ impl Compiler {
     ) -> Lowered<CompiledCode> {
         let slot_markers = stencil.map(|(markers, _)| markers);
         self.scratch.allow_tail_calls = stencil.is_none();
-        let mut lowered = Lower::new(module, func, &mut self.scratch)?.lower_function()?;
+        let fast_lower = self.local && stencil.is_none();
+        let mut lowered = Lower::new(module, func, &mut self.scratch, fast_lower)?.lower_function()?;
         observe(Phase::Lowered);
         let mut stencil_env: Option<MachineEnv> = None;
         if let Some((_, rewire)) = stencil {
@@ -350,6 +351,7 @@ impl Compiler {
             self.allocation.used,
             leaf,
             slot_markers.is_some(),
+            use_local,
             func_csr,
             &mut self.emit_scratch,
         ) {
@@ -368,6 +370,7 @@ impl Compiler {
         }
         self.emit_scratch.stencil = slot_markers.is_some();
         self.emit_scratch.fold_spills = !use_local && slot_markers.is_none();
+        self.emit_scratch.fast = use_local;
         self.encoder.clear();
         let cfi_cap = if slot_markers.is_none() && (self.frame.frame_pointer || self.frame.frame_bytes > 0 || !self.frame.saved.is_empty())
         {
@@ -384,7 +387,12 @@ impl Compiler {
             &mut cfi,
             &mut self.emit_scratch,
         );
-        if self.encoder.finish().is_err() {
+        let enc_result = if use_local {
+            self.encoder.finish()
+        } else {
+            self.encoder.finish_optimized()
+        };
+        if enc_result.is_err() {
             return unsupported("function code larger than CODE_BYTES_MAX");
         }
         for entry in &mut cfi {

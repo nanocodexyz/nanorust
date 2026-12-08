@@ -1140,11 +1140,7 @@ impl Encoder {
                 self.op_rr(packed_prefix(precision), false, &[0x0f, opcode], dst.number(), src.number(), false);
             }
             Inst::Pxor { dst, src } => {
-                if dst == src {
-                    self.op_rr(&[], false, &[0x0f, 0x57], dst.number(), src.number(), false);
-                } else {
-                    self.op_rr(&[0x66], false, &[0x0f, 0xef], dst.number(), src.number(), false);
-                }
+                self.op_rr(&[0x66], false, &[0x0f, 0xef], dst.number(), src.number(), false);
             }
             Inst::Punpcklqdq { dst, src } => self.op_rr(&[0x66], false, &[0x0f, 0x6c], dst.number(), src.number(), false),
             Inst::Movhlps { dst, src } => self.op_rr(&[], false, &[0x0f, 0x12], dst.number(), src.number(), false),
@@ -1280,6 +1276,14 @@ impl Encoder {
     }
 
     pub fn finish(&mut self) -> Result<(), EncodeError> {
+        self.finish_with_branch_opt(false)
+    }
+
+    pub fn finish_optimized(&mut self) -> Result<(), EncodeError> {
+        self.finish_with_branch_opt(true)
+    }
+
+    fn finish_with_branch_opt(&mut self, optimize_branches: bool) -> Result<(), EncodeError> {
         assert!(!self.finished);
         if self.bytes.len() as u64 > CODE_BYTES_MAX as u64 {
             return Err(EncodeError::CodeTooLarge {
@@ -1294,7 +1298,7 @@ impl Encoder {
             }
             return Ok(());
         }
-        self.relax();
+        self.relax(optimize_branches);
         self.finished = true;
         self.patch();
         Ok(())
@@ -1333,7 +1337,7 @@ impl Encoder {
         offset
     }
 
-    fn relax(&mut self) {
+    fn relax(&mut self, optimize_branches: bool) {
         if self.branches.is_empty() && self.aligns.is_empty() {
             self.removed_before.clear();
             self.removed_before.push(0);
@@ -1341,32 +1345,37 @@ impl Encoder {
             self.added_through.push(0);
             return;
         }
-        for index in 0..self.branches.len() {
-            let mut lbl = self.branches[index].label;
-            for _ in 0..8 {
-                let raw = self.labels[lbl.0 as usize];
-                if raw == LABEL_UNBOUND {
-                    break;
+        if optimize_branches {
+            for index in 0..self.branches.len() {
+                let mut lbl = self.branches[index].label;
+                for _ in 0..8 {
+                    let raw = self.labels[lbl.0 as usize];
+                    if raw == LABEL_UNBOUND {
+                        break;
+                    }
+                    let bi = self.label_branch_idx[lbl.0 as usize] as usize;
+                    if bi < self.branches.len()
+                        && bi != index
+                        && self.branches[bi].start == raw
+                        && self.branches[bi].cond.is_none()
+                        && self.branches[bi].label != lbl
+                    {
+                        lbl = self.branches[bi].label;
+                    } else {
+                        break;
+                    }
                 }
-                let bi = self.label_branch_idx[lbl.0 as usize] as usize;
-                if bi < self.branches.len()
-                    && bi != index
-                    && self.branches[bi].start == raw
-                    && self.branches[bi].cond.is_none()
-                    && self.branches[bi].label != lbl
-                {
-                    lbl = self.branches[bi].label;
-                } else {
-                    break;
-                }
+                self.branches[index].label = lbl;
             }
-            self.branches[index].label = lbl;
         }
         for index in 0..self.branches.len() {
             let branch = self.branches[index];
-            if branch.cond.is_none() {
+            if optimize_branches && branch.cond.is_none() {
                 let raw = self.labels[branch.label.0 as usize];
-                if raw != LABEL_UNBOUND && raw == branch.start + branch.long_bytes() {
+                if raw != LABEL_UNBOUND
+                    && raw == branch.start + branch.long_bytes()
+                    && !self.aligns.iter().any(|align| align.at == raw && align.fill != FILL_NOP)
+                {
                     self.branches[index].elided = true;
                     continue;
                 }
