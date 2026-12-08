@@ -1786,6 +1786,19 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         if !prepared.syntax.is_empty() {
                             let _ = write_atomic(&syntax_table_path(store, prepared), &prepared.syntax, 0o644);
                         }
+                        if choice == Choice::Nanorust
+                            && let Some(inc) = invocation.incremental.as_deref()
+                            && let Some(backend_path) = backend
+                            && let Ok(backend_digest) = store.file_digest(backend_path)
+                        {
+                            let identity = crate::incremental::Identity {
+                                toolchain: toolchain.as_ref().map_or("", |t| t.version.as_str()),
+                                backend: &backend_digest,
+                                frontend: &frontend,
+                                args: &prepared.args,
+                            };
+                            crate::incremental::write_seed_key_if_present(store, &identity, &invocation.crate_name, inc, &prepared.cwd);
+                        }
                         if let Some(reason) = &action.fallback {
                             eprintln!("{}", policy::warning_line(&invocation.crate_name, reason));
                         }

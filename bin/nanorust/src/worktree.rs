@@ -636,20 +636,24 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let mut local_stage_dir: Option<PathBuf> = None;
     let mut created_target_for_stage = false;
 
-    let mut output_indices: Vec<usize> = Vec::with_capacity(64);
+    let mut non_plain_indices: Vec<usize> = Vec::with_capacity(32);
+    let mut plain_outputs: Vec<(usize, Digest, bool, Option<Stamp>)> = Vec::with_capacity(64);
     let mut input_indices: Vec<usize> = Vec::with_capacity(count);
     for index in 0..count {
         let kind = view.kind(index);
         if kind == KIND_OUTPUT || kind == KIND_EXECUTABLE {
-            output_indices.push(index);
+            if view.stamp(index) == OUTPUT_STAMP_PLAIN {
+                plain_outputs.push((index, view.digest(index), kind == KIND_EXECUTABLE, None));
+            } else {
+                non_plain_indices.push(index);
+            }
         } else {
             input_indices.push(index);
         }
     }
-    let mut plain_outputs: Vec<(usize, Digest, bool, Stamp)> = Vec::with_capacity(output_indices.len());
-    let mut relocated_outputs: Vec<RelocatedSpec> = Vec::new();
-    if output_indices.len() < 4 {
-        for &index in &output_indices {
+    let mut relocated_outputs: Vec<RelocatedSpec> = Vec::with_capacity(non_plain_indices.len());
+    if non_plain_indices.len() < 4 {
+        for &index in &non_plain_indices {
             let digest = view.digest(index);
             let executable = view.kind(index) == KIND_EXECUTABLE;
             let blob = store.layout.blob(&digest);
@@ -657,12 +661,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             if !meta.is_file() {
                 return None;
             }
-            let offsets = if view.stamp(index) == OUTPUT_STAMP_PLAIN {
-                None
-            } else {
-                store.read_offsets(&digest)
-            };
-            if let Some(offsets) = offsets {
+            if let Some(offsets) = store.read_offsets(&digest) {
                 relocated_outputs.push(RelocatedSpec {
                     index,
                     digest,
@@ -674,26 +673,27 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             } else {
                 let mut blob_stamp = stamp_from_file_meta(&meta);
                 blob_stamp.ctime = journal::CTIME_ANY;
-                plain_outputs.push((index, digest, executable, blob_stamp));
+                plain_outputs.push((index, digest, executable, Some(blob_stamp)));
             }
         }
     } else {
         let classify_failed = AtomicBool::new(false);
         let classify_next = AtomicUsize::new(0);
-        let classify_threads = threads.min(16).min(output_indices.len().max(1));
+        let classify_threads = threads.min(16).min(non_plain_indices.len());
         let classified = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(classify_threads);
             for _ in 0..classify_threads {
-                let (view, output_indices, classify_next, classify_failed) = (&view, &output_indices, &classify_next, &classify_failed);
+                let (view, non_plain_indices, classify_next, classify_failed) =
+                    (&view, &non_plain_indices, &classify_next, &classify_failed);
                 handles.push(scope.spawn(move || {
-                    let mut plain: Vec<(usize, Digest, bool, Stamp)> = Vec::new();
+                    let mut plain: Vec<(usize, Digest, bool, Option<Stamp>)> = Vec::new();
                     let mut relocated: Vec<RelocatedSpec> = Vec::new();
                     loop {
                         if classify_failed.load(Ordering::Relaxed) {
                             return (plain, relocated);
                         }
                         let pos = classify_next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&index) = output_indices.get(pos) else {
+                        let Some(&index) = non_plain_indices.get(pos) else {
                             return (plain, relocated);
                         };
                         let digest = view.digest(index);
@@ -707,12 +707,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                             classify_failed.store(true, Ordering::Relaxed);
                             return (plain, relocated);
                         }
-                        let offsets = if view.stamp(index) == OUTPUT_STAMP_PLAIN {
-                            None
-                        } else {
-                            store.read_offsets(&digest)
-                        };
-                        if let Some(offsets) = offsets {
+                        if let Some(offsets) = store.read_offsets(&digest) {
                             relocated.push(RelocatedSpec {
                                 index,
                                 digest,
@@ -724,25 +719,25 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                         } else {
                             let mut blob_stamp = stamp_from_file_meta(&meta);
                             blob_stamp.ctime = journal::CTIME_ANY;
-                            plain.push((index, digest, executable, blob_stamp));
+                            plain.push((index, digest, executable, Some(blob_stamp)));
                         }
                     }
                 }));
             }
-            let mut plain_all = Vec::with_capacity(output_indices.len());
-            let mut relocated_all = Vec::new();
+            let mut plain_extra = Vec::new();
+            let mut relocated_all = Vec::with_capacity(non_plain_indices.len());
             for handle in handles {
                 if let Ok((p, r)) = handle.join() {
-                    plain_all.extend(p);
+                    plain_extra.extend(p);
                     relocated_all.extend(r);
                 }
             }
-            (plain_all, relocated_all)
+            (plain_extra, relocated_all)
         });
         if classify_failed.load(Ordering::Relaxed) {
             return None;
         }
-        plain_outputs = classified.0;
+        plain_outputs.extend(classified.0);
         relocated_outputs = classified.1;
     }
     let stage_root = if !ws_alias_ok || relocated_outputs.is_empty() {
@@ -801,24 +796,29 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let valid_threads = (if batch_chunks > 0 { (threads / 2).clamp(1, 16) } else { threads })
         .min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
     let stage_threads = if batch_chunks > 0 {
-        threads.min(STAGE_FILES_CONCURRENT_MAX).min(batch_chunks).max(1)
+        threads
+            .saturating_sub(valid_threads)
+            .clamp(1, STAGE_FILES_CONCURRENT_MAX)
+            .min(batch_chunks)
     } else {
         0
     };
     let mut stamps = vec![Stamp::ABSENT; count];
     let mat_failed = AtomicBool::new(false);
     let plain_next = AtomicUsize::new(0);
+    let val_gate = (std::sync::Mutex::new(valid_threads), std::sync::Condvar::new());
     let (plain_parts, dir_ok) = std::thread::scope(|scope| {
         let mut valid_handles = Vec::with_capacity(valid_threads);
         for _ in 0..valid_threads {
-            let (view, input_indices, stale, next, fresh_ws, batch_ref) = (&view, &input_indices, &stale, &next, &fresh_ws, batch.as_ref());
+            let (view, input_indices, stale, next, fresh_ws, batch_ref, val_gate) =
+                (&view, &input_indices, &stale, &next, &fresh_ws, batch.as_ref(), &val_gate);
             valid_handles.push(scope.spawn(move || {
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
                 let mut buffer = vec![0u8; HASH_STACK_BYTES * 2];
                 let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
                 loop {
                     if stale.load(Ordering::Relaxed) {
-                        return local;
+                        break;
                     }
                     let start = next.fetch_add(VALIDATE_CHUNK_ITEMS, Ordering::Relaxed);
                     if start >= input_indices.len() {
@@ -827,7 +827,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     let end = (start + VALIDATE_CHUNK_ITEMS).min(input_indices.len());
                     for &index in &input_indices[start..end] {
                         if stale.load(Ordering::Relaxed) {
-                            return local;
+                            break;
                         }
                         match validate_and_stamp(view, index, ws, store, &mut buffer, &mut scratch, Some(fresh_ws)) {
                             Some(current) => local.push((index, current)),
@@ -840,9 +840,16 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                     );
                                 }
                                 stale.store(true, Ordering::Relaxed);
-                                return local;
+                                break;
                             }
                         }
+                    }
+                }
+                {
+                    let mut rem = val_gate.0.lock().unwrap();
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        val_gate.1.notify_all();
                     }
                 }
                 if let Some(batch) = batch_ref
@@ -862,48 +869,46 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                 }));
             }
         }
-        let mut unique_parents: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut dir_ok = true;
-        for &(index, _, _, _) in &plain_outputs {
-            let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
-            match path.parent() {
-                Some(parent) => {
-                    unique_parents.insert(parent.to_path_buf());
+        let mut unique_rel_parents: std::collections::HashSet<&[u8]> = std::collections::HashSet::with_capacity(16);
+        let mut need_target_root = false;
+        for index in plain_outputs
+            .iter()
+            .map(|&(index, _, _, _)| index)
+            .chain(relocated_outputs.iter().map(|spec| spec.index))
+        {
+            let raw = view.path(index);
+            if let Some(pos) = raw.iter().rposition(|&b| b == b'/') {
+                if pos > 0 {
+                    unique_rel_parents.insert(&raw[..pos]);
+                } else {
+                    need_target_root = true;
                 }
-                None => {
-                    dir_ok = false;
-                    break;
-                }
+            } else {
+                need_target_root = true;
             }
         }
-        if dir_ok {
-            for spec in &relocated_outputs {
-                let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
-                match path.parent() {
-                    Some(parent) => {
-                        unique_parents.insert(parent.to_path_buf());
-                    }
-                    None => {
-                        dir_ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-        for handle in valid_handles {
-            for (index, current) in handle.join().unwrap_or_default() {
-                stamps[index] = current;
+        {
+            let mut rem = val_gate.0.lock().unwrap();
+            while *rem > 0 {
+                rem = val_gate.1.wait(rem).unwrap();
             }
         }
         if stale.load(Ordering::Relaxed) {
+            for handle in valid_handles {
+                let _ = handle.join();
+            }
             for handle in stage_handles {
                 let _ = handle.join();
             }
             return (Vec::new(), false);
         }
+        let mut dir_ok = true;
+        if need_target_root && fs::create_dir_all(&target).is_err() {
+            dir_ok = false;
+        }
         if dir_ok {
-            for parent in &unique_parents {
-                if fs::create_dir_all(parent).is_err() {
+            for rel_parent in &unique_rel_parents {
+                if fs::create_dir_all(target.join(std::ffi::OsStr::from_bytes(rel_parent))).is_err() {
                     dir_ok = false;
                     break;
                 }
@@ -932,13 +937,26 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                 let _ = fs::remove_file(&path);
                                 fs::hard_link(&blob, &path).is_ok()
                             }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                mat_failed.store(true, Ordering::Relaxed);
+                                return local;
+                            }
                             Err(_) => {
                                 let _ = fs::remove_file(&path);
                                 false
                             }
                         };
                         let current = if linked {
-                            blob_stamp
+                            if let Some(known) = blob_stamp {
+                                known
+                            } else if let Ok(meta) = fs::metadata(&path) {
+                                let mut s = stamp_from_file_metadata(&meta);
+                                s.ctime = journal::CTIME_ANY;
+                                s
+                            } else {
+                                mat_failed.store(true, Ordering::Relaxed);
+                                return local;
+                            }
                         } else {
                             if copy_file_fast(&blob, &path).is_err() {
                                 mat_failed.store(true, Ordering::Relaxed);
@@ -965,6 +983,11 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         } else {
             Vec::new()
         };
+        for handle in valid_handles {
+            for (index, current) in handle.join().unwrap_or_default() {
+                stamps[index] = current;
+            }
+        }
         for handle in stage_handles {
             let _ = handle.join();
         }
@@ -988,16 +1011,18 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     }
 
     let mut mat_parts: Vec<Vec<(usize, Stamp)>> = plain_parts;
-    type RelocNote = (PathBuf, Digest, String);
-    type RelocPart = (Vec<(usize, Stamp)>, Vec<RelocNote>);
-    let mut deferred_reloc_notes: Vec<RelocNote> = Vec::new();
     if !relocated_outputs.is_empty() && !mat_failed.load(Ordering::Relaxed) {
         let reloc_threads = threads.min(24).min(relocated_outputs.len());
         let reloc_next = AtomicUsize::new(0);
-        let reloc_parts: Vec<RelocPart> = std::thread::scope(|scope| {
+        let store_intact = store.root_intact();
+        let shared_alias_tag: Option<String> = prestaged_results
+            .as_ref()
+            .and_then(|list| list.iter().find_map(Option::as_ref))
+            .map(|alias| nanorust::sha256::digest(alias.as_bytes()).hex()[..16].to_string());
+        let reloc_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(reloc_threads);
             for _ in 0..reloc_threads {
-                let (view, target, relocated_outputs, prestaged_results, ws_plain, reloc_next, mat_failed) = (
+                let (view, target, relocated_outputs, prestaged_results, ws_plain, reloc_next, mat_failed, shared_alias_tag) = (
                     &view,
                     &target,
                     &relocated_outputs,
@@ -1005,27 +1030,29 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     &ws_plain,
                     &reloc_next,
                     &mat_failed,
+                    shared_alias_tag.as_deref(),
                 );
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
-                    let mut notes = Vec::new();
                     loop {
                         if mat_failed.load(Ordering::Relaxed) {
-                            return (local, notes);
+                            return local;
                         }
                         let rpos = reloc_next.fetch_add(1, Ordering::Relaxed);
                         let Some(spec) = relocated_outputs.get(rpos) else {
-                            return (local, notes);
+                            return local;
                         };
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
                         let placed_meta = prestaged_results
                             .as_ref()
                             .and_then(|list| list.get(rpos))
                             .and_then(Option::as_ref)
-                            .and_then(|alias| {
+                            .and_then(|_| {
                                 if fs::rename(&spec.staging, &path).is_ok() {
                                     let meta = fs::metadata(&path).ok()?;
-                                    notes.push((path.clone(), spec.digest, alias.clone()));
+                                    if store_intact && let Some(tag) = shared_alias_tag {
+                                        store.note_written_relocated_with_meta(&meta, &spec.digest, tag);
+                                    }
                                     Some(meta)
                                 } else {
                                     let _ = fs::remove_file(&spec.staging);
@@ -1042,7 +1069,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                 .is_err()
                             {
                                 mat_failed.store(true, Ordering::Relaxed);
-                                return (local, notes);
+                                return local;
                             }
                             stamp(&path)
                         };
@@ -1057,10 +1084,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             }
             out
         });
-        for (part, notes) in reloc_parts {
-            mat_parts.push(part);
-            deferred_reloc_notes.extend(notes);
-        }
+        mat_parts.extend(reloc_parts);
     }
     if mat_failed.load(Ordering::Relaxed) {
         for spec in &relocated_outputs {
@@ -1140,11 +1164,10 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     crate::noop::component("worktree", clock.elapsed().as_micros(), bound);
     std::thread::scope(|scope| {
         let cleanup_handle = scope.spawn(|| {
-            if let Some(dir) = &local_stage_dir {
+            if let Some(dir) = &local_stage_dir
+                && fs::remove_dir(dir).is_err()
+            {
                 let _ = fs::remove_dir_all(dir);
-            }
-            for (path, digest, alias) in &deferred_reloc_notes {
-                let _ = store.note_written_relocated_meta(path, digest, alias);
             }
         });
         let neutral_handle = scope.spawn(|| {

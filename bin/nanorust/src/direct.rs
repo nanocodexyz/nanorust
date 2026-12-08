@@ -506,10 +506,11 @@ fn covered(by_key: &BTreeMap<String, Unit>, json_outputs: &BTreeSet<String>) -> 
 
 fn borrow(by_key: &mut BTreeMap<String, Unit>, siblings: &Path, own: &Path) {
     let Ok(entries) = fs::read_dir(siblings) else { return };
+    let held = own.with_extension("units-held");
     let mut files: Vec<(i128, PathBuf)> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "units") && path != own)
+        .filter(|path| (path.extension().is_some_and(|extension| extension == "units") && path != own) || path == &held)
         .map(|path| (modified(&path), path))
         .collect();
     files.sort_by_key(|file| std::cmp::Reverse(file.0));
@@ -518,7 +519,10 @@ fn borrow(by_key: &mut BTreeMap<String, Unit>, siblings: &Path, own: &Path) {
             continue;
         };
         for unit in units.units {
-            let current = unit.outputs.iter().all(|output| modified(Path::new(output)) <= recorded);
+            let current = unit
+                .outputs
+                .iter()
+                .all(|output| Path::new(output).is_file() && modified(Path::new(output)) <= recorded);
             if current {
                 by_key.entry(unit.key()).or_insert(unit);
             }
@@ -712,7 +716,7 @@ fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, Strin
     }
 }
 
-pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> Outcome {
+pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, defer_store_restore: bool) -> Outcome {
     let clock = Instant::now();
     let u_path = units_path(plan);
     let Ok(unit_bytes) = fs::read(&u_path) else {
@@ -917,6 +921,9 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
         );
         return Outcome::Built(line);
     }
+    if defer_store_restore && let Some(line) = crate::noop::restore_with_hint(plan, hint.and_then(|info| info.first_stale.as_deref())) {
+        return Outcome::Built(line);
+    }
     if let Ok(text) = fs::read_to_string(&live_sidecar) {
         let mut added = false;
         for idx in text.lines().filter_map(|line| line.parse::<usize>().ok()) {
@@ -1093,6 +1100,24 @@ fn update_journals_live(
             let mut count = 0usize;
             if let Some(view) = View::open(&bytes) {
                 count = view.len();
+                let hint_used = if let Some(info) = hint
+                    && let Some(list) = &info.changed_rs
+                    && info.journal_count == count
+                {
+                    for (index, path_str, current, _) in list {
+                        let path = Path::new(path_str);
+                        let mut s = *current;
+                        if s != Stamp::ABSENT && target.is_some_and(|t| path.starts_with(t)) {
+                            s.ctime = journal::CTIME_ANY;
+                        }
+                        if !patches.iter().any(|(existing, _)| *existing == *index) {
+                            patches.push((*index, s));
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
                 let lookup = |needle: &[u8]| -> Option<usize> {
                     let mut lo = 0usize;
                     let mut hi = count;
@@ -1118,8 +1143,10 @@ fn update_journals_live(
                         patches.push((index, s));
                     }
                 };
-                for path in changes {
-                    add(path.as_bytes());
+                if !hint_used {
+                    for path in changes {
+                        add(path.as_bytes());
+                    }
                 }
                 for path in patched_paths {
                     add(path.as_os_str().as_bytes());

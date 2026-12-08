@@ -305,6 +305,25 @@ fn copy_parallel(jobs: &[(PathBuf, PathBuf, u64)]) -> Result<(), StoreError> {
     })
 }
 
+pub fn write_seed_key_if_present(store: &Store, identity: &Identity<'_>, crate_name: &str, incremental: &str, cwd: &str) {
+    let lin = lineage(identity, crate_name, incremental, cwd);
+    if record_path(store, &lin.key).is_file() {
+        let _ = fs::create_dir_all(&lin.directory);
+        let key_file = lin.directory.join(format!("{crate_name}.seed-key"));
+        let _ = fs::write(&key_file, lin.key.hex().as_bytes());
+    }
+}
+
+pub fn seed_by_key(store: &Store, key: &Digest, directory: &Path, crate_name: &str) -> Result<bool, StoreError> {
+    let lineage = Lineage {
+        key: *key,
+        directory: directory.to_path_buf(),
+        prefix: format!("{crate_name}-"),
+        before: Vec::new(),
+    };
+    seed(store, &lineage)
+}
+
 pub fn seed(store: &Store, lineage: &Lineage) -> Result<bool, StoreError> {
     let path = record_path(store, &lineage.key);
     let text = match fs::metadata(&path) {

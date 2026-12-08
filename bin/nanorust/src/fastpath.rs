@@ -407,7 +407,7 @@ fn matching_uplifts(unit: &Unit, bin_out: &Path) -> Vec<PathBuf> {
 
 const SHARD_IDX_FILE: &str = "nanorust-shard-idx.bin";
 const SHARD_IDX_MAGIC: [u8; 8] = *b"NRSI0006";
-const SHARD_PRUNE_MIN: usize = 12;
+const SHARD_PRUNE_MIN: usize = 2;
 const SHARD_SEED_FANOUT_MAX: usize = 12;
 
 fn collect_file_idents(changed_files: &[String], parsed_cache: &HashMap<String, SourceFile>) -> HashSet<String> {
@@ -470,7 +470,7 @@ fn is_core_std_crate(name: &str) -> bool {
 }
 
 fn prune_nrx_tier0(pruned_paths: &[PathBuf], file_idents: &HashSet<String>) -> Option<Vec<PathBuf>> {
-    if pruned_paths.len() <= 10 || file_idents.is_empty() {
+    if pruned_paths.len() <= 3 || file_idents.is_empty() {
         return None;
     }
     let filtered: Vec<PathBuf> = pruned_paths
@@ -493,6 +493,50 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+fn is_rust_keyword(token: &[u8]) -> bool {
+    matches!(
+        token,
+        b"as"
+            | b"async"
+            | b"await"
+            | b"break"
+            | b"const"
+            | b"continue"
+            | b"crate"
+            | b"dyn"
+            | b"else"
+            | b"enum"
+            | b"extern"
+            | b"false"
+            | b"fn"
+            | b"for"
+            | b"if"
+            | b"impl"
+            | b"in"
+            | b"let"
+            | b"loop"
+            | b"match"
+            | b"mod"
+            | b"move"
+            | b"mut"
+            | b"pub"
+            | b"ref"
+            | b"return"
+            | b"self"
+            | b"Self"
+            | b"static"
+            | b"struct"
+            | b"super"
+            | b"trait"
+            | b"true"
+            | b"type"
+            | b"unsafe"
+            | b"use"
+            | b"where"
+            | b"while"
+    )
 }
 
 fn push_ident_tokens(text: &str, out: &mut Vec<u64>) {
@@ -528,8 +572,9 @@ fn push_ident_tokens(text: &str, out: &mut Vec<u64>) {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if i - start >= 2 {
-                out.push(fnv1a_bytes(&bytes[start..i]));
+            let token = &bytes[start..i];
+            if token.len() >= 2 && !is_rust_keyword(token) {
+                out.push(fnv1a_bytes(token));
             }
         } else {
             i += 1;
@@ -1013,12 +1058,7 @@ fn unit_incremental(args: &[String]) -> Option<&str> {
     codegen_values(args, "incremental").into_iter().next()
 }
 
-fn collect_reachable_and_upstream(
-    units: &Units,
-    deps: &[Vec<usize>],
-    root_idx: usize,
-    inc_cache: &mut IncDirCache,
-) -> (HashSet<String>, Vec<PathBuf>) {
+fn collect_reachable(units: &Units, deps: &[Vec<usize>], root_idx: usize) -> (HashSet<String>, Vec<(PathBuf, String)>) {
     let mut visited = BTreeSet::new();
     visited.insert(root_idx);
     let mut queue = std::collections::VecDeque::new();
@@ -1042,8 +1082,6 @@ fn collect_reachable_and_upstream(
     for dep in initial {
         queue.push_back(dep);
     }
-    let mut dirs = Vec::new();
-    let mut seen_dirs = BTreeSet::new();
     let mut pending_lookups: Vec<(PathBuf, String)> = Vec::new();
     let mut seen_lookups: HashSet<(PathBuf, String)> = HashSet::new();
     while let Some(idx) = queue.pop_front() {
@@ -1079,6 +1117,13 @@ fn collect_reachable_and_upstream(
             }
         }
     }
+    (names, pending_lookups)
+}
+
+fn resolve_upstream_shard_dirs(pending_lookups: &[(PathBuf, String)], inc_cache: &mut IncDirCache) -> Vec<PathBuf> {
+    if pending_lookups.is_empty() {
+        return Vec::new();
+    }
     let mut to_resolve: Vec<(usize, Vec<PathBuf>)> = Vec::new();
     let mut resolved: Vec<Option<PathBuf>> = vec![None; pending_lookups.len()];
     for (pos, (inc_path, name)) in pending_lookups.iter().enumerate() {
@@ -1098,11 +1143,7 @@ fn collect_reachable_and_upstream(
             resolved[pos] = found;
         }
     } else {
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |cores| cores.get())
-            .min(16)
-            .min(to_resolve.len().div_ceil(4))
-            .max(1);
+        let threads = crate::noop::parallelism().min(16).min(to_resolve.len().div_ceil(4)).max(1);
         let chunk = to_resolve.len().div_ceil(threads);
         let parts: Vec<Vec<(usize, Option<PathBuf>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
@@ -1123,12 +1164,14 @@ fn collect_reachable_and_upstream(
             }
         }
     }
+    let mut dirs = Vec::new();
+    let mut seen_dirs = BTreeSet::new();
     for sess in resolved.into_iter().flatten() {
         if seen_dirs.insert(sess.clone()) {
             dirs.push(sess);
         }
     }
-    (names, dirs)
+    dirs
 }
 
 fn collect_record_dep_krates<'a>(rec: &nanorust_export::Record<'a>, out: &mut HashSet<&'a str>) {
@@ -1612,7 +1655,29 @@ fn try_live_patch_root(
     let root_file = resolve_path(&root_inv.source, &root_unit.cwd);
     let incremental = root_inv.incremental.as_deref()?;
     let inc_path = PathBuf::from(resolve_path(incremental, &root_unit.cwd));
-    let session_dir = latest_session_cached(inc_cache, &inc_path, &root_inv.crate_name, Some(&root_file))?;
+    let session_dir = match latest_session_cached(inc_cache, &inc_path, &root_inv.crate_name, Some(&root_file)) {
+        Some(dir) => dir,
+        None => {
+            let key_file = inc_path.join(format!("{}.seed-key", root_inv.crate_name));
+            let seeded = fs::read_to_string(&key_file)
+                .ok()
+                .and_then(|hex| nanorust::sha256::Digest::from_hex(hex.trim()))
+                .and_then(|key| {
+                    let store = crate::store::Store::open_existing(&crate::config::Config::from_env().home).ok()?;
+                    crate::incremental::seed_by_key(&store, &key, &inc_path, &root_inv.crate_name)
+                        .ok()
+                        .filter(|ok| *ok)
+                })
+                .is_some();
+            if seeded {
+                inc_cache.dirs.remove(&inc_path);
+                inc_cache.sessions.remove(&(inc_path.clone(), root_inv.crate_name.clone()));
+                latest_session_cached(inc_cache, &inc_path, &root_inv.crate_name, Some(&root_file))?
+            } else {
+                return None;
+            }
+        }
+    };
     let syntax_path = session_dir.join(SYNTAX_TABLE);
     let old_syntax = map_file(&syntax_path)?;
     let old_rec = crate_table::Record::parse(old_syntax).ok()?;
@@ -1965,16 +2030,36 @@ fn try_live_patch_root(
     only_hashes.sort_unstable();
     only_hashes.dedup();
     let seed_hashes = collect_body_seed_hashes(&only, &only_names, changes, &parsed_cache);
-    let mut up_only_hashes: Vec<u64> = Vec::new();
     for s in ["__fmt_display", "__fmt_debug", "_eprint", "_print", "new_v1", "new_v1_formatted"] {
         let h = fnv1a_bytes(s.as_bytes());
         if seed_hashes.binary_search(&h).is_ok() {
-            up_only_hashes.push(h);
             only_hashes.push(h);
         }
     }
-    up_only_hashes.sort_unstable();
+    let mut has_for_loop = false;
+    let mut has_try_op = false;
+    for path in changes {
+        let norm = crate_table::normalize(&resolve_path(path, &root_unit.cwd));
+        if let Some(sf) = parsed_cache.get(&norm) {
+            if !has_for_loop && sf.source.contains("for ") {
+                has_for_loop = true;
+            }
+            if !has_try_op && sf.source.contains('?') {
+                has_try_op = true;
+            }
+        }
+    }
+    if has_for_loop {
+        only_hashes.push(fnv1a_bytes(b"into_iter"));
+        only_hashes.push(fnv1a_bytes(b"next"));
+    }
+    if has_try_op {
+        only_hashes.push(fnv1a_bytes(b"branch"));
+        only_hashes.push(fnv1a_bytes(b"from_residual"));
+        only_hashes.push(fnv1a_bytes(b"from"));
+    }
     only_hashes.sort_unstable();
+    only_hashes.dedup();
     only_hashes.dedup();
     let file_idents = collect_file_idents(changes, &parsed_cache);
 
@@ -2118,7 +2203,7 @@ fn try_live_patch_root(
         let seed_ref = &seed_hashes;
         let shards_h = scope.spawn(|| map_shards_pruned(&session_dir, only_ref, seed_ref, SHARD_SEED_FANOUT_MAX));
         let panics_h = scope.spawn(|| panics(&session_dir));
-        let reachable_and_upstream = collect_reachable_and_upstream(units, deps, root_idx, inc_cache);
+        let reachable_and_upstream = collect_reachable(units, deps, root_idx);
         let root_bin_outs = root_bin_h.join().unwrap_or_default();
         let cand_bin_outs = cand_h.join().unwrap_or_default();
         let all_export_paths = export_dir_h.join().ok().flatten();
@@ -2171,7 +2256,8 @@ fn try_live_patch_root(
         parsed_cache.entry(p).or_insert(sf);
     }
 
-    let (reachable, upstream_shard_dirs) = reachable_and_upstream;
+    let (reachable, pending_upstream) = reachable_and_upstream;
+    let mut resolved_upstream: Option<Vec<PathBuf>> = None;
     let nrx_paths: Vec<PathBuf> = all_export_paths?
         .into_iter()
         .filter(|path| nrx_crate_prefix(path).is_none_or(|name| reachable.contains(name)))
@@ -2228,36 +2314,8 @@ fn try_live_patch_root(
         )
     };
     let mut all_deps_loaded = all_deps_static.len() > local_check_end;
-    let mut upstream_shards_pruned = false;
-    let fast_upstream_dirs: Vec<PathBuf> = if !upstream_shard_dirs.is_empty() && !seed_hashes.is_empty() {
-        let up_only_ref = &up_only_hashes;
-        let seed_ref = &seed_hashes;
-        let parts: Vec<(Vec<&'static [u8]>, bool)> = if upstream_shard_dirs.len() == 1 {
-            vec![map_shards_pruned(
-                &upstream_shard_dirs[0],
-                up_only_ref,
-                seed_ref,
-                SHARD_SEED_FANOUT_MAX,
-            )]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = upstream_shard_dirs
-                    .iter()
-                    .map(|dir| scope.spawn(move || map_shards_pruned(dir, up_only_ref, seed_ref, SHARD_SEED_FANOUT_MAX)))
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-            })
-        };
-        for (bufs, was_pruned) in parts {
-            deps_static.extend(bufs);
-            if was_pruned {
-                upstream_shards_pruned = true;
-            }
-        }
-        Vec::new()
-    } else {
-        upstream_shard_dirs.clone()
-    };
+    let upstream_shards_pruned = !pending_upstream.is_empty();
+    let fast_upstream_dirs: Vec<PathBuf> = Vec::new();
     let mut shards_pruned = local_shards_pruned || upstream_shards_pruned || nrx_tier0_pruned;
     if trace {
         let total_mb = deps_static.iter().map(|b| b.len()).sum::<usize>() as f64 / (1024.0 * 1024.0);
@@ -2289,7 +2347,7 @@ fn try_live_patch_root(
             start,
         ) {
             DeltaResult::Compiled(bytes) => bytes,
-            DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused if arch_pruned => {
+            DeltaResult::Failed | DeltaResult::MissingCallee if arch_pruned => {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
@@ -2299,6 +2357,9 @@ fn try_live_patch_root(
                 if !all_deps_loaded {
                     append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
                 }
+                let up_dirs = resolved_upstream
+                    .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
+                    .clone();
                 let DeltaResult::Compiled(bytes) = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
@@ -2309,7 +2370,7 @@ fn try_live_patch_root(
                     panic_map,
                     cfg,
                     overflow_checks,
-                    upstream_shard_dirs,
+                    up_dirs,
                     &only,
                     false,
                     trace,
@@ -2381,7 +2442,7 @@ fn try_live_patch_root(
             start,
         ) {
             DeltaResult::Compiled(bytes) => bytes,
-            DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused if pruned_was_smaller || !is_root_bin => {
+            DeltaResult::Failed | DeltaResult::MissingCallee if pruned_was_smaller || !is_root_bin => {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
@@ -2400,6 +2461,9 @@ fn try_live_patch_root(
                         push_unique_record(&mut all_deps_static, bin_rec, &mut all_seen_crates);
                     }
                 }
+                let up_dirs = resolved_upstream
+                    .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
+                    .clone();
                 let DeltaResult::Compiled(bytes) = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
@@ -2410,7 +2474,7 @@ fn try_live_patch_root(
                     panic_map,
                     cfg,
                     overflow_checks,
-                    upstream_shard_dirs,
+                    up_dirs,
                     &only,
                     false,
                     trace,
@@ -2477,10 +2541,8 @@ fn try_live_patch_root(
                 trace,
                 start,
             );
-            if matches!(
-                shared_delta,
-                DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
-            ) && (shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len())
+            if matches!(shared_delta, DeltaResult::Failed | DeltaResult::MissingCallee)
+                && (shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len())
             {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
@@ -2495,6 +2557,9 @@ fn try_live_patch_root(
                 }
                 seen_crates = all_seen_crates.clone();
                 deps_static = all_deps_static.clone();
+                let up_dirs = resolved_upstream
+                    .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
+                    .clone();
                 shared_delta = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
@@ -2505,7 +2570,7 @@ fn try_live_patch_root(
                     panic_map.clone(),
                     cfg.clone(),
                     overflow_checks,
-                    upstream_shard_dirs.clone(),
+                    up_dirs,
                     &only,
                     true,
                     trace,
@@ -2514,26 +2579,13 @@ fn try_live_patch_root(
             }
             match &shared_delta {
                 DeltaResult::Compiled(delta_obj) => {
-                    if !archive_targets.is_empty() {
-                        let (syms, bytes, arch_paths) = match patch_archive_targets(delta_obj, &archive_targets) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                if trace {
-                                    eprintln!("nanorust-fastpath: archive patch err: {e}");
-                                }
-                                return None;
-                            }
-                        };
-                        total_symbols += syms;
-                        total_bytes += bytes;
-                        patched_paths.extend(arch_paths);
-                    }
-                    let patch_workers = std::thread::available_parallelism()
-                        .map_or(1, |c| c.get())
-                        .min(8)
-                        .min(bin_targets.len().max(1));
+                    let patch_workers = crate::noop::parallelism().min(8).min(bin_targets.len().max(1));
                     let patch_chunk = bin_targets.len().div_ceil(patch_workers);
-                    let results: Vec<Result<(usize, usize, usize), usize>> = std::thread::scope(|scope| {
+                    type ArchivePatchResult = Result<(usize, usize, Vec<PathBuf>), String>;
+                    type BinPatchResult = Result<(usize, usize, usize), usize>;
+                    let (arch_res, results): (Option<ArchivePatchResult>, Vec<BinPatchResult>) = std::thread::scope(|scope| {
+                        let arch_handle =
+                            (!archive_targets.is_empty()).then(|| scope.spawn(|| patch_archive_targets(delta_obj, &archive_targets)));
                         let mut handles = Vec::with_capacity(patch_workers);
                         for (ci, slice) in bin_targets.chunks(patch_chunk).enumerate() {
                             let base_pos = ci * patch_chunk;
@@ -2564,8 +2616,23 @@ fn try_live_patch_root(
                                 }
                             }
                         }
-                        out
+                        let arch = arch_handle.map(|h| h.join().unwrap_or_else(|_| Err("archive patch panic".to_string())));
+                        (arch, out)
                     });
+                    if let Some(arch) = arch_res {
+                        let (syms, bytes, arch_paths) = match arch {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if trace {
+                                    eprintln!("nanorust-fastpath: archive patch err: {e}");
+                                }
+                                return None;
+                            }
+                        };
+                        total_symbols += syms;
+                        total_bytes += bytes;
+                        patched_paths.extend(arch_paths);
+                    }
                     for res in results {
                         match res {
                             Ok((pos, s, b)) => {
@@ -2740,10 +2807,7 @@ fn try_live_patch_root(
                     trace,
                     start,
                 );
-                if matches!(
-                    union_res,
-                    DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
-                ) {
+                if matches!(union_res, DeltaResult::Failed | DeltaResult::MissingCallee) {
                     if local_shards_pruned {
                         let full_local = map_shards(&session_dir);
                         let rest = all_deps_static.split_off(local_check_end);
@@ -2768,6 +2832,9 @@ fn try_live_patch_root(
                             }
                         }
                     }
+                    let up_dirs = resolved_upstream
+                        .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
+                        .clone();
                     union_res = compile_delta_object(
                         full_table.as_ref(),
                         &mut parsed_cache,
@@ -2778,7 +2845,7 @@ fn try_live_patch_root(
                         panic_map.clone(),
                         cfg.clone(),
                         overflow_checks,
-                        upstream_shard_dirs.clone(),
+                        up_dirs,
                         &only,
                         all_complete,
                         trace,
@@ -2886,10 +2953,7 @@ fn try_live_patch_root(
                     trace,
                     start,
                 );
-                if matches!(
-                    primary_res,
-                    DeltaResult::Failed | DeltaResult::MissingCallee | DeltaResult::HardRefused
-                ) {
+                if matches!(primary_res, DeltaResult::Failed | DeltaResult::MissingCallee) {
                     if local_shards_pruned {
                         let full_local = map_shards(&session_dir);
                         let rest = all_deps_static.split_off(local_check_end);
@@ -2910,6 +2974,9 @@ fn try_live_patch_root(
                             }
                         }
                     }
+                    let up_dirs = resolved_upstream
+                        .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
+                        .clone();
                     primary_res = compile_delta_object(
                         full_table.as_ref(),
                         &mut parsed_cache,
@@ -2920,7 +2987,7 @@ fn try_live_patch_root(
                         panic_map.clone(),
                         cfg.clone(),
                         overflow_checks,
-                        upstream_shard_dirs.clone(),
+                        up_dirs,
                         &only,
                         allow_none,
                         trace,
@@ -2956,7 +3023,10 @@ fn try_live_patch_root(
                         let root_file_ref = root_file.as_str();
                         let panic_ref = &panic_map;
                         let cfg_ref = &cfg;
-                        let upstream_ref = &upstream_shard_dirs;
+                        let resolved_up_slice: Vec<PathBuf> = resolved_upstream
+                            .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
+                            .clone();
+                        let upstream_ref = &resolved_up_slice;
                         let only_ref = &only;
                         let bin_delta_ref = &bin_delta;
                         let patch_one = |slot: usize| -> Option<Option<(usize, usize, usize)>> {
@@ -3045,7 +3115,9 @@ fn try_live_patch_root(
                         let panic_clone = panic_map.clone();
                         let cfg_clone = cfg.clone();
                         let fast_up_clone = fast_upstream_dirs.clone();
-                        let upstream_clone = upstream_shard_dirs.clone();
+                        let upstream_clone = resolved_upstream
+                            .get_or_insert_with(|| resolve_upstream_shard_dirs(&pending_upstream, inc_cache))
+                            .clone();
                         let only_ref = &only;
                         let allow_none = *complete;
                         let retry_indices_ref = &retry_indices;

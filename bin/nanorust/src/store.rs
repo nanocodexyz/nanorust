@@ -223,7 +223,7 @@ fn patch_file_offsets(file: &mut fs::File, offsets: &[u64], expected: &[u8], rep
     if offsets.is_empty() {
         return Ok(());
     }
-    const COALESCE_WINDOW: u64 = 128 * 1024;
+    const COALESCE_WINDOW: u64 = 8 * 1024;
     let needle_len = expected.len() as u64;
     let mut buf: Vec<u8> = Vec::new();
     let mut idx = 0usize;
@@ -1221,12 +1221,16 @@ impl Store {
     pub fn note_written_relocated_meta(&self, path: &Path, digest: &Digest, alias: &str) -> Option<fs::Metadata> {
         let metadata = fs::metadata(path).ok()?;
         if self.root_intact() {
-            let record = self.layout.stat_relocated(metadata.dev(), metadata.ino());
             let tag = nanorust::sha256::digest(alias.as_bytes()).hex();
-            let stamp = format!("{} {} {}", metadata.size(), mtime_nanos(&metadata), &tag[..16]);
-            let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
+            self.note_written_relocated_with_meta(&metadata, digest, &tag[..16]);
         }
         Some(metadata)
+    }
+
+    pub fn note_written_relocated_with_meta(&self, metadata: &fs::Metadata, digest: &Digest, alias_tag: &str) {
+        let record = self.layout.stat_relocated(metadata.dev(), metadata.ino());
+        let stamp = format!("{} {} {}", metadata.size(), mtime_nanos(metadata), alias_tag);
+        let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
     }
 
     pub fn file_digest_relocating(&self, path: &Path, alias: &str) -> Result<Digest, StoreError> {
@@ -1544,7 +1548,6 @@ impl Store {
             if size != *expected_len {
                 return None;
             }
-            let _ = fs::remove_file(staging);
             let mut dst_file = fs::OpenOptions::new().create_new(true).read(true).write(true).open(staging).ok()?;
             let mode = if *executable { 0o755 } else { 0o644 };
             #[cfg(target_os = "linux")]
@@ -1579,7 +1582,13 @@ impl Store {
                     let _ = fs::remove_file(staging);
                     return None;
                 }
-                let extents = sparse_extents(src_fd, total).unwrap_or_else(|| if total > 0 { vec![(0, total)] } else { Vec::new() });
+                let extents = if total == 0 {
+                    Vec::new()
+                } else if src_meta.blocks().saturating_mul(512) >= size {
+                    vec![(0, total)]
+                } else {
+                    sparse_extents(src_fd, total).unwrap_or_else(|| vec![(0, total)])
+                };
                 let mut file_slices: Vec<(i64, i64)> = Vec::new();
                 for (mut s, e) in extents {
                     while s < e {
@@ -1628,7 +1637,7 @@ impl Store {
         let prepped: Vec<Option<PrepItem<'a>>> = if order.len() <= 2 {
             order.iter().map(|&idx| prep_one(idx)).collect()
         } else {
-            let workers = std::thread::available_parallelism().map_or(1, |c| c.get()).min(8).min(order.len());
+            let workers = crate::noop::parallelism().min(16).min(order.len());
             let chunk = order.len().div_ceil(workers);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = order

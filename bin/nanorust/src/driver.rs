@@ -350,7 +350,16 @@ pub fn cargo_command_with(
     ir_wanted: bool,
 ) -> Result<Prepared, String> {
     let environment = locate_toolchain(&chosen_toolchain())?;
-    let cargo = environment.sysroot.join("bin").join("cargo");
+    let cargo = {
+        let candidate = environment.sysroot.join("bin").join("cargo");
+        if candidate.is_file() {
+            candidate
+        } else if let Some(from_env) = std::env::var_os("CARGO") {
+            PathBuf::from(from_env)
+        } else {
+            PathBuf::from("cargo")
+        }
+    };
     let rustc = environment.sysroot.join("bin").join("rustc");
     let real_exe = std::env::current_exe().map_err(|error| format!("cannot find own executable: {error}"))?;
     if let Ok(wrapper) = std::env::var("RUSTC_WRAPPER")
@@ -581,15 +590,22 @@ pub fn cargo(args: &[String]) -> i32 {
     }
     let journal = crate::noop::plan(&cargo_args, llvm, no_store);
     let mut stale_info: Option<crate::noop::StaleInfo> = None;
+    let mut deferred_restore = false;
     if let Some(plan) = &journal {
         let hit = match crate::noop::fresh_with_hint(plan) {
             Ok(line) => Some(line),
             Err(info) => {
-                let restored = crate::noop::restore_with_hint(plan, info.first_stale.as_deref());
-                if restored.is_none() {
+                if info.changed_rs.is_some() && crate::direct::units_path(plan).is_file() {
+                    deferred_restore = true;
                     stale_info = Some(info);
+                    None
+                } else {
+                    let restored = crate::noop::restore_with_hint(plan, info.first_stale.as_deref());
+                    if restored.is_none() {
+                        stale_info = Some(info);
+                    }
+                    restored
                 }
-                restored
             }
         };
         if let Some(line) = hit {
@@ -598,13 +614,20 @@ pub fn cargo(args: &[String]) -> i32 {
         }
     }
     if let Some(plan) = &journal {
-        match crate::direct::rebuild_with_hint(plan, stale_info.as_ref()) {
+        match crate::direct::rebuild_with_hint(plan, stale_info.as_ref(), deferred_restore) {
             crate::direct::Outcome::Built(line) => {
                 eprintln!("{line}");
                 return 0;
             }
             crate::direct::Outcome::Failed(code) => return code,
             crate::direct::Outcome::Cargo(reason) => {
+                if deferred_restore
+                    && let Some(line) =
+                        crate::noop::restore_with_hint(plan, stale_info.as_ref().and_then(|info| info.first_stale.as_deref()))
+                {
+                    eprintln!("{line}");
+                    return 0;
+                }
                 if Config::from_env().debug {
                     eprintln!("nanorust: debug: cargo runs: {reason}");
                 }

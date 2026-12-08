@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub const STAT_THREADS_MAX: usize = 32;
-pub const STAT_CHUNK_MIN: usize = 384;
+pub const STAT_CHUNK_MIN: usize = 128;
 
 static PARALLELISM: OnceLock<usize> = OnceLock::new();
 
@@ -63,7 +63,7 @@ pub const PROJECT_FILES: [&str; 6] = [
 pub const TARGET_DIRS: [&str; 6] = ["", "src", "src/bin", "examples", "tests", "benches"];
 
 pub const NEUTRAL_STALE_MAX: usize = 64;
-const INPLACE_PATCH_MAX: usize = 32;
+const INPLACE_PATCH_MAX: usize = 256;
 
 pub type StaleRsEntry = (usize, String, Stamp, Option<Digest>);
 
@@ -403,11 +403,8 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
             let recorded = view.stamp(index);
             let (current, unchanged) = check_entry_stamp(path_of(raw), recorded, ignore_times);
             if !unchanged {
-                let candidate = neutral_enabled
-                    && raw.ends_with(b".rs")
-                    && recorded != Stamp::ABSENT
-                    && current != Stamp::ABSENT
-                    && recorded.ctime != journal::CTIME_ANY;
+                let candidate =
+                    raw.ends_with(b".rs") && recorded != Stamp::ABSENT && current != Stamp::ABSENT && recorded.ctime != journal::CTIME_ANY;
                 if candidate && local_rs.len() < NEUTRAL_STALE_MAX {
                     local_rs.push((index, current));
                     continue;
@@ -440,8 +437,7 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
                         let recorded = view.stamp(index);
                         let (current, unchanged) = check_entry_stamp(path_of(raw), recorded, ignore_times);
                         if !unchanged {
-                            let candidate = neutral_enabled
-                                && raw.ends_with(b".rs")
+                            let candidate = raw.ends_with(b".rs")
                                 && recorded != Stamp::ABSENT
                                 && current != Stamp::ABSENT
                                 && recorded.ctime != journal::CTIME_ANY;
@@ -493,6 +489,10 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
                 journal_count: count,
             }
         };
+        if !neutral_enabled {
+            let digests = stale_rs.into_iter().map(|(i, s)| (i, s, None)).collect();
+            return Err(build_stale(first_rs_hint, digests));
+        }
         let Ok(sidecar) = fs::read(neutral_path(plan)) else {
             let digests = stale_rs.into_iter().map(|(i, s)| (i, s, None)).collect();
             return Err(build_stale(first_rs_hint, digests));
