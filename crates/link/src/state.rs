@@ -1,7 +1,7 @@
 use crate::FastHasher;
 use std::hash::Hasher;
 
-pub const MAGIC: &[u8; 8] = b"NRLINK07";
+pub const MAGIC: &[u8; 8] = b"NRLINK08";
 pub const NONE: u32 = u32::MAX;
 pub const IDENTITY_BYTES: usize = 24;
 
@@ -16,9 +16,11 @@ pub const SYMBOL_UNDEFINED: u8 = 3;
 pub const SYMBOL_UNPLACED: u8 = 4;
 pub const FLAG_SHARED: u64 = 1;
 
-const HEADER_WORDS: usize = 40;
+const HEADER_WORDS: usize = 42;
 const COUNTS_FIRST: usize = 28;
 const VERSION_SCRIPT_WORD: usize = 38;
+const SYMTAB_OFFSET_WORD: usize = 39;
+const SYMTAB_COUNT_WORD: usize = 40;
 const INPUT_BYTES: usize = 40;
 const OBJECT_BYTES: usize = 80;
 const FUNCTION_BYTES: usize = 48;
@@ -70,6 +72,7 @@ pub struct FunctionRecord {
     pub link: [u8; 16],
     pub address: u64,
     pub slot: u32,
+    pub symtab: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +87,7 @@ pub struct SymbolRecord {
     pub tls_gd: u32,
     pub tp_off: u32,
     pub slot: u32,
+    pub symtab: u32,
     pub got_offset: u64,
 }
 
@@ -120,6 +124,8 @@ pub struct Header {
     pub got_capacity: u32,
     pub flags: u64,
     pub version_script_hash: u64,
+    pub symtab_offset: u64,
+    pub symtab_count: u64,
 }
 
 impl Header {
@@ -184,6 +190,8 @@ impl Header {
             got_capacity: u32::try_from(field(26)).ok()?,
             flags: field(27),
             version_script_hash: field(VERSION_SCRIPT_WORD),
+            symtab_offset: field(SYMTAB_OFFSET_WORD),
+            symtab_count: field(SYMTAB_COUNT_WORD),
         })
     }
 }
@@ -195,7 +203,7 @@ pub struct Builder {
     pub placed: Vec<Placed>,
     pub groups: Vec<u64>,
     pub functions: Vec<FunctionRecord>,
-    pub addresses: Vec<(u64, u64, u64)>,
+    pub addresses: Vec<(u64, u64, u64, u32)>,
     pub symbols: Vec<SymbolRecord>,
     pub names: Vec<u8>,
 }
@@ -282,6 +290,8 @@ impl Builder {
             words[COUNTS_FIRST + slot] = *count as u64;
         }
         words[VERSION_SCRIPT_WORD] = self.header.version_script_hash;
+        words[SYMTAB_OFFSET_WORD] = self.header.symtab_offset;
+        words[SYMTAB_COUNT_WORD] = self.header.symtab_count;
         for value in words {
             put(&mut bytes, value);
         }
@@ -338,7 +348,7 @@ impl Builder {
             put(&mut bytes, symbol.kind as u64);
             put(&mut bytes, symbol.value);
             put(&mut bytes, symbol.plt);
-            for value in [symbol.dynsym, symbol.got, symbol.tls_gd, symbol.tp_off, symbol.slot, 0] {
+            for value in [symbol.dynsym, symbol.got, symbol.tls_gd, symbol.tp_off, symbol.slot, symbol.symtab] {
                 put32(&mut bytes, value);
             }
         }
@@ -348,16 +358,18 @@ impl Builder {
             put(&mut bytes, function.check);
             bytes.extend_from_slice(&function.link);
             put(&mut bytes, function.address);
-            put(&mut bytes, function.slot as u64);
+            put32(&mut bytes, function.slot);
+            put32(&mut bytes, function.symtab);
         }
-        write_buckets(&mut bytes, self.addresses.iter().map(|&(hash, _, _)| hash));
-        for &(hash, _, _) in &self.addresses {
+        write_buckets(&mut bytes, self.addresses.iter().map(|&(hash, _, _, _)| hash));
+        for &(hash, _, _, _) in &self.addresses {
             put(&mut bytes, hash);
         }
-        for &(_, check, address) in &self.addresses {
+        for &(_, check, address, symtab) in &self.addresses {
             put(&mut bytes, check);
             put(&mut bytes, address);
-            put(&mut bytes, NONE as u64);
+            put32(&mut bytes, NONE);
+            put32(&mut bytes, symtab);
         }
         bytes
     }
@@ -397,6 +409,8 @@ pub struct State<'a> {
     symbol_hashes_at: usize,
     symbols_at: usize,
     symbol_count: usize,
+    names_at: usize,
+    names_len: usize,
 }
 
 impl<'a> State<'a> {
@@ -426,7 +440,7 @@ impl<'a> State<'a> {
         let symbol_buckets_at = if counts[5] >= BUCKET_MIN { region(BUCKETS + 1, 4)? } else { 0 };
         let symbol_hashes_at = region(counts[5], 8)?;
         let symbols_at = region(counts[5], SYMBOL_RECORD_BYTES)?;
-        region(counts[6], 1)?;
+        let names_at = region(counts[6], 1)?;
         let functions_at = region(counts[7], FUNCTION_BYTES)?;
         let address_buckets_at = if counts[8] >= BUCKET_MIN { region(BUCKETS + 1, 4)? } else { 0 };
         let address_hashes_at = region(counts[8], 8)?;
@@ -461,6 +475,8 @@ impl<'a> State<'a> {
             symbol_hashes_at,
             symbols_at,
             symbol_count: counts[5],
+            names_at,
+            names_len: counts[6],
         })
     }
 
@@ -481,6 +497,23 @@ impl<'a> State<'a> {
 
     pub fn input_count(&self) -> usize {
         self.input_count
+    }
+
+    pub fn input_path(&self, index: usize) -> Option<&'a str> {
+        if index >= self.input_count {
+            return None;
+        }
+        let table_bytes = (self.input_count + 1).checked_mul(4)?;
+        if self.names_len < table_bytes {
+            return None;
+        }
+        let start = half(self.bytes, self.names_at + index * 4) as usize;
+        let end = half(self.bytes, self.names_at + (index + 1) * 4) as usize;
+        if start > end || table_bytes + end > self.names_len {
+            return None;
+        }
+        let slice = &self.bytes[self.names_at + table_bytes + start..self.names_at + table_bytes + end];
+        std::str::from_utf8(slice).ok()
     }
 
     pub fn object_count(&self) -> usize {
@@ -570,6 +603,7 @@ impl<'a> State<'a> {
             tls_gd: half(bytes, at + 40),
             tp_off: half(bytes, at + 44),
             slot: half(bytes, at + 48),
+            symtab: half(bytes, at + 52),
             got_offset: (at + 36) as u64,
         }
     }
@@ -604,7 +638,7 @@ impl<'a> State<'a> {
         None
     }
 
-    pub fn address_by_hash(&self, hash: u64, check: u64) -> Option<(usize, u64, u32)> {
+    pub fn address_by_hash(&self, hash: u64, check: u64) -> Option<(usize, u64, u32, u32)> {
         let (mut low, mut high) = if self.address_count >= BUCKET_MIN {
             let bucket = (hash >> BUCKET_SHIFT) as usize;
             let at = self.address_buckets_at + bucket * 4;
@@ -624,7 +658,12 @@ impl<'a> State<'a> {
         while index < self.address_count && word(self.bytes, self.address_hashes_at + index * 8) == hash {
             let at = self.addresses_at + index * ADDRESS_RECORD_BYTES;
             if word(self.bytes, at) == check {
-                return Some((index, word(self.bytes, at + 8), word(self.bytes, at + 16) as u32));
+                return Some((
+                    index,
+                    word(self.bytes, at + 8),
+                    half(self.bytes, at + 16),
+                    half(self.bytes, at + 20),
+                ));
             }
             index += 1;
         }
@@ -646,7 +685,8 @@ impl<'a> State<'a> {
             check: word(bytes, at + 8),
             link: bytes[at + 16..at + 32].try_into().expect("sixteen bytes"),
             address: word(bytes, at + 32),
-            slot: word(bytes, at + 40) as u32,
+            slot: half(bytes, at + 40),
+            symtab: half(bytes, at + 44),
         })
     }
 

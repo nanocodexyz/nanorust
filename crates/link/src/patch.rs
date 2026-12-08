@@ -133,7 +133,9 @@ impl Patcher<'_, '_> {
                             Some(rec) => self.got_or_new(rec, resolved)?,
                             None => match resolved {
                                 Resolved::Address(addr) => self.got_for_address(addr)?,
-                                _ => return None,
+                                Resolved::Absolute(val) => self.got_for_const(1, val, Resolved::Absolute(val))?,
+                                Resolved::Zero => self.got_for_const(2, 0, Resolved::Zero)?,
+                                Resolved::Shared { .. } => return None,
                             },
                         };
                         write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
@@ -160,7 +162,13 @@ impl Patcher<'_, '_> {
             R_X86_64_TLSGD => {
                 let got = match record.and_then(|r| self.got(r.tls_gd)) {
                     Some(slot) => slot,
-                    None => self.tls_got_or_new(record?, resolved, true)?,
+                    None => match record {
+                        Some(rec) => self.tls_got_or_new((rec.hash, rec.check), resolved, true)?,
+                        None => match resolved {
+                            Resolved::Address(addr) => self.tls_got_or_new((0, addr), resolved, true)?,
+                            _ => return None,
+                        },
+                    },
                 };
                 write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
             }
@@ -174,7 +182,13 @@ impl Patcher<'_, '_> {
             R_X86_64_GOTTPOFF => {
                 let got = match record.and_then(|r| self.got(r.tp_off)) {
                     Some(slot) => slot,
-                    None => self.tls_got_or_new(record?, resolved, false)?,
+                    None => match record {
+                        Some(rec) => self.tls_got_or_new((rec.hash, rec.check), resolved, false)?,
+                        None => match resolved {
+                            Resolved::Address(addr) => self.tls_got_or_new((0, addr), resolved, false)?,
+                            _ => return None,
+                        },
+                    },
                 };
                 write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
             }
@@ -233,6 +247,7 @@ struct Patch {
     dynamics: Dynamics,
     fdes: Vec<(u64, u64)>,
     trampolines: Vec<u64>,
+    symtab_updates: Vec<(u32, u64, u64)>,
     reused: Vec<(u64, u64)>,
     scratch: u64,
     state_edits: Vec<(u64, Vec<u8>)>,
@@ -289,7 +304,11 @@ impl<'s, 'a> Patcher<'s, 'a> {
     }
 
     fn got_for_address(&self, address: u64) -> Option<i64> {
-        let key = (0u64, address);
+        self.got_for_const(0, address, Resolved::Address(address))
+    }
+
+    fn got_for_const(&self, tag: u64, value: u64, resolved: Resolved) -> Option<i64> {
+        let key = (tag, value);
         let slot = self.assigned.borrow().get(&key).copied();
         let slot = match slot {
             Some(slot) => slot,
@@ -300,7 +319,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 }
                 self.got_used.set(slot + 1);
                 self.assigned.borrow_mut().insert(key, slot);
-                self.new_slots.borrow_mut().push((slot, Resolved::Address(address), 0));
+                self.new_slots.borrow_mut().push((slot, resolved, 0));
                 slot
             }
         };
@@ -330,9 +349,9 @@ impl<'s, 'a> Patcher<'s, 'a> {
         Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
     }
 
-    fn tls_got_or_new(&self, record: SymbolRecord, resolved: Resolved, gd: bool) -> Option<i64> {
+    fn tls_got_or_new(&self, id: (u64, u64), resolved: Resolved, gd: bool) -> Option<i64> {
         let slots_needed = if gd { 2u32 } else { 1u32 };
-        let key = (record.hash, record.check, gd);
+        let key = (id.0, id.1, gd);
         if let Some(&slot) = self.tls_assigned.borrow().get(&key) {
             return Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64);
         }
@@ -410,7 +429,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 return Ok((resolved, Some(record)));
             }
         }
-        if let Some((index, address, got)) = self.state.address_by_hash(hash, check) {
+        if let Some((index, address, got, symtab)) = self.state.address_by_hash(hash, check) {
             let record = SymbolRecord {
                 hash,
                 check,
@@ -422,6 +441,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 tls_gd: state::NONE,
                 tp_off: state::NONE,
                 slot: 0,
+                symtab,
                 got_offset: self.state.address_got_offset(index),
             };
             return Ok((Resolved::Address(address), Some(record)));
@@ -522,6 +542,9 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 || object.name_starts(section as u32, b".init_array")
                 || object.name_starts(section as u32, b".fini_array")
             {
+                if header.size == 0 {
+                    continue;
+                }
                 return Err(format!("{} has constructors or destructors", entry.path));
             }
             if header.flags & elf::SHF_GNU_RETAIN != 0
@@ -574,13 +597,16 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 continue;
             }
             let header = object.sections[sym.shndx as usize];
-            if header.flags & elf::SHF_EXECINSTR != 0 {
+            if header.flags & (elf::SHF_EXECINSTR | elf::SHF_MERGE) != 0 {
                 continue;
             }
             let Some(record) = self.record(object.symbol_name(&sym), b"") else {
                 continue;
             };
             if record.kind != state::SYMBOL_DEFINED {
+                continue;
+            }
+            if header.flags & elf::SHF_WRITE == 0 && record.slot == 0 {
                 continue;
             }
             let start = record.value.wrapping_sub(sym.value);
@@ -874,10 +900,10 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 .iter()
                 .map(|&(_, address, slot)| (address, (address, slot)))
                 .collect();
-            let mut by_key: FastMap<(u64, u64), u64> = FastMap::default();
+            let mut by_key: FastMap<(u64, u64), (u64, u32)> = FastMap::default();
             for index in entry.record.functions_first..entry.record.functions_first + entry.record.functions_count {
                 if let Some(record) = self.state.function(index as usize) {
-                    by_key.insert((record.hash, record.check), record.address);
+                    by_key.insert((record.hash, record.check), (record.address, record.symtab));
                 }
             }
             for index in 1..object.symbol_count() {
@@ -896,30 +922,45 @@ impl<'s, 'a> Patcher<'s, 'a> {
                     && record.kind == state::SYMBOL_DEFINED
                 {
                     self.trampoline(record.value, record.slot as u64, target, name, patch)?;
+                    if record.symtab != state::NONE {
+                        patch.symtab_updates.push((record.symtab, target, sym.size));
+                    }
                     continue;
                 }
                 if global
-                    && let Some((_, address, _)) = self
+                    && let Some((_, address, _, symtab)) = self
                         .state
                         .address_by_hash(state::symbol_key(name, b""), state::symbol_check(name, b""))
                 {
                     self.trampoline(address, TRAMPOLINE_BYTES, target, name, patch)?;
+                    if symtab != state::NONE {
+                        patch.symtab_updates.push((symtab, target, sym.size));
+                    }
                     continue;
                 }
                 if sym.kind() == elf::STT_FUNC {
                     let hash = state::symbol_key(name, b"");
                     let check = state::symbol_check(name, b"");
-                    if let Some(&address) = by_key.get(&(hash, check))
+                    if let Some(&(address, symtab)) = by_key.get(&(hash, check))
                         && let Some(&(_, slot)) = old.get(&address)
                     {
                         self.trampoline(address, slot as u64, target, name, patch)?;
+                        if symtab != state::NONE {
+                            patch.symtab_updates.push((symtab, target, sym.size));
+                        }
                     } else if entry.record.functions_count == 0 {
                         if let Some(record) = self.record(name, b"")
                             && record.kind == state::SYMBOL_DEFINED
                         {
                             self.trampoline(record.value, record.slot as u64, target, name, patch)?;
-                        } else if let Some((_, address, _)) = self.state.address_by_hash(hash, check) {
+                            if record.symtab != state::NONE {
+                                patch.symtab_updates.push((record.symtab, target, sym.size));
+                            }
+                        } else if let Some((_, address, _, symtab)) = self.state.address_by_hash(hash, check) {
                             self.trampoline(address, TRAMPOLINE_BYTES, target, name, patch)?;
+                            if symtab != state::NONE {
+                                patch.symtab_updates.push((symtab, target, sym.size));
+                            }
                         }
                     }
                 }
@@ -1172,6 +1213,21 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
             touched.push((start, len));
         }
     }
+    if header.symtab_offset != 0 && !patch.symtab_updates.is_empty() {
+        let symtab_base = header.symtab_offset as usize;
+        for &(sym_index, value, size) in &patch.symtab_updates {
+            if (sym_index as u64) < header.symtab_count {
+                let at = symtab_base + sym_index as usize * elf::SYM_BYTES;
+                if at + elf::SYM_BYTES <= out.len() {
+                    put_u64(out, at + 8, value);
+                    put_u64(out, at + 16, size);
+                    if !stale_build_id {
+                        touched.push((at + 8, 16));
+                    }
+                }
+            }
+        }
+    }
     let mut index = header.rela_used as usize;
     touched.push((
         header.rela_dyn as usize + index * elf::RELA_BYTES,
@@ -1227,9 +1283,16 @@ fn rehash(state: &State, out: &[u8], touched: &[(usize, usize)], edits: &mut Vec
         .collect();
     dirty.sort_unstable();
     dirty.dedup();
-    let fresh = crate::par::map_limited(dirty.len(), 8, |index| {
-        crate::image::digest(crate::image::digest_chunk(out, dirty[index]))
-    });
+    let fresh: Vec<[u8; BUILD_ID_BYTES]> = if dirty.len() <= 8 {
+        dirty
+            .iter()
+            .map(|&index| crate::image::digest(crate::image::digest_chunk(out, index)))
+            .collect()
+    } else {
+        crate::par::map_limited(dirty.len(), 8, |index| {
+            crate::image::digest(crate::image::digest_chunk(out, dirty[index]))
+        })
+    };
     let mut parts: Vec<[u8; BUILD_ID_BYTES]> = (0..count).map(|index| state.digest(index)).collect();
     for (&index, part) in dirty.iter().zip(fresh) {
         parts[index] = part;

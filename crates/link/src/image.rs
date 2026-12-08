@@ -224,33 +224,66 @@ pub struct Image<'l, 'a> {
     relative_skew: i64,
 }
 
-fn output_name(name: &[u8], kind: u32, flags: u64) -> &[u8] {
+#[inline]
+fn output_name_of<'a>(object: &crate::input::Object<'a>, section: u32, kind: u32, flags: u64) -> &'a [u8] {
     if flags & elf::SHF_TLS != 0 {
         return if kind == elf::SHT_NOBITS { b".tbss" } else { b".tdata" };
     }
-    const PREFIXES: &[&[u8]] = &[
-        b".text",
-        b".rodata",
-        b".data.rel.ro",
-        b".data",
-        b".bss.rel.ro",
-        b".bss",
-        b".gcc_except_table",
-        b".init_array",
-        b".fini_array",
-        b".preinit_array",
-        b".ctors",
-        b".dtors",
-        b".ldata",
-        b".lrodata",
-        b".lbss",
-    ];
-    for &prefix in PREFIXES {
-        if name.starts_with(prefix) && (name.len() == prefix.len() || name[prefix.len()] == b'.') {
-            return prefix;
+    let at = object.sections[section as usize].name as usize;
+    let tail = object.shstrtab.get(at..).unwrap_or(b"");
+    if tail.len() >= 2 && tail[0] == b'.' {
+        match tail[1] {
+            b't' if tail.starts_with(b".text") && matches!(tail.get(5), Some(0 | b'.')) => return b".text",
+            b'r' if tail.starts_with(b".rodata") && matches!(tail.get(7), Some(0 | b'.')) => return b".rodata",
+            b'd' => {
+                if tail.starts_with(b".data.rel.ro") && matches!(tail.get(12), Some(0 | b'.')) {
+                    return b".data.rel.ro";
+                }
+                if tail.starts_with(b".data") && matches!(tail.get(5), Some(0 | b'.')) {
+                    return b".data";
+                }
+                if tail.starts_with(b".dtors") && matches!(tail.get(6), Some(0 | b'.')) {
+                    return b".dtors";
+                }
+            }
+            b'b' => {
+                if tail.starts_with(b".bss.rel.ro") && matches!(tail.get(11), Some(0 | b'.')) {
+                    return b".bss.rel.ro";
+                }
+                if tail.starts_with(b".bss") && matches!(tail.get(4), Some(0 | b'.')) {
+                    return b".bss";
+                }
+            }
+            b'g' if tail.starts_with(b".gcc_except_table") && matches!(tail.get(17), Some(0 | b'.')) => {
+                return b".gcc_except_table";
+            }
+            b'i' if tail.starts_with(b".init_array") && matches!(tail.get(11), Some(0 | b'.')) => {
+                return b".init_array";
+            }
+            b'f' if tail.starts_with(b".fini_array") && matches!(tail.get(11), Some(0 | b'.')) => {
+                return b".fini_array";
+            }
+            b'p' if tail.starts_with(b".preinit_array") && matches!(tail.get(14), Some(0 | b'.')) => {
+                return b".preinit_array";
+            }
+            b'c' if tail.starts_with(b".ctors") && matches!(tail.get(6), Some(0 | b'.')) => {
+                return b".ctors";
+            }
+            b'l' => {
+                if tail.starts_with(b".ldata") && matches!(tail.get(6), Some(0 | b'.')) {
+                    return b".ldata";
+                }
+                if tail.starts_with(b".lrodata") && matches!(tail.get(8), Some(0 | b'.')) {
+                    return b".lrodata";
+                }
+                if tail.starts_with(b".lbss") && matches!(tail.get(5), Some(0 | b'.')) {
+                    return b".lbss";
+                }
+            }
+            _ => {}
         }
     }
-    name
+    object.section_name(section)
 }
 
 fn relro(name: &[u8], kind: u32, flags: u64) -> bool {
@@ -1290,7 +1323,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     continue;
                 }
                 let header = object.sections[section];
-                let name = output_name(object.section_name(section as u32), header.kind, header.flags);
+                let name = output_name_of(object, section as u32, header.kind, header.flags);
                 if last == usize::MAX || groups[last].name != name {
                     last = match groups.iter().position(|group| group.name == name) {
                         Some(position) => position,
@@ -2410,13 +2443,13 @@ impl<'l, 'a> Image<'l, 'a> {
     }
 }
 
-const WRITE_JOB_BYTES: u64 = 256 << 10;
+const WRITE_JOB_BYTES: u64 = 128 << 10;
 const GROWTH_ALIGN_BYTES: u64 = 4096;
-const GROWTH_FACTOR: u64 = 2;
+const GROWTH_FACTOR: u64 = 4;
 const GROWTH_TOTAL_DIVISOR: u64 = 16;
-const GROWTH_TEXT_MIN_BYTES: u64 = 64 << 10;
-const GROWTH_RODATA_MIN_BYTES: u64 = 32 << 10;
-const GROWTH_DATA_MIN_BYTES: u64 = 32 << 10;
+const GROWTH_TEXT_MIN_BYTES: u64 = 128 << 10;
+const GROWTH_RODATA_MIN_BYTES: u64 = 64 << 10;
+const GROWTH_DATA_MIN_BYTES: u64 = 64 << 10;
 const GROWTH_TEXT_MAX_BYTES: u64 = 16 << 20;
 const GROWTH_RODATA_MAX_BYTES: u64 = 8 << 20;
 const GROWTH_DATA_MAX_BYTES: u64 = 4 << 20;
@@ -2572,7 +2605,7 @@ pub fn relocation_bytes(kind: u32) -> usize {
     }
 }
 
-pub const DIGEST_CHUNK_BYTES: usize = 1 << 20;
+pub const DIGEST_CHUNK_BYTES: usize = 256 << 10;
 
 pub fn digest_chunk(bytes: &[u8], index: usize) -> &[u8] {
     let start = index * DIGEST_CHUNK_BYTES;
@@ -4290,7 +4323,7 @@ impl<'l, 'a> Image<'l, 'a> {
         self.section_slots[object as usize][section as usize]
     }
 
-    fn function_records(&self, object: u32) -> Vec<state::FunctionRecord> {
+    fn function_records(&self, object: u32, obj_symtab: Option<&FastMap<u32, u32>>) -> Vec<state::FunctionRecord> {
         let file = &self.linker.objects[object as usize];
         let Some(table) = (0..file.sections.len() as u32).find(|&section| file.name_is(section, crate::fnid::SECTION)) else {
             return Vec::new();
@@ -4314,12 +4347,14 @@ impl<'l, 'a> Image<'l, 'a> {
                 continue;
             }
             let slot = self.slot_of(object, sym.shndx).saturating_sub(sym.value);
+            let symtab = obj_symtab.and_then(|map| map.get(&index).copied()).unwrap_or(state::NONE);
             records.push(state::FunctionRecord {
                 hash: state::symbol_key(name, b""),
                 check: state::symbol_check(name, b""),
                 link,
                 address: base + sym.value,
                 slot: u32::try_from(slot).unwrap_or(u32::MAX),
+                symtab,
             });
         }
         records
@@ -4379,12 +4414,55 @@ impl<'l, 'a> Image<'l, 'a> {
             .zip(linker.resolved.iter())
             .map(|((identity, hash), input)| (identity, if input.kind == state::INPUT_OBJECT { hash } else { 0 }))
             .collect();
+        let mut global_symtab = vec![state::NONE; linker.symbols.len()];
+        let mut cmd_symtab: FastMap<u32, FastMap<u32, u32>> = FastMap::default();
+        if self.symtab.present {
+            let mut local_cursor = 1u32;
+            let mut global_cursor = self.symtab.locals as u32;
+            for (unit_idx, unit) in self.symtab.units.iter().enumerate() {
+                let syms = &self.symtab.listed[unit_idx];
+                if unit.globals {
+                    let file = &linker.objects[unit.object as usize];
+                    let is_cmd = command_line[unit.object as usize];
+                    let entry_map = if is_cmd {
+                        Some(cmd_symtab.entry(unit.object).or_default())
+                    } else {
+                        None
+                    };
+                    let mut map_ref = entry_map;
+                    for &sym_idx in syms {
+                        let out_idx = global_cursor;
+                        global_cursor += 1;
+                        if let Some(id) = file.global(sym_idx)
+                            && id != u32::MAX
+                        {
+                            global_symtab[id as usize] = out_idx;
+                        }
+                        if let Some(ref mut map) = map_ref {
+                            map.insert(sym_idx, out_idx);
+                        }
+                    }
+                } else {
+                    if command_line[unit.object as usize] {
+                        let map = cmd_symtab.entry(unit.object).or_default();
+                        for &sym_idx in syms {
+                            let out_idx = local_cursor;
+                            local_cursor += 1;
+                            map.insert(sym_idx, out_idx);
+                        }
+                    } else {
+                        local_cursor += syms.len() as u32;
+                    }
+                }
+            }
+        }
         let command_objects: Vec<u32> = linker
             .resolved
             .iter()
             .filter(|input| input.kind == state::INPUT_OBJECT)
             .filter_map(|input| object_of_source.get(&input.source).copied())
             .collect();
+        let cmd_symtab_ref = &cmd_symtab;
         let per_object: Vec<_> = crate::par::map_unit(command_objects.len(), |pos| {
             let object = command_objects[pos];
             let file = &linker.objects[object as usize];
@@ -4417,7 +4495,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     groups.push(state::hash_bytes(&[file.symbol_name(&file.symbol(header.info))]));
                 }
             }
-            let functions = self.function_records(object);
+            let functions = self.function_records(object, cmd_symtab_ref.get(&object));
             (placed, groups, functions)
         });
         let mut inputs = Vec::with_capacity(linker.resolved.len());
@@ -4434,7 +4512,11 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let mut per_object = per_object.into_iter();
         for (input, (identity, hash)) in linker.resolved.iter().zip(hashes) {
-            let mut record = state::NONE;
+            let mut record = if input.kind == state::INPUT_SCRIPT {
+                input.source
+            } else {
+                state::NONE
+            };
             if input.kind == state::INPUT_OBJECT
                 && let Some(&object) = object_of_source.get(&input.source)
             {
@@ -4469,11 +4551,22 @@ impl<'l, 'a> Image<'l, 'a> {
                 object: record,
             });
         }
-        let names: Vec<u8> = Vec::new();
-        type StateChunk = (Vec<state::SymbolRecord>, Vec<(u64, u64, u64)>);
+        let total_path_bytes: usize = linker.resolved.iter().map(|input| input.path.len()).sum();
+        let mut names: Vec<u8> = Vec::with_capacity((linker.resolved.len() + 1) * 4 + total_path_bytes);
+        let mut path_cursor = 0u32;
+        for input in &linker.resolved {
+            names.extend_from_slice(&path_cursor.to_le_bytes());
+            path_cursor = path_cursor.saturating_add(input.path.len() as u32);
+        }
+        names.extend_from_slice(&path_cursor.to_le_bytes());
+        for input in &linker.resolved {
+            names.extend_from_slice(input.path.as_bytes());
+        }
+        type StateChunk = (Vec<state::SymbolRecord>, Vec<(u64, u64, u64, u32)>);
         const STATE_SYM_CHUNK: usize = 8192;
         let sym_total = linker.symbols.len();
         let sym_chunks = sym_total.div_ceil(STATE_SYM_CHUNK);
+        let global_symtab_ref = &global_symtab;
         let chunked: Vec<StateChunk> = crate::par::map_unit(sym_chunks, |chunk_idx| {
             let start = chunk_idx * STATE_SYM_CHUNK;
             let end = (start + STATE_SYM_CHUNK).min(sym_total);
@@ -4486,7 +4579,12 @@ impl<'l, 'a> Image<'l, 'a> {
                     let placed = gk == GK_SECTION || gk == GK_SYNTHETIC;
                     if placed && symbol.version.is_empty() {
                         let address = self.global_values[id];
-                        local_addrs.push((state::symbol_key(symbol.name, b""), state::symbol_check(symbol.name, b""), address));
+                        local_addrs.push((
+                            state::symbol_key(symbol.name, b""),
+                            state::symbol_check(symbol.name, b""),
+                            address,
+                            global_symtab_ref[id],
+                        ));
                     }
                     continue;
                 }
@@ -4549,6 +4647,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     tls_gd,
                     tp_off,
                     slot: u32::try_from(slot).unwrap_or(u32::MAX),
+                    symtab: global_symtab_ref[id],
                     got_offset: 0,
                 });
             }
@@ -4557,7 +4656,7 @@ impl<'l, 'a> Image<'l, 'a> {
         let total_syms: usize = chunked.iter().map(|(s, _)| s.len()).sum();
         let total_addrs: usize = chunked.iter().map(|(_, a)| a.len()).sum();
         let mut symbols: Vec<state::SymbolRecord> = Vec::with_capacity(total_syms);
-        let mut addresses: Vec<(u64, u64, u64)> = Vec::with_capacity(total_addrs);
+        let mut addresses: Vec<(u64, u64, u64, u32)> = Vec::with_capacity(total_addrs);
         for (local_syms, local_addrs) in chunked {
             symbols.extend(local_syms);
             addresses.extend(local_addrs);
@@ -4597,6 +4696,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 got_capacity: self.got_slots + self.growth.got,
                 flags: if linker.options.shared { state::FLAG_SHARED } else { 0 },
                 version_script_hash,
+                symtab_offset: if self.symtab.present { self.symtab.offset } else { 0 },
+                symtab_count: if self.symtab.present { self.symtab.count } else { 0 },
             },
             inputs,
             objects,

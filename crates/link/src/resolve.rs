@@ -63,7 +63,7 @@ const ENTRY_WEAK: u8 = 2;
 const ENTRY_SHARED: u8 = 4;
 const ENTRY_COMMON: u8 = 8;
 const PROBE_SLOTS_MIN: usize = 16;
-const PARALLEL_STAT_MIN: usize = 2048;
+const PARALLEL_STAT_MIN: usize = 256;
 const PARALLEL_PREMAP_MIN: usize = 16;
 
 #[inline]
@@ -387,6 +387,7 @@ struct LoadedLazy<'a> {
 type ShardWork<'b, 'a> = (&'b mut Shard<'a>, Vec<(u32, &'b mut [u32])>);
 enum PreRead<'a> {
     Object(String, &'a [u8]),
+    Shared(String, &'a [u8]),
     Archive(String, Vec<(&'a [u8], &'a [u8], u64)>),
     LazyArchive(String, Archive<'a>, Symtab<'a>),
     Fallback(String),
@@ -764,6 +765,7 @@ impl<'a> Linker<'a> {
                 };
                 self.expand(&resolved, as_needed || item.as_needed, whole_archive, depth + 1)?;
             }
+            self.resolved[resolved_index].source = (self.resolved.len() - resolved_index - 1) as u32;
         }
         Ok(())
     }
@@ -773,9 +775,26 @@ impl<'a> Linker<'a> {
         path: &str,
         depth: u32,
         known_id: Option<Identity>,
+        old: Option<&LinkState>,
         identities: &mut Vec<Option<Identity>>,
     ) -> Result<(), LinkError> {
         let files = self.files;
+        let id = known_id.or_else(|| files.identity(path));
+        if let Some(old_state) = old {
+            let pos = self.resolved.len();
+            if pos < old_state.input_count() {
+                let record = old_state.input(pos);
+                if record.kind != crate::state::INPUT_SCRIPT && id == Some(record.identity) {
+                    self.resolved.push(ResolvedInput {
+                        path: path.to_string(),
+                        kind: record.kind,
+                        source: NONE,
+                    });
+                    identities.push(id);
+                    return Ok(());
+                }
+            }
+        }
         let head = files
             .prefix(path, elf::EHDR_BYTES)
             .ok_or_else(|| LinkError::Missing(path.to_string()))?;
@@ -791,7 +810,7 @@ impl<'a> Linker<'a> {
             },
             source: NONE,
         });
-        identities.push(known_id.or_else(|| files.identity(path)));
+        identities.push(id);
         if elf_file || archive::is_archive(&head) || archive::is_thin(&head) {
             return Ok(());
         }
@@ -806,36 +825,130 @@ impl<'a> Linker<'a> {
                 ScriptInput::Path(name) => self.script_path(name, &script.search)?,
                 ScriptInput::Library(library) => self.find_library(library, false, &script.search)?,
             };
-            self.expand_paths_with_id(&resolved, depth + 1, None, identities)?;
+            self.expand_paths_with_id(&resolved, depth + 1, None, old, identities)?;
         }
         Ok(())
     }
 
+    fn try_reuse_script(
+        &mut self,
+        old: &LinkState,
+        pos: usize,
+        path: &str,
+        id: Option<Identity>,
+        identities: &mut Vec<Option<Identity>>,
+    ) -> bool {
+        let record = old.input(pos);
+        if record.kind != crate::state::INPUT_SCRIPT || id != Some(record.identity) || record.object == NONE {
+            return false;
+        }
+        let child_count = record.object as usize;
+        if pos + 1 + child_count > old.input_count() {
+            return false;
+        }
+        let mut children: Vec<(String, u8, Option<Identity>)> = Vec::with_capacity(child_count);
+        for offset in 1..=child_count {
+            let child_idx = pos + offset;
+            let child_rec = old.input(child_idx);
+            let Some(child_path) = old.input_path(child_idx) else {
+                return false;
+            };
+            let child_id = self.files.identity(child_path);
+            if child_id != Some(child_rec.identity) {
+                return false;
+            }
+            children.push((child_path.to_string(), child_rec.kind, child_id));
+        }
+        self.resolved.push(ResolvedInput {
+            path: path.to_string(),
+            kind: crate::state::INPUT_SCRIPT,
+            source: record.object,
+        });
+        identities.push(id);
+        for (child_path, kind, child_id) in children {
+            self.resolved.push(ResolvedInput {
+                path: child_path,
+                kind,
+                source: NONE,
+            });
+            identities.push(child_id);
+        }
+        true
+    }
+
     pub fn expand_for_patch(&mut self, old: &LinkState) -> Result<Vec<Option<Identity>>, LinkError> {
         let options = self.options;
-        let path_positions: Vec<(usize, &str)> = options
-            .inputs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, input)| match &input.kind {
-                InputKind::Path(path) => Some((index, path.as_str())),
-                InputKind::Library(_) => None,
-            })
-            .collect();
-        let pre_ids: Vec<Option<Identity>> = if path_positions.len() >= PARALLEL_STAT_MIN {
-            let files = self.files;
-            crate::par::map_limited(path_positions.len(), 8, |index| files.identity(path_positions[index].1))
-        } else {
-            path_positions.iter().map(|&(_, path)| self.files.identity(path)).collect()
-        };
-        let mut path_cursor = 0usize;
         let mut identities = Vec::with_capacity(old.input_count());
+        if options.inputs.len() >= PARALLEL_STAT_MIN {
+            let path_positions: Vec<(usize, &str)> = options
+                .inputs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, input)| match &input.kind {
+                    InputKind::Path(path) => Some((index, path.as_str())),
+                    InputKind::Library(_) => None,
+                })
+                .collect();
+            let pre_ids: Vec<Option<Identity>> = {
+                let files = self.files;
+                crate::par::map_limited(path_positions.len(), 8, |index| files.identity(path_positions[index].1))
+            };
+            let mut path_cursor = 0usize;
+            for input in &options.inputs {
+                let pos = self.resolved.len();
+                match &input.kind {
+                    InputKind::Path(path) => {
+                        let id = pre_ids[path_cursor];
+                        path_cursor += 1;
+                        if pos < old.input_count() {
+                            let record = old.input(pos);
+                            if record.kind != crate::state::INPUT_SCRIPT && id == Some(record.identity) {
+                                self.resolved.push(ResolvedInput {
+                                    path: path.clone(),
+                                    kind: record.kind,
+                                    source: NONE,
+                                });
+                                identities.push(id);
+                                continue;
+                            }
+                            if self.try_reuse_script(old, pos, path, id, &mut identities) {
+                                continue;
+                            }
+                        }
+                        self.expand_paths_with_id(path, 0, id, Some(old), &mut identities)?;
+                    }
+                    InputKind::Library(library) => {
+                        if pos < old.input_count()
+                            && let Some(cached) = old.input_path(pos)
+                        {
+                            let id = self.files.identity(cached);
+                            let record = old.input(pos);
+                            if record.kind != crate::state::INPUT_SCRIPT && id == Some(record.identity) {
+                                self.resolved.push(ResolvedInput {
+                                    path: cached.to_string(),
+                                    kind: record.kind,
+                                    source: NONE,
+                                });
+                                identities.push(id);
+                                continue;
+                            }
+                            if self.try_reuse_script(old, pos, cached, id, &mut identities) {
+                                continue;
+                            }
+                        }
+                        let path = self.find_library(library, input.static_only, &[])?;
+                        let id = self.files.identity(&path);
+                        self.expand_paths_with_id(&path, 0, id, Some(old), &mut identities)?;
+                    }
+                }
+            }
+            return Ok(identities);
+        }
         for input in &options.inputs {
+            let pos = self.resolved.len();
             match &input.kind {
                 InputKind::Path(path) => {
-                    let id = pre_ids[path_cursor];
-                    path_cursor += 1;
-                    let pos = self.resolved.len();
+                    let id = self.files.identity(path);
                     if pos < old.input_count() {
                         let record = old.input(pos);
                         if record.kind != crate::state::INPUT_SCRIPT && id == Some(record.identity) {
@@ -847,26 +960,34 @@ impl<'a> Linker<'a> {
                             identities.push(id);
                             continue;
                         }
+                        if self.try_reuse_script(old, pos, path, id, &mut identities) {
+                            continue;
+                        }
                     }
-                    self.expand_paths_with_id(path, 0, id, &mut identities)?;
+                    self.expand_paths_with_id(path, 0, id, Some(old), &mut identities)?;
                 }
                 InputKind::Library(library) => {
-                    let path = self.find_library(library, input.static_only, &[])?;
-                    let id = self.files.identity(&path);
-                    let pos = self.resolved.len();
-                    if pos < old.input_count() {
+                    if pos < old.input_count()
+                        && let Some(cached) = old.input_path(pos)
+                    {
+                        let id = self.files.identity(cached);
                         let record = old.input(pos);
                         if record.kind != crate::state::INPUT_SCRIPT && id == Some(record.identity) {
                             self.resolved.push(ResolvedInput {
-                                path,
+                                path: cached.to_string(),
                                 kind: record.kind,
                                 source: NONE,
                             });
                             identities.push(id);
                             continue;
                         }
+                        if self.try_reuse_script(old, pos, cached, id, &mut identities) {
+                            continue;
+                        }
                     }
-                    self.expand_paths_with_id(&path, 0, id, &mut identities)?;
+                    let path = self.find_library(library, input.static_only, &[])?;
+                    let id = self.files.identity(&path);
+                    self.expand_paths_with_id(&path, 0, id, Some(old), &mut identities)?;
                 }
             }
         }
@@ -957,7 +1078,10 @@ impl<'a> Linker<'a> {
             let Some(bytes) = files.read(&path) else {
                 return Some(Ok(PreRead::Fallback(path)));
             };
-            if elf::is_elf(bytes) && elf::kind(bytes) != Some(elf::ET_DYN) {
+            if elf::is_elf(bytes) {
+                if elf::kind(bytes) == Some(elf::ET_DYN) {
+                    return Some(Ok(PreRead::Shared(path, bytes)));
+                }
                 return Some(Ok(PreRead::Object(path, bytes)));
             }
             if !archive::is_archive(bytes) {
@@ -1003,6 +1127,23 @@ impl<'a> Linker<'a> {
                         self.names.push(Name::Path(path));
                         self.sources.push(Source::Object { bytes, member: false });
                         self.source_order.push((order, 0));
+                    }
+                    PreRead::Shared(path, bytes) => {
+                        self.resolved.push(ResolvedInput {
+                            path: path.clone(),
+                            kind: crate::state::INPUT_OTHER,
+                            source: NONE,
+                        });
+                        let order = self.alloc_order();
+                        if self.loaded_shared.insert(path.clone()) {
+                            self.names.push(Name::Path(path.clone()));
+                            self.sources.push(Source::Shared {
+                                bytes,
+                                path,
+                                as_needed: input.as_needed,
+                            });
+                            self.source_order.push((order, 0));
+                        }
                     }
                     PreRead::LazyArchive(path, archive, symtab) => {
                         self.resolved.push(ResolvedInput {
@@ -1916,7 +2057,7 @@ impl<'a> Linker<'a> {
             .iter()
             .map(|&file| parsed[file as usize].object.take().expect("live object parsed once"))
             .collect();
-        crate::par::for_each_mut(&mut objects, |_, object| {
+        crate::par::for_each_mut_unit(&mut objects, |_, object| {
             let file = object.file as usize;
             let file_parsed = &parsed[file];
             let mut globals = vec![u32::MAX; (object.symbol_count() - object.first_global) as usize];
