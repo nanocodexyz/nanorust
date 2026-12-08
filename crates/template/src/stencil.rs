@@ -4485,54 +4485,107 @@ impl Baked {
     }
 }
 
-static SHARED_RBP: [std::sync::OnceLock<Baked>; SLOTS_MAX] = [const { std::sync::OnceLock::new() }; SLOTS_MAX];
-static SHARED_RSP: [std::sync::OnceLock<Baked>; SLOTS_MAX] = [const { std::sync::OnceLock::new() }; SLOTS_MAX];
+static SHARED_RBP: [std::sync::atomic::AtomicPtr<Baked>; SLOTS_MAX] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SLOTS_MAX];
+static SHARED_RSP: [std::sync::atomic::AtomicPtr<Baked>; SLOTS_MAX] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SLOTS_MAX];
 
 thread_local! {
     static SCRATCH_RBP: std::cell::RefCell<Table> = std::cell::RefCell::new(Table::new());
     static SCRATCH_RSP: std::cell::RefCell<Table> = std::cell::RefCell::new(Table::leaf());
 }
 
+#[cold]
+#[inline(never)]
+fn shared_bake(
+    slot: &'static std::sync::atomic::AtomicPtr<Baked>,
+    leaf: bool,
+    shape: Shape,
+    a: usize,
+    b: usize,
+    variant: usize,
+) -> &'static Baked {
+    let tls = if leaf { &SCRATCH_RSP } else { &SCRATCH_RBP };
+    let baked = tls.with(|cell| {
+        let mut table = cell.borrow_mut();
+        let stencil = table.get(shape, a, b, variant);
+        let start = stencil.start as usize;
+        let len = stencil.len as usize;
+        let hs = stencil.holes_start as usize;
+        let hlen = stencil.holes_len as usize;
+        let src_bytes = &table.bytes[start..start + len];
+        let src_holes = &table.holes[hs..hs + hlen];
+        let mut inline_bytes = [0u8; INLINE_BYTES_MAX];
+        let (bytes_len, overflow_bytes) = if len <= INLINE_BYTES_MAX {
+            inline_bytes[..len].copy_from_slice(src_bytes);
+            (len as u8, None)
+        } else {
+            (0, Some(src_bytes.to_vec().into_boxed_slice()))
+        };
+        let mut inline_holes = [DUMMY_HOLE; INLINE_HOLES_MAX];
+        let (holes_len, overflow_holes) = if hlen <= INLINE_HOLES_MAX {
+            inline_holes[..hlen].copy_from_slice(src_holes);
+            (hlen as u8, None)
+        } else {
+            (0, Some(src_holes.to_vec().into_boxed_slice()))
+        };
+        Baked {
+            inline_bytes,
+            inline_holes,
+            bytes_len,
+            holes_len,
+            overflow_bytes,
+            overflow_holes,
+        }
+    });
+    let raw = Box::into_raw(Box::new(baked));
+    match slot.compare_exchange(
+        std::ptr::null_mut(),
+        raw,
+        std::sync::atomic::Ordering::Release,
+        std::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => unsafe { &*raw },
+        Err(existing) => {
+            unsafe { drop(Box::from_raw(raw)) };
+            unsafe { &*existing }
+        }
+    }
+}
+
 #[inline]
 pub fn shared_get(leaf: bool, shape: Shape, a: usize, b: usize, variant: usize) -> &'static Baked {
     let k = key(shape, a, b, variant);
     let slot = if leaf { &SHARED_RSP[k] } else { &SHARED_RBP[k] };
-    if let Some(baked) = slot.get() {
-        return baked;
+    let ptr = slot.load(std::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        return unsafe { &*ptr };
     }
-    slot.get_or_init(|| {
-        let tls = if leaf { &SCRATCH_RSP } else { &SCRATCH_RBP };
-        tls.with(|cell| {
-            let mut table = cell.borrow_mut();
-            let stencil = table.get(shape, a, b, variant);
-            let start = stencil.start as usize;
-            let len = stencil.len as usize;
-            let hs = stencil.holes_start as usize;
-            let hlen = stencil.holes_len as usize;
-            let src_bytes = &table.bytes[start..start + len];
-            let src_holes = &table.holes[hs..hs + hlen];
-            let mut inline_bytes = [0u8; INLINE_BYTES_MAX];
-            let (bytes_len, overflow_bytes) = if len <= INLINE_BYTES_MAX {
-                inline_bytes[..len].copy_from_slice(src_bytes);
-                (len as u8, None)
-            } else {
-                (0, Some(src_bytes.to_vec().into_boxed_slice()))
-            };
-            let mut inline_holes = [DUMMY_HOLE; INLINE_HOLES_MAX];
-            let (holes_len, overflow_holes) = if hlen <= INLINE_HOLES_MAX {
-                inline_holes[..hlen].copy_from_slice(src_holes);
-                (hlen as u8, None)
-            } else {
-                (0, Some(src_holes.to_vec().into_boxed_slice()))
-            };
-            Baked {
-                inline_bytes,
-                inline_holes,
-                bytes_len,
-                holes_len,
-                overflow_bytes,
-                overflow_holes,
-            }
-        })
-    })
+    shared_bake(slot, leaf, shape, a, b, variant)
+}
+
+static PREWARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn prewarm_hot_stencils() {
+    if PREWARMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    for a in 0..6 {
+        for variant in 0..8 {
+            let _ = shared_get(true, Shape::BinImm8, a, 1, variant);
+            let _ = shared_get(true, Shape::BinImm, a, 1, variant);
+        }
+    }
+    for reg in 0..11 {
+        let _ = shared_get(true, Shape::LoadRaxFromReg, reg, 0, 0);
+    }
+    for variant in [0, DISP8] {
+        for reg in 0..6 {
+            let _ = shared_get(true, Shape::RegStore, reg, 3, variant);
+        }
+        let _ = shared_get(true, Shape::ArgLoad, 0, 3, variant);
+        let _ = shared_get(true, Shape::LoadRax, 0, 3, variant);
+        let _ = shared_get(true, Shape::Prologue, 0, 0, variant);
+        let _ = shared_get(true, Shape::Epilogue, 0, 0, variant);
+    }
 }

@@ -424,14 +424,20 @@ struct Emitter {
     stack_slots: Vec<(i32, u32)>,
     switch_pending: Vec<(u32, BlockCall)>,
     const_canary: i64,
+    careless: bool,
     block_serial: u32,
     forwarded_stamps: Vec<u32>,
     reg_cache: [Option<i32>; 4],
     reg_cache_dirty: u8,
     reg_lru: u8,
+    pinned_inv_count: usize,
     pinned_params: [Option<i32>; 2],
     home_count: usize,
     home_save_disps: [i32; 5],
+    hoisted_stamps: Vec<u32>,
+    block_pos: Vec<u32>,
+    in_loop_stamps: Vec<u32>,
+    inv_ready_stamps: Vec<u32>,
     slot_home: Vec<u8>,
     slot_home_ok: Vec<bool>,
     slot_accesses: Vec<u32>,
@@ -508,14 +514,20 @@ impl Emitter {
             stack_slots: Vec::new(),
             switch_pending: Vec::new(),
             const_canary: 0,
+            careless: false,
             block_serial: 0,
             forwarded_stamps: Vec::new(),
             reg_cache: [None; 4],
             reg_cache_dirty: 0,
             reg_lru: 0,
+            pinned_inv_count: 0,
             pinned_params: [None; 2],
             home_count: 0,
             home_save_disps: [0; 5],
+            hoisted_stamps: Vec::new(),
+            block_pos: Vec::new(),
+            in_loop_stamps: Vec::new(),
+            inv_ready_stamps: Vec::new(),
             slot_home: Vec::new(),
             slot_home_ok: Vec::new(),
             slot_accesses: Vec::new(),
@@ -571,12 +583,22 @@ impl Emitter {
     }
 
     #[inline]
+    fn clear_volatile_cache(&mut self) {
+        let start = self.pinned_inv_count;
+        for slot in &mut self.reg_cache[start..4] {
+            *slot = None;
+        }
+        self.reg_cache_dirty = 0;
+    }
+
+    #[inline]
     fn invalidate_cache_slot(&mut self, disp: i32) {
-        for (idx, slot) in self.reg_cache.iter_mut().enumerate() {
-            if let Some(c) = *slot
+        let start = self.pinned_inv_count;
+        for idx in start..4 {
+            if let Some(c) = self.reg_cache[idx]
                 && (c - disp).abs() < 8
             {
-                *slot = None;
+                self.reg_cache[idx] = None;
                 self.reg_cache_dirty &= !(1u8 << idx);
             }
         }
@@ -633,21 +655,26 @@ impl Emitter {
     }
 
     #[inline]
-    fn pick_cache_slot(&mut self) -> usize {
-        for (idx, slot) in self.reg_cache.iter().enumerate() {
+    fn pick_cache_slot(&mut self) -> Option<usize> {
+        let start = self.pinned_inv_count;
+        if start >= 4 {
+            return None;
+        }
+        for (idx, slot) in self.reg_cache.iter().enumerate().skip(start) {
             if slot.is_none() {
-                return idx;
+                return Some(idx);
             }
         }
-        for idx in 0..4 {
+        for idx in start..4 {
             if (self.reg_cache_dirty & (1u8 << idx)) == 0 {
-                return idx;
+                return Some(idx);
             }
         }
-        let pick = self.reg_lru as usize;
-        self.reg_lru = (self.reg_lru + 1) & 3;
+        let span = 4 - start;
+        let pick = start + (self.reg_lru as usize % span);
+        self.reg_lru = self.reg_lru.wrapping_add(1);
         self.flush_cache_slot(pick);
-        pick
+        Some(pick)
     }
 
     #[inline]
@@ -655,7 +682,7 @@ impl Emitter {
         if is_home_disp(disp) || self.find_cached_reg(disp).is_some() {
             return;
         }
-        let idx = self.pick_cache_slot();
+        let Some(idx) = self.pick_cache_slot() else { return };
         self.put(Shape::RegCacheStore, idx, 0, [0; 4], 0, None);
         self.reg_cache[idx] = Some(disp);
         self.reg_cache_dirty &= !(1u8 << idx);
@@ -667,11 +694,13 @@ impl Emitter {
             return;
         }
         let idx = if let Some(existing) = self.find_cached_reg(disp)
+            && existing >= self.pinned_inv_count
             && existing < 4
         {
             existing
         } else {
-            self.pick_cache_slot()
+            let Some(picked) = self.pick_cache_slot() else { return };
+            picked
         };
         self.pending = None;
         self.put(Shape::RegCacheStore, idx, 0, [0; 4], 0, None);
@@ -680,15 +709,15 @@ impl Emitter {
     }
 
     #[inline]
-    fn load_into_cache(&mut self, disp: i32) -> usize {
+    fn load_into_cache(&mut self, disp: i32) -> Option<usize> {
         if let Some(existing) = self.find_cached_reg(disp) {
-            return existing;
+            return Some(existing);
         }
-        let idx = self.pick_cache_slot();
+        let idx = self.pick_cache_slot()?;
         self.put(Shape::LoadCacheReg, idx, 0, [disp, 0, 0, 0], 0, None);
         self.reg_cache[idx] = Some(disp);
         self.reg_cache_dirty &= !(1u8 << idx);
-        idx
+        Some(idx)
     }
 
     fn put(&mut self, shape: Shape, a: usize, b: usize, disps: [i32; 4], imm: i64, reloc: Option<(RelocTarget, i64)>) {
@@ -874,8 +903,7 @@ impl Emitter {
             }
         }
         if !cache_safe {
-            self.reg_cache = [None; 4];
-            self.reg_cache_dirty = 0;
+            self.clear_volatile_cache();
         } else {
             if matches!(
                 shape,
@@ -1042,8 +1070,7 @@ impl Emitter {
         self.code.extend_from_slice(&[0; 4]);
         if cond.is_none() {
             self.rax = None;
-            self.reg_cache = [None; 4];
-            self.reg_cache_dirty = 0;
+            self.clear_volatile_cache();
         }
         at
     }
@@ -1142,6 +1169,12 @@ impl Function<'_> {
                 } else {
                     self.move_value(e, *arg, self.slot(*param));
                 }
+            }
+        }
+        if fall {
+            e.reg_cache_dirty = 0;
+            if !e.careless {
+                e.pending = None;
             }
         }
         if !fall || Some(data.block) != self.next {
@@ -1316,6 +1349,18 @@ impl Function<'_> {
                 op: BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr,
                 args,
             } if self.ty(args[0]) != Type::I128 && matches!(self.def(e, args[1]), Def::Const(_)) => Some(args[0]),
+            InstData::Binary {
+                op: BinaryOp::Udiv | BinaryOp::Urem,
+                args,
+            } if self.ty(args[0]) != Type::I128
+                && e.const_canary == 0
+                && matches!(self.def(e, args[1]), Def::Const(imm) if {
+                    let u = (imm as u64) & (self.ty(args[0]).mask() as u64);
+                    u > 0 && u.is_power_of_two()
+                }) =>
+            {
+                Some(args[0])
+            }
             _ => None,
         };
         if let Some(first) = immediate {
@@ -1462,6 +1507,15 @@ impl Function<'_> {
         if is_home_disp(from) && kind == 3 {
             let hreg = 6 + home_idx_of(from);
             e.put(Shape::LoadRaxFromReg, hreg, 0, [from, 0, 0, 0], 0, None);
+            if reg != REG_RAX {
+                e.put(Shape::ArgFromRax, reg, 0, [0; 4], 0, None);
+            }
+            return Ok(());
+        }
+        if let Some(creg) = e.find_cached_reg(from)
+            && kind == 3
+        {
+            e.put(Shape::LoadRaxFromReg, creg, 0, [from, 0, 0, 0], 0, None);
             if reg != REG_RAX {
                 e.put(Shape::ArgFromRax, reg, 0, [0; 4], 0, None);
             }
@@ -1693,6 +1747,50 @@ impl Function<'_> {
                 let (index, imm, first) = self.bin_imm(e, op, args).expect("checked");
                 let w = width(self.ty(first))?;
                 let first_slot = self.v(first);
+                if e.const_canary == 0 && !is_home_disp(result) {
+                    let bits = 8u64 << w;
+                    if index == 5 && imm == 0 {
+                        e.const64(0, result);
+                        return Ok(());
+                    }
+                    if index == 5 && imm == 1 {
+                        if w == 3
+                            && e.rax != Some(first_slot)
+                            && let Some(reg) = e.find_cached_reg(first_slot)
+                        {
+                            e.put(Shape::LoadRaxFromReg, reg, 0, [first_slot, 0, 0, 0], 0, None);
+                        }
+                        e.copy(first_slot, result);
+                        return Ok(());
+                    }
+                    if index == 5 && imm > 1 && (imm as u64).is_power_of_two() {
+                        let k = (imm as u64).trailing_zeros() as u64;
+                        if k < bits {
+                            if w == 3
+                                && e.rax != Some(first_slot)
+                                && let Some(reg) = e.find_cached_reg(first_slot)
+                            {
+                                e.put(Shape::LoadRaxFromReg, reg, 0, [first_slot, 0, 0, 0], 0, None);
+                            }
+                            e.put(Shape::ShiftImm, 0, w, [first_slot, 0, result, 0], k as i64, None);
+                            return Ok(());
+                        }
+                    }
+                    if matches!(index, 0 | 1 | 3 | 4) && imm == 0 {
+                        if w == 3
+                            && e.rax != Some(first_slot)
+                            && let Some(reg) = e.find_cached_reg(first_slot)
+                        {
+                            e.put(Shape::LoadRaxFromReg, reg, 0, [first_slot, 0, 0, 0], 0, None);
+                        }
+                        e.copy(first_slot, result);
+                        return Ok(());
+                    }
+                    if index == 2 && imm == 0 {
+                        e.const64(0, result);
+                        return Ok(());
+                    }
+                }
                 if w == 3 && is_home_disp(result) {
                     let h = home_idx_of(result);
                     if first_slot == result && index < 5 {
@@ -1773,6 +1871,49 @@ impl Function<'_> {
                     e.copy(a_slot, result);
                 } else {
                     e.put(Shape::ShiftImm, index, w, [a_slot, 0, result, 0], amount as i64, None);
+                }
+            }
+            InstData::Binary {
+                op: op @ (BinaryOp::Udiv | BinaryOp::Urem),
+                args,
+            } if e.const_canary == 0
+                && !is_home_disp(result)
+                && matches!(self.def(e, args[1]), Def::Const(imm) if {
+                    let u = (imm as u64) & (self.ty(args[0]).mask() as u64);
+                    u > 0 && u.is_power_of_two() && (op == BinaryOp::Udiv || imm32((u - 1) as i64).is_some())
+                }) =>
+            {
+                let w = width(self.ty(args[0]))?;
+                let Def::Const(raw) = self.def(e, args[1]) else {
+                    unreachable!("checked")
+                };
+                let u = (raw as u64) & (self.ty(args[0]).mask() as u64);
+                let a_slot = self.v(args[0]);
+                if w == 3
+                    && e.rax != Some(a_slot)
+                    && let Some(reg) = e.find_cached_reg(a_slot)
+                {
+                    e.put(Shape::LoadRaxFromReg, reg, 0, [a_slot, 0, 0, 0], 0, None);
+                }
+                if op == BinaryOp::Udiv {
+                    let k = u.trailing_zeros() as i64;
+                    if k == 0 {
+                        e.copy(a_slot, result);
+                    } else {
+                        e.put(Shape::ShiftImm, 1, w, [a_slot, 0, result, 0], k, None);
+                    }
+                } else {
+                    let mask = (u - 1) as i64;
+                    if mask == 0 {
+                        e.const64(0, result);
+                    } else {
+                        let shape = if i8::try_from(mask).is_ok() {
+                            Shape::BinImm8
+                        } else {
+                            Shape::BinImm
+                        };
+                        e.put(shape, 2, usize::from(w == 3), [a_slot, 0, result, 0], mask, None);
+                    }
                 }
             }
             InstData::Binary { op, args } => {
@@ -1856,7 +1997,7 @@ impl Function<'_> {
                         let rhs_val = if a == self.v(args[0]) { args[1] } else { args[0] };
                         let rhs_r = self.resolve(rhs_val);
                         if e.uses[rhs_r.index()] >= 3 && e.pending != Some(b) && e.rax != Some(b) {
-                            Some(e.load_into_cache(b))
+                            e.load_into_cache(b)
                         } else {
                             None
                         }
@@ -2366,12 +2507,24 @@ impl Function<'_> {
                         COND_NE
                     }
                 };
-                let pending = self.branch(e, code, then_dest);
-                self.edge(e, else_dest, 0, pending.is_none());
-                if let Some((at, call)) = pending {
-                    let here = e.code.len() as u32;
-                    e.patch(at, here);
-                    self.edge(e, call, 0, true);
+                let then_block = self.body.block_call(then_dest).block;
+                let no_edge_args = !self.has_args(then_dest) && !self.has_args(else_dest);
+                if no_edge_args {
+                    e.reg_cache_dirty = 0;
+                    if !e.careless {
+                        e.pending = None;
+                    }
+                }
+                if no_edge_args && Some(then_block) == self.next {
+                    let _ = self.branch(e, code ^ 1, else_dest);
+                } else {
+                    let pending = self.branch(e, code, then_dest);
+                    self.edge(e, else_dest, 0, pending.is_none());
+                    if let Some((at, call)) = pending {
+                        let here = e.code.len() as u32;
+                        e.patch(at, here);
+                        self.edge(e, call, 0, true);
+                    }
                 }
             }
             InstData::Switch { arg, table } => {
@@ -2458,6 +2611,7 @@ impl Function<'_> {
                     e.put(Shape::ArgLoad, REG_RAX, 3, [self.slot(sret), 0, 0, 0], 0, None);
                 }
                 e.pending = None;
+                e.reg_cache_dirty = 0;
                 for h in 0..e.home_count {
                     let save_disp = e.home_save_disps[h];
                     e.put(Shape::RegLoad, 6 + h, 0, [save_disp, 0, 0, 0], 0, None);
@@ -2715,6 +2869,10 @@ thread_local! {
     static EMITTER: std::cell::RefCell<Emitter> = std::cell::RefCell::new(Emitter::new());
 }
 
+pub fn prewarm_hot_stencils() {
+    stencil::prewarm_hot_stencils();
+}
+
 pub fn compile_function(module: &Module, func: FuncId) -> Result<CompiledCode> {
     EMITTER.with(|emitter| {
         let mut e = emitter.borrow_mut();
@@ -2827,31 +2985,41 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     if e.elided_store_stamps.len() < inst_count {
         e.elided_store_stamps.resize(inst_count, 0);
     }
+    let has_slots = !body.slots.is_empty();
     e.stacks.clear();
-    e.slot_escaped.clear();
-    e.slot_escaped.resize(body.slots.len(), false);
-    e.slot_home.clear();
-    e.slot_home.resize(body.slots.len(), u8::MAX);
-    e.slot_home_ok.clear();
-    e.slot_home_ok.resize(body.slots.len(), true);
-    e.slot_accesses.clear();
-    e.slot_accesses.resize(body.slots.len(), 0);
-    e.value_home_read_ok.clear();
-    e.value_home_read_ok.resize(value_count, true);
-    e.value_home_write_ok.clear();
-    e.value_home_write_ok.resize(value_count, false);
-    e.slot_store_blocks.clear();
+    if has_slots {
+        e.slot_escaped.clear();
+        e.slot_escaped.resize(body.slots.len(), false);
+        e.slot_home.clear();
+        e.slot_home.resize(body.slots.len(), u8::MAX);
+        e.slot_home_ok.clear();
+        e.slot_home_ok.resize(body.slots.len(), true);
+        e.slot_accesses.clear();
+        e.slot_accesses.resize(body.slots.len(), 0);
+        e.value_home_read_ok.clear();
+        e.value_home_read_ok.resize(value_count, true);
+        e.value_home_write_ok.clear();
+        e.value_home_write_ok.resize(value_count, false);
+        e.slot_store_blocks.clear();
+        e.slot_store_pairs.clear();
+        e.slot_load_pairs.clear();
+        e.slot_fwd_ranges.clear();
+        e.slot_aliased_stores.clear();
+        e.load_candidates.clear();
+        e.store_candidates.clear();
+    } else {
+        e.load_candidates.clear();
+        e.store_candidates.clear();
+        if e.value_home_read_ok.len() < value_count {
+            e.value_home_read_ok.resize(value_count, true);
+            e.value_home_write_ok.resize(value_count, false);
+        }
+    }
     e.block_has_pred.clear();
     e.block_has_pred.resize(body.blocks.len(), false);
     e.block_succ.clear();
     e.block_succ.resize(body.blocks.len(), u32::MAX);
     e.home_count = 0;
-    e.slot_store_pairs.clear();
-    e.slot_load_pairs.clear();
-    e.slot_fwd_ranges.clear();
-    e.slot_aliased_stores.clear();
-    e.load_candidates.clear();
-    e.store_candidates.clear();
     let serial = e.serial;
     let mut pos = 0u32;
     let mut calls = false;
@@ -3148,6 +3316,152 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.starts.push((e.order.len() as u32, pos + 1));
     if e.dies.len() < pos as usize + 2 {
         e.dies.resize(pos as usize + 2, 0);
+    }
+    let careless = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateKeepIgnoresUses);
+    e.careless = careless;
+    let mut hoisted_insts: [(Inst, Value); 4] = [(Inst(0), Value(0)); 4];
+    let mut hoisted_count = 0usize;
+    let entry_block = body.entry();
+    let has_sret = function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret);
+    if clean_leaf
+        && !calls
+        && !has_invoke
+        && !has_sret
+        && !careless
+        && body.layout.len() >= 2
+        && !e.block_has_pred[entry_block.index()]
+        && body.values.iter().all(|v| !is_wide(v.ty))
+    {
+        if e.block_pos.len() < body.blocks.len() {
+            e.block_pos.resize(body.blocks.len(), u32::MAX);
+        }
+        if e.in_loop_stamps.len() < body.layout.len() {
+            e.in_loop_stamps.resize(body.layout.len(), 0);
+        }
+        if e.inv_ready_stamps.len() < body.values.len() {
+            e.inv_ready_stamps.resize(body.values.len(), 0);
+        }
+        if e.hoisted_stamps.len() < body.insts.len() {
+            e.hoisted_stamps.resize(body.insts.len(), 0);
+        }
+        let mut all_safe = true;
+        for (bpos, block) in body.layout.iter().enumerate() {
+            e.block_pos[block.index()] = bpos as u32;
+            for &inst in &body.blocks[block.index()].insts {
+                let safe = match body.insts[inst.index()] {
+                    InstData::Iconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::Jump { .. }
+                    | InstData::Brif { .. }
+                    | InstData::Return { .. }
+                    | InstData::Icmp { .. }
+                    | InstData::Load { .. }
+                    | InstData::Store { .. }
+                    | InstData::Select { .. } => true,
+                    InstData::Binary { op, .. } => matches!(
+                        op,
+                        BinaryOp::Iadd
+                            | BinaryOp::Isub
+                            | BinaryOp::Band
+                            | BinaryOp::Bor
+                            | BinaryOp::Bxor
+                            | BinaryOp::Imul
+                            | BinaryOp::Ishl
+                            | BinaryOp::Ushr
+                            | BinaryOp::Sshr
+                            | BinaryOp::Rotl
+                            | BinaryOp::Rotr
+                    ),
+                    InstData::Unary { op, .. } => matches!(op, UnaryOp::Ineg | UnaryOp::Bnot),
+                    _ => false,
+                };
+                if !safe {
+                    all_safe = false;
+                    break;
+                }
+            }
+            if !all_safe {
+                break;
+            }
+        }
+        if all_safe {
+            let mut has_loop = false;
+            for (bpos, block) in body.layout.iter().enumerate() {
+                if let Some(&last_inst) = body.blocks[block.index()].insts.last() {
+                    let mut mark_target = |dest: BlockCall| {
+                        let target = body.block_call(dest).block;
+                        let tpos = e.block_pos[target.index()] as usize;
+                        if tpos <= bpos && tpos < body.layout.len() {
+                            has_loop = true;
+                            e.in_loop_stamps[tpos..=bpos].fill(serial);
+                        }
+                    };
+                    match body.insts[last_inst.index()] {
+                        InstData::Jump { dest } => mark_target(dest),
+                        InstData::Brif { then_dest, else_dest, .. } => {
+                            mark_target(then_dest);
+                            mark_target(else_dest);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if has_loop {
+                let inv_limit = if function.sig.returns.len() > 1 { 3 } else { 4 };
+                for &p in &body.blocks[entry_block.index()].params {
+                    if matches!(body.value_type(p), Type::I64 | Type::Ptr) {
+                        e.inv_ready_stamps[p.index()] = serial;
+                    }
+                }
+                for (bpos, block) in body.layout.iter().enumerate() {
+                    if e.in_loop_stamps[bpos] != serial || hoisted_count >= inv_limit {
+                        continue;
+                    }
+                    for &inst in &body.blocks[block.index()].insts {
+                        if hoisted_count >= inv_limit {
+                            break;
+                        }
+                        let [val] = body.inst_results(inst) else { continue };
+                        let val = *val;
+                        if !matches!(body.value_type(val), Type::I64 | Type::Ptr)
+                            || e.uses[val.index()] == 0
+                            || e.def_stamps[val.index()] == serial
+                        {
+                            continue;
+                        }
+                        let is_inv = |v: Value| {
+                            let rv = if has_alias { body.resolve(v) } else { v };
+                            matches!(e.def_of(rv), Def::Const(_)) || e.inv_ready_stamps[rv.index()] == serial
+                        };
+                        let hoistable = match body.insts[inst.index()] {
+                            InstData::Binary {
+                                op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul,
+                                args: [a, b],
+                            } => is_inv(a) && is_inv(b),
+                            InstData::Binary {
+                                op: BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr,
+                                args: [a, b],
+                            } => {
+                                let rb = if has_alias { body.resolve(b) } else { b };
+                                is_inv(a) && matches!(e.def_of(rb), Def::Const(_))
+                            }
+                            InstData::Unary {
+                                op: UnaryOp::Ineg | UnaryOp::Bnot,
+                                arg,
+                            } => is_inv(arg),
+                            _ => false,
+                        };
+                        if hoistable {
+                            hoisted_insts[hoisted_count] = (inst, val);
+                            hoisted_count += 1;
+                            e.inv_ready_stamps[val.index()] = serial;
+                            e.shared[val.index()] = serial;
+                            e.hoisted_stamps[inst.index()] = serial;
+                        }
+                    }
+                }
+            }
+        }
     }
     let early = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateSlotEarlyReuse);
     let mut locals_max = 0i32;
@@ -3462,6 +3776,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.reg_cache = [None; 4];
     e.reg_cache_dirty = 0;
     e.reg_lru = 0;
+    e.pinned_inv_count = 0;
     e.pinned_params = [None; 2];
     let frame_hole = (!e.frameless).then(|| {
         e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
@@ -3504,18 +3819,44 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         }
     }
     e.locs = locs;
-    let careless = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateKeepIgnoresUses);
+    if e.rbp_slots {
+        hoisted_count = 0;
+    }
+    if hoisted_count > 0 {
+        e.epoch += 1;
+        for k in 0..hoisted_count {
+            let (h_inst, h_val) = hoisted_insts[k];
+            e.keep = None;
+            e.fuse = None;
+            e.lone = false;
+            f.prepare(e, h_inst)?;
+            f.inst(e, h_inst)?;
+            let dst = f.slot(h_val);
+            if e.rax != Some(dst) {
+                e.put(Shape::LoadRax, 0, 3, [dst, 0, 0, 0], 0, None);
+            }
+            e.put(Shape::RegCacheStore, k, 0, [0; 4], 0, None);
+            e.reg_cache[k] = Some(dst);
+            e.pinned_inv_count = k + 1;
+        }
+        e.rax = None;
+        e.flags = None;
+        e.pending = None;
+        e.keep = None;
+    }
     for (position, block) in body.layout.iter().enumerate() {
         e.rax = None;
         e.flags = None;
-        e.reg_cache = [None; 4];
-        e.reg_cache_dirty = 0;
+        e.clear_volatile_cache();
         e.reg_lru = 0;
         e.epoch += 1;
         e.block_offsets[block.index()] = e.code.len() as u32;
         f.next = body.layout.get(position + 1).copied();
         let insts = &body.blocks[block.index()].insts;
         for (index, inst) in insts.iter().enumerate() {
+            if hoisted_count > 0 && e.hoisted_stamps[inst.index()] == serial {
+                continue;
+            }
             let results = body.inst_results(*inst);
             let single = match results {
                 [result] => {
@@ -3527,6 +3868,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 _ => false,
             };
             let cache_dirty = !single
+                && e.pinned_inv_count < 4
                 && match results {
                     [result] => {
                         matches!(body.value_type(*result), Type::I64 | Type::Ptr)
