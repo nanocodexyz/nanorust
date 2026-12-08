@@ -14,6 +14,23 @@ use nanorust_x86_64::{CodeReloc, CompiledCode, RelocTarget};
 use stencil::HoleKind;
 
 pub const FRAME_BYTES_MAX: u64 = 1 << 30;
+const HOME_DISP_FIRST: i32 = -1;
+const HOME_DISP_LAST: i32 = -5;
+
+#[inline]
+const fn home_disp(idx: usize) -> i32 {
+    HOME_DISP_FIRST - idx as i32
+}
+
+#[inline]
+const fn is_home_disp(disp: i32) -> bool {
+    disp <= HOME_DISP_FIRST && disp >= HOME_DISP_LAST
+}
+
+#[inline]
+const fn home_idx_of(disp: i32) -> usize {
+    (HOME_DISP_FIRST - disp) as usize
+}
 pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 12;
 pub const TLS_GET_ADDR: &str = "__tls_get_addr";
 pub const SMALL_COPY_BYTES_MAX: i64 = 128;
@@ -410,8 +427,19 @@ struct Emitter {
     block_serial: u32,
     forwarded_stamps: Vec<u32>,
     reg_cache: [Option<i32>; 4],
+    reg_cache_dirty: u8,
     reg_lru: u8,
     pinned_params: [Option<i32>; 2],
+    home_count: usize,
+    home_save_disps: [i32; 5],
+    slot_home: Vec<u8>,
+    slot_home_ok: Vec<bool>,
+    slot_accesses: Vec<u32>,
+    value_home_read_ok: Vec<bool>,
+    value_home_write_ok: Vec<bool>,
+    slot_store_blocks: Vec<(u32, u32, u32)>,
+    block_has_pred: Vec<bool>,
+    block_succ: Vec<u32>,
     slot_escaped: Vec<bool>,
     slot_store_pairs: Vec<(u32, u32)>,
     slot_load_pairs: Vec<(u32, u32)>,
@@ -419,7 +447,7 @@ struct Emitter {
     slot_aliased_stores: Vec<(u32, u32, u32)>,
     stack_addr_stamps: Vec<u32>,
     stack_addr_vals: Vec<(usize, i32)>,
-    load_candidates: Vec<(Value, usize, i32, u32)>,
+    load_candidates: Vec<(Value, usize, i32, u32, u32, bool)>,
     store_candidates: Vec<(Inst, Value, usize, i32, u32, u32)>,
     alias_ok_stamps: Vec<u32>,
     no_keep_stamps: Vec<u32>,
@@ -483,8 +511,19 @@ impl Emitter {
             block_serial: 0,
             forwarded_stamps: Vec::new(),
             reg_cache: [None; 4],
+            reg_cache_dirty: 0,
             reg_lru: 0,
             pinned_params: [None; 2],
+            home_count: 0,
+            home_save_disps: [0; 5],
+            slot_home: Vec::new(),
+            slot_home_ok: Vec::new(),
+            slot_accesses: Vec::new(),
+            value_home_read_ok: Vec::new(),
+            value_home_write_ok: Vec::new(),
+            slot_store_blocks: Vec::new(),
+            block_has_pred: Vec::new(),
+            block_succ: Vec::new(),
             slot_escaped: Vec::new(),
             slot_store_pairs: Vec::new(),
             slot_load_pairs: Vec::new(),
@@ -501,7 +540,15 @@ impl Emitter {
     }
 
     #[inline]
+    fn home_for_slot_disp(&self, disp: i32) -> Option<usize> {
+        self.home_save_disps[..self.home_count].iter().position(|&d| d == disp)
+    }
+
+    #[inline]
     fn find_cached_reg(&self, slot: i32) -> Option<usize> {
+        if is_home_disp(slot) {
+            return Some(6 + home_idx_of(slot));
+        }
         if self.reg_cache[0] == Some(slot) {
             return Some(0);
         }
@@ -525,11 +572,62 @@ impl Emitter {
 
     #[inline]
     fn invalidate_cache_slot(&mut self, disp: i32) {
-        for slot in &mut self.reg_cache {
+        for (idx, slot) in self.reg_cache.iter_mut().enumerate() {
             if let Some(c) = *slot
                 && (c - disp).abs() < 8
             {
                 *slot = None;
+                self.reg_cache_dirty &= !(1u8 << idx);
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_cache_slot(&mut self, idx: usize) {
+        if (self.reg_cache_dirty & (1u8 << idx)) != 0 {
+            self.reg_cache_dirty &= !(1u8 << idx);
+            if let Some(disp) = self.reg_cache[idx] {
+                let disps = [0, 0, disp, 0];
+                let narrow = ((disp.wrapping_add(128)) as u32) < 256;
+                let variant = usize::from(narrow) * stencil::DISP8;
+                let baked = stencil::shared_get(self.frameless && !self.rbp_slots, Shape::RegSave, idx, 0, variant);
+                let base = self.code.len();
+                self.code.extend_from_slice(baked.bytes());
+                for hole in baked.holes() {
+                    let at = base + hole.at as usize;
+                    match hole.kind {
+                        HoleKind::Disp(k) => self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes()),
+                        HoleKind::Disp8(k) => self.code[at] = disps[k as usize] as u8,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_all_dirty_cache(&mut self) {
+        if self.reg_cache_dirty == 0 {
+            return;
+        }
+        for idx in 0..4 {
+            if (self.reg_cache_dirty & (1u8 << idx)) != 0 {
+                self.flush_cache_slot(idx);
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_dirty_if_matches(&mut self, disp: i32) {
+        if self.reg_cache_dirty == 0 || disp == 0 {
+            return;
+        }
+        for idx in 0..4 {
+            if (self.reg_cache_dirty & (1u8 << idx)) != 0
+                && let Some(c) = self.reg_cache[idx]
+                && (c - disp).abs() < 8
+            {
+                self.flush_cache_slot(idx);
             }
         }
     }
@@ -541,19 +639,44 @@ impl Emitter {
                 return idx;
             }
         }
+        for idx in 0..4 {
+            if (self.reg_cache_dirty & (1u8 << idx)) == 0 {
+                return idx;
+            }
+        }
         let pick = self.reg_lru as usize;
         self.reg_lru = (self.reg_lru + 1) & 3;
+        self.flush_cache_slot(pick);
         pick
     }
 
     #[inline]
     fn cache_rax_slot(&mut self, disp: i32) {
-        if self.find_cached_reg(disp).is_some() {
+        if is_home_disp(disp) || self.find_cached_reg(disp).is_some() {
             return;
         }
         let idx = self.pick_cache_slot();
         self.put(Shape::RegCacheStore, idx, 0, [0; 4], 0, None);
         self.reg_cache[idx] = Some(disp);
+        self.reg_cache_dirty &= !(1u8 << idx);
+    }
+
+    #[inline]
+    fn cache_rax_slot_dirty(&mut self, disp: i32) {
+        if is_home_disp(disp) || self.pinned_params[0] == Some(disp) || self.pinned_params[1] == Some(disp) {
+            return;
+        }
+        let idx = if let Some(existing) = self.find_cached_reg(disp)
+            && existing < 4
+        {
+            existing
+        } else {
+            self.pick_cache_slot()
+        };
+        self.pending = None;
+        self.put(Shape::RegCacheStore, idx, 0, [0; 4], 0, None);
+        self.reg_cache[idx] = Some(disp);
+        self.reg_cache_dirty |= 1u8 << idx;
     }
 
     #[inline]
@@ -564,6 +687,7 @@ impl Emitter {
         let idx = self.pick_cache_slot();
         self.put(Shape::LoadCacheReg, idx, 0, [disp, 0, 0, 0], 0, None);
         self.reg_cache[idx] = Some(disp);
+        self.reg_cache_dirty &= !(1u8 << idx);
         idx
     }
 
@@ -578,7 +702,18 @@ impl Emitter {
             disps[0]
         };
         let take = stencil::chain_in(shape, a, b) && self.rax == Some(chain);
-        let preserves_pending = matches!(shape, Shape::StoreSlotImm | Shape::RspStoreImm | Shape::RegCacheStore)
+        let preserves_pending = matches!(
+            shape,
+            Shape::StoreSlotImm
+                | Shape::RspStoreImm
+                | Shape::RegCacheStore
+                | Shape::RegMovImm32
+                | Shape::HomeBinImm8
+                | Shape::HomeBinImm
+                | Shape::HomeCmpReg
+        ) || (matches!(shape, Shape::RegMovReg | Shape::HomeBinReg) && b < 11)
+            || (shape == Shape::RegSave && self.pending != Some(disps[2]))
+            || (shape == Shape::RegLoad && self.pending != Some(disps[0]))
             || (shape == Shape::LoadCacheReg && self.pending != Some(disps[0]))
             || (shape == Shape::Const32 && self.pending != Some(disps[2]))
             || (shape == Shape::Const64 && a == 1 && self.pending != Some(disps[2]))
@@ -601,7 +736,17 @@ impl Emitter {
             self.pending = Some(disps[2]);
         }
         let mut d = disps;
-        if matches!(shape, Shape::LoadRaxFromReg | Shape::RegCacheStore) {
+        if matches!(
+            shape,
+            Shape::LoadRaxFromReg
+                | Shape::RegCacheStore
+                | Shape::RegMovImm32
+                | Shape::RegMovReg
+                | Shape::HomeBinImm8
+                | Shape::HomeBinImm
+                | Shape::HomeBinReg
+                | Shape::HomeCmpReg
+        ) {
             d = [0; 4];
         } else {
             if take || matches!(shape, Shape::ZextRax | Shape::SextRax) {
@@ -675,12 +820,62 @@ impl Emitter {
                 | Shape::Fminmax
                 | Shape::Fcopysign
                 | Shape::UtoF64
-                | Shape::FloatToIntSat
                 | Shape::FloatLoad
                 | Shape::FloatStore
+                | Shape::RegSave
+                | Shape::RegLoad
+                | Shape::RegMovImm32
+                | Shape::RegMovReg
+                | Shape::HomeBinImm8
+                | Shape::HomeBinImm
+                | Shape::HomeBinReg
+                | Shape::HomeCmpReg
         );
+        if self.reg_cache_dirty != 0 {
+            if !cache_safe {
+                self.flush_all_dirty_cache();
+            } else {
+                if matches!(
+                    shape,
+                    Shape::Div
+                        | Shape::MulHi
+                        | Shape::Overflow
+                        | Shape::OverflowFlags
+                        | Shape::Fcopysign
+                        | Shape::Clz
+                        | Shape::Ctz
+                        | Shape::Popcnt
+                        | Shape::FloatToIntSat
+                ) {
+                    self.flush_cache_slot(3);
+                }
+                if !matches!(
+                    shape,
+                    Shape::RegCacheStore
+                        | Shape::LoadRaxFromReg
+                        | Shape::RegSave
+                        | Shape::RegMovImm32
+                        | Shape::RegMovReg
+                        | Shape::HomeBinImm8
+                        | Shape::HomeBinImm
+                        | Shape::HomeBinReg
+                        | Shape::HomeCmpReg
+                ) {
+                    if d[0] != 0 {
+                        self.flush_dirty_if_matches(d[0]);
+                    }
+                    if d[1] != 0 {
+                        self.flush_dirty_if_matches(d[1]);
+                    }
+                    if d[3] != 0 && !matches!(shape, Shape::Load | Shape::Store | Shape::Load128 | Shape::Store128) {
+                        self.flush_dirty_if_matches(d[3]);
+                    }
+                }
+            }
+        }
         if !cache_safe {
             self.reg_cache = [None; 4];
+            self.reg_cache_dirty = 0;
         } else {
             if matches!(
                 shape,
@@ -695,6 +890,7 @@ impl Emitter {
                     | Shape::FloatToIntSat
             ) {
                 self.reg_cache[3] = None;
+                self.reg_cache_dirty &= !(1u8 << 3);
             }
             if matches!(shape, Shape::StoreSlot | Shape::StoreSlotImm) {
                 self.invalidate_cache_slot(disps[0]);
@@ -713,6 +909,13 @@ impl Emitter {
                     | Shape::CmpImm
                     | Shape::CmpImm8
                     | Shape::FloatLoad
+                    | Shape::RegLoad
+                    | Shape::RegMovImm32
+                    | Shape::RegMovReg
+                    | Shape::HomeBinImm8
+                    | Shape::HomeBinImm
+                    | Shape::HomeBinReg
+                    | Shape::HomeCmpReg
             ) {
                 self.invalidate_cache_slot(disps[2]);
             }
@@ -758,19 +961,38 @@ impl Emitter {
             || (matches!(shape, Shape::ArgImm | Shape::ArgStackAddr | Shape::ArgLoad) && a < 6)
             || (matches!(shape, Shape::Copy128 | Shape::Load128 | Shape::Zero128)
                 && !matches!(self.rax, Some(r) if r == disps[2] || r == disps[2].wrapping_add(8)))
+            || (shape == Shape::RegSave && self.rax != Some(disps[2]))
+            || matches!(shape, Shape::HomeCmpReg)
         {
             self.rax
+        } else if shape == Shape::RegMovReg && a >= 6 && b == 11 {
+            Some(home_disp(a - 6))
+        } else if matches!(shape, Shape::RegLoad | Shape::RegMovImm32 | Shape::RegMovReg) && a >= 6 {
+            let modified = home_disp(a - 6);
+            if self.rax == Some(modified) { None } else { self.rax }
+        } else if matches!(shape, Shape::HomeBinImm8 | Shape::HomeBinImm) {
+            let modified = home_disp(b);
+            if self.rax == Some(modified) { None } else { self.rax }
+        } else if shape == Shape::HomeBinReg {
+            let modified = home_disp(a % 5);
+            if self.rax == Some(modified) { None } else { self.rax }
         } else {
             None
         };
         let baked = stencil::shared_get(self.frameless && !self.rbp_slots, shape, a, b, variant);
         let base = self.code.len();
-        self.code.extend_from_slice(&baked.bytes);
-        for hole in &baked.holes {
+        self.code.extend_from_slice(baked.bytes());
+        for hole in baked.holes() {
             let at = base + hole.at as usize;
             match hole.kind {
-                HoleKind::Disp(k) => self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes()),
-                HoleKind::Disp8(k) => self.code[at] = disps[k as usize] as u8,
+                HoleKind::Disp(k) => {
+                    debug_assert!(!is_home_disp(disps[k as usize]), "home disp leaked into memory hole");
+                    self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes());
+                }
+                HoleKind::Disp8(k) => {
+                    debug_assert!(!is_home_disp(disps[k as usize]), "home disp leaked into memory hole");
+                    self.code[at] = disps[k as usize] as u8;
+                }
                 HoleKind::Imm32 => self.code[at..at + 4].copy_from_slice(&(imm as i32).to_le_bytes()),
                 HoleKind::Imm64 => self.code[at..at + 8].copy_from_slice(&imm.to_le_bytes()),
                 HoleKind::Imm16 => self.code[at..at + 2].copy_from_slice(&(imm as u16).to_le_bytes()),
@@ -799,6 +1021,7 @@ impl Emitter {
         if let Some(pending) = self.pending.take() {
             self.spill(pending);
         }
+        self.flush_all_dirty_cache();
     }
 
     fn def_of(&self, value: Value) -> Def {
@@ -820,6 +1043,7 @@ impl Emitter {
         if cond.is_none() {
             self.rax = None;
             self.reg_cache = [None; 4];
+            self.reg_cache_dirty = 0;
         }
         at
     }
@@ -949,7 +1173,18 @@ impl Function<'_> {
             Def::Stack(disp) => e.put(Shape::StackAddr, 0, 0, [disp, 0, to, 0], 0, None),
             Def::Add(base, delta) => {
                 self.materialize(e, base);
-                e.put(Shape::BinImm, 0, 1, [self.slot(base), 0, to, 0], i64::from(delta), None);
+                let base_slot = self.slot(base);
+                if e.rax != Some(base_slot)
+                    && let Some(reg) = e.find_cached_reg(base_slot)
+                {
+                    e.put(Shape::LoadRaxFromReg, reg, 0, [base_slot, 0, 0, 0], 0, None);
+                }
+                let shape = if i8::try_from(delta).is_ok() {
+                    Shape::BinImm8
+                } else {
+                    Shape::BinImm
+                };
+                e.put(shape, 0, 1, [base_slot, 0, to, 0], i64::from(delta), None);
             }
             Def::None => unreachable!("only deferred values are put"),
         }
@@ -1093,8 +1328,13 @@ impl Function<'_> {
             InstData::Brif { cond, .. } => operands[0] = Some(cond),
             InstData::Switch { arg, .. } => operands[0] = Some(arg),
             InstData::Load { .. } => {}
-            InstData::Store { args, .. } => {
-                if !is_wide(self.ty(args[0])) && !matches!(self.def(e, args[0]), Def::Const(imm) if imm32(imm).is_some()) {
+            InstData::Store { offset, args, .. } => {
+                let skip_add = matches!(
+                    (self.addr(e, args[1], offset), self.def(e, args[0])),
+                    (Addr::Slot(disp), Def::Add(base, _))
+                        if e.home_for_slot_disp(disp).is_some_and(|h| self.v(base) == home_disp(h))
+                );
+                if !skip_add && !is_wide(self.ty(args[0])) && !matches!(self.def(e, args[0]), Def::Const(imm) if imm32(imm).is_some()) {
                     operands[1] = Some(args[0]);
                 }
             }
@@ -1215,6 +1455,14 @@ impl Function<'_> {
                 if e.pending == Some(from) {
                     e.pending = None;
                 }
+                e.put(Shape::ArgFromRax, reg, 0, [0; 4], 0, None);
+            }
+            return Ok(());
+        }
+        if is_home_disp(from) && kind == 3 {
+            let hreg = 6 + home_idx_of(from);
+            e.put(Shape::LoadRaxFromReg, hreg, 0, [from, 0, 0, 0], 0, None);
+            if reg != REG_RAX {
                 e.put(Shape::ArgFromRax, reg, 0, [0; 4], 0, None);
             }
             return Ok(());
@@ -1445,6 +1693,30 @@ impl Function<'_> {
                 let (index, imm, first) = self.bin_imm(e, op, args).expect("checked");
                 let w = width(self.ty(first))?;
                 let first_slot = self.v(first);
+                if w == 3 && is_home_disp(result) {
+                    let h = home_idx_of(result);
+                    if first_slot == result && index < 5 {
+                        let shape = if i8::try_from(imm).is_ok() {
+                            Shape::HomeBinImm8
+                        } else {
+                            Shape::HomeBinImm
+                        };
+                        e.put(shape, index, h, [0; 4], imm, None);
+                        return Ok(());
+                    }
+                    if e.rax != Some(first_slot)
+                        && let Some(reg) = e.find_cached_reg(first_slot)
+                    {
+                        e.put(Shape::LoadRaxFromReg, reg, 0, [first_slot, 0, 0, 0], 0, None);
+                    }
+                    let saved_keep = e.keep.replace(result);
+                    let shape = if i8::try_from(imm).is_ok() { Shape::BinImm8 } else { Shape::BinImm };
+                    e.put(shape, index, 1, [first_slot, 0, result, 0], imm, None);
+                    e.keep = saved_keep;
+                    e.pending = None;
+                    e.put(Shape::RegMovReg, 6 + h, 11, [0; 4], 0, None);
+                    return Ok(());
+                }
                 if w == 3
                     && e.rax != Some(first_slot)
                     && let Some(reg) = e.find_cached_reg(first_slot)
@@ -1461,6 +1733,15 @@ impl Function<'_> {
                     && let Some(reg) = e.find_cached_reg(first_slot)
                 {
                     e.put(Shape::LoadRaxFromReg, reg, 0, [first_slot, 0, 0, 0], 0, None);
+                }
+                if is_home_disp(result) {
+                    let h = home_idx_of(result);
+                    let saved_keep = e.keep.replace(result);
+                    e.put(Shape::BinImm64, index, 0, [first_slot, 0, result, 0], imm, None);
+                    e.keep = saved_keep;
+                    e.pending = None;
+                    e.put(Shape::RegMovReg, 6 + h, 11, [0; 4], 0, None);
+                    return Ok(());
                 }
                 e.put(Shape::BinImm64, index, 0, [first_slot, 0, result, 0], imm, None);
             }
@@ -1481,10 +1762,17 @@ impl Function<'_> {
                     BinaryOp::Rotl => 3,
                     _ => 4,
                 };
+                let a_slot = self.v(args[0]);
+                if w == 3
+                    && e.rax != Some(a_slot)
+                    && let Some(reg) = e.find_cached_reg(a_slot)
+                {
+                    e.put(Shape::LoadRaxFromReg, reg, 0, [a_slot, 0, 0, 0], 0, None);
+                }
                 if amount == 0 {
-                    e.copy(self.v(args[0]), result);
+                    e.copy(a_slot, result);
                 } else {
-                    e.put(Shape::ShiftImm, index, w, [self.v(args[0]), 0, result, 0], amount as i64, None);
+                    e.put(Shape::ShiftImm, index, w, [a_slot, 0, result, 0], amount as i64, None);
                 }
             }
             InstData::Binary { op, args } => {
@@ -1494,13 +1782,6 @@ impl Function<'_> {
                     op,
                     BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul
                 );
-                if commutative
-                    && a != b
-                    && e.rax != Some(a)
-                    && (e.rax == Some(b) || (w == 3 && e.find_cached_reg(a).is_some() && e.find_cached_reg(b).is_none()))
-                {
-                    (a, b) = (b, a);
-                }
                 let bin_idx = match op {
                     BinaryOp::Iadd => Some(0),
                     BinaryOp::Isub => Some(1),
@@ -1510,6 +1791,57 @@ impl Function<'_> {
                     BinaryOp::Imul => Some(5),
                     _ => None,
                 };
+                if w == 3
+                    && is_home_disp(result)
+                    && let Some(idx) = bin_idx
+                {
+                    let h = home_idx_of(result);
+                    if commutative && b == result && a != result {
+                        (a, b) = (b, a);
+                    }
+                    if a == result {
+                        if e.rax == Some(b) {
+                            if e.pending == Some(b) {
+                                e.pending = None;
+                            }
+                            e.put(Shape::HomeBinReg, idx * 5 + h, 11, [0; 4], 0, None);
+                            return Ok(());
+                        }
+                        if let Some(rreg) = e.find_cached_reg(b) {
+                            e.put(Shape::HomeBinReg, idx * 5 + h, rreg, [0; 4], 0, None);
+                            return Ok(());
+                        }
+                    }
+                    if commutative
+                        && a != b
+                        && e.rax != Some(a)
+                        && (e.rax == Some(b) || (e.find_cached_reg(a).is_some() && e.find_cached_reg(b).is_none()))
+                    {
+                        (a, b) = (b, a);
+                    }
+                    if e.rax != Some(a)
+                        && let Some(lreg) = e.find_cached_reg(a)
+                    {
+                        e.put(Shape::LoadRaxFromReg, lreg, 0, [a, 0, 0, 0], 0, None);
+                    }
+                    let saved_keep = e.keep.replace(result);
+                    if let Some(rreg) = e.find_cached_reg(b) {
+                        e.put(Shape::BinReg, idx, rreg, [a, 0, result, 0], 0, None);
+                    } else {
+                        e.put(Shape::Bin, idx, 1, [a, b, result, 0], 0, None);
+                    }
+                    e.keep = saved_keep;
+                    e.pending = None;
+                    e.put(Shape::RegMovReg, 6 + h, 11, [0; 4], 0, None);
+                    return Ok(());
+                }
+                if commutative
+                    && a != b
+                    && e.rax != Some(a)
+                    && (e.rax == Some(b) || (w == 3 && e.find_cached_reg(a).is_some() && e.find_cached_reg(b).is_none()))
+                {
+                    (a, b) = (b, a);
+                }
                 if w == 3
                     && let Some(idx) = bin_idx
                 {
@@ -1621,13 +1953,20 @@ impl Function<'_> {
                 let only = fused && e.lone;
                 match self.cmp_imm(e, w, index, args[1]) {
                     Some(imm) => {
+                        let lhs = self.v(args[0]);
+                        if w == 3
+                            && e.rax != Some(lhs)
+                            && let Some(lreg) = e.find_cached_reg(lhs)
+                        {
+                            e.put(Shape::LoadRaxFromReg, lreg, 0, [lhs, 0, 0, 0], 0, None);
+                        }
                         let shape = match (only, i8::try_from(imm).is_ok()) {
                             (true, true) => Shape::IcmpImmFlags8,
                             (true, false) => Shape::IcmpImmFlags,
                             (false, true) => Shape::IcmpImm8,
                             (false, false) => Shape::IcmpImm,
                         };
-                        e.put(shape, index, w, [self.v(args[0]), 0, result, 0], imm, None);
+                        e.put(shape, index, w, [lhs, 0, result, 0], imm, None);
                         if fused {
                             e.flags = Some(stencil::CONDS[index].code());
                         }
@@ -1638,6 +1977,13 @@ impl Function<'_> {
                             (a, b, index) = (b, a, cond_index(swap_cond(cond)));
                         }
                         if only && w == 3 {
+                            if is_home_disp(a)
+                                && let Some(rreg) = e.find_cached_reg(b)
+                            {
+                                e.put(Shape::HomeCmpReg, home_idx_of(a), rreg, [0; 4], 0, None);
+                                e.flags = Some(stencil::CONDS[index].code());
+                                return Ok(());
+                            }
                             if e.rax != Some(a)
                                 && let Some(lreg) = e.find_cached_reg(a)
                             {
@@ -1648,6 +1994,12 @@ impl Function<'_> {
                                 e.flags = Some(stencil::CONDS[index].code());
                                 return Ok(());
                             }
+                        }
+                        if w == 3 && is_home_disp(b) && !is_home_disp(a) {
+                            (a, b, index) = (b, a, cond_index(swap_cond(cond)));
+                        }
+                        if w == 3 && is_home_disp(a) && e.rax != Some(a) {
+                            e.put(Shape::LoadRaxFromReg, 6 + home_idx_of(a), 0, [a, 0, 0, 0], 0, None);
                         }
                         let shape = if only { Shape::IcmpFlags } else { Shape::Icmp };
                         e.put(shape, index, w, [a, b, result, 0], 0, None);
@@ -1833,7 +2185,18 @@ impl Function<'_> {
                 }
                 let w = width(ty)?;
                 match self.addr(e, addr, offset) {
-                    Addr::Slot(disp) => e.put(Shape::LoadSlot, 0, w, [disp, 0, result, 0], 0, None),
+                    Addr::Slot(disp) => {
+                        if let Some(h) = e.home_for_slot_disp(disp) {
+                            if e.keep == Some(result) {
+                                e.put(Shape::LoadRaxFromReg, 6 + h, 0, [result, 0, 0, 0], 0, None);
+                                e.pending = Some(result);
+                            } else {
+                                e.put(Shape::RegSave, 6 + h, 0, [0, 0, result, 0], 0, None);
+                            }
+                        } else {
+                            e.put(Shape::LoadSlot, 0, w, [disp, 0, result, 0], 0, None);
+                        }
+                    }
                     Addr::Base(base, offset) => e.put(
                         Shape::Load,
                         usize::from(offset == 0),
@@ -1866,16 +2229,54 @@ impl Function<'_> {
                     _ => None,
                 };
                 match (self.addr(e, args[1], offset), value) {
-                    (Addr::Slot(disp), Some(imm)) => e.put(Shape::StoreSlotImm, 0, w, [disp, 0, 0, 0], i64::from(imm), None),
-                    (Addr::Slot(disp), None) => {
-                        let src_slot = self.v(args[0]);
-                        if w == 3
-                            && e.rax != Some(src_slot)
-                            && let Some(reg) = e.find_cached_reg(src_slot)
-                        {
-                            e.put(Shape::LoadRaxFromReg, reg, 0, [src_slot, 0, 0, 0], 0, None);
+                    (Addr::Slot(disp), Some(imm)) => {
+                        if let Some(h) = e.home_for_slot_disp(disp) {
+                            let mode = if imm == 0 {
+                                0
+                            } else if imm > 0 {
+                                1
+                            } else {
+                                2
+                            };
+                            e.put(Shape::RegMovImm32, 6 + h, mode, [0; 4], i64::from(imm), None);
+                        } else {
+                            e.put(Shape::StoreSlotImm, 0, w, [disp, 0, 0, 0], i64::from(imm), None);
                         }
-                        e.put(Shape::StoreSlot, 0, w, [disp, src_slot, 0, 0], 0, None);
+                    }
+                    (Addr::Slot(disp), None) => {
+                        if let Some(h) = e.home_for_slot_disp(disp) {
+                            if let Def::Add(base, delta) = self.def(e, args[0])
+                                && self.v(base) == home_disp(h)
+                            {
+                                let shape = if i8::try_from(delta).is_ok() {
+                                    Shape::HomeBinImm8
+                                } else {
+                                    Shape::HomeBinImm
+                                };
+                                e.put(shape, 0, h, [0; 4], i64::from(delta), None);
+                            } else {
+                                let src_slot = self.v(args[0]);
+                                if e.rax == Some(src_slot) {
+                                    if e.pending == Some(src_slot) {
+                                        e.pending = None;
+                                    }
+                                    e.put(Shape::RegMovReg, 6 + h, 11, [0; 4], 0, None);
+                                } else if let Some(reg) = e.find_cached_reg(src_slot) {
+                                    e.put(Shape::RegMovReg, 6 + h, reg, [0; 4], 0, None);
+                                } else {
+                                    e.put(Shape::RegLoad, 6 + h, 0, [src_slot, 0, 0, 0], 0, None);
+                                }
+                            }
+                        } else {
+                            let src_slot = self.v(args[0]);
+                            if w == 3
+                                && e.rax != Some(src_slot)
+                                && let Some(reg) = e.find_cached_reg(src_slot)
+                            {
+                                e.put(Shape::LoadRaxFromReg, reg, 0, [src_slot, 0, 0, 0], 0, None);
+                            }
+                            e.put(Shape::StoreSlot, 0, w, [disp, src_slot, 0, 0], 0, None);
+                        }
                     }
                     (Addr::Base(base, offset), Some(imm)) => e.put(
                         Shape::StoreImm,
@@ -2057,6 +2458,10 @@ impl Function<'_> {
                     e.put(Shape::ArgLoad, REG_RAX, 3, [self.slot(sret), 0, 0, 0], 0, None);
                 }
                 e.pending = None;
+                for h in 0..e.home_count {
+                    let save_disp = e.home_save_disps[h];
+                    e.put(Shape::RegLoad, 6 + h, 0, [save_disp, 0, 0, 0], 0, None);
+                }
                 if e.frameless {
                     e.code.push(RET);
                     e.rax = None;
@@ -2425,6 +2830,22 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.stacks.clear();
     e.slot_escaped.clear();
     e.slot_escaped.resize(body.slots.len(), false);
+    e.slot_home.clear();
+    e.slot_home.resize(body.slots.len(), u8::MAX);
+    e.slot_home_ok.clear();
+    e.slot_home_ok.resize(body.slots.len(), true);
+    e.slot_accesses.clear();
+    e.slot_accesses.resize(body.slots.len(), 0);
+    e.value_home_read_ok.clear();
+    e.value_home_read_ok.resize(value_count, true);
+    e.value_home_write_ok.clear();
+    e.value_home_write_ok.resize(value_count, false);
+    e.slot_store_blocks.clear();
+    e.block_has_pred.clear();
+    e.block_has_pred.resize(body.blocks.len(), false);
+    e.block_succ.clear();
+    e.block_succ.resize(body.blocks.len(), u32::MAX);
+    e.home_count = 0;
     e.slot_store_pairs.clear();
     e.slot_load_pairs.clear();
     e.slot_fwd_ranges.clear();
@@ -2434,19 +2855,46 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     let serial = e.serial;
     let mut pos = 0u32;
     let mut calls = false;
+    let mut has_invoke = false;
     let mut clean_leaf = true;
     let mut outgoing_align = 16u32;
     for block in &body.layout {
         e.block_serial = e.block_serial.wrapping_add(1).max(1);
         e.starts.push((e.order.len() as u32, pos + 1));
         let here = e.block_serial;
-        for param in &body.blocks[block.index()].params {
+        let block_idx = block.index();
+        for param in &body.blocks[block_idx].params {
             e.shared[param.index()] = serial;
             e.order.push(*param);
         }
-        for inst in &body.blocks[block.index()].insts {
+        let block_insts = &body.blocks[block_idx].insts;
+        for (inst_pos_in_block, inst) in block_insts.iter().enumerate() {
             pos += 1;
             let inst_data = body.insts[inst.index()];
+            match inst_data {
+                InstData::Jump { dest } => {
+                    let dst = body.block_call(dest).block.index();
+                    e.block_has_pred[dst] = true;
+                    e.block_succ[block_idx] = dst as u32;
+                }
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    e.block_has_pred[body.block_call(then_dest).block.index()] = true;
+                    e.block_has_pred[body.block_call(else_dest).block.index()] = true;
+                }
+                InstData::Switch { table, .. } => {
+                    let sw = &body.jump_tables[table.index()];
+                    e.block_has_pred[body.block_call(sw.default).block.index()] = true;
+                    for &(_, call) in &sw.cases {
+                        e.block_has_pred[body.block_call(call).block.index()] = true;
+                    }
+                }
+                InstData::Invoke { normal, cleanup, .. } => {
+                    has_invoke = true;
+                    e.block_has_pred[body.block_call(normal).block.index()] = true;
+                    e.block_has_pred[body.block_call(cleanup).block.index()] = true;
+                }
+                _ => {}
+            }
             if let InstData::Call { callee, .. } | InstData::Invoke { callee, .. } = inst_data {
                 let sig = match callee {
                     Callee::Direct(target) => &module.func(target).sig,
@@ -2528,6 +2976,34 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                         e.slot_escaped[slot_idx] = true;
                     }
                 }
+                if e.value_home_read_ok[value.index()] {
+                    let read_ok = match inst_data {
+                        InstData::Binary {
+                            op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul,
+                            args,
+                        } => matches!(body.value_type(args[0]), Type::I64 | Type::Ptr),
+                        InstData::Binary {
+                            op: BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr,
+                            args,
+                        } => {
+                            let lhs = if has_alias { body.resolve(args[0]) } else { args[0] };
+                            let rhs = if has_alias { body.resolve(args[1]) } else { args[1] };
+                            matches!(body.value_type(lhs), Type::I64 | Type::Ptr) && value == lhs && matches!(e.def_of(rhs), Def::Const(_))
+                        }
+                        InstData::Icmp { args, .. } => {
+                            let ty_ok = matches!(body.value_type(args[0]), Type::I64 | Type::Ptr);
+                            let fused_next = block_insts
+                                .get(inst_pos_in_block + 1)
+                                .is_some_and(|next| matches!(body.insts[next.index()], InstData::Brif { .. }));
+                            ty_ok && fused_next
+                        }
+                        InstData::Return { .. } => matches!(body.value_type(value), Type::I64 | Type::Ptr),
+                        _ => false,
+                    };
+                    if !read_ok {
+                        e.value_home_read_ok[value.index()] = false;
+                    }
+                }
             });
             let results = body.inst_results(*inst);
             if clean_leaf {
@@ -2562,6 +3038,17 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 )
             {
                 e.alias_ok_stamps[res.index()] = serial;
+                if matches!(body.value_type(*res), Type::I64 | Type::Ptr)
+                    && matches!(
+                        inst_data,
+                        InstData::Binary {
+                            op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul,
+                            ..
+                        }
+                    )
+                {
+                    e.value_home_write_ok[res.index()] = true;
+                }
             }
             match inst_data {
                 InstData::Store { flags, offset, args } if !flags.volatile => {
@@ -2569,9 +3056,16 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     if e.stack_addr_stamps[r_addr.index()] == serial {
                         let (slot_idx, base_off) = e.stack_addr_vals[r_addr.index()];
                         e.slot_store_pairs.push((slot_idx as u32, pos));
+                        e.slot_store_blocks.push((slot_idx as u32, pos, block_idx as u32));
                         let r_val = if has_alias { body.resolve(args[0]) } else { args[0] };
+                        let total_off_opt = i32::try_from(i64::from(base_off) + i64::from(offset)).ok();
+                        if matches!(body.value_type(r_val), Type::I64 | Type::Ptr) && total_off_opt == Some(0) {
+                            e.slot_accesses[slot_idx] += 1;
+                        } else {
+                            e.slot_home_ok[slot_idx] = false;
+                        }
                         if matches!(body.value_type(r_val), Type::I64 | Type::Ptr | Type::F64)
-                            && let Ok(total_off) = i32::try_from(i64::from(base_off) + i64::from(offset))
+                            && let Some(total_off) = total_off_opt
                             && total_off >= 0
                             && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
                             && body.slots[slot_idx].align <= 16
@@ -2585,13 +3079,20 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     if e.stack_addr_stamps[r_addr.index()] == serial {
                         let (slot_idx, base_off) = e.stack_addr_vals[r_addr.index()];
                         e.slot_load_pairs.push((slot_idx as u32, pos));
+                        let total_off_opt = i32::try_from(i64::from(base_off) + i64::from(offset)).ok();
+                        if matches!(ty, Type::I64 | Type::Ptr) && total_off_opt == Some(0) {
+                            e.slot_accesses[slot_idx] += 1;
+                        } else {
+                            e.slot_home_ok[slot_idx] = false;
+                        }
                         if matches!(ty, Type::I64 | Type::Ptr | Type::F64)
-                            && let Ok(total_off) = i32::try_from(i64::from(base_off) + i64::from(offset))
+                            && let Some(total_off) = total_off_opt
                             && total_off >= 0
                             && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
                             && body.slots[slot_idx].align <= 16
                         {
-                            e.load_candidates.push((results[0], slot_idx, total_off, pos));
+                            e.load_candidates
+                                .push((results[0], slot_idx, total_off, pos, block_idx as u32, inst_pos_in_block == 0));
                         }
                     }
                 }
@@ -2719,10 +3220,79 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     for &(value, stack, offset) in &e.stacks {
         e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
     }
+    if !early && !e.rbp_slots && !has_invoke {
+        let mut best: [(u32, usize); 5] = [(0, usize::MAX); 5];
+        for (slot_idx, slot) in body.slots.iter().enumerate() {
+            if e.slot_escaped[slot_idx]
+                || !e.slot_home_ok[slot_idx]
+                || slot.size != 8
+                || slot.align > 8
+                || frame.slots[slot_idx].1 != 0
+                || e.slot_accesses[slot_idx] < 2
+            {
+                continue;
+            }
+            let score = e.slot_accesses[slot_idx];
+            for pos_idx in 0..5 {
+                if score > best[pos_idx].0 || (score == best[pos_idx].0 && slot_idx < best[pos_idx].1) {
+                    for shift in (pos_idx + 1..5).rev() {
+                        best[shift] = best[shift - 1];
+                    }
+                    best[pos_idx] = (score, slot_idx);
+                    break;
+                }
+            }
+        }
+        for &(score, slot_idx) in &best {
+            if score == 0 || slot_idx == usize::MAX {
+                break;
+            }
+            let h = e.home_count;
+            e.slot_home[slot_idx] = h as u8;
+            e.home_save_disps[h] = frame.slots[slot_idx].0;
+            e.home_count += 1;
+        }
+    }
     if !early {
+        let entry_idx = body.entry().index() as u32;
+        let entry_no_pred = !e.block_has_pred[entry_idx as usize];
         for i in 0..e.load_candidates.len() {
-            let (value, slot_idx, total_off, born_pos) = e.load_candidates[i];
-            if e.slot_escaped[slot_idx] || e.shared[value.index()] == serial || e.uses[value.index()] == 0 || frame.slots[slot_idx].1 != 0 {
+            let (value, slot_idx, total_off, born_pos, load_block, is_head) = e.load_candidates[i];
+            if e.slot_escaped[slot_idx] || e.uses[value.index()] == 0 || frame.slots[slot_idx].1 != 0 {
+                continue;
+            }
+            let home_reg = e.slot_home[slot_idx];
+            if home_reg < 5 {
+                if !e.value_home_read_ok[value.index()] || total_off != 0 {
+                    continue;
+                }
+                let last_pos = e.last[value.index()];
+                let target_slot = slot_idx as u32;
+                let ok = if e.shared[value.index()] != serial {
+                    !e.slot_store_pairs
+                        .iter()
+                        .any(|&(s, p)| s == target_slot && p > born_pos && p < last_pos)
+                } else {
+                    is_head
+                        && entry_no_pred
+                        && e.slot_store_blocks.iter().all(|&(s, store_pos, store_block)| {
+                            if s != target_slot {
+                                return true;
+                            }
+                            if store_block == entry_idx && store_block != load_block {
+                                return true;
+                            }
+                            e.block_succ[store_block as usize] == load_block && store_pos > last_pos
+                        })
+                };
+                if ok {
+                    slots[value.index()] = home_disp(home_reg as usize);
+                    e.forwarded_stamps[value.index()] = serial;
+                    e.slot_fwd_ranges.push((target_slot, born_pos, last_pos));
+                }
+                continue;
+            }
+            if e.shared[value.index()] == serial {
                 continue;
             }
             let last_pos = e.last[value.index()];
@@ -2751,6 +3321,10 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 || e.forwarded_stamps[val.index()] == serial
                 || e.alias_ok_stamps[val.index()] != serial
             {
+                continue;
+            }
+            let home_reg = e.slot_home[slot_idx];
+            if home_reg < 5 && (!e.value_home_write_ok[val.index()] || total_off != 0) {
                 continue;
             }
             let def_pos = e.born[val.index()];
@@ -2786,7 +3360,70 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             if has_alias_overlap {
                 continue;
             }
-            if let Some(disp) = frame.slots[slot_idx].0.checked_add(total_off) {
+            if home_reg < 5 {
+                let hdisp = home_disp(home_reg as usize);
+                slots[val.index()] = hdisp;
+                e.no_keep_stamps[val.index()] = serial;
+                e.elided_store_stamps[store_inst.index()] = serial;
+                let mut chain_start = def_pos;
+                if let ValueDef::Result(val_inst, _) = body.values[val.index()].def
+                    && let InstData::Binary { op, args: [x, y] } = body.insts[val_inst.index()]
+                {
+                    let rx = if has_alias { body.resolve(x) } else { x };
+                    let ry = if has_alias { body.resolve(y) } else { y };
+                    let comm = matches!(
+                        op,
+                        BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul
+                    );
+                    let candidates = if comm { [Some(rx), Some(ry)] } else { [Some(rx), None] };
+                    for cand in candidates.into_iter().flatten() {
+                        if e.uses[cand.index()] == 1
+                            && e.shared[cand.index()] != serial
+                            && e.home[cand.index()] == store_block_serial
+                            && e.def_stamps[cand.index()] != serial
+                            && e.forwarded_stamps[cand.index()] != serial
+                            && e.value_home_write_ok[cand.index()]
+                            && e.born[cand.index()] < def_pos
+                            && let ValueDef::Result(c_inst, _) = body.values[cand.index()].def
+                            && let InstData::Binary { op: c_op, args: [ca, cb] } = body.insts[c_inst.index()]
+                        {
+                            let rca = if has_alias { body.resolve(ca) } else { ca };
+                            let rcb = if has_alias { body.resolve(cb) } else { cb };
+                            let c_comm = matches!(
+                                c_op,
+                                BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul
+                            );
+                            let reads_home = slots[rca.index()] == hdisp || (c_comm && slots[rcb.index()] == hdisp);
+                            if reads_home {
+                                let c_pos = e.born[cand.index()];
+                                let safe_mid = !e
+                                    .slot_store_pairs
+                                    .iter()
+                                    .any(|&(s, p)| s == target_slot && p >= c_pos && p < store_pos)
+                                    && !e
+                                        .slot_load_pairs
+                                        .iter()
+                                        .any(|&(s, p)| s == target_slot && p > c_pos && p < store_pos)
+                                    && !e
+                                        .slot_fwd_ranges
+                                        .iter()
+                                        .any(|&(s, fb, fl)| s == target_slot && fb < store_pos && fl > c_pos)
+                                    && !e
+                                        .slot_aliased_stores
+                                        .iter()
+                                        .any(|&(s, ad, ast)| s == target_slot && ad < store_pos && ast > c_pos);
+                                if safe_mid {
+                                    slots[cand.index()] = hdisp;
+                                    e.no_keep_stamps[cand.index()] = serial;
+                                    chain_start = c_pos;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                e.slot_aliased_stores.push((target_slot, chain_start, store_pos));
+            } else if let Some(disp) = frame.slots[slot_idx].0.checked_add(total_off) {
                 slots[val.index()] = disp;
                 e.no_keep_stamps[val.index()] = serial;
                 e.elided_store_stamps[store_inst.index()] = serial;
@@ -2810,6 +3447,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         slots,
     };
     e.code.clear();
+    e.code.reserve(inst_count.saturating_mul(16));
     e.relocs.clear();
     e.fixups.clear();
     e.calls.clear();
@@ -2822,6 +3460,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.pending = None;
     e.keep = None;
     e.reg_cache = [None; 4];
+    e.reg_cache_dirty = 0;
     e.reg_lru = 0;
     e.pinned_params = [None; 2];
     let frame_hole = (!e.frameless).then(|| {
@@ -2832,6 +3471,10 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         }
         hole
     });
+    for h in 0..e.home_count {
+        let save_disp = e.home_save_disps[h];
+        e.put(Shape::RegSave, 6 + h, 0, [0, 0, save_disp, 0], 0, None);
+    }
     let incoming = if e.frameless { 8 } else { 16 };
     let mut locs = std::mem::take(&mut e.locs);
     classify(&function.sig.params, INT_ARG_REGS, FLOAT_ARG_REGS, &mut locs);
@@ -2866,6 +3509,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.rax = None;
         e.flags = None;
         e.reg_cache = [None; 4];
+        e.reg_cache_dirty = 0;
         e.reg_lru = 0;
         e.epoch += 1;
         e.block_offsets[block.index()] = e.code.len() as u32;
@@ -2882,7 +3526,37 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 }
                 _ => false,
             };
-            e.keep = single.then(|| f.slot(results[0]));
+            let cache_dirty = !single
+                && match results {
+                    [result] => {
+                        matches!(body.value_type(*result), Type::I64 | Type::Ptr)
+                            && e.uses[result.index()] >= 2
+                            && e.shared[result.index()] != serial
+                            && e.def_stamps[result.index()] != serial
+                            && e.no_keep_stamps[result.index()] != serial
+                            && e.forwarded_stamps[result.index()] != serial
+                            && !is_home_disp(f.slot(*result))
+                            && matches!(
+                                body.insts[inst.index()],
+                                InstData::Binary {
+                                    op: BinaryOp::Iadd
+                                        | BinaryOp::Isub
+                                        | BinaryOp::Band
+                                        | BinaryOp::Bor
+                                        | BinaryOp::Bxor
+                                        | BinaryOp::Imul
+                                        | BinaryOp::Ishl
+                                        | BinaryOp::Ushr
+                                        | BinaryOp::Sshr
+                                        | BinaryOp::Rotl
+                                        | BinaryOp::Rotr,
+                                    ..
+                                }
+                            )
+                    }
+                    _ => false,
+                };
+            e.keep = (single || cache_dirty).then(|| f.slot(results[0]));
             let mut lone = single;
             e.fuse = match (body.insts[inst.index()], insts.get(index + 1).map(|next| body.insts[next.index()])) {
                 (InstData::Icmp { args, .. }, Some(InstData::Brif { cond, .. })) if body.value_type(args[0]) != Type::I128 => {
@@ -2910,7 +3584,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 && e.forwarded_stamps[result.index()] != serial
             {
                 let dst = f.slot(*result);
-                if e.rax == Some(dst) && e.pending != Some(dst) {
+                if cache_dirty && e.rax == Some(dst) && e.pending == Some(dst) {
+                    e.cache_rax_slot_dirty(dst);
+                } else if e.rax == Some(dst) && e.pending != Some(dst) {
                     e.cache_rax_slot(dst);
                 }
             }

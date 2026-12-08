@@ -176,7 +176,31 @@ pub enum Shape {
     LoadRaxFromReg,
     IcmpRegFlags,
     LoadCacheReg,
+    RegSave,
+    RegLoad,
+    RegMovImm32,
+    RegMovReg,
+    HomeBinImm8,
+    HomeBinImm,
+    HomeBinReg,
+    HomeCmpReg,
 }
+
+pub const ALL_REGS: [Gpr; 11] = [
+    Gpr::R8,
+    Gpr::R9,
+    Gpr::R11,
+    Gpr::Rdx,
+    Gpr::Rdi,
+    Gpr::Rsi,
+    Gpr::R12,
+    Gpr::R13,
+    Gpr::R14,
+    Gpr::R15,
+    Gpr::Rbx,
+];
+
+pub const HOME_REGS: [Gpr; 5] = [Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15, Gpr::Rbx];
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
 pub const BIN_OPS: [AluOp; 5] = [AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor];
@@ -485,6 +509,15 @@ fn slot_rcx_zero() -> Mem {
     Mem::base(Gpr::Rcx, 0)
 }
 
+fn home_bin_imm8_insts(a: usize, b: usize, imm: i32) -> Vec<Inst> {
+    vec![Inst::AluRI {
+        op: BIN_OPS[a],
+        width: Width::W64,
+        dst: HOME_REGS[b],
+        imm,
+    }]
+}
+
 fn bin_imm8_insts(a: usize, b: usize, imm: i32) -> Vec<Inst> {
     let width = if b == 0 { Width::W32 } else { Width::W64 };
     let op = if a < BIN_OPS.len() {
@@ -605,8 +638,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             ]
         }
         Shape::BinReg => {
-            const CACHE_REGS: [Gpr; 6] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx, Gpr::Rdi, Gpr::Rsi];
-            let src = CACHE_REGS[b];
+            let src = ALL_REGS[b];
             let op = if a < 5 {
                 Inst::AluRR {
                     op: BIN_OPS[a],
@@ -624,36 +656,104 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             vec![load_plain(Gpr::Rax, 3, slot(0)), op, store(2, Gpr::Rax)]
         }
         Shape::RegCacheStore => {
-            const CACHE_REGS: [Gpr; 4] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx];
             vec![Inst::MovRR {
                 width: Width::W64,
-                dst: CACHE_REGS[a],
+                dst: ALL_REGS[a],
                 src: Gpr::Rax,
             }]
         }
         Shape::LoadRaxFromReg => {
-            const CACHE_REGS: [Gpr; 6] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx, Gpr::Rdi, Gpr::Rsi];
             vec![Inst::MovRR {
                 width: Width::W64,
                 dst: Gpr::Rax,
-                src: CACHE_REGS[a],
+                src: ALL_REGS[a],
             }]
         }
         Shape::IcmpRegFlags => {
-            const CACHE_REGS: [Gpr; 6] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx, Gpr::Rdi, Gpr::Rsi];
             vec![
                 load_plain(Gpr::Rax, 3, slot(0)),
                 Inst::AluRR {
                     op: AluOp::Cmp,
                     width: Width::W64,
                     dst: Gpr::Rax,
-                    src: CACHE_REGS[b],
+                    src: ALL_REGS[b],
                 },
             ]
         }
         Shape::LoadCacheReg => {
-            const CACHE_REGS: [Gpr; 4] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx];
-            vec![load_plain(CACHE_REGS[a], 3, slot(0))]
+            vec![load_plain(ALL_REGS[a], 3, slot(0))]
+        }
+        Shape::RegSave => {
+            vec![store(2, ALL_REGS[a])]
+        }
+        Shape::RegLoad => {
+            vec![load_plain(ALL_REGS[a], 3, slot(0))]
+        }
+        Shape::RegMovImm32 => {
+            let dst = ALL_REGS[a];
+            match b {
+                0 => vec![Inst::AluRR {
+                    op: AluOp::Xor,
+                    width: Width::W32,
+                    dst,
+                    src: dst,
+                }],
+                1 => vec![Inst::MovRI {
+                    width: Width::W32,
+                    dst,
+                    imm: i64::from(IMM32_SENTINEL),
+                }],
+                _ => vec![Inst::MovRI {
+                    width: Width::W64,
+                    dst,
+                    imm: i64::from(IMM32_NEG_SENTINEL),
+                }],
+            }
+        }
+        Shape::RegMovReg => {
+            let dst = ALL_REGS[a];
+            let src = if b < ALL_REGS.len() { ALL_REGS[b] } else { Gpr::Rax };
+            vec![Inst::MovRR {
+                width: Width::W64,
+                dst,
+                src,
+            }]
+        }
+        Shape::HomeBinImm8 => home_bin_imm8_insts(a, b, IMM8_PROBES[0]),
+        Shape::HomeBinImm => {
+            vec![Inst::AluRI {
+                op: BIN_OPS[a],
+                width: Width::W64,
+                dst: HOME_REGS[b],
+                imm: IMM32_SENTINEL,
+            }]
+        }
+        Shape::HomeBinReg => {
+            let op_idx = a / 5;
+            let dst = HOME_REGS[a % 5];
+            let src = if b < ALL_REGS.len() { ALL_REGS[b] } else { Gpr::Rax };
+            if op_idx < 5 {
+                vec![Inst::AluRR {
+                    op: BIN_OPS[op_idx],
+                    width: Width::W64,
+                    dst,
+                    src,
+                }]
+            } else {
+                vec![Inst::ImulRR {
+                    width: Width::W64,
+                    dst,
+                    src,
+                }]
+            }
+        }
+        Shape::HomeCmpReg => {
+            vec![Inst::AluRR {
+                op: AluOp::Cmp,
+                width: Width::W64,
+                dst: HOME_REGS[a],
+                src: ALL_REGS[b],
+            }]
         }
         Shape::Shift => {
             let op = SHIFT_OPS[a];
@@ -4234,6 +4334,7 @@ impl Table {
                 | Shape::VectorShiftImm
                 | Shape::X86VecImm
                 | Shape::BinImm8
+                | Shape::HomeBinImm8
                 | Shape::IcmpImm8
                 | Shape::IcmpImmFlags8
                 | Shape::CmpImm8
@@ -4245,6 +4346,7 @@ impl Table {
                 Shape::VectorShiftImm => crate::stencil_vec::vector_shift_imm_insts(a, b, SHIFT_PROBES[1]),
                 Shape::X86VecImm => crate::stencil_vec::x86_vec_imm_insts(a, SHIFT_PROBES[1]),
                 Shape::BinImm8 => bin_imm8_insts(a, b, IMM8_PROBES[1]),
+                Shape::HomeBinImm8 => home_bin_imm8_insts(a, b, IMM8_PROBES[1]),
                 Shape::IcmpImm8 | Shape::IcmpImmFlags8 => icmp_imm8_insts(shape, a, b, IMM8_PROBES[1]),
                 Shape::CmpImm8 => cmp_imm8_insts(IMM8_PROBES[1]),
                 Shape::StoreSlotImm | Shape::StoreImm => store_imm_insts(shape, a, b, IMM8_PROBES[1]),
@@ -4347,9 +4449,40 @@ impl Table {
     }
 }
 
+const INLINE_BYTES_MAX: usize = 32;
+const INLINE_HOLES_MAX: usize = 4;
+const DUMMY_HOLE: Hole = Hole {
+    at: 0,
+    kind: HoleKind::Imm8,
+};
+
 pub struct Baked {
-    pub bytes: Box<[u8]>,
-    pub holes: Box<[Hole]>,
+    inline_bytes: [u8; INLINE_BYTES_MAX],
+    inline_holes: [Hole; INLINE_HOLES_MAX],
+    bytes_len: u8,
+    holes_len: u8,
+    overflow_bytes: Option<Box<[u8]>>,
+    overflow_holes: Option<Box<[Hole]>>,
+}
+
+impl Baked {
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        if let Some(ref boxed) = self.overflow_bytes {
+            boxed
+        } else {
+            &self.inline_bytes[..self.bytes_len as usize]
+        }
+    }
+
+    #[inline]
+    pub fn holes(&self) -> &[Hole] {
+        if let Some(ref boxed) = self.overflow_holes {
+            boxed
+        } else {
+            &self.inline_holes[..self.holes_len as usize]
+        }
+    }
 }
 
 static SHARED_RBP: [std::sync::OnceLock<Baked>; SLOTS_MAX] = [const { std::sync::OnceLock::new() }; SLOTS_MAX];
@@ -4373,10 +4506,32 @@ pub fn shared_get(leaf: bool, shape: Shape, a: usize, b: usize, variant: usize) 
             let mut table = cell.borrow_mut();
             let stencil = table.get(shape, a, b, variant);
             let start = stencil.start as usize;
+            let len = stencil.len as usize;
             let hs = stencil.holes_start as usize;
+            let hlen = stencil.holes_len as usize;
+            let src_bytes = &table.bytes[start..start + len];
+            let src_holes = &table.holes[hs..hs + hlen];
+            let mut inline_bytes = [0u8; INLINE_BYTES_MAX];
+            let (bytes_len, overflow_bytes) = if len <= INLINE_BYTES_MAX {
+                inline_bytes[..len].copy_from_slice(src_bytes);
+                (len as u8, None)
+            } else {
+                (0, Some(src_bytes.to_vec().into_boxed_slice()))
+            };
+            let mut inline_holes = [DUMMY_HOLE; INLINE_HOLES_MAX];
+            let (holes_len, overflow_holes) = if hlen <= INLINE_HOLES_MAX {
+                inline_holes[..hlen].copy_from_slice(src_holes);
+                (hlen as u8, None)
+            } else {
+                (0, Some(src_holes.to_vec().into_boxed_slice()))
+            };
             Baked {
-                bytes: table.bytes[start..start + stencil.len as usize].to_vec().into_boxed_slice(),
-                holes: table.holes[hs..hs + stencil.holes_len as usize].to_vec().into_boxed_slice(),
+                inline_bytes,
+                inline_holes,
+                bytes_len,
+                holes_len,
+                overflow_bytes,
+                overflow_holes,
             }
         })
     })
