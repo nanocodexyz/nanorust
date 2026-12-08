@@ -306,9 +306,18 @@ impl Compiler {
                 });
             }
         }
-        let realigned = lowered.outgoing_align > STACK_ALIGN_BYTES || lowered.slots.iter().any(|&(_, align)| align > STACK_ALIGN_BYTES);
+        let mut slot_bytes = u64::from(lowered.outgoing_bytes);
+        let mut realigned = lowered.outgoing_align > STACK_ALIGN_BYTES;
+        for &(size, align) in &lowered.slots {
+            slot_bytes += u64::from(size);
+            if align > STACK_ALIGN_BYTES {
+                realigned = true;
+            }
+        }
         let use_local = self.local && stencil.is_none();
-        let env = if realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer) {
+        let reserve_rbp = (realigned || (!use_local && stencil.is_none() && slot_bytes >= 128))
+            && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer);
+        let env = if reserve_rbp {
             if use_local { &self.local_env } else { &self.env }
         } else if use_local {
             &self.local_env_frameless

@@ -176,8 +176,13 @@ impl Lower<'_> {
                 let args = body.list(args);
                 self.lower_return(args)
             }
-            InstData::Unreachable | InstData::Trap => {
+            InstData::Trap => {
                 self.push(MInst::Trap);
+                self.end();
+                Ok(())
+            }
+            InstData::Unreachable => {
+                self.push(MInst::Unreachable);
                 self.end();
                 Ok(())
             }
@@ -298,14 +303,11 @@ impl Lower<'_> {
             return Ok(int_cond(cond));
         }
         if matches!(cond, IntCC::Eq | IntCC::Ne) {
-            let band_candidate = if self.const_of(args[1]) == Some(0) {
-                Some(args[0])
-            } else if self.const_of(args[0]) == Some(0) {
-                Some(args[1])
-            } else {
-                None
-            };
-            if let Some(candidate) = band_candidate {
+            let band_candidate = self
+                .const_of(args[1])
+                .map(|c| (args[0], c))
+                .or_else(|| self.const_of(args[0]).map(|c| (args[1], c)));
+            if let Some((candidate, cmp_c)) = band_candidate {
                 let resolved = self.body.resolve(candidate);
                 if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
                     && self.is_absorbed(band_inst)
@@ -314,6 +316,13 @@ impl Lower<'_> {
                         args: band_args,
                     } = self.body.insts[band_inst.index()]
                 {
+                    let eff_cond = if cmp_c == 0 {
+                        cond
+                    } else if cond == IntCC::Eq {
+                        IntCC::Ne
+                    } else {
+                        IntCC::Eq
+                    };
                     let (lhs, rhs) = if self.const_of(band_args[1]).is_none() && self.const_of(band_args[0]).is_some() {
                         (band_args[1], band_args[0])
                     } else {
@@ -332,7 +341,7 @@ impl Lower<'_> {
                                 dst,
                                 imm: timm,
                             });
-                            return Ok(int_cond(cond));
+                            return Ok(int_cond(eff_cond));
                         }
                         let left = self.get_one(lhs)?;
                         self.push(MInst::TestImm {
@@ -340,7 +349,7 @@ impl Lower<'_> {
                             left: virt(left),
                             imm,
                         });
-                        return Ok(int_cond(cond));
+                        return Ok(int_cond(eff_cond));
                     }
                     if width == Width::W64
                         && let Some(c) = self.const_of(rhs)
@@ -352,7 +361,7 @@ impl Lower<'_> {
                             left: virt(left),
                             bit: (c as u64).trailing_zeros() as u8,
                         });
-                        return Ok(if cond == IntCC::Ne { Cond::B } else { Cond::Ae });
+                        return Ok(if eff_cond == IntCC::Ne { Cond::B } else { Cond::Ae });
                     }
                     let left = self.get_one(lhs)?;
                     let right = self.get_one(rhs)?;
@@ -361,7 +370,7 @@ impl Lower<'_> {
                         left: virt(left),
                         right: virt(right),
                     });
-                    return Ok(int_cond(cond));
+                    return Ok(int_cond(eff_cond));
                 }
             }
         }
@@ -1318,7 +1327,7 @@ impl Lower<'_> {
             return None;
         }
         let resolved = self.body.resolve(arg);
-        if self.s.hoisted[resolved.index()] {
+        if (self.s.val_flags[resolved.index()] & crate::lower::VAL_HOISTED) != 0 {
             return None;
         }
         let data = *self.defining(resolved)?;
@@ -1774,19 +1783,37 @@ impl Lower<'_> {
         if len == 0 {
             return Ok(());
         }
-        if !may_overlap && u64::from(len) > INLINE_UNROLL_BYTES_MAX {
-            let dst_reg = self.get_one(dst)?;
-            let src_reg = self.get_one(src)?;
-            self.push(MInst::Copy {
-                class: RegClass::Int,
-                dst: gpr_reg(Gpr::Rdi),
-                src: virt(dst_reg),
-            });
-            self.push(MInst::Copy {
-                class: RegClass::Int,
-                dst: gpr_reg(Gpr::Rsi),
-                src: virt(src_reg),
-            });
+        let unroll_limit = if self.s.cold_blocks.last().copied().unwrap_or(false) {
+            16
+        } else {
+            INLINE_UNROLL_BYTES_MAX
+        };
+        if !may_overlap && u64::from(len) > unroll_limit {
+            if u64::from(len) <= INLINE_UNROLL_BYTES_MAX {
+                let dst_addr = self.amode(dst, 0)?;
+                let src_addr = self.amode(src, 0)?;
+                self.push(MInst::Lea {
+                    dst: gpr_reg(Gpr::Rdi),
+                    src: dst_addr,
+                });
+                self.push(MInst::Lea {
+                    dst: gpr_reg(Gpr::Rsi),
+                    src: src_addr,
+                });
+            } else {
+                let dst_reg = self.get_one(dst)?;
+                let src_reg = self.get_one(src)?;
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: gpr_reg(Gpr::Rdi),
+                    src: virt(dst_reg),
+                });
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: gpr_reg(Gpr::Rsi),
+                    src: virt(src_reg),
+                });
+            }
             self.push(MInst::MovImm {
                 width: Width::W32,
                 dst: gpr_reg(Gpr::Rcx),
@@ -1916,13 +1943,26 @@ impl Lower<'_> {
 
     fn inline_fill(&mut self, dst: Value, byte: Value, len: u32) -> Lowered<()> {
         let const_byte = self.const_of(byte).map(|value| value as u8);
-        if len > 96 {
-            let dst_reg = self.get_one(dst)?;
-            self.push(MInst::Copy {
-                class: RegClass::Int,
-                dst: gpr_reg(Gpr::Rdi),
-                src: virt(dst_reg),
-            });
+        let fill_unroll_limit = if self.s.cold_blocks.last().copied().unwrap_or(false) {
+            24
+        } else {
+            96
+        };
+        if len > fill_unroll_limit {
+            if u64::from(len) <= INLINE_UNROLL_BYTES_MAX {
+                let dst_addr = self.amode(dst, 0)?;
+                self.push(MInst::Lea {
+                    dst: gpr_reg(Gpr::Rdi),
+                    src: dst_addr,
+                });
+            } else {
+                let dst_reg = self.get_one(dst)?;
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: gpr_reg(Gpr::Rdi),
+                    src: virt(dst_reg),
+                });
+            }
             if let Some(c) = const_byte {
                 self.push(MInst::MovImm {
                     width: Width::W32,

@@ -81,6 +81,12 @@ pub const CALLER_SAVED_GPRS: [Gpr; 9] = [
 ];
 pub const XMM_COUNT: u8 = 16;
 pub const BLOCK_NONE: u32 = u32::MAX;
+const INST_ABSORBED: u8 = 1 << 0;
+const INST_FOLDED_LOAD: u8 = 1 << 1;
+const INST_SCALED_ADD: u8 = 1 << 2;
+const VAL_PLAN_OPERAND: u8 = 1 << 0;
+const VAL_ADDR_OVERFLOW: u8 = 1 << 1;
+pub(crate) const VAL_HOISTED: u8 = 1 << 2;
 pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 12;
 pub const ADDRESS_FOLD_DEPTH_MAX: u32 = 4;
 pub const LOAD_FOLD_DISTANCE_MAX: usize = 16;
@@ -417,17 +423,14 @@ pub struct LowerScratch {
     cleanup_targets: Vec<bool>,
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
-    absorbed: Vec<bool>,
-    folded_loads: Vec<bool>,
-    plan_operands: Vec<bool>,
-    scaled_adds: Vec<Option<(Value, Value, Scale, i32)>>,
+    inst_flags: Vec<u8>,
+    pub(crate) val_flags: Vec<u8>,
+    scaled_adds: Vec<(u32, Value, Value, Scale, i32)>,
     block_insts: Vec<Inst>,
     address_uses: Vec<u32>,
-    address_overflow: Vec<bool>,
     addresses: Vec<(Value, i32)>,
     cand_insts: Vec<Inst>,
-    pub(crate) hoisted: Vec<bool>,
-    cold_blocks: Vec<bool>,
+    pub(crate) cold_blocks: Vec<bool>,
     pub recent_stores: Vec<(StoreBase, i32, Type, Value)>,
     hc_succs_start: Vec<u32>,
     hc_succs: Vec<u32>,
@@ -520,15 +523,12 @@ impl<'a> Lower<'a> {
         refill(&mut scratch.cleanup_targets, body.blocks.len(), false);
         scratch.catch_pads.clear();
         refill(&mut scratch.incoming_call, body.blocks.len(), None);
-        refill(&mut scratch.absorbed, body.insts.len(), false);
-        refill(&mut scratch.folded_loads, body.insts.len(), false);
-        refill(&mut scratch.plan_operands, body.values.len(), false);
-        refill(&mut scratch.scaled_adds, body.insts.len(), None);
+        refill(&mut scratch.inst_flags, body.insts.len(), 0);
+        refill(&mut scratch.val_flags, body.values.len(), 0);
+        scratch.scaled_adds.clear();
         scratch.block_insts.clear();
         refill(&mut scratch.address_uses, body.values.len(), 0);
-        refill(&mut scratch.address_overflow, body.values.len(), false);
         scratch.addresses.clear();
-        refill(&mut scratch.hoisted, body.values.len(), false);
         scratch.cold_blocks.clear();
         let mut lower = Lower {
             module,
@@ -633,32 +633,32 @@ impl<'a> Lower<'a> {
             ) {
                 let plan = lower.fold_plan(resolved, offset);
                 if plan.overflowed {
-                    lower.s.address_overflow[resolved.index()] = true;
+                    lower.s.val_flags[resolved.index()] |= VAL_ADDR_OVERFLOW;
                     any_overflow = true;
                 } else {
-                    lower.s.plan_operands[body.resolve(plan.base).index()] = true;
+                    lower.s.val_flags[body.resolve(plan.base).index()] |= VAL_PLAN_OPERAND;
                     if let Some((index, _)) = plan.index {
-                        lower.s.plan_operands[body.resolve(index).index()] = true;
+                        lower.s.val_flags[body.resolve(index).index()] |= VAL_PLAN_OPERAND;
                     }
                     for inst in plan.absorbed.into_iter().flatten() {
-                        lower.s.absorbed[inst.index()] = true;
+                        lower.s.inst_flags[inst.index()] |= INST_ABSORBED;
                     }
                 }
             } else {
-                lower.s.plan_operands[resolved.index()] = true;
+                lower.s.val_flags[resolved.index()] |= VAL_PLAN_OPERAND;
             }
         }
         if any_overflow {
             for &(addr, offset) in &addresses {
                 let resolved = body.resolve(addr);
-                if lower.s.address_overflow[resolved.index()] {
+                if (lower.s.val_flags[resolved.index()] & VAL_ADDR_OVERFLOW) != 0 {
                     let plan = lower.fold_plan(resolved, offset);
-                    lower.s.plan_operands[body.resolve(plan.base).index()] = true;
+                    lower.s.val_flags[body.resolve(plan.base).index()] |= VAL_PLAN_OPERAND;
                     if let Some((index, _)) = plan.index {
-                        lower.s.plan_operands[body.resolve(index).index()] = true;
+                        lower.s.val_flags[body.resolve(index).index()] |= VAL_PLAN_OPERAND;
                     }
                     for inst in plan.absorbed.into_iter().flatten() {
-                        lower.s.absorbed[inst.index()] = true;
+                        lower.s.inst_flags[inst.index()] |= INST_ABSORBED;
                     }
                 }
             }
@@ -666,30 +666,31 @@ impl<'a> Lower<'a> {
         lower.s.addresses = addresses;
         for &inst in &cand_insts {
             if let Some(m) = lower.scaled_add_of(inst) {
-                lower.s.scaled_adds[inst.index()] = Some((m.base, m.index, m.scale, m.disp));
+                lower.s.inst_flags[inst.index()] |= INST_SCALED_ADD;
+                lower.s.scaled_adds.push((inst.0, m.base, m.index, m.scale, m.disp));
                 if let Some(a) = m.absorb_a {
-                    lower.s.absorbed[a.index()] = true;
-                    lower.s.scaled_adds[a.index()] = None;
+                    lower.s.inst_flags[a.index()] |= INST_ABSORBED;
+                    lower.s.inst_flags[a.index()] &= !INST_SCALED_ADD;
                 }
                 if let Some(b) = m.absorb_b {
-                    lower.s.absorbed[b.index()] = true;
+                    lower.s.inst_flags[b.index()] |= INST_ABSORBED;
                 }
                 continue;
             }
-            let other = match body.insts[inst.index()] {
+            let (other, cmp_const) = match body.insts[inst.index()] {
                 InstData::Icmp {
                     cond: nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne,
                     args,
                 } => {
-                    if lower.const_of(args[1]) == Some(0) {
-                        args[0]
-                    } else if lower.const_of(args[0]) == Some(0) {
-                        args[1]
+                    if let Some(c) = lower.const_of(args[1]) {
+                        (args[0], Some(c))
+                    } else if let Some(c) = lower.const_of(args[0]) {
+                        (args[1], Some(c))
                     } else {
                         continue;
                     }
                 }
-                InstData::Brif { cond, .. } => cond,
+                InstData::Brif { cond, .. } => (cond, Some(0)),
                 _ => continue,
             };
             let other = body.resolve(other);
@@ -703,10 +704,37 @@ impl<'a> Lower<'a> {
             else {
                 continue;
             };
-            if lower.use_count(other) != 1 || lower.s.absorbed[band_inst.index()] || lower.s.plan_operands[other.index()] {
+            if lower.use_count(other) != 1
+                || (lower.s.inst_flags[band_inst.index()] & INST_ABSORBED) != 0
+                || (lower.s.val_flags[other.index()] & VAL_PLAN_OPERAND) != 0
+            {
                 continue;
             }
             let ty = lower.value_type(other);
+            if cmp_const != Some(0) {
+                if ty == Type::I128 {
+                    continue;
+                }
+                let Some(c) = cmp_const else {
+                    continue;
+                };
+                let mask_val = lower.const_of(band_args[1]).or_else(|| lower.const_of(band_args[0]));
+                let Some(m) = mask_val else {
+                    continue;
+                };
+                let bits = match ty {
+                    Type::I8 => 8u32,
+                    Type::I16 => 16,
+                    Type::I32 => 32,
+                    Type::I64 | Type::Ptr => 64,
+                    _ => continue,
+                };
+                let mask_u = (m as u64) & (u64::MAX >> (64 - bits));
+                let cmp_u = (c as u64) & (u64::MAX >> (64 - bits));
+                if mask_u == 0 || !mask_u.is_power_of_two() || cmp_u != mask_u {
+                    continue;
+                }
+            }
             if ty == Type::I128 {
                 if matches!(body.insts[inst.index()], InstData::Brif { .. }) {
                     continue;
@@ -721,7 +749,7 @@ impl<'a> Lower<'a> {
                     continue;
                 }
             }
-            lower.s.absorbed[band_inst.index()] = true;
+            lower.s.inst_flags[band_inst.index()] |= INST_ABSORBED;
         }
         lower.s.cand_insts = cand_insts;
         if has_expensive_const && has_backedge {
@@ -898,12 +926,12 @@ impl<'a> Lower<'a> {
             }
             let is_leaf = leaf_loop[ub];
             for &inst in &body.blocks[ub].insts {
-                if self.s.absorbed[inst.index()] {
+                if (self.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
                     continue;
                 }
                 body.for_each_arg(inst, |arg| {
                     let v = body.resolve(arg);
-                    if self.s.hoisted[v.index()] {
+                    if (self.s.val_flags[v.index()] & VAL_HOISTED) != 0 {
                         return;
                     }
                     let db = def_block[v.index()];
@@ -919,7 +947,7 @@ impl<'a> Lower<'a> {
                         _ => false,
                     };
                     if expensive {
-                        self.s.hoisted[v.index()] = true;
+                        self.s.val_flags[v.index()] |= VAL_HOISTED;
                     }
                 });
             }
@@ -1119,7 +1147,7 @@ impl<'a> Lower<'a> {
 
     pub fn is_remat(&self, value: Value) -> bool {
         let value = self.body.resolve(value);
-        if self.s.hoisted[value.index()] {
+        if (self.s.val_flags[value.index()] & VAL_HOISTED) != 0 {
             return false;
         }
         matches!(
@@ -1136,7 +1164,7 @@ impl<'a> Lower<'a> {
 
     pub fn get(&mut self, value: Value) -> Lowered<Vals> {
         let value = self.body.resolve(value);
-        if !self.s.hoisted[value.index()]
+        if (self.s.val_flags[value.index()] & VAL_HOISTED) == 0
             && let ValueDef::Result(inst, _) = self.body.values[value.index()].def
         {
             let data = self.body.insts[inst.index()];
@@ -1292,7 +1320,8 @@ impl<'a> Lower<'a> {
         match self.body.values[value.index()].def {
             ValueDef::Result(inst, 0) => {
                 let uses = self.s.use_counts[value.index()];
-                let only_addresses = uses == self.s.address_uses[value.index()] && !self.s.address_overflow[value.index()];
+                let only_addresses =
+                    uses == self.s.address_uses[value.index()] && (self.s.val_flags[value.index()] & VAL_ADDR_OVERFLOW) == 0;
                 Some((inst, self.body.insts[inst.index()], uses == 1 || only_addresses))
             }
             _ => None,
@@ -1564,8 +1593,15 @@ impl<'a> Lower<'a> {
 
     fn patch_blocks(&mut self) {
         let positions = &self.s.block_positions;
-        for position in positions {
-            assert!(*position != BLOCK_NONE, "every block id was started");
+        let mut identity = true;
+        for (index, &position) in positions.iter().enumerate() {
+            assert!(position != BLOCK_NONE, "every block id was started");
+            if position as usize != index {
+                identity = false;
+            }
+        }
+        if identity {
+            return;
         }
         for inst in &mut self.s.func.insts {
             match inst {
@@ -1687,7 +1723,7 @@ impl<'a> Lower<'a> {
         let ValueDef::Result(inst, 0) = self.body.values[value.index()].def else {
             return None;
         };
-        if !self.s.folded_loads[inst.index()] {
+        if (self.s.inst_flags[inst.index()] & INST_FOLDED_LOAD) == 0 {
             return None;
         }
         let InstData::Load { offset, addr, .. } = self.body.insts[inst.index()] else {
@@ -1697,7 +1733,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn mark_folded_load(&mut self, inst: Inst) {
-        self.s.folded_loads[inst.index()] = true;
+        self.s.inst_flags[inst.index()] |= INST_FOLDED_LOAD;
     }
 
     pub fn rmw_store_of(&self, inst: Inst) -> Option<(crate::inst::AluOp, Value)> {
@@ -1723,7 +1759,7 @@ impl<'a> Lower<'a> {
         let mut i = 0usize;
         while i + 1 < insts.len() {
             let first_inst = insts[i];
-            if self.s.absorbed[first_inst.index()] {
+            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 {
                 i += 1;
                 continue;
             }
@@ -1759,7 +1795,7 @@ impl<'a> Lower<'a> {
             let mut matched = None;
             let limit = (i + 8).min(insts.len());
             for &second_inst in &insts[i + 1..limit] {
-                if self.s.absorbed[second_inst.index()] {
+                if (self.s.inst_flags[second_inst.index()] & INST_ABSORBED) != 0 {
                     continue;
                 }
                 match self.body.insts[second_inst.index()] {
@@ -1834,7 +1870,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if let Some((second_inst, min_off, new_size, imm)) = matched {
-                self.s.absorbed[first_inst.index()] = true;
+                self.s.inst_flags[first_inst.index()] |= INST_ABSORBED;
                 self.s.coalesced_stores.push((second_inst.0, min_off, new_size, imm));
             }
             i += 1;
@@ -1858,13 +1894,13 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let val_res = self.body.resolve(val);
-            if self.use_count(val_res) != 1 || self.s.plan_operands[val_res.index()] {
+            if self.use_count(val_res) != 1 || (self.s.val_flags[val_res.index()] & VAL_PLAN_OPERAND) != 0 {
                 continue;
             }
             let ValueDef::Result(alu_inst, 0) = self.body.values[val_res.index()].def else {
                 continue;
             };
-            if self.s.absorbed[alu_inst.index()] || self.s.scaled_adds[alu_inst.index()].is_some() {
+            if (self.s.inst_flags[alu_inst.index()] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 {
                 continue;
             }
             let InstData::Binary { op, args: alu_args } = self.body.insts[alu_inst.index()] else {
@@ -1898,13 +1934,13 @@ impl<'a> Lower<'a> {
                 if load_res == self.body.resolve(rhs) {
                     continue;
                 }
-                if self.use_count(load_res) != 1 || self.s.plan_operands[load_res.index()] {
+                if self.use_count(load_res) != 1 || (self.s.val_flags[load_res.index()] & VAL_PLAN_OPERAND) != 0 {
                     continue;
                 }
                 let ValueDef::Result(load_inst, 0) = self.body.values[load_res.index()].def else {
                     continue;
                 };
-                if self.s.absorbed[load_inst.index()] {
+                if (self.s.inst_flags[load_inst.index()] & INST_ABSORBED) != 0 {
                     continue;
                 }
                 let InstData::Load {
@@ -1959,8 +1995,8 @@ impl<'a> Lower<'a> {
                 }
             }
             if let Some((load_inst, rhs)) = found {
-                self.s.absorbed[load_inst.index()] = true;
-                self.s.absorbed[alu_inst.index()] = true;
+                self.s.inst_flags[load_inst.index()] |= INST_ABSORBED;
+                self.s.inst_flags[alu_inst.index()] |= INST_ABSORBED;
                 self.s.rmw_stores.push((store_inst.0, alu_op, rhs));
             }
         }
@@ -1974,7 +2010,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         let result = self.body.inst_results(inst)[0];
-        if self.use_count(result) != 1 || self.s.plan_operands[self.body.resolve(result).index()] {
+        if self.use_count(result) != 1 || (self.s.val_flags[self.body.resolve(result).index()] & VAL_PLAN_OPERAND) != 0 {
             return false;
         }
         let last = self.s.block_insts.len().min(self.inst_index + LOAD_FOLD_DISTANCE_MAX);
@@ -2102,7 +2138,7 @@ impl<'a> Lower<'a> {
         let InstData::Binary { op, args } = self.body.insts[user.index()] else {
             return false;
         };
-        if self.is_absorbed(user) || self.s.scaled_adds[user.index()].is_some() {
+        if (self.s.inst_flags[user.index()] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 {
             return false;
         }
         let commutative = match op {
@@ -2138,7 +2174,7 @@ impl<'a> Lower<'a> {
             return None;
         };
         let ty = self.value_type(args[0]);
-        if (!ty.is_int() && ty != Type::Ptr) || ty == Type::I128 || self.s.absorbed[inst.index()] {
+        if (!ty.is_int() && ty != Type::Ptr) || ty == Type::I128 || (self.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
             return None;
         }
         for (shifted, other) in [(args[1], args[0]), (args[0], args[1])] {
@@ -2160,8 +2196,8 @@ impl<'a> Lower<'a> {
             };
             if !(1..=3).contains(&amount)
                 || self.use_count(shifted) != 1
-                || self.s.absorbed[shift.index()]
-                || self.s.plan_operands[shifted.index()]
+                || (self.s.inst_flags[shift.index()] & INST_ABSORBED) != 0
+                || (self.s.val_flags[shifted.index()] & VAL_PLAN_OPERAND) != 0
                 || self.const_of(operands[0]).is_some()
                 || shifted == other
             {
@@ -2170,7 +2206,7 @@ impl<'a> Lower<'a> {
             let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
             if matches!(ty, Type::I32 | Type::I64 | Type::Ptr)
                 && self.use_count(other) == 1
-                && !self.s.plan_operands[other.index()]
+                && (self.s.val_flags[other.index()] & VAL_PLAN_OPERAND) == 0
                 && self.s.address_uses[other.index()] == 0
                 && let Some((
                     base_inst,
@@ -2180,8 +2216,7 @@ impl<'a> Lower<'a> {
                     },
                     _,
                 )) = self.def_of(other)
-                && !self.s.absorbed[base_inst.index()]
-                && self.s.scaled_adds[base_inst.index()].is_none()
+                && (self.s.inst_flags[base_inst.index()] & (INST_ABSORBED | INST_SCALED_ADD)) == 0
             {
                 let pair = if let Some(d) = self.imm32_of(bargs[1]) {
                     Some((self.body.resolve(bargs[0]), d))
@@ -2219,16 +2254,19 @@ impl<'a> Lower<'a> {
                     continue;
                 };
                 let inner = self.body.resolve(inner_val);
-                if self.use_count(inner) != 1 || self.s.plan_operands[inner.index()] || self.s.address_uses[inner.index()] > 0 {
+                if self.use_count(inner) != 1
+                    || (self.s.val_flags[inner.index()] & VAL_PLAN_OPERAND) != 0
+                    || self.s.address_uses[inner.index()] > 0
+                {
                     continue;
                 }
                 let ValueDef::Result(inner_inst, 0) = self.body.values[inner.index()].def else {
                     continue;
                 };
-                if self.s.absorbed[inner_inst.index()] {
+                if (self.s.inst_flags[inner_inst.index()] & INST_ABSORBED) != 0 {
                     continue;
                 }
-                if let Some((base, index, scale, inner_disp)) = self.s.scaled_adds[inner_inst.index()] {
+                if let Some((base, index, scale, inner_disp)) = self.scaled_add(inner_inst) {
                     if let Some(total) = inner_disp.checked_add(disp) {
                         return Some(ScaledAddMatch {
                             base,
@@ -2265,7 +2303,15 @@ impl<'a> Lower<'a> {
     }
 
     pub fn scaled_add(&self, inst: Inst) -> Option<(Value, Value, Scale, i32)> {
-        self.s.scaled_adds[inst.index()]
+        if (self.s.inst_flags[inst.index()] & INST_SCALED_ADD) == 0 {
+            return None;
+        }
+        self.s
+            .scaled_adds
+            .iter()
+            .rev()
+            .find(|&&(id, _, _, _, _)| id == inst.0)
+            .map(|&(_, b, idx, sc, d)| (b, idx, sc, d))
     }
 
     fn operand_vregs(&self, inst: Inst) -> [Option<VReg>; 2] {
@@ -2604,7 +2650,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn is_absorbed(&self, inst: Inst) -> bool {
-        self.s.absorbed[inst.index()]
+        (self.s.inst_flags[inst.index()] & INST_ABSORBED) != 0
     }
 
     pub fn next_inst(&self) -> Option<Inst> {

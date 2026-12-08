@@ -1112,6 +1112,13 @@ impl Encoder {
                 bytes_max: CODE_BYTES_MAX,
             });
         }
+        if self.branches.is_empty() && self.aligns.is_empty() {
+            self.finished = true;
+            if !self.fixups.is_empty() {
+                self.patch();
+            }
+            return Ok(());
+        }
         self.relax();
         self.finished = true;
         self.patch();

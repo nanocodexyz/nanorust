@@ -278,6 +278,7 @@ pub enum MInst {
         uses: PRegSet,
     },
     Trap,
+    Unreachable,
     Sse {
         op: SseOp,
         precision: Precision,
@@ -608,7 +609,7 @@ impl MInst {
                 fixed(f, Gpr::Rcx, Mod);
                 fixed(f, Gpr::Rax, Use);
             }
-            MInst::Mfence | MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Trap | MInst::Std | MInst::Cld => {}
+            MInst::Mfence | MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Trap | MInst::Unreachable | MInst::Std | MInst::Cld => {}
         }
     }
 }
@@ -652,7 +653,13 @@ impl MachInst for MInst {
     fn is_terminator(&self) -> bool {
         matches!(
             self,
-            MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::TailCall { .. } | MInst::Ret { .. } | MInst::Trap | MInst::JumpTable { .. }
+            MInst::Jmp { .. }
+                | MInst::Jcc { .. }
+                | MInst::TailCall { .. }
+                | MInst::Ret { .. }
+                | MInst::Trap
+                | MInst::Unreachable
+                | MInst::JumpTable { .. }
         )
     }
 }
