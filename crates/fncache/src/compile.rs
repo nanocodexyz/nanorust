@@ -1,6 +1,6 @@
 use crate::fnid::{FNID_SECTION, FnId, encode_fnids, link_id};
 use crate::key::{Key, KeyContext, Keyer};
-use crate::record::{decode, encode, remap_compiled};
+use crate::record::{decode_view, encode, remap_compiled};
 use nanorust_backend::{BackendError, CodeGenerator, CompiledFunction, FUNCTION_ALIGN_BYTES_MAX, OptLevel, Precompiled, Target};
 use nanorust_ir::{FuncId, Module, SymbolRef, verify_decls, verify_function, verify_module};
 use nanorust_object::Format;
@@ -354,13 +354,16 @@ pub fn compile_module(
         stats.functions += group_len;
 
         if store.get(group.key, &mut record) {
-            match decode(group.key, &record, primary_refs) {
-                Ok(code) => {
+            match decode_view(group.key, &record).and_then(|view| {
+                let code = view.materialize(primary_refs)?;
+                Ok((view, code))
+            }) {
+                Ok((view, code)) => {
                     check(&module.funcs[primary.func].name, &code)?;
                     for &dup_idx in dups {
                         let dup = &batch.entries[dup_idx];
                         let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
-                        let dup_code = decode(group.key, &record, dup_refs).expect("validated record decodes for dup");
+                        let dup_code = view.materialize(dup_refs).expect("validated record decodes for dup");
                         check(&module.funcs[dup.func].name, &dup_code)?;
                         compiled[dup.func] = Some(dup_code);
                     }
@@ -457,8 +460,11 @@ impl Worker {
         self.stats.functions += group_len;
 
         if store.get(group.key, &mut self.record) {
-            match decode(group.key, &self.record, primary_refs) {
-                Ok(code) => {
+            match decode_view(group.key, &self.record).and_then(|view| {
+                let code = view.materialize(primary_refs)?;
+                Ok((view, code))
+            }) {
+                Ok((view, code)) => {
                     if let Err(err) = check(&module.funcs[primary.func].name, &code) {
                         done.push((primary.func, Err(err)));
                         return;
@@ -467,7 +473,7 @@ impl Worker {
                     for &dup_idx in dups {
                         let dup = &batch.entries[dup_idx];
                         let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
-                        let dup_code = decode(group.key, &self.record, dup_refs).expect("validated record decodes for dup");
+                        let dup_code = view.materialize(dup_refs).expect("validated record decodes for dup");
                         let res = check(&module.funcs[dup.func].name, &dup_code).map(|()| dup_code);
                         done.push((dup.func, res));
                     }

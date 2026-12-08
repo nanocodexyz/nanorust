@@ -1,4 +1,4 @@
-use crate::dedup::{FuncDedupInfo, deduplicate, rewrite_body_symbols};
+use crate::dedup::{FuncDedupInfo, build_tail_call_stub, deduplicate, rewrite_body_symbols};
 use crate::image::Image;
 use crate::pack::Pack;
 use crate::thin::{CrossCguInput, optimize_cross_cgu};
@@ -1258,6 +1258,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             }
             match srcs[idx] {
                 Src::Image(u) => Some(FuncDedupInfo {
+                    body_insts: image.funcs[u as usize].body_insts,
                     body_hash: image.funcs[u as usize].body_hash,
                     refs: image.refs_of(u as usize),
                     addr_taken: image.ref_addr_taken_of(u as usize),
@@ -1266,7 +1267,12 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 Src::Local(_) => {
                     let slot = local_hash_slot[idx] as usize;
                     let hashed = &hashed_locals[slot];
+                    let body_insts = funcs[idx]
+                        .body
+                        .as_ref()
+                        .map_or(0, |b| b.insts.len().min(usize::from(u16::MAX)) as u16);
                     Some(FuncDedupInfo {
+                        body_insts,
                         body_hash: hashed.body_hash,
                         refs: &hashed.refs,
                         addr_taken: &hashed.addr_taken,
@@ -1294,7 +1300,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     if dedup_res.stats.funcs_merged > 0 || dedup_res.stats.rodata_merged > 0 {
         let mut rehash_targets: Vec<usize> = Vec::new();
         for &idx in &local_targets {
-            if !live_funcs[idx] {
+            if !live_funcs[idx] || dedup_res.stub_target[idx].is_some() {
                 continue;
             }
             let slot = local_hash_slot[idx] as usize;
@@ -1338,6 +1344,22 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 if collided {
                     rehash_targets.push(idx);
                 }
+            }
+        }
+        for (cand, target) in dedup_res.stub_target.iter().enumerate() {
+            if let Some(rep) = *target {
+                funcs[cand].body = Some(build_tail_call_stub(&funcs[cand].sig, rep));
+                srcs[cand] = Src::Local(0);
+                if local_hash_slot[cand] == DEAD {
+                    let slot = hashed_locals.len() as u32;
+                    local_hash_slot[cand] = slot;
+                    hashed_locals.push(LocalHashed {
+                        body_hash: Key::from_bytes([0; 16]),
+                        refs: Vec::new(),
+                        addr_taken: Vec::new(),
+                    });
+                }
+                rehash_targets.push(cand);
             }
         }
         if !rehash_targets.is_empty() {

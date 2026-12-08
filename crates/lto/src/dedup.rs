@@ -1,12 +1,16 @@
 use crate::{DataTable, FxBuild};
 use nanorust_fncache::{Key, StreamDigest};
-use nanorust_ir::{Body, Callee, Data, DataId, DataInit, FuncId, Function, InstData, Linkage, SymbolRef, Visibility};
+use nanorust_ir::{
+    Body, Callee, Data, DataId, DataInit, FuncId, Function, FunctionBuilder, InstData, Linkage, ParamKind, Signature, SymbolRef, Type,
+    Value, Visibility,
+};
 use std::hash::{Hash, Hasher};
 
 const ALLOC_NAME_PREFIX: &str = "__nanorust_alloc.";
 const RODATA_ROUNDS_MAX: usize = 4;
 const FUNC_ROUNDS_MAX: usize = 8;
 const OUTER_ROUNDS_MAX: usize = 3;
+const STUB_MIN_INSTS: u16 = 6;
 const NONE_U32: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -17,6 +21,7 @@ pub struct DedupStats {
 
 pub(crate) struct FuncDedupInfo<'a> {
     pub is_image: bool,
+    pub body_insts: u16,
     pub body_hash: Key,
     pub refs: &'a [SymbolRef],
     pub addr_taken: &'a [bool],
@@ -25,7 +30,18 @@ pub(crate) struct FuncDedupInfo<'a> {
 pub(crate) struct DedupResult {
     pub func_alias: Vec<FuncId>,
     pub data_alias: Vec<DataId>,
+    pub stub_target: Vec<Option<FuncId>>,
     pub stats: DedupStats,
+}
+
+pub(crate) fn build_tail_call_stub(sig: &Signature, target: FuncId) -> Body {
+    let mut builder = FunctionBuilder::new(sig);
+    let entry = builder.entry_block();
+    let params: Vec<Value> = builder.block_params(entry).to_vec();
+    let ret_types: Vec<Type> = sig.returns.iter().map(|r| r.ty).collect();
+    let results = builder.call(target, &params, &ret_types);
+    builder.ret(&results);
+    builder.finish()
 }
 
 struct CallerLists {
@@ -740,10 +756,121 @@ pub(crate) fn deduplicate(
         }
     }
 
+    let (stub_target, funcs_stubbed) = stub_duplicate_funcs(
+        funcs,
+        func_infos,
+        &func_base_hashes,
+        live_funcs,
+        &func_alias,
+        &data_alias,
+        &mut entries,
+        &mut reps,
+        &mut bucket,
+    );
+    stats.funcs_merged += funcs_stubbed;
+
     let _ = FxBuild;
     DedupResult {
         func_alias,
         data_alias,
+        stub_target,
         stats,
     }
+}
+
+fn can_stub_func(func: &Function, info: &FuncDedupInfo<'_>) -> bool {
+    info.body_insts >= STUB_MIN_INSTS
+        && func.sig.variadic.is_none()
+        && !func.sig.params.iter().any(|p| matches!(p.kind, ParamKind::ByVal { .. }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stub_duplicate_funcs(
+    funcs: &[Function],
+    func_infos: &[Option<FuncDedupInfo<'_>>],
+    base_hashes: &[Option<(Key, bool)>],
+    live_funcs: &[bool],
+    func_alias: &[FuncId],
+    data_alias: &[DataId],
+    entries: &mut Vec<(Key, u32)>,
+    reps: &mut Vec<u32>,
+    bucket: &mut Vec<u32>,
+) -> (Vec<Option<FuncId>>, u32) {
+    let mut stub_target = vec![None; funcs.len()];
+    entries.clear();
+    for idx in 0..funcs.len() {
+        if !live_funcs[idx] {
+            continue;
+        }
+        let Some((base, has_refs)) = base_hashes[idx] else {
+            continue;
+        };
+        let Some(info) = func_infos[idx].as_ref() else {
+            continue;
+        };
+        if !can_stub_func(&funcs[idx], info) {
+            continue;
+        }
+        let hash = if has_refs {
+            hash_func_with_base(base, idx as u32, info, func_alias, data_alias)
+        } else {
+            base
+        };
+        entries.push((hash, idx as u32));
+    }
+    if entries.len() < 2 {
+        return (stub_target, 0);
+    }
+    entries.sort_unstable_by_key(|&(h, _)| h);
+
+    let mut stubbed = 0u32;
+    let mut i = 0;
+    while i < entries.len() {
+        let h = entries[i].0;
+        let mut j = i + 1;
+        while j < entries.len() && entries[j].0 == h {
+            j += 1;
+        }
+        if j - i >= 2 {
+            bucket.clear();
+            for &(_, idx) in &entries[i..j] {
+                bucket.push(idx);
+            }
+            bucket.sort_unstable();
+            reps.clear();
+            for &cand_u32 in bucket.iter() {
+                let cand = cand_u32 as usize;
+                let cand_info = func_infos[cand].as_ref().expect("bucket func has info");
+                let mut matched_rep = None;
+                for &rep_u32 in reps.iter() {
+                    let rep = rep_u32 as usize;
+                    if funcs[rep].linkage == Linkage::Weak {
+                        continue;
+                    }
+                    let rep_info = func_infos[rep].as_ref().expect("rep func has info");
+                    if funcs_equal_canonical(
+                        rep_u32,
+                        &funcs[rep],
+                        rep_info,
+                        cand_u32,
+                        &funcs[cand],
+                        cand_info,
+                        func_alias,
+                        data_alias,
+                    ) {
+                        matched_rep = Some(rep);
+                        break;
+                    }
+                }
+                if let Some(rep) = matched_rep {
+                    stub_target[cand] = Some(FuncId(rep as u32));
+                    stubbed += 1;
+                } else {
+                    reps.push(cand_u32);
+                }
+            }
+        }
+        i = j;
+    }
+    (stub_target, stubbed)
 }

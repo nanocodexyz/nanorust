@@ -1,4 +1,4 @@
-use crate::dedup::{FuncDedupInfo, deduplicate, rewrite_body_symbols};
+use crate::dedup::{FuncDedupInfo, build_tail_call_stub, deduplicate, rewrite_body_symbols};
 use crate::fast::{FastStats, LtoError};
 use crate::thin::{CrossCguInput, extract_summaries, optimize_cross_cgu};
 use crate::{DataTable, FxBuild};
@@ -325,7 +325,12 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
             }
             let h = hashed[idx].as_ref()?;
             let is_image = idx < upstream_count && upstream_active[idx];
+            let body_insts = linked.funcs[idx]
+                .body
+                .as_ref()
+                .map_or(0, |b| b.insts.len().min(usize::from(u16::MAX)) as u16);
             Some(FuncDedupInfo {
+                body_insts,
                 body_hash: h.body_hash,
                 refs: &h.refs,
                 addr_taken: &h.addr_taken,
@@ -346,6 +351,12 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
     );
     drop(func_infos);
     drop(hashed);
+
+    for (cand, target) in dedup_res.stub_target.iter().enumerate() {
+        if let Some(rep) = *target {
+            linked.funcs[cand].body = Some(build_tail_call_stub(&linked.funcs[cand].sig, rep));
+        }
+    }
 
     let mut removed_funcs = 0usize;
     let mut live_func_slot = vec![DEAD; linked.funcs.len()];

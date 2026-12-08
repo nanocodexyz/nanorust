@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const IMAGE_MAGIC: &[u8; 8] = b"NRLTOIMG";
-pub const IMAGE_VERSION: u32 = 8;
+pub const IMAGE_VERSION: u32 = 9;
 pub const CHUNK_ITEMS: usize = 512;
 pub const EMPTY_SLOT: u32 = u32::MAX;
 const DATA_TAG: u32 = 1 << 31;
@@ -109,6 +109,7 @@ pub struct ShellFunc {
     pub inline: InlineHint,
     pub cold: bool,
     pub has_body: bool,
+    pub body_insts: u16,
     pub body_hash: Key,
     pub refs_start: u32,
     pub refs_end: u32,
@@ -242,6 +243,10 @@ pub fn summarize(
                 inline: function.inline,
                 cold: function.cold,
                 has_body: function.body.is_some(),
+                body_insts: function
+                    .body
+                    .as_ref()
+                    .map_or(0, |b| b.insts.len().min(usize::from(u16::MAX)) as u16),
                 body_hash: hash,
                 refs_start: start,
                 refs_end: end,
@@ -355,6 +360,7 @@ pub fn encode_image(image: &Image, chunk_items: usize, threads: usize) -> Vec<u8
             writer.uv(func.target_features);
             writer.u8(func.inline as u8);
             writer.u8((u8::from(func.cold)) | (u8::from(func.has_body) << 1));
+            writer.uv32(u32::from(func.body_insts));
             writer.key(func.body_hash);
             let refs = image.refs_of(index);
             let taken = image.ref_addr_taken_of(index);
@@ -438,6 +444,7 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
             let flags = chunk.u8()?;
             let cold = (flags & 1) != 0;
             let has_body = (flags & 2) != 0;
+            let body_insts = chunk.uv32()?.min(u32::from(u16::MAX)) as u16;
             let body_hash = chunk.key()?;
             let refs_len = chunk.uv32()?;
             for _ in 0..refs_len {
@@ -454,6 +461,7 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
                 inline,
                 cold,
                 has_body,
+                body_insts,
                 body_hash,
                 refs_start: 0,
                 refs_end: refs_len,

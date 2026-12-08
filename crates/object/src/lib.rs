@@ -462,10 +462,34 @@ impl Object {
         }
     }
 
+    pub fn clear_for_target(&mut self, target: Target) {
+        self.target = target;
+        self.sections.clear();
+        self.symbols.clear();
+        self.groups.clear();
+        self.frames.clear();
+        self.darwin_min_version = DarwinVersion {
+            major: 11,
+            minor: 0,
+            patch: 0,
+        };
+        self.darwin_sdk_version = DarwinVersion {
+            major: 11,
+            minor: 0,
+            patch: 0,
+        };
+        self.imports.clear();
+        self.collided_imports.clear();
+    }
+
     pub fn reserve(&mut self, sections: usize, symbols: usize) {
         self.sections.reserve(sections);
         self.symbols.reserve(symbols);
         self.imports.reserve(symbols / IMPORT_RESERVE_FRACTION);
+    }
+
+    pub fn reserve_frames(&mut self, frames: usize) {
+        self.frames.reserve(frames);
     }
 
     pub fn add_section(&mut self, name: &str, kind: SectionKind, align_bytes: u64) -> SectionId {
@@ -895,6 +919,7 @@ pub(crate) struct StringTable {
 pub struct FastHasher(u64);
 
 impl Hasher for FastHasher {
+    #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
         let (chunks, tail) = bytes.as_chunks::<8>();
         for chunk in chunks {
@@ -908,6 +933,12 @@ impl Hasher for FastHasher {
         }
     }
 
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
