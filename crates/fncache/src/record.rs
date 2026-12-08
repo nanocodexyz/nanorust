@@ -34,14 +34,22 @@ impl fmt::Display for RecordError {
     }
 }
 
+#[inline(always)]
 fn push_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+#[inline(always)]
 fn push_i64(out: &mut Vec<u8>, value: i64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+#[inline(always)]
+fn write_u32_at(out: &mut [u8], at: usize, value: u32) {
+    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[inline(always)]
 fn kind_index(kind: RelocKind) -> Option<u8> {
     RelocKind::ALL
         .iter()
@@ -49,6 +57,7 @@ fn kind_index(kind: RelocKind) -> Option<u8> {
         .map(|index| index as u8)
 }
 
+#[inline(always)]
 fn cfi_parts(cfi: Cfi) -> (u8, u16, i64) {
     match cfi {
         Cfi::DefCfa { register, offset } => (0, register, offset),
@@ -61,6 +70,7 @@ fn cfi_parts(cfi: Cfi) -> (u8, u16, i64) {
     }
 }
 
+#[inline(always)]
 fn cfi_from(tag: u8, register: u16, value: i64) -> Option<Cfi> {
     Some(match tag {
         0 => Cfi::DefCfa { register, offset: value },
@@ -77,79 +87,80 @@ fn cfi_from(tag: u8, register: u16, value: i64) -> Option<Cfi> {
     })
 }
 
+#[inline(always)]
+fn target_of<'a>(target: &'a CodeTarget, ref_index: &impl Fn(SymbolRef) -> Option<u32>, externs: &mut Vec<&'a str>) -> Option<(u8, u32)> {
+    match target {
+        CodeTarget::Symbol(symbol) => ref_index(*symbol).map(|index| (TAG_REF, index)),
+        CodeTarget::Extern(name) => {
+            let index = match externs.iter().position(|existing| *existing == name.as_str()) {
+                Some(index) => index,
+                None => {
+                    externs.push(name.as_str());
+                    externs.len() - 1
+                }
+            };
+            Some((TAG_EXTERN, index as u32))
+        }
+    }
+}
+
 pub fn encode(key: Key, compiled: &CompiledFunction, ref_index: impl Fn(SymbolRef) -> Option<u32>, out: &mut Vec<u8>) -> bool {
     out.clear();
     let Ok(code_len) = u32::try_from(compiled.code.len()) else {
         return false;
     };
-    let mut externs: Vec<&str> = Vec::new();
-    fn target_of<'a>(
-        target: &'a CodeTarget,
-        ref_index: &impl Fn(SymbolRef) -> Option<u32>,
-        externs: &mut Vec<&'a str>,
-    ) -> Option<(u8, u32)> {
-        match target {
-            CodeTarget::Symbol(symbol) => ref_index(*symbol).map(|index| (TAG_REF, index)),
-            CodeTarget::Extern(name) => {
-                let index = match externs.iter().position(|existing| *existing == name.as_str()) {
-                    Some(index) => index,
-                    None => {
-                        externs.push(name.as_str());
-                        externs.len() - 1
-                    }
-                };
-                Some((TAG_EXTERN, index as u32))
-            }
-        }
+    let Ok(align) = u32::try_from(compiled.align) else {
+        return false;
+    };
+    let Ok(reloc_count) = u32::try_from(compiled.relocs.len()) else {
+        return false;
+    };
+    let Ok(cfi_count) = u32::try_from(compiled.cfi.len()) else {
+        return false;
+    };
+    let Ok(site_count) = u32::try_from(compiled.call_sites.len()) else {
+        return false;
+    };
+    let fixed_bytes = HEADER_BYTES
+        .saturating_add(compiled.code.len())
+        .saturating_add(compiled.relocs.len().saturating_mul(18))
+        .saturating_add(compiled.cfi.len().saturating_mul(15))
+        .saturating_add(compiled.call_sites.len().saturating_mul(13));
+    if fixed_bytes > RECORD_BYTES_MAX {
+        return false;
     }
-    let mut relocs: Vec<(u32, u8, u8, u32, i64)> = Vec::with_capacity(compiled.relocs.len());
+    out.reserve(fixed_bytes);
+    out.resize(HEADER_BYTES, 0);
+    out.extend_from_slice(&compiled.code);
+
+    let mut externs: Vec<&str> = Vec::new();
     for reloc in &compiled.relocs {
         let (Ok(offset), Some(kind), Some((tag, target))) = (
             u32::try_from(reloc.offset),
             kind_index(reloc.kind),
             target_of(&reloc.target, &ref_index, &mut externs),
         ) else {
+            out.clear();
             return false;
         };
-        relocs.push((offset, kind, tag, target, reloc.addend));
-    }
-    let personality = match &compiled.personality {
-        None => (TAG_REF, NONE_U32),
-        Some(target) => match target_of(target, &ref_index, &mut externs) {
-            Some(parts) => parts,
-            None => return false,
-        },
-    };
-    let Ok(align) = u32::try_from(compiled.align) else {
-        return false;
-    };
-    let extern_bytes: usize = externs.iter().map(|name| 4 + name.len()).sum();
-    let total_bytes =
-        HEADER_BYTES + compiled.code.len() + relocs.len() * 18 + compiled.cfi.len() * 15 + compiled.call_sites.len() * 13 + extern_bytes;
-    if total_bytes > RECORD_BYTES_MAX {
-        return false;
-    }
-    out.reserve(total_bytes);
-    push_u32(out, RECORD_MAGIC);
-    push_u32(out, RECORD_VERSION);
-    out.extend_from_slice(&key.to_bytes());
-    push_u32(out, code_len);
-    push_u32(out, align);
-    push_u32(out, relocs.len() as u32);
-    push_u32(out, compiled.cfi.len() as u32);
-    push_u32(out, compiled.call_sites.len() as u32);
-    push_u32(out, u32::from(personality.0));
-    push_u32(out, personality.1);
-    push_u32(out, externs.len() as u32);
-    assert!(out.len() == HEADER_BYTES);
-    out.extend_from_slice(&compiled.code);
-    for (offset, kind, tag, target, addend) in relocs {
         push_u32(out, offset);
         out.push(kind);
         out.push(tag);
         push_u32(out, target);
-        push_i64(out, addend);
+        push_i64(out, reloc.addend);
     }
+
+    let personality = match &compiled.personality {
+        None => (TAG_REF, NONE_U32),
+        Some(target) => match target_of(target, &ref_index, &mut externs) {
+            Some(parts) => parts,
+            None => {
+                out.clear();
+                return false;
+            }
+        },
+    };
+
     for (offset, cfi) in &compiled.cfi {
         let (tag, register, value) = cfi_parts(*cfi);
         push_u32(out, *offset);
@@ -166,11 +177,61 @@ pub fn encode(key: Key, compiled: &CompiledFunction, ref_index: impl Fn(SymbolRe
             Action::CatchAll => 1,
         });
     }
-    for name in externs {
+    for name in &externs {
         push_u32(out, name.len() as u32);
         out.extend_from_slice(name.as_bytes());
     }
-    out.len() <= RECORD_BYTES_MAX
+    if out.len() > RECORD_BYTES_MAX {
+        out.clear();
+        return false;
+    }
+
+    write_u32_at(out, 0, RECORD_MAGIC);
+    write_u32_at(out, 4, RECORD_VERSION);
+    out[8..24].copy_from_slice(&key.to_bytes());
+    write_u32_at(out, 24, code_len);
+    write_u32_at(out, 28, align);
+    write_u32_at(out, 32, reloc_count);
+    write_u32_at(out, 36, cfi_count);
+    write_u32_at(out, 40, site_count);
+    write_u32_at(out, 44, u32::from(personality.0));
+    write_u32_at(out, 48, personality.1);
+    write_u32_at(out, 52, externs.len() as u32);
+    true
+}
+
+pub fn remap_compiled(source: &CompiledFunction, src_refs: &[SymbolRef], dst_refs: &[SymbolRef]) -> Option<CompiledFunction> {
+    if src_refs.len() != dst_refs.len() {
+        return None;
+    }
+    let find_dst =
+        |symbol: SymbolRef| -> Option<SymbolRef> { src_refs.iter().position(|&candidate| candidate == symbol).map(|idx| dst_refs[idx]) };
+    let mut relocs = Vec::with_capacity(source.relocs.len());
+    for reloc in &source.relocs {
+        let target = match &reloc.target {
+            CodeTarget::Symbol(symbol) => CodeTarget::Symbol(find_dst(*symbol)?),
+            CodeTarget::Extern(name) => CodeTarget::Extern(name.clone()),
+        };
+        relocs.push(CodeReloc {
+            offset: reloc.offset,
+            kind: reloc.kind,
+            target,
+            addend: reloc.addend,
+        });
+    }
+    let personality = match &source.personality {
+        None => None,
+        Some(CodeTarget::Symbol(symbol)) => Some(CodeTarget::Symbol(find_dst(*symbol)?)),
+        Some(CodeTarget::Extern(name)) => Some(CodeTarget::Extern(name.clone())),
+    };
+    Some(CompiledFunction {
+        code: source.code.clone(),
+        align: source.align,
+        relocs,
+        cfi: source.cfi.clone(),
+        call_sites: source.call_sites.clone(),
+        personality,
+    })
 }
 
 struct Cursor<'a> {
@@ -179,6 +240,7 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    #[inline(always)]
     fn take(&mut self, count: usize) -> Result<&'a [u8], RecordError> {
         let end = self.at.checked_add(count).ok_or(RecordError::Truncated)?;
         let slice = self.bytes.get(self.at..end).ok_or(RecordError::Truncated)?;
@@ -186,22 +248,30 @@ impl<'a> Cursor<'a> {
         Ok(slice)
     }
 
+    #[inline(always)]
     fn u8(&mut self) -> Result<u8, RecordError> {
         Ok(self.take(1)?[0])
     }
 
+    #[inline(always)]
     fn u16(&mut self) -> Result<u16, RecordError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().expect("two bytes")))
+        let s = self.take(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
     }
 
+    #[inline(always)]
     fn u32(&mut self) -> Result<u32, RecordError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
+    #[inline(always)]
     fn i64(&mut self) -> Result<i64, RecordError> {
-        Ok(i64::from_le_bytes(self.take(8)?.try_into().expect("eight bytes")))
+        let s = self.take(8)?;
+        Ok(i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
     }
 
+    #[inline(always)]
     fn count(&mut self, unit_bytes: usize) -> Result<usize, RecordError> {
         let count = self.u32()? as usize;
         if count.saturating_mul(unit_bytes) > self.bytes.len() {
@@ -239,13 +309,48 @@ pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunc
     let personality_tag = cursor.u32()?;
     let personality_target = cursor.u32()?;
     let extern_count = cursor.count(4)?;
+
+    let externs_at = HEADER_BYTES
+        .checked_add(code_len)
+        .and_then(|v| v.checked_add(reloc_count.checked_mul(18)?))
+        .and_then(|v| v.checked_add(cfi_count.checked_mul(15)?))
+        .and_then(|v| v.checked_add(site_count.checked_mul(13)?))
+        .ok_or(RecordError::Truncated)?;
+    if externs_at > bytes.len() {
+        return Err(RecordError::Truncated);
+    }
+
+    let mut externs: Vec<&str> = Vec::with_capacity(extern_count);
+    if extern_count > 0 {
+        let mut ext_cursor = Cursor { bytes, at: externs_at };
+        for _ in 0..extern_count {
+            let len = ext_cursor.count(1)?;
+            let name = std::str::from_utf8(ext_cursor.take(len)?).map_err(|_| RecordError::Field("extern name"))?;
+            externs.push(name);
+        }
+        if ext_cursor.at != bytes.len() {
+            return Err(RecordError::Field("trailing bytes"));
+        }
+    } else if externs_at != bytes.len() {
+        return Err(RecordError::Field("trailing bytes"));
+    }
+
+    let target_of = |tag: u8, target: u32| -> Result<CodeTarget, RecordError> {
+        match tag {
+            TAG_REF => refs
+                .get(target as usize)
+                .map(|symbol| CodeTarget::Symbol(*symbol))
+                .ok_or(RecordError::Field("reference")),
+            TAG_EXTERN => externs
+                .get(target as usize)
+                .map(|name| CodeTarget::Extern((*name).to_string()))
+                .ok_or(RecordError::Field("extern")),
+            _ => Err(RecordError::Field("target tag")),
+        }
+    };
+
     let code = cursor.take(code_len)?.to_vec();
     let mut relocs = Vec::with_capacity(reloc_count);
-    let mut raw_relocs = if extern_count == 0 {
-        Vec::new()
-    } else {
-        Vec::with_capacity(reloc_count)
-    };
     for _ in 0..reloc_count {
         let offset = cursor.u32()?;
         let kind = *RelocKind::ALL.get(cursor.u8()? as usize).ok_or(RecordError::Field("reloc kind"))?;
@@ -255,20 +360,12 @@ pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunc
         if offset as usize >= code_len {
             return Err(RecordError::Field("reloc offset"));
         }
-        if extern_count == 0 {
-            if tag != TAG_REF {
-                return Err(RecordError::Field(if tag == TAG_EXTERN { "extern" } else { "target tag" }));
-            }
-            let symbol = *refs.get(target as usize).ok_or(RecordError::Field("reference"))?;
-            relocs.push(CodeReloc {
-                offset: u64::from(offset),
-                kind,
-                target: CodeTarget::Symbol(symbol),
-                addend,
-            });
-        } else {
-            raw_relocs.push((offset, kind, tag, target, addend));
-        }
+        relocs.push(CodeReloc {
+            offset: u64::from(offset),
+            kind,
+            target: target_of(tag, target)?,
+            addend,
+        });
     }
     let mut cfi = Vec::with_capacity(cfi_count);
     for _ in 0..cfi_count {
@@ -293,36 +390,6 @@ pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunc
             length,
             landing_pad: if landing == NONE_U32 { None } else { Some(landing) },
             action,
-        });
-    }
-    let mut externs: Vec<&str> = Vec::with_capacity(extern_count);
-    for _ in 0..extern_count {
-        let len = cursor.count(1)?;
-        let name = std::str::from_utf8(cursor.take(len)?).map_err(|_| RecordError::Field("extern name"))?;
-        externs.push(name);
-    }
-    if cursor.at != bytes.len() {
-        return Err(RecordError::Field("trailing bytes"));
-    }
-    let target_of = |tag: u8, target: u32| -> Result<CodeTarget, RecordError> {
-        match tag {
-            TAG_REF => refs
-                .get(target as usize)
-                .map(|symbol| CodeTarget::Symbol(*symbol))
-                .ok_or(RecordError::Field("reference")),
-            TAG_EXTERN => externs
-                .get(target as usize)
-                .map(|name| CodeTarget::Extern((*name).to_string()))
-                .ok_or(RecordError::Field("extern")),
-            _ => Err(RecordError::Field("target tag")),
-        }
-    };
-    for (offset, kind, tag, target, addend) in raw_relocs {
-        relocs.push(CodeReloc {
-            offset: u64::from(offset),
-            kind,
-            target: target_of(tag, target)?,
-            addend,
         });
     }
     let personality = if personality_target == NONE_U32 && personality_tag == u32::from(TAG_REF) {
