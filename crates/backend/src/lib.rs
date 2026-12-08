@@ -1,16 +1,28 @@
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
+use std::hash::BuildHasherDefault;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub use nanorust_object::RelocKind as ObjectRelocKind;
 pub use nanorust_object::Target;
 
 pub const FUNCTION_ALIGN_BYTES_MAX: u64 = 4096;
 pub const EXTRA_SECTION_ALIGN_BYTES: u64 = 8;
+pub const CODEGEN_CHUNK_FUNCTIONS: usize = 8;
 const OBJECT_RESERVE_SLACK: usize = 16;
 const EXTERN_LENGTH_WORDS: usize = 4;
+const EXTERN_LINEAR_MAX: usize = 8;
+const POOL_LIMIT_PER_TARGET: usize = 128;
+const PARALLEL_MIN_WEIGHT: u64 = 128;
+const HEAVY_FN_WEIGHT: u32 = 96;
+const LOCAL_BATCH_MAX: usize = 4;
+const LOCAL_BATCH_WEIGHT: u32 = 256;
+const STEAL_BATCH_MAX: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum OptLevel {
@@ -84,22 +96,38 @@ pub trait CodeGenerator {
     fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError>;
 }
 
-static FULL_TIER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FULL_TIER: AtomicBool = AtomicBool::new(false);
 
 pub fn set_full_tier(full: bool) {
-    FULL_TIER.store(full, std::sync::atomic::Ordering::Relaxed);
+    FULL_TIER.store(full, Ordering::Relaxed);
 }
 
 pub fn full_tier() -> bool {
-    FULL_TIER.load(std::sync::atomic::Ordering::Relaxed)
+    FULL_TIER.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn target_slot(target: Target) -> usize {
+    match target {
+        Target::X86_64Linux => 0,
+        Target::Aarch64Linux => 1,
+        Target::Aarch64Darwin => 2,
+    }
 }
 
 struct X86Generator {
     compiler: nanorust_x86_64::Compiler,
 }
 
-impl CodeGenerator for X86Generator {
-    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+impl X86Generator {
+    fn new() -> X86Generator {
+        X86Generator {
+            compiler: nanorust_x86_64::Compiler::new(),
+        }
+    }
+
+    #[inline]
+    fn compile(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
         self.compiler.local = matches!(opt, OptLevel::None | OptLevel::Template);
         let templated = if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
             nanorust_template::compile_function(module, func).ok()
@@ -116,10 +144,9 @@ impl CodeGenerator for X86Generator {
                     what: error.what,
                 })?,
         };
-        let relocs = compiled
-            .relocs
-            .into_iter()
-            .map(|reloc| CodeReloc {
+        let mut relocs = Vec::with_capacity(compiled.relocs.len());
+        for reloc in compiled.relocs {
+            relocs.push(CodeReloc {
                 offset: u64::from(reloc.offset),
                 kind: nanorust_x86_64::compile::object_reloc_kind(reloc.kind),
                 target: match reloc.target {
@@ -127,8 +154,8 @@ impl CodeGenerator for X86Generator {
                     nanorust_x86_64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
                 },
                 addend: reloc.addend,
-            })
-            .collect();
+            });
+        }
         let personality = compiled.personality.map(|target| match target {
             nanorust_x86_64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
             nanorust_x86_64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
@@ -144,13 +171,27 @@ impl CodeGenerator for X86Generator {
     }
 }
 
+impl CodeGenerator for X86Generator {
+    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        self.compile(module, func, opt)
+    }
+}
+
 struct Aarch64Generator {
     compiler: nanorust_aarch64::Compiler,
     template: Option<nanorust_template::a64::Compiler>,
 }
 
-impl CodeGenerator for Aarch64Generator {
-    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+impl Aarch64Generator {
+    fn new(abi: nanorust_aarch64::Abi, with_template: bool) -> Aarch64Generator {
+        Aarch64Generator {
+            compiler: nanorust_aarch64::Compiler::new(abi),
+            template: with_template.then(nanorust_template::a64::Compiler::new),
+        }
+    }
+
+    #[inline]
+    fn compile(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
         self.compiler.local = matches!(opt, OptLevel::None | OptLevel::Template);
         let templated = match (&mut self.template, opt) {
             (Some(template), OptLevel::Template) => template.compile_function(module, func).ok(),
@@ -170,16 +211,15 @@ impl CodeGenerator for Aarch64Generator {
             nanorust_aarch64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
             nanorust_aarch64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
         };
-        let relocs = compiled
-            .relocs
-            .iter()
-            .map(|reloc| CodeReloc {
+        let mut relocs = Vec::with_capacity(compiled.relocs.len());
+        for reloc in &compiled.relocs {
+            relocs.push(CodeReloc {
                 offset: u64::from(reloc.offset),
                 kind: reloc.kind,
                 target: target_of(reloc.target),
                 addend: reloc.addend,
-            })
-            .collect();
+            });
+        }
         Ok(CompiledFunction {
             code: compiled.code,
             align: nanorust_aarch64::compile::FUNCTION_ALIGN_BYTES,
@@ -191,25 +231,123 @@ impl CodeGenerator for Aarch64Generator {
     }
 }
 
+impl CodeGenerator for Aarch64Generator {
+    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        self.compile(module, func, opt)
+    }
+}
+
+enum Generator {
+    X86(Box<X86Generator>),
+    Aarch64(Box<Aarch64Generator>),
+}
+
+impl Generator {
+    fn new(target: Target) -> Generator {
+        match target {
+            Target::X86_64Linux => Generator::X86(Box::new(X86Generator::new())),
+            Target::Aarch64Linux => Generator::Aarch64(Box::new(Aarch64Generator::new(nanorust_aarch64::Abi::Aapcs64, true))),
+            Target::Aarch64Darwin => Generator::Aarch64(Box::new(Aarch64Generator::new(nanorust_aarch64::Abi::Darwin, false))),
+        }
+    }
+
+    #[inline]
+    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        match self {
+            Generator::X86(generator) => generator.compile(module, func, opt),
+            Generator::Aarch64(generator) => generator.compile(module, func, opt),
+        }
+    }
+}
+
+struct GeneratorPool {
+    slots: [Mutex<Vec<Generator>>; 3],
+}
+
+impl GeneratorPool {
+    fn new() -> GeneratorPool {
+        GeneratorPool {
+            slots: [Mutex::new(Vec::new()), Mutex::new(Vec::new()), Mutex::new(Vec::new())],
+        }
+    }
+
+    fn take(&self, target: Target) -> Generator {
+        let slot = &self.slots[target_slot(target)];
+        if let Ok(mut guard) = slot.lock()
+            && let Some(generator) = guard.pop()
+        {
+            return generator;
+        }
+        Generator::new(target)
+    }
+
+    fn put(&self, target: Target, generator: Generator) {
+        let slot = &self.slots[target_slot(target)];
+        if let Ok(mut guard) = slot.lock()
+            && guard.len() < POOL_LIMIT_PER_TARGET
+        {
+            guard.push(generator);
+        }
+    }
+}
+
+fn generator_pool() -> &'static GeneratorPool {
+    static POOL: OnceLock<GeneratorPool> = OnceLock::new();
+    POOL.get_or_init(GeneratorPool::new)
+}
+
+struct PooledGenerator {
+    target: Target,
+    generator: Option<Generator>,
+}
+
+impl PooledGenerator {
+    fn acquire(target: Target) -> PooledGenerator {
+        PooledGenerator {
+            target,
+            generator: Some(generator_pool().take(target)),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut Generator {
+        self.generator.as_mut().expect("pooled generator present")
+    }
+}
+
+impl Drop for PooledGenerator {
+    fn drop(&mut self) {
+        if let Some(generator) = self.generator.take() {
+            generator_pool().put(self.target, generator);
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_GENERATORS: RefCell<[Option<Generator>; 3]> = const { RefCell::new([None, None, None]) };
+}
+
+fn with_local_generator<R>(target: Target, f: impl FnOnce(&mut Generator) -> R) -> R {
+    let slot = target_slot(target);
+    let taken = LOCAL_GENERATORS.with(|cell| cell.borrow_mut()[slot].take());
+    let mut generator = taken.unwrap_or_else(|| generator_pool().take(target));
+    let result = f(&mut generator);
+    LOCAL_GENERATORS.with(|cell| {
+        cell.borrow_mut()[slot] = Some(generator);
+    });
+    result
+}
+
 pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
     match target {
-        Target::X86_64Linux => Box::new(X86Generator {
-            compiler: nanorust_x86_64::Compiler::new(),
-        }),
-        Target::Aarch64Linux => Box::new(Aarch64Generator {
-            compiler: nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Aapcs64),
-            template: Some(nanorust_template::a64::Compiler::new()),
-        }),
-        Target::Aarch64Darwin => Box::new(Aarch64Generator {
-            compiler: nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Darwin),
-            template: None,
-        }),
+        Target::X86_64Linux => Box::new(X86Generator::new()),
+        Target::Aarch64Linux => Box::new(Aarch64Generator::new(nanorust_aarch64::Abi::Aapcs64, true)),
+        Target::Aarch64Darwin => Box::new(Aarch64Generator::new(nanorust_aarch64::Abi::Darwin, false)),
     }
 }
 
 pub fn compile_module(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<u8>, BackendError> {
-    let mut generator = code_generator(target);
-    compile_module_with(module, target, opt, generator.as_mut())
+    compile_module_precompiled(module, target, opt, &BTreeMap::new())
 }
 
 fn binding(linkage: Linkage) -> Binding {
@@ -234,8 +372,35 @@ pub fn compile_module_precompiled(
     opt: OptLevel,
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
-    let mut generator = code_generator(target);
-    compile_module_inner(module, target, opt, generator.as_mut(), precompiled)
+    verify_module(module).map_err(BackendError::Verify)?;
+    let optimized;
+    let module = if opt == OptLevel::Speed {
+        let mut copy = module.clone();
+        nanorust_opt::optimize(&mut copy);
+        verify_module(&copy).map_err(BackendError::Verify)?;
+        optimized = copy;
+        &optimized
+    } else {
+        module
+    };
+    let compiled = compile_all_local(module, target, opt)?;
+    write_object_owned_with(module, target, compiled, precompiled)
+}
+
+fn compile_all_local(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
+    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
+    with_local_generator(target, |generator| {
+        for (index, function) in module.funcs.iter().enumerate() {
+            if function.body.is_none() {
+                compiled.push(None);
+                continue;
+            }
+            let code = generator.compile_function(module, FuncId::new(index), opt)?;
+            check_code(&function.name, &code)?;
+            compiled.push(Some(code));
+        }
+        Ok(compiled)
+    })
 }
 
 pub fn write_ir_object(target: Target, section_name: &str, payload: &[u8]) -> Result<Vec<u8>, BackendError> {
@@ -256,9 +421,14 @@ pub fn compile_module_threads(
     if threads == 1 {
         return compile_module_precompiled(module, target, opt, precompiled);
     }
-    let mut owned = module.clone();
-    optimize_module_threads(&mut owned, opt, threads)?;
-    generate_module_threads(&owned, target, opt, precompiled, threads)
+    if opt == OptLevel::Speed {
+        let mut owned = module.clone();
+        optimize_module_threads(&mut owned, opt, threads)?;
+        generate_module_threads(&owned, target, opt, precompiled, threads)
+    } else {
+        nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
+        generate_module_threads(module, target, opt, precompiled, threads)
+    }
 }
 
 pub fn optimize_module_threads(module: &mut Module, opt: OptLevel, threads: usize) -> Result<(), BackendError> {
@@ -306,17 +476,7 @@ pub fn compile_module_in_place(
     if threads > 1 {
         return generate_module_threads(module, target, opt, precompiled, threads);
     }
-    let mut generator = code_generator(target);
-    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
-    for (index, function) in module.funcs.iter().enumerate() {
-        if function.body.is_none() {
-            compiled.push(None);
-            continue;
-        }
-        let code = generator.compile_function(module, FuncId::new(index), opt)?;
-        check_code(&function.name, &code)?;
-        compiled.push(Some(code));
-    }
+    let compiled = compile_all_local(module, target, opt)?;
     write_object_owned_with(module, target, compiled, precompiled)
 }
 
@@ -331,6 +491,85 @@ pub fn generate_module_threads(
     write_object_owned_with(module, target, compiled, precompiled)
 }
 
+#[repr(align(128))]
+struct WorkerDeque {
+    len: AtomicUsize,
+    queue: Mutex<VecDeque<(u32, u32)>>,
+}
+
+impl WorkerDeque {
+    fn new(capacity: usize) -> WorkerDeque {
+        WorkerDeque {
+            len: AtomicUsize::new(0),
+            queue: Mutex::new(VecDeque::with_capacity(capacity)),
+        }
+    }
+
+    fn pop_local(&self, batch: &mut Vec<(u32, u32)>) -> bool {
+        if self.len.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let mut queue = self.queue.lock().expect("worker deque lock");
+        let Some(first) = queue.pop_front() else {
+            self.len.store(0, Ordering::Relaxed);
+            return false;
+        };
+        batch.push(first);
+        let mut weight = first.1;
+        if weight < HEAVY_FN_WEIGHT {
+            while batch.len() < LOCAL_BATCH_MAX && weight < LOCAL_BATCH_WEIGHT {
+                match queue.front() {
+                    Some(&(_, next_w)) if next_w < HEAVY_FN_WEIGHT => {
+                        let item = queue.pop_front().expect("checked front");
+                        weight = weight.saturating_add(item.1);
+                        batch.push(item);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        self.len.store(queue.len(), Ordering::Relaxed);
+        true
+    }
+
+    fn try_steal(&self, batch: &mut Vec<(u32, u32)>, blocking: bool) -> bool {
+        if self.len.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let mut queue = if blocking {
+            self.queue.lock().expect("worker deque lock")
+        } else {
+            let Ok(guard) = self.queue.try_lock() else {
+                return false;
+            };
+            guard
+        };
+        let available = queue.len();
+        if available == 0 {
+            self.len.store(0, Ordering::Relaxed);
+            return false;
+        }
+        let first = queue.pop_front().expect("checked available");
+        batch.push(first);
+        let mut weight = first.1;
+        if weight < HEAVY_FN_WEIGHT && available > 1 {
+            let target = (available / 2).clamp(1, STEAL_BATCH_MAX);
+            while batch.len() < target && weight < LOCAL_BATCH_WEIGHT {
+                match queue.back() {
+                    Some(&(_, next_w)) if next_w < HEAVY_FN_WEIGHT => {
+                        let item = queue.pop_back().expect("checked back");
+                        weight = weight.saturating_add(item.1);
+                        batch.push(item);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        self.len.store(queue.len(), Ordering::Relaxed);
+        true
+    }
+}
+
 pub fn generate_functions_threads(
     module: &Module,
     target: Target,
@@ -339,56 +578,143 @@ pub fn generate_functions_threads(
 ) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
     assert!(threads >= 1);
     let count = module.funcs.len();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut parts: Vec<Vec<(usize, Result<CompiledFunction, BackendError>)>> = Vec::new();
+    let mut defined: Vec<(u32, u32)> = Vec::new();
+    let mut total_weight = 0u64;
+    for (index, function) in module.funcs.iter().enumerate() {
+        if let Some(body) = &function.body {
+            let weight = (body.insts.len() + body.blocks.len()).max(1) as u32;
+            total_weight += u64::from(weight);
+            defined.push((index as u32, weight));
+        }
+    }
+    if defined.is_empty() {
+        return Ok(vec![None; count]);
+    }
+    let planted_order = threads > 1 && defined.len() >= 2 && nanorust_sim_core::armed(nanorust_sim_core::Canary::BackendParallelOrder);
+    if threads == 1 || defined.len() == 1 || (total_weight < PARALLEL_MIN_WEIGHT && !planted_order) {
+        return compile_all_local(module, target, opt);
+    }
+
+    defined.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let workers = threads.min(defined.len());
+    let per_worker_cap = defined.len().div_ceil(workers);
+    let deques: Vec<WorkerDeque> = (0..workers).map(|_| WorkerDeque::new(per_worker_cap)).collect();
+    for (rank, &item) in defined.iter().enumerate() {
+        let round = rank / workers;
+        let offset = rank % workers;
+        let owner = if round % 2 == 0 { offset } else { workers - 1 - offset };
+        let mut queue = deques[owner].queue.lock().expect("seed deque lock");
+        queue.push_back(item);
+    }
+    for deque in &deques {
+        let len = deque.queue.lock().expect("seed len lock").len();
+        deque.len.store(len, Ordering::Relaxed);
+    }
+
+    let remaining = AtomicUsize::new(defined.len());
+    let first_err_index = AtomicUsize::new(usize::MAX);
+    let mut parts: Vec<Vec<(usize, CompiledFunction)>> = Vec::with_capacity(workers);
+    let mut errors: Vec<Option<(usize, BackendError)>> = Vec::with_capacity(workers);
+
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.min(count.max(1)))
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut generator = code_generator(target);
-                    let mut done = Vec::new();
-                    loop {
-                        let start = next.fetch_add(CODEGEN_CHUNK_FUNCTIONS, std::sync::atomic::Ordering::Relaxed);
-                        if start >= count {
-                            break;
-                        }
-                        for index in start..(start + CODEGEN_CHUNK_FUNCTIONS).min(count) {
-                            if module.funcs[index].body.is_none() {
+        let mut handles = Vec::with_capacity(workers);
+        for worker_id in 0..workers {
+            let deques_ref = &deques;
+            let remaining_ref = &remaining;
+            let first_err_ref = &first_err_index;
+            handles.push(scope.spawn(move || {
+                let mut pooled = PooledGenerator::acquire(target);
+                let generator = pooled.get_mut();
+                let mut local_out: Vec<(usize, CompiledFunction)> = Vec::with_capacity(per_worker_cap);
+                let mut local_err: Option<(usize, BackendError)> = None;
+                let mut batch: Vec<(u32, u32)> = Vec::with_capacity(LOCAL_BATCH_MAX);
+                let mut victim_cursor = (worker_id + 1) % workers;
+
+                loop {
+                    if remaining_ref.load(Ordering::Relaxed) == 0 {
+                        break;
+                    }
+                    batch.clear();
+                    let mut got = deques_ref[worker_id].pop_local(&mut batch);
+                    if !got {
+                        for step in 0..workers {
+                            let victim = (victim_cursor + step) % workers;
+                            if victim == worker_id {
                                 continue;
                             }
-                            done.push((index, generator.compile_function(module, FuncId::new(index), opt)));
+                            if deques_ref[victim].try_steal(&mut batch, false) {
+                                victim_cursor = (victim + 1) % workers;
+                                got = true;
+                                break;
+                            }
                         }
                     }
-                    done
-                })
-            })
-            .collect();
-        for worker in workers {
-            parts.push(worker.join().expect("codegen worker panicked"));
+                    if !got {
+                        for step in 0..workers {
+                            let victim = (victim_cursor + step) % workers;
+                            if deques_ref[victim].try_steal(&mut batch, true) {
+                                victim_cursor = (victim + 1) % workers;
+                                got = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !got {
+                        break;
+                    }
+                    remaining_ref.fetch_sub(batch.len(), Ordering::Relaxed);
+                    for &(func_index_u32, _) in &batch {
+                        let index = func_index_u32 as usize;
+                        if index > first_err_ref.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        match generator.compile_function(module, FuncId::new(index), opt).and_then(|code| {
+                            check_code(&module.funcs[index].name, &code)?;
+                            Ok(code)
+                        }) {
+                            Ok(code) => local_out.push((index, code)),
+                            Err(error) => {
+                                first_err_ref.fetch_min(index, Ordering::Relaxed);
+                                if local_err.as_ref().is_none_or(|&(best, _)| index < best) {
+                                    local_err = Some((index, error));
+                                }
+                            }
+                        }
+                    }
+                }
+                (local_out, local_err)
+            }));
+        }
+        for handle in handles {
+            let (out, err) = handle.join().expect("codegen worker panicked");
+            parts.push(out);
+            errors.push(err);
         }
     });
-    let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
+
     let mut first_error: Option<(usize, BackendError)> = None;
-    for (index, result) in parts.into_iter().flatten() {
-        match result {
-            Ok(code) => {
-                check_code(&module.funcs[index].name, &code)?;
-                compiled[index] = Some(code);
-            }
-            Err(error) => {
-                if first_error.as_ref().is_none_or(|(at, _)| index < *at) {
-                    first_error = Some((index, error));
-                }
-            }
+    for err in errors.into_iter().flatten() {
+        if first_error.as_ref().is_none_or(|&(best, _)| err.0 < best) {
+            first_error = Some(err);
         }
     }
     if let Some((_, error)) = first_error {
         return Err(error);
     }
+
+    let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
+    for part in parts {
+        for (index, code) in part {
+            compiled[index] = Some(code);
+        }
+    }
+    if planted_order {
+        let a = defined[0].0 as usize;
+        let b = defined[1].0 as usize;
+        compiled.swap(a, b);
+    }
     Ok(compiled)
 }
-
-pub const CODEGEN_CHUNK_FUNCTIONS: usize = 8;
 
 fn check_code(symbol: &str, code: &CompiledFunction) -> Result<(), BackendError> {
     if !code.align.is_power_of_two() || code.align > FUNCTION_ALIGN_BYTES_MAX {
@@ -442,20 +768,7 @@ fn compile_module_inner(
             continue;
         }
         let code = generator.compile_function(module, FuncId::new(index), opt)?;
-        if !code.align.is_power_of_two() || code.align > FUNCTION_ALIGN_BYTES_MAX {
-            return Err(BackendError::BadCode {
-                symbol: function.name.clone(),
-                what: format!("alignment {}", code.align),
-            });
-        }
-        for reloc in &code.relocs {
-            if reloc.offset >= code.code.len() as u64 {
-                return Err(BackendError::BadCode {
-                    symbol: function.name.clone(),
-                    what: format!("relocation at {}", reloc.offset),
-                });
-            }
-        }
+        check_code(&function.name, &code)?;
         compiled.push(Some(code));
     }
     write_object_owned_with(module, target, compiled, precompiled)
@@ -503,6 +816,14 @@ fn resolve(
 
 struct Sections<'a> {
     merged: bool,
+    text: Option<SectionId>,
+    rodata: Option<SectionId>,
+    data: Option<SectionId>,
+    data_rel_ro: Option<SectionId>,
+    bss: Option<SectionId>,
+    tdata: Option<SectionId>,
+    tbss: Option<SectionId>,
+    except_table: Option<SectionId>,
     shared: Vec<(&'a str, SectionId)>,
 }
 
@@ -510,7 +831,29 @@ impl<'a> Sections<'a> {
     fn new(merged: bool) -> Sections<'a> {
         Sections {
             merged,
+            text: None,
+            rodata: None,
+            data: None,
+            data_rel_ro: None,
+            bss: None,
+            tdata: None,
+            tbss: None,
+            except_table: None,
             shared: Vec::new(),
+        }
+    }
+
+    fn slot_mut(&mut self, merged_name: &str) -> Option<&mut Option<SectionId>> {
+        match merged_name {
+            ".text" => Some(&mut self.text),
+            ".rodata" => Some(&mut self.rodata),
+            ".data" => Some(&mut self.data),
+            ".data.rel.ro" => Some(&mut self.data_rel_ro),
+            ".bss" => Some(&mut self.bss),
+            ".tdata" => Some(&mut self.tdata),
+            ".tbss" => Some(&mut self.tbss),
+            ".gcc_except_table" => Some(&mut self.except_table),
+            _ => None,
         }
     }
 
@@ -525,6 +868,16 @@ impl<'a> Sections<'a> {
         if !self.merged {
             return object.add_section_owned(own_name(), kind, align);
         }
+        if let Some(slot) = self.slot_mut(merged_name) {
+            if let Some(id) = *slot {
+                let section = object.section_mut(id);
+                section.align_bytes = section.align_bytes.max(align);
+                return id;
+            }
+            let id = object.add_section(merged_name, kind, align);
+            *slot = Some(id);
+            return id;
+        }
         for &(name, id) in &self.shared {
             if name == merged_name {
                 let section = object.section_mut(id);
@@ -535,6 +888,88 @@ impl<'a> Sections<'a> {
         let id = object.add_section(merged_name, kind, align);
         self.shared.push((merged_name, id));
         id
+    }
+}
+
+struct ExternTable<'a> {
+    names: Vec<&'a str>,
+    map: Option<HashMap<&'a str, usize, BuildHasherDefault<nanorust_object::FastHasher>>>,
+}
+
+impl<'a> ExternTable<'a> {
+    fn new() -> ExternTable<'a> {
+        ExternTable {
+            names: Vec::new(),
+            map: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, name: &'a str) {
+        if let Some(map) = self.map.as_mut() {
+            if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(name) {
+                slot.insert(self.names.len());
+                self.names.push(name);
+            }
+            return;
+        }
+        if self.names.contains(&name) {
+            return;
+        }
+        self.names.push(name);
+        if self.names.len() > EXTERN_LINEAR_MAX {
+            let mut map: HashMap<&'a str, usize, BuildHasherDefault<nanorust_object::FastHasher>> = HashMap::default();
+            map.reserve(self.names.len() * 2);
+            for (index, &existing) in self.names.iter().enumerate() {
+                map.insert(existing, index);
+            }
+            self.map = Some(map);
+        }
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<usize> {
+        if let Some(map) = self.map.as_ref() {
+            map.get(name).copied()
+        } else {
+            self.names.iter().position(|&existing| existing == name)
+        }
+    }
+}
+
+enum CompiledSlice<'a> {
+    Owned(Vec<Option<CompiledFunction>>),
+    Borrowed(&'a [Option<CompiledFunction>]),
+}
+
+impl CompiledSlice<'_> {
+    #[inline]
+    fn slice(&self) -> &[Option<CompiledFunction>] {
+        match self {
+            CompiledSlice::Owned(vec) => vec.as_slice(),
+            CompiledSlice::Borrowed(slice) => slice,
+        }
+    }
+
+    #[inline]
+    fn is_owned(&self) -> bool {
+        matches!(self, CompiledSlice::Owned(_))
+    }
+
+    #[inline]
+    fn take_code(&mut self, index: usize) -> Vec<u8> {
+        match self {
+            CompiledSlice::Owned(vec) => std::mem::take(&mut vec[index].as_mut().expect("compiled function").code),
+            CompiledSlice::Borrowed(slice) => slice[index].as_ref().expect("compiled function").code.clone(),
+        }
+    }
+
+    #[inline]
+    fn take_cfi(&mut self, index: usize) -> Vec<(u32, Cfi)> {
+        match self {
+            CompiledSlice::Owned(vec) => std::mem::take(&mut vec[index].as_mut().expect("compiled function").cfi),
+            CompiledSlice::Borrowed(slice) => slice[index].as_ref().expect("compiled function").cfi.clone(),
+        }
     }
 }
 
@@ -570,12 +1005,12 @@ pub fn write_object_owned_sections(
 pub fn write_object_owned_extra(
     module: &Module,
     target: Target,
-    mut compiled: Vec<Option<CompiledFunction>>,
+    compiled: Vec<Option<CompiledFunction>>,
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
-    write_object_impl(module, target, &mut compiled, true, precompiled, merged, extra)
+    write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, merged, extra)
 }
 
 pub fn write_object_extra(
@@ -586,39 +1021,71 @@ pub fn write_object_extra(
     merged: bool,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
-    write_object_ref(module, target, compiled, precompiled, merged, extra)
+    write_object_core(module, target, CompiledSlice::Borrowed(compiled), precompiled, merged, extra)
 }
 
-fn write_object_impl(
+fn write_object_core(
     module: &Module,
     target: Target,
-    compiled: &mut [Option<CompiledFunction>],
-    take_owned: bool,
+    mut compiled: CompiledSlice<'_>,
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
-    assert!(compiled.len() == module.funcs.len(), "one compile result per function");
+    assert!(compiled.slice().len() == module.funcs.len(), "one compile result per function");
     let local_branches = target.arch() == nanorust_object::Arch::X86_64;
     let mut object = Object::new(target);
     let defined = module.funcs.len() + module.datas.len();
-    object.reserve(defined + OBJECT_RESERVE_SLACK, defined + OBJECT_RESERVE_SLACK);
+    let section_cap = if merged {
+        8 + extra.len() + OBJECT_RESERVE_SLACK
+    } else {
+        defined + extra.len() + OBJECT_RESERVE_SLACK
+    };
+    object.reserve(section_cap, defined + OBJECT_RESERVE_SLACK);
     let mut sections = Sections::new(merged);
     let mut func_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.funcs.len());
     let mut func_sections: Vec<Option<(SectionId, u64, u64)>> = Vec::with_capacity(module.funcs.len());
-    let mut precompiled_sections = Vec::new();
+    let mut precompiled_sections: Vec<(SectionId, u64, &Precompiled)> = if precompiled.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(precompiled.len())
+    };
     let merged_totals = if merged {
-        let text_bytes: usize = compiled.iter().flatten().map(|code| code.code.len() + code.align as usize).sum();
-        let relocations: usize = compiled.iter().flatten().map(|code| code.relocs.len()).sum();
+        let mut text_bytes: usize = compiled
+            .slice()
+            .iter()
+            .flatten()
+            .map(|code| code.code.len() + code.align as usize)
+            .sum();
+        let mut relocations: usize = compiled.slice().iter().flatten().map(|code| code.relocs.len()).sum();
+        for helper in precompiled.values() {
+            text_bytes += helper.code.len() + 16;
+            relocations += helper.relocs.len();
+        }
         Some((text_bytes, relocations))
     } else {
         None
     };
-    for (function, code) in module.funcs.iter().zip(compiled.iter_mut()) {
-        let Some(code) = code else {
-            if let Some(helper) = precompiled.get(&function.name) {
+    let take_owned = compiled.is_owned();
+    let mut text_reserved = false;
+    let mut any_cfi = false;
+    let mut any_relocs = false;
+
+    for (index, function) in module.funcs.iter().enumerate() {
+        let Some(code) = compiled.slice()[index].as_ref() else {
+            if !precompiled.is_empty()
+                && let Some(helper) = precompiled.get(&function.name)
+            {
                 assert!(function.body.is_none(), "precompiled functions are declared without a body");
                 let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, 16);
+                if let Some((text_bytes, relocations)) = merged_totals
+                    && !text_reserved
+                {
+                    let reserved = object.section_mut(section);
+                    reserved.bytes.reserve(text_bytes);
+                    reserved.relocations.reserve(relocations);
+                    text_reserved = true;
+                }
                 let offset = object.append(section, &helper.code, 16);
                 assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
                 let symbol = object.define(
@@ -630,6 +1097,9 @@ fn write_object_impl(
                     helper.code.len() as u64,
                 );
                 object.symbol_mut(symbol).visibility = visibility(helper.visibility);
+                if !helper.relocs.is_empty() {
+                    any_relocs = true;
+                }
                 precompiled_sections.push((section, offset, helper));
                 func_symbols.push(Some(symbol));
                 func_sections.push(None);
@@ -639,28 +1109,31 @@ fn write_object_impl(
             func_sections.push(None);
             continue;
         };
-        let section = sections.get(
-            &mut object,
-            ".text",
-            || dotted(".text", &function.name),
-            SectionKind::Text,
-            code.align,
-        );
+        let align = code.align;
+        let code_len = code.code.len() as u64;
+        if !code.cfi.is_empty() {
+            any_cfi = true;
+        }
+        if !code.relocs.is_empty() {
+            any_relocs = true;
+        }
+        let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, align);
         if let Some((text_bytes, relocations)) = merged_totals
-            && object.section(section).bytes.capacity() == 0
+            && !text_reserved
         {
             let reserved = object.section_mut(section);
             reserved.bytes.reserve(text_bytes);
             reserved.relocations.reserve(relocations);
+            text_reserved = true;
         }
-        let code_len = code.code.len() as u64;
         let offset = if take_owned && !merged && object.section(section).bytes.is_empty() {
             let sec = object.section_mut(section);
-            sec.align_bytes = sec.align_bytes.max(code.align);
-            sec.bytes = std::mem::take(&mut code.code);
+            sec.align_bytes = sec.align_bytes.max(align);
+            sec.bytes = compiled.take_code(index);
             0
         } else {
-            object.append(section, &code.code, code.align)
+            let bytes = &compiled.slice()[index].as_ref().expect("compiled function").code;
+            object.append(section, bytes, align)
         };
         let symbol = object.define(
             &function.name,
@@ -674,6 +1147,7 @@ fn write_object_impl(
         func_symbols.push(Some(symbol));
         func_sections.push(Some((section, offset, code_len)));
     }
+
     let mut data_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.datas.len());
     let mut data_sections = Vec::with_capacity(module.datas.len());
     for data in &module.datas {
@@ -729,32 +1203,33 @@ fn write_object_impl(
         data_symbols.push(Some(symbol));
         data_sections.push(Some((section, offset)));
     }
-    let mut extern_names: Vec<&str> = Vec::new();
-    let mut extern_index: std::collections::HashMap<&str, usize, std::hash::BuildHasherDefault<nanorust_object::FastHasher>> =
-        std::collections::HashMap::default();
-    let compiled_externs = compiled
-        .iter()
-        .flatten()
-        .flat_map(|code| code.relocs.iter().map(|reloc| &reloc.target).chain(code.personality.iter()))
-        .filter_map(|target| match target {
-            CodeTarget::Extern(name) => Some(name.as_str()),
-            CodeTarget::Symbol(_) => None,
-        });
-    let precompiled_externs = precompiled_sections
-        .iter()
-        .flat_map(|(_, _, helper)| helper.relocs.iter().map(|reloc| reloc.symbol.as_str()));
-    for name in compiled_externs.chain(precompiled_externs) {
-        if let std::collections::hash_map::Entry::Vacant(slot) = extern_index.entry(name) {
-            slot.insert(extern_names.len());
-            extern_names.push(name);
+
+    let mut externs = ExternTable::new();
+    if any_relocs || any_cfi {
+        for code in compiled.slice().iter().flatten() {
+            for reloc in &code.relocs {
+                if let CodeTarget::Extern(name) = &reloc.target {
+                    externs.insert(name.as_str());
+                }
+            }
+            if !code.cfi.is_empty()
+                && let Some(CodeTarget::Extern(name)) = &code.personality
+            {
+                externs.insert(name.as_str());
+            }
+        }
+        for (_, _, helper) in &precompiled_sections {
+            for reloc in &helper.relocs {
+                externs.insert(reloc.symbol.as_str());
+            }
         }
     }
-    let extern_symbols: Vec<SymbolId> = if extern_names.is_empty() {
+    let extern_symbols: Vec<SymbolId> = if externs.names.is_empty() {
         Vec::new()
     } else {
         let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
         let mut long_names = false;
-        for name in &extern_names {
+        for name in &externs.names {
             match lengths.get_mut(name.len() / 64) {
                 Some(word) => *word |= 1 << (name.len() % 64),
                 None => long_names = true,
@@ -765,7 +1240,7 @@ fn write_object_impl(
                 .get(name.len() / 64)
                 .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
         };
-        let mut matched: Vec<Option<SymbolId>> = vec![None; extern_names.len()];
+        let mut matched: Vec<Option<SymbolId>> = vec![None; externs.names.len()];
         let functions = module.funcs.iter().map(|function| function.name.as_str()).zip(func_symbols.iter());
         let statics = module.datas.iter().map(|data| data.name.as_str()).zip(data_symbols.iter());
         for (name, symbol) in functions.chain(statics) {
@@ -775,57 +1250,22 @@ fn write_object_impl(
             if !may_extern(name) {
                 continue;
             }
-            if let Some(&at) = extern_index.get(name) {
+            if let Some(at) = externs.get(name) {
                 matched[at] = matched[at].or(Some(symbol));
             }
         }
-        extern_names
+        externs
+            .names
             .iter()
             .zip(&matched)
             .map(|(name, found)| found.unwrap_or_else(|| object.import(name, SymbolKind::Func)))
             .collect()
     };
-    let extern_symbol = |name: &str| extern_symbols[extern_index[name]];
+
     for (section, base, helper) in precompiled_sections {
         for reloc in &helper.relocs {
             assert!(reloc.offset + 4 <= helper.code.len() as u64);
-            let relocation = Relocation {
-                offset_bytes: base + reloc.offset,
-                symbol: extern_symbol(reloc.symbol.as_str()),
-                addend: reloc.addend,
-                kind: reloc.kind,
-            };
-            object.add_relocation(section, relocation);
-        }
-    }
-    for (index, code) in compiled.iter().enumerate() {
-        let (Some(code), Some((section, base, _))) = (code, func_sections[index]) else {
-            continue;
-        };
-        object.section_mut(section).relocations.reserve(code.relocs.len());
-        for reloc in &code.relocs {
-            if merged
-                && local_branches
-                && matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::Pc32)
-                && let CodeTarget::Symbol(SymbolRef::Func(callee)) = reloc.target
-                && module.funcs[callee.index()].linkage == Linkage::Local
-                && let Some((callee_section, callee_base, _)) = func_sections[callee.index()]
-                && callee_section == section
-                && let Ok(value) = i32::try_from(callee_base as i64 + reloc.addend - (base + reloc.offset) as i64)
-            {
-                let at = (base + reloc.offset) as usize;
-                let value = if nanorust_sim_core::armed(nanorust_sim_core::Canary::MergedBranchSkipsAddend) {
-                    value - reloc.addend as i32
-                } else {
-                    value
-                };
-                object.section_mut(section).bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                continue;
-            }
-            let symbol = match &reloc.target {
-                CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
-                CodeTarget::Extern(name) => extern_symbol(name.as_str()),
-            };
+            let symbol = extern_symbols[externs.get(reloc.symbol.as_str()).expect("precompiled extern")];
             let relocation = Relocation {
                 offset_bytes: base + reloc.offset,
                 symbol,
@@ -835,69 +1275,118 @@ fn write_object_impl(
             object.add_relocation(section, relocation);
         }
     }
-    let mut personalities: Vec<Option<SymbolId>> = Vec::with_capacity(compiled.len());
-    for code in compiled.iter() {
-        let personality = code.as_ref().and_then(|code| {
-            if code.cfi.is_empty() {
-                return None;
+
+    let skip_merged_addend = merged && local_branches && nanorust_sim_core::armed(nanorust_sim_core::Canary::MergedBranchSkipsAddend);
+
+    if any_relocs {
+        for (index, code) in compiled.slice().iter().enumerate() {
+            let (Some(code), Some((section, base, _))) = (code.as_ref(), func_sections[index]) else {
+                continue;
+            };
+            if code.relocs.is_empty() {
+                continue;
             }
-            code.personality.as_ref().map(|target| match target {
-                CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
-                CodeTarget::Extern(name) => extern_symbol(name.as_str()),
-            })
-        });
-        personalities.push(personality);
-    }
-    drop(extern_index);
-    drop(extern_names);
-    for (index, code) in compiled.iter_mut().enumerate() {
-        let (Some(code), Some((_, _, code_len))) = (code, func_sections[index]) else {
-            continue;
-        };
-        if code.cfi.is_empty() {
-            continue;
+            if !merged {
+                object.section_mut(section).relocations.reserve(code.relocs.len());
+            }
+            for reloc in &code.relocs {
+                if merged
+                    && local_branches
+                    && matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::Pc32)
+                    && let CodeTarget::Symbol(SymbolRef::Func(callee)) = reloc.target
+                    && module.funcs[callee.index()].linkage == Linkage::Local
+                    && let Some((callee_section, callee_base, _)) = func_sections[callee.index()]
+                    && callee_section == section
+                    && let Ok(value) = i32::try_from(callee_base as i64 + reloc.addend - (base + reloc.offset) as i64)
+                {
+                    let at = (base + reloc.offset) as usize;
+                    let value = if skip_merged_addend { value - reloc.addend as i32 } else { value };
+                    object.section_mut(section).bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                    continue;
+                }
+                let symbol = match &reloc.target {
+                    CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
+                    CodeTarget::Extern(name) => extern_symbols[externs.get(name.as_str()).expect("code extern")],
+                };
+                let relocation = Relocation {
+                    offset_bytes: base + reloc.offset,
+                    symbol,
+                    addend: reloc.addend,
+                    kind: reloc.kind,
+                };
+                object.add_relocation(section, relocation);
+            }
         }
-        let personality = personalities[index];
-        let lsda = if code.call_sites.is_empty() {
-            None
-        } else {
-            let name = &module.funcs[index].name;
-            let section = sections.get(
-                &mut object,
-                ".gcc_except_table",
-                || dotted(".gcc_except_table", name),
-                SectionKind::ReadOnly,
-                4,
-            );
-            let offset = object.append(section, &[], 4);
-            let bytes = &mut object.section_mut(section).bytes;
-            nanorust_object::unwind::lsda_into(&code.call_sites, bytes);
-            let size_bytes = bytes.len() as u64 - offset;
-            Some(object.define_owned(
-                format!("__nanorust_lsda.{index}"),
-                Binding::Local,
-                SymbolKind::Data,
-                section,
-                offset,
-                size_bytes,
-            ))
-        };
-        object.add_frame(Frame {
-            function: func_symbols[index].expect("compiled functions are defined"),
-            size_bytes: code_len,
-            cfi: if take_owned {
-                std::mem::take(&mut code.cfi)
-            } else {
-                code.cfi.clone()
-            },
-            personality,
-            lsda,
-        });
     }
+
+    if any_cfi {
+        let mut personalities: Vec<Option<SymbolId>> = Vec::with_capacity(compiled.slice().len());
+        for code in compiled.slice().iter() {
+            let personality = code.as_ref().and_then(|code| {
+                if code.cfi.is_empty() {
+                    return None;
+                }
+                code.personality.as_ref().map(|target| match target {
+                    CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
+                    CodeTarget::Extern(name) => extern_symbols[externs.get(name.as_str()).expect("personality extern")],
+                })
+            });
+            personalities.push(personality);
+        }
+        drop(externs);
+        for index in 0..compiled.slice().len() {
+            let Some((_, _, code_len)) = func_sections[index] else {
+                continue;
+            };
+            let (has_cfi, has_call_sites) = match compiled.slice()[index].as_ref() {
+                Some(code) => (!code.cfi.is_empty(), !code.call_sites.is_empty()),
+                None => continue,
+            };
+            if !has_cfi {
+                continue;
+            }
+            let personality = personalities[index];
+            let lsda = if !has_call_sites {
+                None
+            } else {
+                let name = &module.funcs[index].name;
+                let section = sections.get(
+                    &mut object,
+                    ".gcc_except_table",
+                    || dotted(".gcc_except_table", name),
+                    SectionKind::ReadOnly,
+                    4,
+                );
+                let offset = object.append(section, &[], 4);
+                let bytes = &mut object.section_mut(section).bytes;
+                nanorust_object::unwind::lsda_into(&compiled.slice()[index].as_ref().expect("compiled").call_sites, bytes);
+                let size_bytes = bytes.len() as u64 - offset;
+                Some(object.define_owned(
+                    format!("__nanorust_lsda.{index}"),
+                    Binding::Local,
+                    SymbolKind::Data,
+                    section,
+                    offset,
+                    size_bytes,
+                ))
+            };
+            object.add_frame(Frame {
+                function: func_symbols[index].expect("compiled functions are defined"),
+                size_bytes: code_len,
+                cfi: compiled.take_cfi(index),
+                personality,
+                lsda,
+            });
+        }
+    }
+
     for (index, data) in module.datas.iter().enumerate() {
         let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, data_sections[index]) else {
             continue;
         };
+        if relocs.is_empty() {
+            continue;
+        }
         object.section_mut(section).relocations.reserve(relocs.len());
         for reloc in relocs {
             let relocation = Relocation {
@@ -909,304 +1398,10 @@ fn write_object_impl(
             object.add_relocation(section, relocation);
         }
     }
+
     for &(name, bytes) in extra {
         let section = object.add_section(name, SectionKind::Unallocated, 1);
         object.append(section, bytes, 1);
-    }
-    object.into_bytes().map_err(BackendError::Object)
-}
-
-fn write_object_ref(
-    module: &Module,
-    target: Target,
-    compiled: &[Option<CompiledFunction>],
-    precompiled: &BTreeMap<String, Precompiled>,
-    merged: bool,
-    extra: &[(&str, &[u8])],
-) -> Result<Vec<u8>, BackendError> {
-    assert!(compiled.len() == module.funcs.len(), "one compile result per function");
-    let local_branches = target.arch() == nanorust_object::Arch::X86_64;
-    let mut object = Object::new(target);
-    let defined = module.funcs.len() + module.datas.len();
-    object.reserve(defined + OBJECT_RESERVE_SLACK, defined + OBJECT_RESERVE_SLACK);
-    let mut sections = Sections::new(merged);
-    let mut func_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.funcs.len());
-    let mut func_sections = Vec::with_capacity(module.funcs.len());
-    let mut precompiled_sections = Vec::new();
-    for (function, code) in module.funcs.iter().zip(compiled) {
-        let Some(code) = code else {
-            if let Some(helper) = precompiled.get(&function.name) {
-                assert!(function.body.is_none(), "precompiled functions are declared without a body");
-                let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, 16);
-                let offset = object.append(section, &helper.code, 16);
-                assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
-                let symbol = object.define(
-                    &function.name,
-                    binding(helper.linkage),
-                    SymbolKind::Func,
-                    section,
-                    offset,
-                    helper.code.len() as u64,
-                );
-                object.symbol_mut(symbol).visibility = visibility(helper.visibility);
-                precompiled_sections.push((section, offset, helper));
-                func_symbols.push(Some(symbol));
-                func_sections.push(None);
-                continue;
-            }
-            func_symbols.push(None);
-            func_sections.push(None);
-            continue;
-        };
-        let section = sections.get(
-            &mut object,
-            ".text",
-            || dotted(".text", &function.name),
-            SectionKind::Text,
-            code.align,
-        );
-        if merged && object.section(section).bytes.capacity() == 0 {
-            let text_bytes: usize = compiled.iter().flatten().map(|code| code.code.len() + code.align as usize).sum();
-            let relocations: usize = compiled.iter().flatten().map(|code| code.relocs.len()).sum();
-            let reserved = object.section_mut(section);
-            reserved.bytes.reserve(text_bytes);
-            reserved.relocations.reserve(relocations);
-        }
-        let offset = object.append(section, &code.code, code.align);
-        let symbol = object.define(
-            &function.name,
-            binding(function.linkage),
-            SymbolKind::Func,
-            section,
-            offset,
-            code.code.len() as u64,
-        );
-        object.symbol_mut(symbol).visibility = visibility(function.visibility);
-        func_symbols.push(Some(symbol));
-        func_sections.push(Some((section, offset)));
-    }
-    let mut data_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.datas.len());
-    let mut data_sections = Vec::with_capacity(module.datas.len());
-    for data in &module.datas {
-        let kind = if data.tls { SymbolKind::Tls } else { SymbolKind::Data };
-        let Some(init) = &data.init else {
-            data_symbols.push(None);
-            data_sections.push(None);
-            continue;
-        };
-        let align = u64::from(data.align);
-        let (prefix, section_kind) = match (init, data.tls, data.mutable) {
-            (DataInit::Zeros(_), true, _) => (".tbss", SectionKind::TlsZeroFill),
-            (DataInit::Bytes { .. }, true, _) => (".tdata", SectionKind::TlsData),
-            (DataInit::Zeros(_), false, true) => (".bss", SectionKind::ZeroFill),
-            (DataInit::Zeros(_), false, false) => (".rodata", SectionKind::ReadOnly),
-            (DataInit::Bytes { .. }, false, true) => (".data", SectionKind::Data),
-            (DataInit::Bytes { relocs, .. }, false, false) if !relocs.is_empty() => (".data.rel.ro", SectionKind::ReadOnlyRelocated),
-            (DataInit::Bytes { .. }, false, false) => (".rodata", SectionKind::ReadOnly),
-        };
-        let custom = data.section.as_deref();
-        let section_kind = match custom {
-            None => section_kind,
-            Some(name) if name == ".init_array" || name.starts_with(".init_array.") => SectionKind::InitArray,
-            Some(name) if name == ".fini_array" || name.starts_with(".fini_array.") => SectionKind::FiniArray,
-            Some(name) if name.contains("__mod_init_func") => SectionKind::InitArray,
-            Some(name) if name.contains("__mod_term_func") => SectionKind::FiniArray,
-            Some(name) if section_kind.is_zero_fill() => {
-                return Err(BackendError::Unsupported {
-                    symbol: data.name.clone(),
-                    what: format!("zero-filled static in section {name}"),
-                });
-            }
-            Some(_) => section_kind,
-        };
-        let merged_name = custom.unwrap_or(prefix);
-        let section = sections.get(
-            &mut object,
-            merged_name,
-            || match custom {
-                None => dotted(prefix, &data.name),
-                Some(name) => name.to_string(),
-            },
-            section_kind,
-            align,
-        );
-        let offset = match init {
-            DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
-            DataInit::Zeros(size) => object.append_zeros(section, *size, align),
-            DataInit::Bytes { bytes, .. } => object.append(section, bytes, align),
-        };
-        let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
-        object.symbol_mut(symbol).visibility = visibility(data.visibility);
-        data_symbols.push(Some(symbol));
-        data_sections.push(Some((section, offset)));
-    }
-    let mut extern_names: Vec<&str> = Vec::new();
-    let mut extern_index: std::collections::HashMap<&str, usize, std::hash::BuildHasherDefault<nanorust_object::FastHasher>> =
-        std::collections::HashMap::default();
-    let compiled_externs = compiled
-        .iter()
-        .flatten()
-        .flat_map(|code| code.relocs.iter().map(|reloc| &reloc.target).chain(code.personality.iter()))
-        .filter_map(|target| match target {
-            CodeTarget::Extern(name) => Some(name.as_str()),
-            CodeTarget::Symbol(_) => None,
-        });
-    let precompiled_externs = precompiled_sections
-        .iter()
-        .flat_map(|(_, _, helper)| helper.relocs.iter().map(|reloc| reloc.symbol.as_str()));
-    for name in compiled_externs.chain(precompiled_externs) {
-        if let std::collections::hash_map::Entry::Vacant(slot) = extern_index.entry(name) {
-            slot.insert(extern_names.len());
-            extern_names.push(name);
-        }
-    }
-    let extern_symbols: Vec<SymbolId> = if extern_names.is_empty() {
-        Vec::new()
-    } else {
-        let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
-        let mut long_names = false;
-        for name in &extern_names {
-            match lengths.get_mut(name.len() / 64) {
-                Some(word) => *word |= 1 << (name.len() % 64),
-                None => long_names = true,
-            }
-        }
-        let may_extern = |name: &str| {
-            lengths
-                .get(name.len() / 64)
-                .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
-        };
-        let mut matched: Vec<Option<SymbolId>> = vec![None; extern_names.len()];
-        let functions = module.funcs.iter().map(|function| function.name.as_str()).zip(func_symbols.iter());
-        let statics = module.datas.iter().map(|data| data.name.as_str()).zip(data_symbols.iter());
-        for (name, symbol) in functions.chain(statics) {
-            let Some(symbol) = *symbol else {
-                continue;
-            };
-            if !may_extern(name) {
-                continue;
-            }
-            if let Some(&at) = extern_index.get(name) {
-                matched[at] = matched[at].or(Some(symbol));
-            }
-        }
-        extern_names
-            .iter()
-            .zip(&matched)
-            .map(|(name, found)| found.unwrap_or_else(|| object.import(name, SymbolKind::Func)))
-            .collect()
-    };
-    let extern_symbol = |name: &str| extern_symbols[extern_index[name]];
-    for (section, base, helper) in precompiled_sections {
-        for reloc in &helper.relocs {
-            assert!(reloc.offset + 4 <= helper.code.len() as u64);
-            let relocation = Relocation {
-                offset_bytes: base + reloc.offset,
-                symbol: extern_symbol(reloc.symbol.as_str()),
-                addend: reloc.addend,
-                kind: reloc.kind,
-            };
-            object.add_relocation(section, relocation);
-        }
-    }
-    for (index, code) in compiled.iter().enumerate() {
-        let (Some(code), Some((section, base))) = (code, func_sections[index]) else {
-            continue;
-        };
-        object.section_mut(section).relocations.reserve(code.relocs.len());
-        for reloc in &code.relocs {
-            if merged
-                && local_branches
-                && matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::Pc32)
-                && let CodeTarget::Symbol(SymbolRef::Func(callee)) = reloc.target
-                && module.funcs[callee.index()].linkage == Linkage::Local
-                && let Some((callee_section, callee_base)) = func_sections[callee.index()]
-                && callee_section == section
-                && let Ok(value) = i32::try_from(callee_base as i64 + reloc.addend - (base + reloc.offset) as i64)
-            {
-                let at = (base + reloc.offset) as usize;
-                let value = if nanorust_sim_core::armed(nanorust_sim_core::Canary::MergedBranchSkipsAddend) {
-                    value - reloc.addend as i32
-                } else {
-                    value
-                };
-                object.section_mut(section).bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                continue;
-            }
-            let symbol = match &reloc.target {
-                CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
-                CodeTarget::Extern(name) => extern_symbol(name.as_str()),
-            };
-            let relocation = Relocation {
-                offset_bytes: base + reloc.offset,
-                symbol,
-                addend: reloc.addend,
-                kind: reloc.kind,
-            };
-            object.add_relocation(section, relocation);
-        }
-    }
-    for (index, code) in compiled.iter().enumerate() {
-        let Some(code) = code else {
-            continue;
-        };
-        if code.cfi.is_empty() {
-            continue;
-        }
-        let personality = code.personality.as_ref().map(|target| match target {
-            CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
-            CodeTarget::Extern(name) => extern_symbol(name.as_str()),
-        });
-        let lsda = if code.call_sites.is_empty() {
-            None
-        } else {
-            let name = &module.funcs[index].name;
-            let section = sections.get(
-                &mut object,
-                ".gcc_except_table",
-                || dotted(".gcc_except_table", name),
-                SectionKind::ReadOnly,
-                4,
-            );
-            let offset = object.append(section, &[], 4);
-            let bytes = &mut object.section_mut(section).bytes;
-            nanorust_object::unwind::lsda_into(&code.call_sites, bytes);
-            let size_bytes = bytes.len() as u64 - offset;
-            Some(object.define_owned(
-                format!("__nanorust_lsda.{index}"),
-                Binding::Local,
-                SymbolKind::Data,
-                section,
-                offset,
-                size_bytes,
-            ))
-        };
-        object.add_frame(Frame {
-            function: func_symbols[index].expect("compiled functions are defined"),
-            size_bytes: code.code.len() as u64,
-            cfi: code.cfi.clone(),
-            personality,
-            lsda,
-        });
-    }
-    for (index, data) in module.datas.iter().enumerate() {
-        let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, data_sections[index]) else {
-            continue;
-        };
-        object.section_mut(section).relocations.reserve(relocs.len());
-        for reloc in relocs {
-            let relocation = Relocation {
-                offset_bytes: base + u64::from(reloc.offset),
-                symbol: resolve(&mut object, module, &mut func_symbols, &mut data_symbols, reloc.target),
-                addend: reloc.addend,
-                kind: RelocKind::Abs64,
-            };
-            object.add_relocation(section, relocation);
-        }
-    }
-    for (name, bytes) in extra {
-        let section = object.add_section(name, SectionKind::Unallocated, EXTRA_SECTION_ALIGN_BYTES);
-        object.append(section, bytes, EXTRA_SECTION_ALIGN_BYTES);
     }
     object.into_bytes().map_err(BackendError::Object)
 }
