@@ -205,7 +205,9 @@ pub struct Scratch {
     deferred: Vec<bool>,
     flag_conds: Vec<Option<crate::regs::Cond>>,
     absorbed: Vec<bool>,
-    fused: Vec<Option<Fused>>,
+    has_fused: Vec<bool>,
+    fused_slot: Vec<u32>,
+    fused_pool: Vec<Fused>,
     forward: Vec<Block>,
     reachable: Vec<bool>,
     pinned: Vec<bool>,
@@ -264,7 +266,10 @@ pub struct Lower<'a> {
     pub vector: bool,
     pub recent_compare: Option<(Value, crate::regs::Cond, usize)>,
     pub absorbed: Vec<bool>,
-    pub fused: Vec<Option<Fused>>,
+    has_fused: Vec<bool>,
+    fused_slot: Vec<u32>,
+    fused_pool: Vec<Fused>,
+    has_aliases: bool,
     forward: Vec<Block>,
     reachable: Vec<bool>,
     pinned: Vec<bool>,
@@ -272,20 +277,49 @@ pub struct Lower<'a> {
 }
 
 impl<'a> Lower<'a> {
+    #[inline(always)]
+    pub fn resolve(&self, val: Value) -> Value {
+        if self.has_aliases { self.resolve(val) } else { val }
+    }
+
+    #[inline(always)]
+    pub fn fused_of(&self, inst: IrInst) -> Option<Fused> {
+        let idx = inst.index();
+        if self.has_fused[idx] {
+            Some(self.fused_pool[self.fused_slot[idx] as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn set_fused(&mut self, inst: &IrInst, fused: Fused) {
+        let idx = inst.index();
+        self.has_fused[idx] = true;
+        self.fused_slot[idx] = self.fused_pool.len() as u32;
+        self.fused_pool.push(fused);
+    }
+
     pub fn new(module: &'a Module, func: FuncId, abi: Abi, spare: &mut Scratch) -> Lowered<Lower<'a>> {
         let function = module.func(func);
         let Some(body) = function.body.as_ref() else {
             return unsupported("function without a body");
         };
-        let vector_sig = |sig: &Signature| sig.params.iter().chain(sig.returns.iter()).any(|param| param.ty == Type::V128);
-        let has_wide_copy = body.insts.iter().any(|inst| match *inst {
-            InstData::Memcpy { args } | InstData::Memmove { args } => {
-                let resolved = body.resolve(args[2]);
-                matches!(body.values[resolved.index()].def, ValueDef::Result(c, 0) if matches!(body.insts[c.index()], InstData::Iconst { imm, .. } if (16..=64).contains(&imm)))
+        let mut vector = function
+            .sig
+            .params
+            .iter()
+            .chain(function.sig.returns.iter())
+            .any(|param| param.ty == Type::V128);
+        let mut has_aliases = false;
+        for value in &body.values {
+            if value.ty == Type::V128 {
+                vector = true;
             }
-            _ => false,
-        });
-        let vector = vector_sig(&function.sig) || has_wide_copy || body.values.iter().any(|value| value.ty == Type::V128);
+            if matches!(value.def, ValueDef::Alias(_)) {
+                has_aliases = true;
+            }
+        }
         for slot in &body.slots {
             if slot.align > SLOT_ALIGN_MAX_BYTES {
                 return unsupported(format!("stack slot aligned to {} bytes", slot.align));
@@ -338,7 +372,16 @@ impl<'a> Lower<'a> {
             vector,
             recent_compare: None,
             absorbed: reset(&mut spare.absorbed, body.insts.len(), false),
-            fused: reset(&mut spare.fused, body.insts.len(), None),
+            has_fused: reset(&mut spare.has_fused, body.insts.len(), false),
+            fused_slot: {
+                let mut slots = std::mem::take(&mut spare.fused_slot);
+                if slots.len() < body.insts.len() {
+                    slots.resize(body.insts.len(), 0);
+                }
+                slots
+            },
+            fused_pool: emptied(&mut spare.fused_pool),
+            has_aliases,
             forward: emptied(&mut spare.forward),
             reachable: reset(&mut spare.reachable, body.blocks.len(), false),
             pinned: Vec::new(),
@@ -394,9 +437,18 @@ impl<'a> Lower<'a> {
             }
             for inst in &body.blocks[block.index()].insts {
                 body.for_each_arg(*inst, |value| {
-                    let value = body.resolve(value);
+                    let value = if has_aliases { body.resolve(value) } else { value };
                     lower.use_counts[value.index()] += 1;
                 });
+                if !lower.vector
+                    && let InstData::Memcpy { args } | InstData::Memmove { args } = body.insts[inst.index()]
+                {
+                    let resolved = if has_aliases { body.resolve(args[2]) } else { args[2] };
+                    if matches!(body.values[resolved.index()].def, ValueDef::Result(c, 0) if matches!(body.insts[c.index()], InstData::Iconst { imm, .. } if (16..=64).contains(&imm)))
+                    {
+                        lower.vector = true;
+                    }
+                }
             }
             if let Some(terminator) = body.terminator(*block) {
                 let (forward, incoming, incoming_call) = (&lower.forward, &mut lower.incoming, &mut lower.incoming_call);
@@ -432,7 +484,8 @@ impl<'a> Lower<'a> {
                         lower.absorbed[absorbed_inst.index()] = true;
                     }
                     for val in [plan.base, plan.index] {
-                        if let ValueDef::Result(def, _) = body.values[body.resolve(val).index()].def {
+                        let resolved = if has_aliases { body.resolve(val) } else { val };
+                        if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
                             pinned[def.index()] = true;
                         }
                     }
@@ -444,7 +497,7 @@ impl<'a> Lower<'a> {
                 }) = lower.defining(addr)
                     && ((planted_shared_add && *op == nanorust_ir::BinaryOp::Iadd)
                         || (lower.use_count(addr) == 1 && lower.offset_fold(addr, i64::from(offset)).is_some()))
-                    && let ValueDef::Result(add, 0) = body.values[body.resolve(addr).index()].def
+                    && let ValueDef::Result(add, 0) = body.values[(if has_aliases { body.resolve(addr) } else { addr }).index()].def
                 {
                     lower.absorbed[add.index()] = true;
                 }
@@ -460,7 +513,7 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let can_absorb = |lower: &Lower, val: Value| -> Option<IrInst> {
-                    let resolved = body.resolve(val);
+                    let resolved = if has_aliases { body.resolve(val) } else { val };
                     if lower.use_counts[resolved.index()] != 1 {
                         return None;
                     }
@@ -470,7 +523,7 @@ impl<'a> Lower<'a> {
                     if def_block[prod.index()] != bid
                         || pinned[prod.index()]
                         || lower.absorbed[prod.index()]
-                        || lower.fused[prod.index()].is_some()
+                        || lower.has_fused[prod.index()]
                     {
                         return None;
                     }
@@ -490,7 +543,7 @@ impl<'a> Lower<'a> {
                         } = body.insts[prod.index()]
                     {
                         lower.absorbed[prod.index()] = true;
-                        lower.fused[inst.index()] = Some(Fused::Mneg { a: margs[0], b: margs[1] });
+                        lower.set_fused(inst, Fused::Mneg { a: margs[0], b: margs[1] });
                     }
                     continue;
                 }
@@ -603,7 +656,7 @@ impl<'a> Lower<'a> {
                             match_csel(&lower, args[2], args[1], false).or_else(|| match_csel(&lower, args[1], args[2], true))
                         {
                             lower.absorbed[prod.index()] = true;
-                            lower.fused[inst.index()] = Some(fused);
+                            lower.set_fused(inst, fused);
                         }
                     }
                     continue;
@@ -812,7 +865,7 @@ impl<'a> Lower<'a> {
                                     && def_block[prod.index()] == bid
                                     && !pinned[prod.index()]
                                     && !lower.absorbed[prod.index()]
-                                    && matches!(lower.fused[prod.index()], None | Some(Fused::WideMulAdd { c: None, .. }))
+                                    && matches!(lower.fused_of(prod), None | Some(Fused::WideMulAdd { c: None, .. }))
                                 {
                                     Some(prod)
                                 } else {
@@ -828,7 +881,7 @@ impl<'a> Lower<'a> {
                                     a: wa,
                                     b: wb,
                                     c: None,
-                                }) = lower.fused[prod.index()]
+                                }) = lower.fused_of(prod)
                                 {
                                     let fused_op = match (wop, op) {
                                         (MulOp::Smaddl, nanorust_ir::BinaryOp::Iadd) => MulOp::Smaddl,
@@ -900,7 +953,7 @@ impl<'a> Lower<'a> {
                             if let Some(extra) = extra {
                                 lower.absorbed[extra.index()] = true;
                             }
-                            lower.fused[inst.index()] = Some(fused);
+                            lower.set_fused(inst, fused);
                         }
                     }
                     nanorust_ir::BinaryOp::Imul if ty == Type::I64 => {
@@ -923,7 +976,7 @@ impl<'a> Lower<'a> {
                             let absorb = if def_block[prod.index()] == bid
                                 && !pinned[prod.index()]
                                 && !lower.absorbed[prod.index()]
-                                && lower.fused[prod.index()].is_none()
+                                && !lower.has_fused[prod.index()]
                                 && lower.use_counts[resolved.index()] == 1
                             {
                                 Some(prod)
@@ -941,7 +994,7 @@ impl<'a> Lower<'a> {
                                     && def_block[prod.index()] == bid
                                     && !pinned[prod.index()]
                                     && !lower.absorbed[prod.index()]
-                                    && lower.fused[prod.index()].is_none()
+                                    && !lower.has_fused[prod.index()]
                                     && lower.use_counts[resolved.index()] == 2
                                 {
                                     lower.absorbed[prod.index()] = true;
@@ -959,7 +1012,7 @@ impl<'a> Lower<'a> {
                             } else {
                                 MulOp::Umaddl
                             };
-                            lower.fused[inst.index()] = Some(Fused::WideMulAdd { op: wop, a, b, c: None });
+                            lower.set_fused(inst, Fused::WideMulAdd { op: wop, a, b, c: None });
                         }
                     }
                     nanorust_ir::BinaryOp::Band | nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Bxor => {
@@ -1007,12 +1060,15 @@ impl<'a> Lower<'a> {
                                 {
                                     let w = width.min(bits - lsb);
                                     lower.absorbed[prod.index()] = true;
-                                    lower.fused[inst.index()] = Some(Fused::Bitfield {
-                                        op: BitfieldOp::Ubfm,
-                                        src,
-                                        immr: lsb,
-                                        imms: lsb + w - 1,
-                                    });
+                                    lower.set_fused(
+                                        inst,
+                                        Fused::Bitfield {
+                                            op: BitfieldOp::Ubfm,
+                                            src,
+                                            immr: lsb,
+                                            imms: lsb + w - 1,
+                                        },
+                                    );
                                     fused_bf = true;
                                     break;
                                 }
@@ -1113,12 +1169,15 @@ impl<'a> Lower<'a> {
                                     if let Some(extra) = extra {
                                         lower.absorbed[extra.index()] = true;
                                     }
-                                    lower.fused[inst.index()] = Some(Fused::BitfieldInsert {
-                                        dst: dst_val,
-                                        src,
-                                        immr,
-                                        imms,
-                                    });
+                                    lower.set_fused(
+                                        inst,
+                                        Fused::BitfieldInsert {
+                                            dst: dst_val,
+                                            src,
+                                            immr,
+                                            imms,
+                                        },
+                                    );
                                     fused_bf = true;
                                     break;
                                 }
@@ -1167,7 +1226,7 @@ impl<'a> Lower<'a> {
                             }
                             if let Some((prod, fused)) = matched {
                                 lower.absorbed[prod.index()] = true;
-                                lower.fused[inst.index()] = Some(fused);
+                                lower.set_fused(inst, fused);
                             }
                         }
                     }
@@ -1194,12 +1253,15 @@ impl<'a> Lower<'a> {
                                         BitfieldOp::Ubfm
                                     };
                                     lower.absorbed[prod.index()] = true;
-                                    lower.fused[inst.index()] = Some(Fused::Bitfield {
-                                        op: bf_op,
-                                        src,
-                                        immr: right - left,
-                                        imms: bits - 1 - left,
-                                    });
+                                    lower.set_fused(
+                                        inst,
+                                        Fused::Bitfield {
+                                            op: bf_op,
+                                            src,
+                                            immr: right - left,
+                                            imms: bits - 1 - left,
+                                        },
+                                    );
                                 }
                                 InstData::Binary {
                                     op: nanorust_ir::BinaryOp::Band,
@@ -1216,12 +1278,15 @@ impl<'a> Lower<'a> {
                                             let width = shifted.trailing_ones() as u8;
                                             if width >= 1 && right + width <= bits {
                                                 lower.absorbed[prod.index()] = true;
-                                                lower.fused[inst.index()] = Some(Fused::Bitfield {
-                                                    op: BitfieldOp::Ubfm,
-                                                    src,
-                                                    immr: right,
-                                                    imms: right + width - 1,
-                                                });
+                                                lower.set_fused(
+                                                    inst,
+                                                    Fused::Bitfield {
+                                                        op: BitfieldOp::Ubfm,
+                                                        src,
+                                                        immr: right,
+                                                        imms: right + width - 1,
+                                                    },
+                                                );
                                             }
                                         }
                                     }
@@ -1256,12 +1321,15 @@ impl<'a> Lower<'a> {
                                     if width >= 1 && width < bits {
                                         let w = width.min(bits - shift);
                                         lower.absorbed[prod.index()] = true;
-                                        lower.fused[inst.index()] = Some(Fused::Bitfield {
-                                            op: BitfieldOp::Ubfm,
-                                            src,
-                                            immr: bits - shift,
-                                            imms: w - 1,
-                                        });
+                                        lower.set_fused(
+                                            inst,
+                                            Fused::Bitfield {
+                                                op: BitfieldOp::Ubfm,
+                                                src,
+                                                immr: bits - shift,
+                                                imms: w - 1,
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -1291,10 +1359,12 @@ impl<'a> Lower<'a> {
         self.func.end_block();
     }
 
+    #[inline(always)]
     pub fn push(&mut self, inst: MInst) {
         self.func.push(inst);
     }
 
+    #[inline(always)]
     pub fn op(&mut self, inst: Inst, operands: &[Operand]) {
         self.func.push(MInst::Op {
             inst,
@@ -1335,7 +1405,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn value_type(&self, value: Value) -> Type {
-        self.body.value_type(self.body.resolve(value))
+        self.body.value_type(self.resolve(value))
     }
 
     fn fresh_vals(&mut self, ty: Type) -> Vals {
@@ -1351,7 +1421,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn result_vals(&mut self, value: Value) -> Vals {
-        let value = self.body.resolve(value);
+        let value = self.resolve(value);
         if let Some(vals) = self.vals[value.index()] {
             return vals;
         }
@@ -1366,7 +1436,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn defining(&self, value: Value) -> Option<&'a InstData> {
-        let value = self.body.resolve(value);
+        let value = self.resolve(value);
         match self.body.values[value.index()].def {
             ValueDef::Result(inst, _) => Some(&self.body.insts[inst.index()]),
             _ => None,
@@ -1394,7 +1464,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn get(&mut self, value: Value) -> Lowered<Vals> {
-        let value = self.body.resolve(value);
+        let value = self.resolve(value);
         if self.is_remat(value) {
             let data = *self.defining(value).expect("remat values have a definition");
             let ty = self.body.value_type(value);
@@ -1414,7 +1484,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn use_count(&self, value: Value) -> u32 {
-        self.use_counts[self.body.resolve(value).index()]
+        self.use_counts[self.resolve(value).index()]
     }
 
     pub fn next_inst(&self) -> Option<IrInst> {
@@ -1764,7 +1834,9 @@ impl<'a> Lower<'a> {
                 deferred: self.deferred,
                 flag_conds: self.flag_conds,
                 absorbed: self.absorbed,
-                fused: self.fused,
+                has_fused: self.has_fused,
+                fused_slot: self.fused_slot,
+                fused_pool: self.fused_pool,
                 forward: self.forward,
                 reachable: self.reachable,
                 pinned: self.pinned,
@@ -1775,6 +1847,9 @@ impl<'a> Lower<'a> {
 
     fn patch_blocks(&mut self) {
         let positions = &self.block_positions;
+        if positions.iter().enumerate().all(|(i, &p)| p as usize == i) {
+            return;
+        }
         for inst in &mut self.func.insts {
             match inst {
                 MInst::Jump { target } => *target = positions[*target as usize],
@@ -2323,7 +2398,7 @@ impl<'a> Lower<'a> {
                 return Ok(false);
             }
             for (ret_val, call_res) in ret_vals.iter().zip(call_results.iter()) {
-                if self.body.resolve(*ret_val) != *call_res {
+                if self.resolve(*ret_val) != *call_res {
                     return Ok(false);
                 }
             }
@@ -2492,7 +2567,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn is_absorbed_value(&self, value: Value) -> bool {
-        let resolved = self.body.resolve(value);
+        let resolved = self.resolve(value);
         match self.body.values[resolved.index()].def {
             ValueDef::Result(inst, 0) => self.absorbed[inst.index()],
             _ => false,
@@ -2500,7 +2575,7 @@ impl<'a> Lower<'a> {
     }
 
     fn extend_index_i32(&self, val: Value) -> Option<(Value, IndexExtend, IrInst)> {
-        let resolved = self.body.resolve(val);
+        let resolved = self.resolve(val);
         let ValueDef::Result(prod, 0) = self.body.values[resolved.index()].def else {
             return None;
         };
@@ -2533,7 +2608,7 @@ impl<'a> Lower<'a> {
         if offset != 0 || ty == Type::I128 {
             return None;
         }
-        let addr = self.body.resolve(addr);
+        let addr = self.resolve(addr);
         let ValueDef::Result(add, 0) = self.body.values[addr.index()].def else {
             return None;
         };
@@ -2550,7 +2625,7 @@ impl<'a> Lower<'a> {
         let single = self.use_counts[addr.index()] == 1;
         let bytes = u128::from(ty.bytes());
         for (base, index) in [(args[0], args[1]), (args[1], args[0])] {
-            let index = self.body.resolve(index);
+            let index = self.resolve(index);
             if let ValueDef::Result(scale_inst, 0) = self.body.values[index.index()].def
                 && bytes > 1
             {
@@ -2579,7 +2654,7 @@ impl<'a> Lower<'a> {
                     let scale_single = single && self.use_counts[index.index()] == 1;
                     let mut absorbed = [single.then_some(add), scale_single.then_some(scale_inst), None];
                     if let Some((w, extend, cast_inst)) = self.extend_index_i32(inner) {
-                        if scale_single && self.use_counts[self.body.resolve(inner).index()] == 1 {
+                        if scale_single && self.use_counts[self.resolve(inner).index()] == 1 {
                             absorbed[2] = Some(cast_inst);
                         }
                         return Some(IndexPlan {

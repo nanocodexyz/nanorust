@@ -539,12 +539,12 @@ impl Lower<'_> {
     }
 
     fn note_compare(&mut self, inst: IrInst, test: Cond) {
-        let value = self.body.resolve(self.body.inst_results(inst)[0]);
+        let value = self.resolve(self.body.inst_results(inst)[0]);
         self.recent_compare = Some((value, test, self.inst_index));
     }
 
     fn deferred_condition(&mut self, cond: Value) -> Lowered<Option<Cond>> {
-        let resolved = self.body.resolve(cond);
+        let resolved = self.resolve(cond);
         if let Some(flag) = self.flag_conds[resolved.index()].take() {
             return Ok(Some(flag));
         }
@@ -590,9 +590,9 @@ impl Lower<'_> {
                 _ => None,
             };
             if let Some(consumer) = consumer
-                && self.body.resolve(consumer) == result
+                && self.resolve(consumer) == result
             {
-                let resolved = self.body.resolve(result);
+                let resolved = self.resolve(result);
                 self.deferred[resolved.index()] = true;
                 return true;
             }
@@ -613,7 +613,7 @@ impl Lower<'_> {
             InstData::Select { args } => args[0],
             _ => return false,
         };
-        self.body.resolve(consumer) == flag
+        self.resolve(consumer) == flag
     }
 
     pub fn lower_inst(&mut self, inst: IrInst) -> Lowered<()> {
@@ -639,7 +639,7 @@ impl Lower<'_> {
                 self.lower_overflow(inst, op, args)?;
                 self.capture_flag = None;
                 let cond = self.captured.take().expect("overflow lowering sets its flag with cset");
-                let value = self.body.resolve(self.body.inst_results(inst)[1]);
+                let value = self.resolve(self.body.inst_results(inst)[1]);
                 self.flag_conds[value.index()] = Some(cond);
                 Ok(())
             }
@@ -870,7 +870,7 @@ impl Lower<'_> {
                 else_dest,
             } => {
                 let ty = self.value_type(cond);
-                let resolved = self.body.resolve(cond);
+                let resolved = self.resolve(cond);
                 if self.flag_conds[resolved.index()].is_none()
                     && self.use_count(cond) == 1
                     && self.deferred[resolved.index()]
@@ -1157,7 +1157,7 @@ impl Lower<'_> {
         let size = size_of(ty);
         let bits = ty.bits() as u8;
         if op == UnaryOp::Ineg
-            && let Some(Fused::Mneg { a, b }) = self.fused[inst.index()]
+            && let Some(Fused::Mneg { a, b }) = self.fused_of(inst)
         {
             let dst = self.result(inst, 0).one();
             let a = self.get_one(a)?;
@@ -1518,7 +1518,7 @@ impl Lower<'_> {
         let size = size_of(ty);
         let bits = ty.bits() as u8;
         let dst = self.result(inst, 0).one();
-        if let Some(fused) = self.fused[inst.index()] {
+        if let Some(fused) = self.fused_of(inst) {
             match fused {
                 Fused::Madd { a, b, c } => {
                     let a = self.get_one(a)?;
@@ -1790,7 +1790,7 @@ impl Lower<'_> {
                         );
                         return Ok(());
                     }
-                    let rhs_uses = self.use_counts[self.body.resolve(args[1]).index()];
+                    let rhs_uses = self.use_counts[self.resolve(args[1]).index()];
                     if magnitude < (1 << 24) && (rhs_uses == 1 || (magnitude >= 65536 && rhs_uses <= 2)) {
                         let hi = (magnitude >> 12) as u16;
                         let lo = (magnitude & 0xfff) as u16;
@@ -2681,7 +2681,7 @@ impl Lower<'_> {
             rn,
             rm,
             invert,
-        }) = self.fused[inst.index()]
+        }) = self.fused_of(inst)
         {
             let size = size_of(self.value_type(args[1]));
             let rn_reg = self.get_one(rn)?;
@@ -3086,11 +3086,11 @@ impl Lower<'_> {
             size: mem_size(ty),
             acquire: ordering_acquires(order),
             release: ordering_releases(order),
-            old: Reg::Virtual(old),
-            temp: Reg::Virtual(temp),
-            status: Reg::Virtual(status),
-            addr: Reg::Virtual(addr),
-            value: Reg::Virtual(value),
+            old,
+            temp,
+            status,
+            addr,
+            value,
         });
         Ok(())
     }
@@ -3120,7 +3120,7 @@ impl Lower<'_> {
             op,
             acquire,
             release,
-            regs: regs.map(Reg::Virtual),
+            regs,
         });
         Ok(())
     }
@@ -3137,7 +3137,7 @@ impl Lower<'_> {
             op: PairLoopOp::Store,
             acquire: false,
             release: ordering_releases(order),
-            regs: regs.map(Reg::Virtual),
+            regs,
         });
         Ok(())
     }
@@ -3183,11 +3183,11 @@ impl Lower<'_> {
             size: mem_size(ty),
             acquire: ordering_acquires(success) || ordering_acquires(failure),
             release: ordering_releases(success),
-            old: Reg::Virtual(old),
-            status: Reg::Virtual(status),
-            addr: Reg::Virtual(addr),
-            expected: Reg::Virtual(expected),
-            new: Reg::Virtual(new),
+            old,
+            status,
+            addr,
+            expected,
+            new,
         });
         if self.body.inst_results(inst).len() > 1 {
             let flag = self.result(inst, 1).one();

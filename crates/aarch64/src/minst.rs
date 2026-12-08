@@ -6,25 +6,50 @@ use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegCl
 pub const OPERANDS_MAX: usize = 4;
 pub const LANDING_PAD_NONE: u32 = u32::MAX;
 
+const PHYS_TAG: u32 = 0x8000_0000;
+
+#[inline(always)]
+fn pack_reg(reg: Reg) -> u32 {
+    match reg {
+        Reg::Virtual(v) => {
+            debug_assert!(v.0 < PHYS_TAG);
+            v.0
+        }
+        Reg::Physical(p) => PHYS_TAG | (p.index() as u32),
+    }
+}
+
+#[inline(always)]
+fn unpack_reg(raw: u32) -> Reg {
+    if raw & PHYS_TAG != 0 {
+        Reg::Physical(PReg::from_index((raw & !PHYS_TAG) as usize))
+    } else {
+        Reg::Virtual(VReg(raw))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ops {
-    pub list: [Operand; OPERANDS_MAX],
+    pub regs: [u32; OPERANDS_MAX],
+    pub kinds: [OperandKind; OPERANDS_MAX],
     pub len: u8,
 }
 
 impl Ops {
+    #[inline]
     pub fn new(operands: &[Operand]) -> Ops {
         assert!(operands.len() <= OPERANDS_MAX);
-        let mut list = [Operand::use_of(Reg::Physical(PReg::new(RegClass::Int, 0))); OPERANDS_MAX];
-        list[..operands.len()].copy_from_slice(operands);
+        let mut regs = [PHYS_TAG; OPERANDS_MAX];
+        let mut kinds = [OperandKind::Use; OPERANDS_MAX];
+        for (i, operand) in operands.iter().enumerate() {
+            regs[i] = pack_reg(operand.reg);
+            kinds[i] = operand.kind;
+        }
         Ops {
-            list,
+            regs,
+            kinds,
             len: operands.len() as u8,
         }
-    }
-
-    pub fn as_slice(&self) -> &[Operand] {
-        &self.list[..self.len as usize]
     }
 }
 
@@ -156,27 +181,27 @@ pub enum MInst {
         size: MemSize,
         acquire: bool,
         release: bool,
-        old: Reg,
-        temp: Reg,
-        status: Reg,
-        addr: Reg,
-        value: Reg,
+        old: VReg,
+        temp: VReg,
+        status: VReg,
+        addr: VReg,
+        value: VReg,
     },
     CasLoop {
         size: MemSize,
         acquire: bool,
         release: bool,
-        old: Reg,
-        status: Reg,
-        addr: Reg,
-        expected: Reg,
-        new: Reg,
+        old: VReg,
+        status: VReg,
+        addr: VReg,
+        expected: VReg,
+        new: VReg,
     },
     PairLoop {
         op: PairLoopOp,
         acquire: bool,
         release: bool,
-        regs: [Reg; PAIR_LOOP_REGS],
+        regs: [VReg; PAIR_LOOP_REGS],
     },
     Call {
         target: CallTarget,
@@ -222,30 +247,42 @@ pub enum MInst {
     Trap,
 }
 
-fn set_operands(f: &mut dyn FnMut(&mut Reg, OperandKind), set: PRegSet, kind: OperandKind) {
+#[inline]
+fn push_set_operands(operands: &mut Vec<Operand>, set: PRegSet, kind: OperandKind) {
     for preg in set.iter() {
-        let mut reg = Reg::Physical(preg);
-        f(&mut reg, kind);
+        operands.push(Operand {
+            reg: Reg::Physical(preg),
+            kind,
+        });
     }
 }
 
-impl MInst {
-    pub fn visit(&mut self, f: &mut dyn FnMut(&mut Reg, OperandKind)) {
+impl MachInst for MInst {
+    #[inline]
+    fn collect_operands(&self, operands: &mut Vec<Operand>) {
         use OperandKind::{Def, Mod, Use};
-        match self {
+        match *self {
             MInst::Op { ops, .. } => {
                 let len = ops.len as usize;
-                for operand in &mut ops.list[..len] {
-                    f(&mut operand.reg, operand.kind);
+                for i in 0..len {
+                    operands.push(Operand {
+                        reg: unpack_reg(ops.regs[i]),
+                        kind: ops.kinds[i],
+                    });
                 }
             }
             MInst::Copy { dst, src, .. } => {
-                f(dst, Def);
-                f(src, Use);
+                operands.push(Operand { reg: dst, kind: Def });
+                operands.push(Operand { reg: src, kind: Use });
             }
-            MInst::SymAddr { dst, .. } | MInst::SlotAddr { dst, .. } | MInst::ArgAddr { dst, .. } => f(dst, Def),
+            MInst::SymAddr { dst, .. } | MInst::SlotAddr { dst, .. } | MInst::ArgAddr { dst, .. } => {
+                operands.push(Operand { reg: dst, kind: Def });
+            }
             MInst::SlotMem { op, rt, .. } | MInst::ArgMem { op, rt, .. } | MInst::SymMem { op, rt, .. } => {
-                f(rt, if op.info().load { Def } else { Use })
+                operands.push(Operand {
+                    reg: rt,
+                    kind: if op.info().load { Def } else { Use },
+                });
             }
             MInst::SlotZero { .. } | MInst::SymZero { .. } => {}
             MInst::RmwLoop {
@@ -256,11 +293,26 @@ impl MInst {
                 value,
                 ..
             } => {
-                f(old, Mod);
-                f(temp, Mod);
-                f(status, Mod);
-                f(addr, Use);
-                f(value, Use);
+                operands.push(Operand {
+                    reg: Reg::Virtual(old),
+                    kind: Mod,
+                });
+                operands.push(Operand {
+                    reg: Reg::Virtual(temp),
+                    kind: Mod,
+                });
+                operands.push(Operand {
+                    reg: Reg::Virtual(status),
+                    kind: Mod,
+                });
+                operands.push(Operand {
+                    reg: Reg::Virtual(addr),
+                    kind: Use,
+                });
+                operands.push(Operand {
+                    reg: Reg::Virtual(value),
+                    kind: Use,
+                });
             }
             MInst::CasLoop {
                 old,
@@ -270,45 +322,60 @@ impl MInst {
                 new,
                 ..
             } => {
-                f(old, Mod);
-                f(status, Mod);
-                f(addr, Use);
-                f(expected, Use);
-                f(new, Use);
+                operands.push(Operand {
+                    reg: Reg::Virtual(old),
+                    kind: Mod,
+                });
+                operands.push(Operand {
+                    reg: Reg::Virtual(status),
+                    kind: Mod,
+                });
+                operands.push(Operand {
+                    reg: Reg::Virtual(addr),
+                    kind: Use,
+                });
+                operands.push(Operand {
+                    reg: Reg::Virtual(expected),
+                    kind: Use,
+                });
+                operands.push(Operand {
+                    reg: Reg::Virtual(new),
+                    kind: Use,
+                });
             }
             MInst::PairLoop { regs, .. } => {
-                for (index, reg) in regs.iter_mut().enumerate() {
-                    f(reg, if index < PAIR_LOOP_WRITTEN { Mod } else { Use });
+                for (index, reg) in regs.into_iter().enumerate() {
+                    operands.push(Operand {
+                        reg: Reg::Virtual(reg),
+                        kind: if index < PAIR_LOOP_WRITTEN { Mod } else { Use },
+                    });
                 }
             }
             MInst::Call { target, uses, defs, .. } => {
                 if let CallTarget::Reg(reg) = target {
-                    f(reg, Use);
+                    operands.push(Operand { reg, kind: Use });
                 }
-                set_operands(f, *uses, Use);
-                set_operands(f, *defs, Def);
+                push_set_operands(operands, uses, Use);
+                push_set_operands(operands, defs, Def);
             }
             MInst::TailCall { target, uses } => {
                 if let CallTarget::Reg(reg) = target {
-                    f(reg, Use);
+                    operands.push(Operand { reg, kind: Use });
                 }
-                set_operands(f, *uses, Use);
+                push_set_operands(operands, uses, Use);
             }
-            MInst::Ret { uses } => set_operands(f, *uses, Use),
+            MInst::Ret { uses } => push_set_operands(operands, uses, Use),
             MInst::TlsAddr { .. } => {
-                let mut reg = int_reg(0);
-                f(&mut reg, Def);
+                operands.push(Operand {
+                    reg: int_reg(0),
+                    kind: Def,
+                });
             }
-            MInst::CbzJump { rt, .. } | MInst::TbzJump { rt, .. } => f(rt, Use),
+            MInst::CbzJump { rt, .. } | MInst::TbzJump { rt, .. } => {
+                operands.push(Operand { reg: rt, kind: Use });
+            }
             MInst::Jump { .. } | MInst::CondJump { .. } | MInst::Trap => {}
         }
-    }
-}
-
-impl MachInst for MInst {
-    fn collect_operands(&self, operands: &mut Vec<Operand>) {
-        let mut copy = *self;
-        copy.visit(&mut |reg, kind| operands.push(Operand { reg: *reg, kind }));
     }
 
     fn clobbers(&self) -> PRegSet {

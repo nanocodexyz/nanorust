@@ -1,13 +1,13 @@
 use crate::encode::Sym;
-use crate::encode::{EncodeError, Encoder, Label, logical_immediate};
+use crate::encode::{EncodeError, Encoder, Label, encode_mem, encode_pair, gs, gz, logical_immediate, range, shift_amount, vr};
 use crate::inst::{
-    AddOp, Addr, BitfieldOp, CcmpOperand, CselOp, Extend, FpUnOp, IndexExtend, Inst, LogicImmOp, LogicOp, MemOp, MemSize, MovOp, PairClass,
-    PairMode, PairOp, Shift,
+    AddOp, Addr, BitfieldOp, CcmpOperand, CselOp, Extend, FpMulAddOp, FpUnOp, IndexExtend, Inst, LogicImmOp, LogicOp, MemOp, MemSize,
+    MovOp, MulOp, Op1, Op2, PairClass, PairMode, PairOp, Shift,
 };
 use crate::minst::{CallTarget, MInst, PAIR_LOOP_REGS, PairLoopOp, RmwKind};
 use crate::regmap::map_regs;
-use crate::regs::{Cond, Fp, Reg as Hw, Size};
-use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, RegClass};
+use crate::regs::{Cond, Reg as Hw, Size};
+use nanorust_codegen::{Allocation, Edit, Location, MachFunction, PReg, PRegSet, RegClass};
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::Cfi;
 
@@ -189,10 +189,20 @@ impl Frame {
     }
 }
 
+#[inline(always)]
 fn hw(preg: PReg) -> Hw {
     match preg.class() {
         RegClass::Int => Hw::x(preg.hardware()),
         RegClass::Float => Hw::v(preg.hardware()),
+    }
+}
+
+#[inline(always)]
+fn map_hw(reg: Hw, pregs: &[PReg]) -> Hw {
+    if reg.is_sp() || reg.is_zr() {
+        reg
+    } else {
+        hw(pregs[reg.number() as usize])
     }
 }
 
@@ -499,6 +509,599 @@ impl Emitter<'_> {
         self.encoder.emit(&inst)
     }
 
+    #[inline]
+    fn emit_mapped_op(&mut self, inst: &Inst, pregs: &[PReg]) -> Result<(), EncodeError> {
+        match *inst {
+            Inst::AddImm {
+                op,
+                flags,
+                size,
+                rd,
+                rn,
+                imm12,
+                shift12,
+            } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let d = if flags { gz(rd, "destination")? } else { gs(rd, "destination")? };
+                let n = gs(rn, "source")?;
+                range("add immediate", i64::from(imm12), 0, 4095)?;
+                self.set_zext(rd, size == Size::W, false, false, false);
+                self.encoder.word(
+                    0x1100_0000
+                        | (size.sf() << 31)
+                        | ((op as u32) << 30)
+                        | (u32::from(flags) << 29)
+                        | (u32::from(shift12) << 22)
+                        | (u32::from(imm12) << 10)
+                        | (n << 5)
+                        | d,
+                );
+                Ok(())
+            }
+            Inst::AddShifted {
+                op,
+                flags,
+                size,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+            } => {
+                if shift == Shift::Ror {
+                    return Err(EncodeError::BadOperands {
+                        what: "ror shift on add/sub",
+                    });
+                }
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let rm = map_hw(rm, pregs);
+                let amount = shift_amount(size, amount)?;
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                let m = gz(rm, "source")?;
+                self.set_zext(rd, size == Size::W, false, false, false);
+                self.encoder.word(
+                    0x0b00_0000
+                        | (size.sf() << 31)
+                        | ((op as u32) << 30)
+                        | (u32::from(flags) << 29)
+                        | ((shift as u32) << 22)
+                        | (m << 16)
+                        | (amount << 10)
+                        | (n << 5)
+                        | d,
+                );
+                Ok(())
+            }
+            Inst::AddExtended {
+                op,
+                flags,
+                size,
+                rd,
+                rn,
+                rm,
+                extend,
+                amount,
+            } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let rm = map_hw(rm, pregs);
+                let d = if flags { gz(rd, "destination")? } else { gs(rd, "destination")? };
+                range("extend amount", i64::from(amount), 0, 4)?;
+                let n = gs(rn, "source")?;
+                let m = gz(rm, "source")?;
+                self.set_zext(rd, size == Size::W, false, false, false);
+                self.encoder.word(
+                    0x0b20_0000
+                        | (size.sf() << 31)
+                        | ((op as u32) << 30)
+                        | (u32::from(flags) << 29)
+                        | (m << 16)
+                        | ((extend as u32) << 13)
+                        | (u32::from(amount) << 10)
+                        | (n << 5)
+                        | d,
+                );
+                Ok(())
+            }
+            Inst::AddCarry {
+                op,
+                flags,
+                size,
+                rd,
+                rn,
+                rm,
+            } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let rm = map_hw(rm, pregs);
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                let m = gz(rm, "source")?;
+                self.set_zext(rd, size == Size::W, false, false, false);
+                self.encoder
+                    .word(0x1a00_0000 | (size.sf() << 31) | ((op as u32) << 30) | (u32::from(flags) << 29) | (m << 16) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::Logical {
+                op,
+                size,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+            } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let rm = map_hw(rm, pregs);
+                let is_mov = op == LogicOp::Orr && rn == Hw::ZR && shift == Shift::Lsl && amount == 0;
+                if is_mov
+                    && rd == rm
+                    && !rd.is_vector()
+                    && rd != Hw::SP
+                    && rd != Hw::ZR
+                    && (size == Size::X || (self.zext32 & Self::gpr_bit(rd)) != 0)
+                {
+                    return Ok(());
+                }
+                let (opc, n_bit) = match op {
+                    LogicOp::And => (0u32, 0u32),
+                    LogicOp::Bic => (0, 1),
+                    LogicOp::Orr => (1, 0),
+                    LogicOp::Orn => (1, 1),
+                    LogicOp::Eor => (2, 0),
+                    LogicOp::Eon => (2, 1),
+                    LogicOp::Ands => (3, 0),
+                    LogicOp::Bics => (3, 1),
+                };
+                let amt = shift_amount(size, amount)?;
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                let m = gz(rm, "source")?;
+                if is_mov {
+                    if rm == Hw::ZR {
+                        self.set_zext(rd, true, true, true, true);
+                    } else {
+                        self.copy_zext(rd, rm, size == Size::W);
+                    }
+                } else {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+                self.encoder.word(
+                    0x0a00_0000
+                        | (size.sf() << 31)
+                        | (opc << 29)
+                        | ((shift as u32) << 22)
+                        | (n_bit << 21)
+                        | (m << 16)
+                        | (amt << 10)
+                        | (n << 5)
+                        | d,
+                );
+                Ok(())
+            }
+            Inst::LogicalImm { op, size, rd, rn, imm } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                if op == LogicImmOp::And
+                    && imm == 1
+                    && rd == rn
+                    && !rd.is_vector()
+                    && rd != Hw::SP
+                    && rd != Hw::ZR
+                    && (self.zext1 & Self::gpr_bit(rd)) != 0
+                {
+                    return Ok(());
+                }
+                let d = if op == LogicImmOp::Ands {
+                    gz(rd, "destination")?
+                } else {
+                    gs(rd, "destination")?
+                };
+                let n_reg = gz(rn, "source")?;
+                let Some((n, immr, imms)) = logical_immediate(imm, size) else {
+                    return Err(EncodeError::ImmediateOutOfRange {
+                        what: "logical immediate",
+                        value: imm as i64,
+                    });
+                };
+                if matches!(op, LogicImmOp::And | LogicImmOp::Ands) {
+                    let eff = if size == Size::W { imm & 0xffff_ffff } else { imm };
+                    self.set_zext(
+                        rd,
+                        size == Size::W || eff <= u64::from(u32::MAX),
+                        eff <= u64::from(u16::MAX),
+                        eff <= u64::from(u8::MAX),
+                        eff <= 1,
+                    );
+                } else {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+                self.encoder.word(
+                    0x1200_0000 | (size.sf() << 31) | ((op as u32) << 29) | (n << 22) | (immr << 16) | (imms << 10) | (n_reg << 5) | d,
+                );
+                Ok(())
+            }
+            Inst::MovWide {
+                op,
+                size,
+                rd,
+                imm16,
+                shift,
+            } => {
+                let rd = map_hw(rd, pregs);
+                if shift % 16 != 0 || u32::from(shift) >= size.bits() {
+                    return Err(EncodeError::ImmediateOutOfRange {
+                        what: "move wide shift",
+                        value: i64::from(shift),
+                    });
+                }
+                let opc = match op {
+                    MovOp::Movn => 0u32,
+                    MovOp::Movz => 2,
+                    MovOp::Movk => 3,
+                };
+                let d = gz(rd, "destination")?;
+                match op {
+                    MovOp::Movz => {
+                        let val = u64::from(imm16) << u32::from(shift);
+                        self.set_zext(
+                            rd,
+                            size == Size::W || val <= u64::from(u32::MAX),
+                            val <= u64::from(u16::MAX),
+                            val <= u64::from(u8::MAX),
+                            val <= 1,
+                        );
+                    }
+                    MovOp::Movk => {
+                        if size == Size::W {
+                            self.set_zext(rd, true, false, false, false);
+                        } else {
+                            self.clear_zext(rd);
+                        }
+                    }
+                    MovOp::Movn => {
+                        self.set_zext(rd, size == Size::W, false, false, false);
+                    }
+                }
+                self.encoder
+                    .word(0x1280_0000 | (size.sf() << 31) | (opc << 29) | ((u32::from(shift) / 16) << 21) | (u32::from(imm16) << 5) | d);
+                Ok(())
+            }
+            Inst::Bitfield {
+                op,
+                size,
+                rd,
+                rn,
+                immr,
+                imms,
+            } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                if op == BitfieldOp::Ubfm
+                    && size == Size::W
+                    && immr == 0
+                    && rd == rn
+                    && !rd.is_vector()
+                    && rd != Hw::SP
+                    && rd != Hw::ZR
+                    && ((imms == 7 && (self.zext8 & Self::gpr_bit(rd)) != 0) || (imms == 15 && (self.zext16 & Self::gpr_bit(rd)) != 0))
+                {
+                    return Ok(());
+                }
+                let immr_u = shift_amount(size, immr)?;
+                let imms_u = shift_amount(size, imms)?;
+                let opc = match op {
+                    BitfieldOp::Sbfm => 0u32,
+                    BitfieldOp::Bfm => 1,
+                    BitfieldOp::Ubfm => 2,
+                };
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                if op == BitfieldOp::Ubfm && immr == 0 {
+                    self.set_zext(rd, size == Size::W || imms <= 31, imms <= 15, imms <= 7, imms == 0);
+                } else {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+                self.encoder.word(
+                    0x1300_0000 | (size.sf() << 31) | (opc << 29) | (size.sf() << 22) | (immr_u << 16) | (imms_u << 10) | (n << 5) | d,
+                );
+                Ok(())
+            }
+            Inst::Extr { size, rd, rn, rm, lsb } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let rm = map_hw(rm, pregs);
+                let lsb = shift_amount(size, lsb)?;
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                let m = gz(rm, "source")?;
+                self.set_zext(rd, size == Size::W, false, false, false);
+                self.encoder
+                    .word(0x1380_0000 | (size.sf() << 31) | (size.sf() << 22) | (m << 16) | (lsb << 10) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::DataProc2 { op, size, rd, rn, rm } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let rm = map_hw(rm, pregs);
+                let opcode = match op {
+                    Op2::Udiv => 2u32,
+                    Op2::Sdiv => 3,
+                    Op2::Lslv => 8,
+                    Op2::Lsrv => 9,
+                    Op2::Asrv => 10,
+                    Op2::Rorv => 11,
+                };
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                let m = gz(rm, "source")?;
+                self.set_zext(rd, size == Size::W, false, false, false);
+                self.encoder
+                    .word(0x1ac0_0000 | (size.sf() << 31) | (m << 16) | (opcode << 10) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::DataProc1 { op, size, rd, rn } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let opcode = match (op, size) {
+                    (Op1::Rbit, _) => 0u32,
+                    (Op1::Rev16, _) => 1,
+                    (Op1::Rev32, Size::X) => 2,
+                    (Op1::Rev32, Size::W) => {
+                        return Err(EncodeError::BadOperands {
+                            what: "rev32 needs X registers",
+                        });
+                    }
+                    (Op1::Rev, Size::W) => 2,
+                    (Op1::Rev, Size::X) => 3,
+                    (Op1::Clz, _) => 4,
+                    (Op1::Cls, _) => 5,
+                };
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                self.set_zext(rd, size == Size::W, false, false, false);
+                self.encoder.word(0x5ac0_0000 | (size.sf() << 31) | (opcode << 10) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::MulAdd { op, size, rd, rn, rm, ra } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let rm = map_hw(rm, pregs);
+                let ra = map_hw(ra, pregs);
+                let (op31, o0) = match op {
+                    MulOp::Madd => (0u32, 0u32),
+                    MulOp::Msub => (0, 1),
+                    MulOp::Smaddl => (1, 0),
+                    MulOp::Smsubl => (1, 1),
+                    MulOp::Smulh => (2, 0),
+                    MulOp::Umaddl => (5, 0),
+                    MulOp::Umsubl => (5, 1),
+                    MulOp::Umulh => (6, 0),
+                };
+                if op31 != 0 && size != Size::X {
+                    return Err(EncodeError::BadOperands {
+                        what: "long or high multiply needs X size",
+                    });
+                }
+                if matches!(op, MulOp::Smulh | MulOp::Umulh) && !ra.is_zr() {
+                    return Err(EncodeError::BadRegister {
+                        what: "high multiply accumulator",
+                        reg: ra,
+                    });
+                }
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                let m = gz(rm, "source")?;
+                let a = gz(ra, "accumulator")?;
+                let z32 = size == Size::W && matches!(op, MulOp::Madd | MulOp::Msub);
+                self.set_zext(rd, z32, false, false, false);
+                self.encoder
+                    .word(0x1b00_0000 | (size.sf() << 31) | (op31 << 21) | (m << 16) | (o0 << 15) | (a << 10) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::CondSel {
+                op,
+                size,
+                rd,
+                rn,
+                rm,
+                cond,
+            } => {
+                let rd = map_hw(rd, pregs);
+                let rn = map_hw(rn, pregs);
+                let rm = map_hw(rm, pregs);
+                let (op_bit, op2) = match op {
+                    CselOp::Csel => (0u32, 0u32),
+                    CselOp::Csinc => (0, 1),
+                    CselOp::Csinv => (1, 0),
+                    CselOp::Csneg => (1, 1),
+                };
+                let d = gz(rd, "destination")?;
+                let n = gz(rn, "source")?;
+                let m = gz(rm, "source")?;
+                if op == CselOp::Csinc && rn == Hw::ZR && rm == Hw::ZR {
+                    self.set_zext(rd, true, true, true, true);
+                } else {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+                self.encoder
+                    .word(0x1a80_0000 | (size.sf() << 31) | (op_bit << 30) | (m << 16) | (cond.bits() << 12) | (op2 << 10) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::CondCmp {
+                negate,
+                size,
+                rn,
+                operand,
+                nzcv,
+                cond,
+            } => {
+                let rn = map_hw(rn, pregs);
+                range("nzcv", i64::from(nzcv), 0, 15)?;
+                let n = gz(rn, "source")?;
+                let (field, immediate) = match operand {
+                    CcmpOperand::Reg(rm) => (gz(map_hw(rm, pregs), "source")?, 0u32),
+                    CcmpOperand::Imm(imm) => {
+                        range("conditional compare immediate", i64::from(imm), 0, 31)?;
+                        (u32::from(imm), 1)
+                    }
+                };
+                self.encoder.word(
+                    0x3a40_0000
+                        | (size.sf() << 31)
+                        | (u32::from(!negate) << 30)
+                        | (field << 16)
+                        | (cond.bits() << 12)
+                        | (immediate << 11)
+                        | (n << 5)
+                        | u32::from(nzcv),
+                );
+                Ok(())
+            }
+            Inst::Mem { op, rt, addr } => {
+                let rt = map_hw(rt, pregs);
+                let addr = match addr {
+                    Addr::Scaled { base, offset } => Addr::Scaled {
+                        base: map_hw(base, pregs),
+                        offset,
+                    },
+                    Addr::Unscaled { base, offset } => Addr::Unscaled {
+                        base: map_hw(base, pregs),
+                        offset,
+                    },
+                    Addr::PreIndex { base, offset } => {
+                        let base = map_hw(base, pregs);
+                        self.clear_zext(base);
+                        Addr::PreIndex { base, offset }
+                    }
+                    Addr::PostIndex { base, offset } => {
+                        let base = map_hw(base, pregs);
+                        self.clear_zext(base);
+                        Addr::PostIndex { base, offset }
+                    }
+                    Addr::Register {
+                        base,
+                        index,
+                        extend,
+                        shift,
+                    } => Addr::Register {
+                        base: map_hw(base, pregs),
+                        index: map_hw(index, pregs),
+                        extend,
+                        shift,
+                    },
+                    Addr::Literal { offset } => Addr::Literal { offset },
+                };
+                let word = encode_mem(op, rt, addr)?;
+                self.update_mem_zext(op, rt);
+                self.encoder.word(word);
+                Ok(())
+            }
+            Inst::Pair {
+                op,
+                class,
+                rt,
+                rt2,
+                base,
+                offset,
+                mode,
+            } => {
+                let rt = map_hw(rt, pregs);
+                let rt2 = map_hw(rt2, pregs);
+                let base = map_hw(base, pregs);
+                let word = encode_pair(op, class, rt, rt2, base, offset, mode)?;
+                if mode != PairMode::Offset {
+                    self.clear_zext(base);
+                }
+                match (op, class) {
+                    (PairOp::Ldp, PairClass::W) => {
+                        self.set_zext(rt, true, false, false, false);
+                        self.set_zext(rt2, true, false, false, false);
+                    }
+                    (PairOp::Ldp, PairClass::X) | (PairOp::Ldpsw, _) => {
+                        self.clear_zext(rt);
+                        self.clear_zext(rt2);
+                    }
+                    _ => {}
+                }
+                self.encoder.word(word);
+                Ok(())
+            }
+            Inst::FpBinary { op, ty, rd, rn, rm } => {
+                let d = vr(map_hw(rd, pregs), "destination")?;
+                let n = vr(map_hw(rn, pregs), "source")?;
+                let m = vr(map_hw(rm, pregs), "source")?;
+                self.encoder
+                    .word(0x1e20_0800 | (ty.ftype() << 22) | (m << 16) | ((op as u32) << 12) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::FpUnary { op, ty, rd, rn } => {
+                let d = vr(map_hw(rd, pregs), "destination")?;
+                let n = vr(map_hw(rn, pregs), "source")?;
+                let opcode = match op {
+                    FpUnOp::Fmov => 0u32,
+                    FpUnOp::Fabs => 1,
+                    FpUnOp::Fneg => 2,
+                    FpUnOp::Fsqrt => 3,
+                    FpUnOp::Frintn => 8,
+                    FpUnOp::Frintp => 9,
+                    FpUnOp::Frintm => 10,
+                    FpUnOp::Frintz => 11,
+                    FpUnOp::Frinta => 12,
+                    FpUnOp::Frintx => 14,
+                    FpUnOp::Frinti => 15,
+                };
+                self.encoder.word(0x1e20_4000 | (ty.ftype() << 22) | (opcode << 15) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::FpCompare { ty, rn, rm, signaling } => {
+                let n = vr(map_hw(rn, pregs), "source")?;
+                let (m, zero) = match rm {
+                    Some(rm) => (vr(map_hw(rm, pregs), "source")?, 0u32),
+                    None => (0, 1),
+                };
+                self.encoder
+                    .word(0x1e20_2000 | (ty.ftype() << 22) | (m << 16) | (u32::from(signaling) << 4) | (zero << 3) | (n << 5));
+                Ok(())
+            }
+            Inst::FpCondSel { ty, rd, rn, rm, cond } => {
+                let d = vr(map_hw(rd, pregs), "destination")?;
+                let n = vr(map_hw(rn, pregs), "source")?;
+                let m = vr(map_hw(rm, pregs), "source")?;
+                self.encoder
+                    .word(0x1e20_0c00 | (ty.ftype() << 22) | (m << 16) | (cond.bits() << 12) | (n << 5) | d);
+                Ok(())
+            }
+            Inst::FpMulAdd { op, ty, rd, rn, rm, ra } => {
+                let d = vr(map_hw(rd, pregs), "destination")?;
+                let n = vr(map_hw(rn, pregs), "source")?;
+                let m = vr(map_hw(rm, pregs), "source")?;
+                let a = vr(map_hw(ra, pregs), "accumulator")?;
+                let (o1, o0) = match op {
+                    FpMulAddOp::Fmadd => (0u32, 0u32),
+                    FpMulAddOp::Fmsub => (0, 1),
+                    FpMulAddOp::Fnmadd => (1, 0),
+                    FpMulAddOp::Fnmsub => (1, 1),
+                };
+                self.encoder
+                    .word(0x1f00_0000 | (ty.ftype() << 22) | (o1 << 21) | (m << 16) | (o0 << 15) | (a << 10) | (n << 5) | d);
+                Ok(())
+            }
+            _ => {
+                let mapped = map_regs(inst, &mut |placeholder| {
+                    let preg = pregs[placeholder.number() as usize];
+                    debug_assert!(placeholder.is_vector() == (preg.class() == RegClass::Float));
+                    hw(preg)
+                });
+                if self.is_redundant_op(&mapped) { Ok(()) } else { self.put(mapped) }
+            }
+        }
+    }
+
     fn mov_imm(&mut self, rd: Hw, value: u64) -> Result<(), EncodeError> {
         let mut pos_chunks = 0u8;
         let mut neg_chunks = 0u8;
@@ -620,7 +1223,10 @@ impl Emitter<'_> {
                 shift: false,
             }
         };
-        self.put(Inst::Mem { op, rt, addr })
+        let word = encode_mem(op, rt, addr)?;
+        self.update_mem_zext(op, rt);
+        self.encoder.word(word);
+        Ok(())
     }
 
     fn add_sp(&mut self, rd: Hw, base: Hw, offset: u64, subtract: bool) -> Result<(), EncodeError> {
@@ -1410,27 +2016,35 @@ impl Emitter<'_> {
         self.put(Inst::Ret { rn: Hw::LR })
     }
 
+    #[inline]
     fn copy(&mut self, class: RegClass, dst: Hw, src: Hw) -> Result<(), EncodeError> {
         if dst == src {
             return Ok(());
         }
         match class {
-            RegClass::Int => self.put(Inst::Logical {
-                op: LogicOp::Orr,
-                size: Size::X,
-                rd: dst,
-                rn: Hw::ZR,
-                rm: src,
-                shift: Shift::Lsl,
-                amount: 0,
-            }),
-            RegClass::Float if self.frame.vector => self.put(Inst::VecMov { rd: dst, rn: src }),
-            RegClass::Float => self.put(Inst::FpUnary {
-                op: FpUnOp::Fmov,
-                ty: Fp::D,
-                rd: dst,
-                rn: src,
-            }),
+            RegClass::Int => {
+                let d = gz(dst, "destination")?;
+                let m = gz(src, "source")?;
+                if src == Hw::ZR {
+                    self.set_zext(dst, true, true, true, true);
+                } else {
+                    self.copy_zext(dst, src, false);
+                }
+                self.encoder.word(0xaa00_03e0 | (m << 16) | d);
+                Ok(())
+            }
+            RegClass::Float if self.frame.vector => {
+                let n = vr(src, "source")?;
+                let d = vr(dst, "destination")?;
+                self.encoder.word(0x4ea0_1c00 | (n << 16) | (n << 5) | d);
+                Ok(())
+            }
+            RegClass::Float => {
+                let n = vr(src, "source")?;
+                let d = vr(dst, "destination")?;
+                self.encoder.word(0x1e60_4000 | (n << 5) | d);
+                Ok(())
+            }
         }
     }
 
@@ -1855,15 +2469,7 @@ impl Emitter<'_> {
         match *inst {
             MInst::Op { inst, ops } => {
                 debug_assert!(pregs.len() == ops.len as usize);
-                let mapped = map_regs(&inst, &mut |placeholder| {
-                    let preg = pregs[placeholder.number() as usize];
-                    debug_assert!(placeholder.is_vector() == (preg.class() == RegClass::Float));
-                    hw(preg)
-                });
-                if self.is_redundant_op(&mapped) {
-                    return Ok(());
-                }
-                self.put(mapped)
+                self.emit_mapped_op(&inst, pregs)
             }
             MInst::Copy { class, .. } => self.copy(class, hw(pregs[0]), hw(pregs[1])),
             MInst::SymAddr { symbol, addend, got, .. } => {
@@ -2281,18 +2887,25 @@ pub fn emit_function(
         zext8: 0,
         zext1: 0,
     };
+    let all_edits = allocation.edits.as_slice();
+    let pair_alias_canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PairWindowAlias);
     emitter.prologue()?;
     for (pos, &block_id) in order.iter().enumerate() {
         let block_index = block_id as usize;
         let block = func.blocks[block_index];
         if loop_header[block_index] {
             while !emitter.encoder.offset().is_multiple_of(16) {
-                emitter.put(Inst::Nop)?;
+                emitter.encoder.word(0xd503_201f);
             }
         }
         emitter.encoder.bind(labels[block_index]);
         emitter.reset_zext();
         let next_block = order.get(pos + 1).copied();
+        let mut edit_cursor = if all_edits.is_empty() {
+            0
+        } else {
+            all_edits.partition_point(|e| e.inst < block.insts_start)
+        };
         let mut inst = block.insts_start;
         let mut skip_mask = 0u16;
         while inst < block.insts_end {
@@ -2301,7 +2914,7 @@ pub fn emit_function(
                 inst += 1;
                 continue;
             }
-            let inst_edits = allocation.inst_edits(inst);
+            let (inst_edits, after_cursor) = edits_at_cursor(all_edits, &mut edit_cursor, inst);
             let has_after_edit = if !inst_edits.is_empty() {
                 emit_edits(&mut emitter, inst_edits, false)?;
                 inst_edits.iter().any(|e| e.after)
@@ -2322,7 +2935,7 @@ pub fn emit_function(
                 && inst + 1 < block.insts_end
                 && (skip_mask & 2) == 0
                 && may_step_or_mem(&func.insts[(inst + 1) as usize])
-                && !allocation.inst_edits(inst + 1).iter().any(|e| !e.after)
+                && !peek_edits(all_edits, after_cursor, inst + 1).iter().any(|e| !e.after)
             {
                 let next_raw = &func.insts[(inst + 1) as usize];
                 let next_pregs = allocation.inst_pregs(inst + 1);
@@ -2334,8 +2947,8 @@ pub fn emit_function(
                     if inst + 2 < block.insts_end
                         && (skip_mask & 4) == 0
                         && may_base_step(&func.insts[(inst + 2) as usize])
-                        && !allocation.inst_edits(inst + 1).iter().any(|e| e.after)
-                        && !allocation.inst_edits(inst + 2).iter().any(|e| !e.after)
+                        && !peek_edits(all_edits, after_cursor, inst + 1).iter().any(|e| e.after)
+                        && !peek_edits(all_edits, after_cursor, inst + 2).iter().any(|e| !e.after)
                     {
                         let third_raw = &func.insts[(inst + 2) as usize];
                         let third_pregs = allocation.inst_pregs(inst + 2);
@@ -2361,6 +2974,19 @@ pub fn emit_function(
             if !paired && let Some(first) = first_pair {
                 let max_delta = (block.insts_end - inst - 1).min(8);
                 for delta in 2..=max_delta {
+                    if !pair_alias_canary {
+                        let prev_delta = delta - 1;
+                        if (skip_mask & (1u16 << prev_delta)) == 0 {
+                            let mid = inst + prev_delta;
+                            if !peek_edits(all_edits, after_cursor, mid).is_empty() {
+                                break;
+                            }
+                            let mid_raw = &func.insts[mid as usize];
+                            if !is_pure_reg_inst(mid_raw) && slot_mem_range(mid_raw, frame).is_none() {
+                                break;
+                            }
+                        }
+                    }
                     if (skip_mask & (1u16 << delta)) != 0 {
                         continue;
                     }
@@ -2369,7 +2995,7 @@ pub fn emit_function(
                     if !may_pair_mem(cand_raw) {
                         continue;
                     }
-                    if !allocation.inst_edits(cand).is_empty() {
+                    if !peek_edits(all_edits, after_cursor, cand).is_empty() {
                         continue;
                     }
                     let cand_pregs = allocation.inst_pregs(cand);
@@ -2379,13 +3005,39 @@ pub fn emit_function(
                     let Some(pair_inst) = combine_pair(first, second) else {
                         continue;
                     };
-                    if can_hoist_pair_partner(func, allocation, frame, inst, cand, skip_mask, cand_raw, second) {
+                    if can_hoist_pair_partner(
+                        func,
+                        allocation,
+                        all_edits,
+                        after_cursor,
+                        frame,
+                        inst,
+                        cand,
+                        skip_mask,
+                        cand_raw,
+                        second,
+                        pair_alias_canary,
+                    ) {
                         emitter.put(pair_inst)?;
                         skip_mask |= 1u16 << delta;
                         paired = true;
                         break;
                     }
-                    if !first.load && can_sink_pair_first(func, allocation, frame, inst, cand, skip_mask, raw_inst, first) {
+                    if !first.load
+                        && can_sink_pair_first(
+                            func,
+                            allocation,
+                            all_edits,
+                            after_cursor,
+                            frame,
+                            inst,
+                            cand,
+                            skip_mask,
+                            raw_inst,
+                            first,
+                            pair_alias_canary,
+                        )
+                    {
                         for mid_idx in (inst + 1)..cand {
                             let bit = mid_idx - inst;
                             if (skip_mask & (1u16 << bit)) != 0 {
@@ -2405,15 +3057,17 @@ pub fn emit_function(
             if !paired {
                 emitter.inst(raw_inst, pregs, labels, next_block)?;
             }
-            let last_emitted = inst + advance - 1;
-            let after_edits = if advance == 1 {
-                inst_edits
+            if advance == 1 {
+                if has_after_edit {
+                    emit_edits(&mut emitter, inst_edits, true)?;
+                }
             } else {
-                allocation.inst_edits(last_emitted)
-            };
-            if !after_edits.is_empty() {
-                emit_edits(&mut emitter, after_edits, true)?;
+                let after_edits = peek_edits(all_edits, after_cursor, inst + advance - 1);
+                if !after_edits.is_empty() {
+                    emit_edits(&mut emitter, after_edits, true)?;
+                }
             }
+            edit_cursor = after_cursor;
             skip_mask >>= advance;
             inst += advance;
         }
@@ -2755,6 +3409,13 @@ fn edit_pair_mem(edit: &nanorust_codegen::Edit, frame: &Frame) -> Option<PairMem
 }
 
 fn emit_edits(emitter: &mut Emitter<'_>, edits: &[nanorust_codegen::Edit], after: bool) -> Result<(), EncodeError> {
+    if edits.len() == 1 {
+        let edit = &edits[0];
+        if edit.after == after {
+            emitter.location_move(edit.class, edit.from, edit.to)?;
+        }
+        return Ok(());
+    }
     let mut done_mask = 0u64;
     let mut index = 0usize;
     while index < edits.len() {
@@ -2906,8 +3567,8 @@ fn inst_conflicts_regs(inst: &MInst, pregs: &[PReg], base: Hw, rt: Hw, check_rt_
     match *inst {
         MInst::Op { ops, .. } => {
             let len = ops.len as usize;
-            for (i, operand) in ops.list[..len].iter().enumerate() {
-                if check_one(hw(pregs[i]), operand.kind != nanorust_codegen::OperandKind::Use) {
+            for (i, &kind) in ops.kinds[..len].iter().enumerate() {
+                if check_one(hw(pregs[i]), kind != nanorust_codegen::OperandKind::Use) {
                     return true;
                 }
             }
@@ -2922,17 +3583,50 @@ fn inst_conflicts_regs(inst: &MInst, pregs: &[PReg], base: Hw, rt: Hw, check_rt_
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn edits_at_cursor<'a>(edits: &'a [Edit], cursor: &mut usize, inst: u32) -> (&'a [Edit], usize) {
+    let len = edits.len();
+    let mut i = *cursor;
+    while i < len && edits[i].inst < inst {
+        i += 1;
+    }
+    let mut end = i;
+    while end < len && edits[end].inst == inst {
+        end += 1;
+    }
+    *cursor = i;
+    (&edits[i..end], end)
+}
+
+#[inline(always)]
+fn peek_edits(edits: &[Edit], from: usize, inst: u32) -> &[Edit] {
+    let len = edits.len();
+    let mut i = from;
+    while i < len && edits[i].inst < inst {
+        i += 1;
+    }
+    let mut end = i;
+    while end < len && edits[end].inst == inst {
+        end += 1;
+    }
+    &edits[i..end]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn can_hoist_pair_partner(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
+    all_edits: &[Edit],
+    edit_from: usize,
     frame: &Frame,
     first_idx: u32,
     cand_idx: u32,
     skip_mask: u16,
     cand_phys: &MInst,
     second: PairMem,
+    pair_alias_canary: bool,
 ) -> bool {
-    if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PairWindowAlias) {
+    if pair_alias_canary {
         return true;
     }
     let cand_slot = slot_mem_range(cand_phys, frame);
@@ -2941,7 +3635,7 @@ fn can_hoist_pair_partner(
         if (skip_mask & (1u16 << bit)) != 0 {
             continue;
         }
-        if !allocation.inst_edits(mid_idx).is_empty() {
+        if !peek_edits(all_edits, edit_from, mid_idx).is_empty() {
             return false;
         }
         let mid_raw = &func.insts[mid_idx as usize];
@@ -2970,14 +3664,17 @@ fn can_hoist_pair_partner(
 fn can_sink_pair_first(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
+    all_edits: &[Edit],
+    edit_from: usize,
     frame: &Frame,
     first_idx: u32,
     cand_idx: u32,
     skip_mask: u16,
     first_phys: &MInst,
     first: PairMem,
+    pair_alias_canary: bool,
 ) -> bool {
-    if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PairWindowAlias) {
+    if pair_alias_canary {
         return true;
     }
     let first_slot = slot_mem_range(first_phys, frame);
@@ -2986,7 +3683,7 @@ fn can_sink_pair_first(
         if (skip_mask & (1u16 << bit)) != 0 {
             continue;
         }
-        if !allocation.inst_edits(mid_idx).is_empty() {
+        if !peek_edits(all_edits, edit_from, mid_idx).is_empty() {
             return false;
         }
         let mid_raw = &func.insts[mid_idx as usize];

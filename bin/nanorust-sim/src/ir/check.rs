@@ -714,13 +714,80 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
     }
 }
 
+fn check_aarch64_shared_add(seed: u64) -> Result<(), Violation> {
+    let text = r#"func f0 "a64_shared_reg_add" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iadd.i64 v0, v1
+    v3 = load.i64 [v2 + 0] align 8
+    v4 = iadd.i64 v3, v2
+    return v4
+}
+func f1 "a64_shared_imm_add" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 8
+    v2 = iadd.i64 v0, v1
+    v3 = load.i64 [v2 + 0] align 8
+    v4 = iadd.i64 v3, v2
+    return v4
+}
+"#;
+    let module = parse_module(text).expect("valid aarch64 shared add module");
+    for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
+        let compiled =
+            nanorust_backend::generate_functions_threads(&module, nanorust_object::Target::Aarch64Linux, opt, 1).map_err(|error| {
+                Violation {
+                    check: Check::Native,
+                    kind: "Aarch64SharedAddFailed".to_string(),
+                    seed,
+                    detail: format!("aarch64 {opt:?}: {error}"),
+                    reproducer: Some(print_module(&module)),
+                }
+            })?;
+        for (idx, func) in compiled.iter().enumerate() {
+            let Some(func) = func else { continue };
+            let name = &module.funcs[idx].name;
+            let words: Vec<u32> = func
+                .code
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&chunk| u32::from_le_bytes(chunk))
+                .collect();
+            let first_ldr = words
+                .iter()
+                .position(|&w| (w & 0xffc0_0000) == 0xf940_0000 || (w & 0xffe0_0c00) == 0xf860_0800);
+            let Some(ldr_pos) = first_ldr else {
+                return Err(Violation {
+                    check: Check::Native,
+                    kind: "Aarch64SharedAddMissingLoad".to_string(),
+                    seed,
+                    detail: format!("aarch64 {opt:?} {name} emitted no 64-bit load"),
+                    reproducer: Some(print_module(&module)),
+                });
+            };
+            let has_add_before_ldr = words[..ldr_pos].iter().any(|&w| {
+                let is_add_reg = (w & 0xff20_0000) == 0x8b00_0000;
+                let is_add_imm = (w & 0xff80_0000) == 0x9100_0000 && (w & 0x1f) != 31 && ((w >> 5) & 0x1f) != 31;
+                is_add_reg || is_add_imm
+            });
+            if !has_add_before_ldr {
+                return Err(Violation {
+                    check: Check::Native,
+                    kind: "Aarch64AbsorbedSharedAdd".to_string(),
+                    seed,
+                    detail: format!("aarch64 {opt:?} {name} absorbed shared iadd before load"),
+                    reproducer: Some(print_module(&module)),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    check_aarch64_shared_add(seed)?;
     check_regalloc_edge_cycles(seed, settings, stats)?;
     check_regalloc_remat_split(seed, settings, stats)?;
-    super::workloads::check_invoke_unwind_live_values(seed, settings, stats)?;
-    super::workloads::check_pow2_udiv_urem(seed, settings, stats)?;
-    super::workloads::check_nullable_noalias(seed, settings, stats)?;
-    crate::link_gc::check_parallel_link_small_sections(seed, stats)?;
     super::workloads::check_invoke_unwind_live_values(seed, settings, stats)?;
     super::workloads::check_pow2_udiv_urem(seed, settings, stats)?;
     super::workloads::check_nullable_noalias(seed, settings, stats)?;

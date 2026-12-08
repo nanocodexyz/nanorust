@@ -49,7 +49,7 @@ impl std::error::Error for EncodeError {}
 type Encoded = Result<u32, EncodeError>;
 
 #[inline(always)]
-fn gz(reg: Reg, what: &'static str) -> Encoded {
+pub(crate) fn gz(reg: Reg, what: &'static str) -> Encoded {
     if reg.is_gpr() || reg.is_zr() {
         Ok(u32::from(reg.number()))
     } else {
@@ -58,7 +58,7 @@ fn gz(reg: Reg, what: &'static str) -> Encoded {
 }
 
 #[inline(always)]
-fn gs(reg: Reg, what: &'static str) -> Encoded {
+pub(crate) fn gs(reg: Reg, what: &'static str) -> Encoded {
     if reg.is_gpr() || reg.is_sp() {
         Ok(u32::from(reg.number()))
     } else {
@@ -76,7 +76,7 @@ fn gpr(reg: Reg, what: &'static str) -> Encoded {
 }
 
 #[inline(always)]
-fn vr(reg: Reg, what: &'static str) -> Encoded {
+pub(crate) fn vr(reg: Reg, what: &'static str) -> Encoded {
     if reg.is_vector() {
         Ok(u32::from(reg.number()))
     } else {
@@ -85,7 +85,7 @@ fn vr(reg: Reg, what: &'static str) -> Encoded {
 }
 
 #[inline(always)]
-fn range(what: &'static str, value: i64, min: i64, max: i64) -> Result<(), EncodeError> {
+pub(crate) fn range(what: &'static str, value: i64, min: i64, max: i64) -> Result<(), EncodeError> {
     if value < min || value > max {
         Err(EncodeError::ImmediateOutOfRange { what, value })
     } else {
@@ -173,7 +173,8 @@ fn barrier_crm(option: BarrierOption) -> u32 {
     }
 }
 
-fn shift_amount(size: Size, amount: u8) -> Encoded {
+#[inline(always)]
+pub(crate) fn shift_amount(size: Size, amount: u8) -> Encoded {
     range("shift amount", i64::from(amount), 0, i64::from(size.bits()) - 1)?;
     Ok(u32::from(amount))
 }
@@ -186,7 +187,8 @@ fn mem_rt(op: MemOp, rt: Reg) -> Encoded {
     }
 }
 
-fn encode_mem(op: MemOp, rt: Reg, addr: Addr) -> Encoded {
+#[inline]
+pub(crate) fn encode_mem(op: MemOp, rt: Reg, addr: Addr) -> Encoded {
     let info = op.info();
     let top = (info.size_field << 30) | (u32::from(info.vector) << 26);
     let t = mem_rt(op, rt)?;
@@ -256,7 +258,8 @@ fn encode_mem(op: MemOp, rt: Reg, addr: Addr) -> Encoded {
     }
 }
 
-fn encode_pair(op: PairOp, class: PairClass, rt: Reg, rt2: Reg, base: Reg, offset: i16, mode: PairMode) -> Encoded {
+#[inline]
+pub(crate) fn encode_pair(op: PairOp, class: PairClass, rt: Reg, rt2: Reg, base: Reg, offset: i16, mode: PairMode) -> Encoded {
     let (opc, vector, scale) = match (op, class) {
         (PairOp::Ldpsw, PairClass::X) => (1u32, false, 4i64),
         (PairOp::Ldpsw, _) => {
@@ -894,6 +897,7 @@ pub fn with_offset(inst: &Inst, offset: i32) -> Option<Inst> {
 struct Fixup {
     offset: u32,
     label: Label,
+    base_word: u32,
     inst: Inst,
 }
 
@@ -955,7 +959,14 @@ impl Encoder {
 
     #[inline(always)]
     pub fn word(&mut self, word: u32) {
-        self.bytes.extend_from_slice(&word.to_le_bytes());
+        let len = self.bytes.len();
+        if self.bytes.capacity() - len < 4 {
+            self.bytes.reserve(4);
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(word.to_le_bytes().as_ptr(), self.bytes.as_mut_ptr().add(len), 4);
+            self.bytes.set_len(len + 4);
+        }
     }
 
     #[inline(always)]
@@ -975,6 +986,7 @@ impl Encoder {
         self.fixups.push(Fixup {
             offset: self.offset(),
             label,
+            base_word: word,
             inst: placeholder,
         });
         self.word(word);
@@ -1082,6 +1094,7 @@ impl Encoder {
             }
             for &(idx, _, _) in &self.relax_work {
                 self.fixups[idx].offset += 4;
+                self.fixups[idx].base_word = 0x1400_0000;
                 self.fixups[idx].inst = Inst::B { offset: 0 };
             }
         }
@@ -1090,8 +1103,27 @@ impl Encoder {
                 return Err(EncodeError::UnboundLabel { label: fixup.label });
             };
             let distance = i64::from(target) - i64::from(fixup.offset);
-            let patched = with_offset(&fixup.inst, distance as i32).ok_or(EncodeError::BadOperands { what: "fixup instruction" })?;
-            let word = encode(&patched)?;
+            let word = match fixup.inst {
+                Inst::B { .. } | Inst::Bl { .. } if (distance & 3) == 0 && (-0x0800_0000..=0x07ff_fffc).contains(&distance) => {
+                    fixup.base_word | (((distance >> 2) as u32) & 0x03ff_ffff)
+                }
+                Inst::BCond { .. }
+                | Inst::Cbz { .. }
+                | Inst::Mem {
+                    addr: Addr::Literal { .. },
+                    ..
+                } if (distance & 3) == 0 && (-0x0010_0000..=0x000f_fffc).contains(&distance) => {
+                    fixup.base_word | ((((distance >> 2) as u32) & 0x0007_ffff) << 5)
+                }
+                Inst::Tbz { .. } if (distance & 3) == 0 && (-0x8000..=0x7ffc).contains(&distance) => {
+                    fixup.base_word | ((((distance >> 2) as u32) & 0x0000_3fff) << 5)
+                }
+                _ => {
+                    let patched =
+                        with_offset(&fixup.inst, distance as i32).ok_or(EncodeError::BadOperands { what: "fixup instruction" })?;
+                    encode(&patched)?
+                }
+            };
             let at = fixup.offset as usize;
             self.bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
