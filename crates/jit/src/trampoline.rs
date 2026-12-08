@@ -78,6 +78,52 @@ pub fn write_plt_stub(buf: &mut [u8], plt_addr: usize, got_slot_addr: usize) {
     buf[6..8].copy_from_slice(&[0xcc, 0xcc]);
 }
 
+struct LazyTemplate {
+    bytes: Vec<u8>,
+    engine_off: usize,
+    resolve_off: usize,
+}
+
+fn find_u64_pattern(haystack: &[u8], needle: u64) -> usize {
+    let bytes = needle.to_le_bytes();
+    haystack
+        .windows(8)
+        .position(|window| window == bytes)
+        .expect("trampoline sentinel present")
+}
+
+fn cached_lazy_template() -> &'static LazyTemplate {
+    static TEMPLATE: std::sync::OnceLock<LazyTemplate> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        const ENGINE_SENTINEL: usize = 0x1122_3344_5566_7788;
+        const RESOLVE_SENTINEL: usize = 0x2233_4455_6677_8899;
+        let bytes = build_common_lazy_trampoline(ENGINE_SENTINEL, RESOLVE_SENTINEL);
+        let engine_off = find_u64_pattern(&bytes, ENGINE_SENTINEL as u64);
+        let resolve_off = find_u64_pattern(&bytes, RESOLVE_SENTINEL as u64);
+        LazyTemplate {
+            bytes,
+            engine_off,
+            resolve_off,
+        }
+    })
+}
+
+pub fn common_lazy_trampoline_len() -> usize {
+    cached_lazy_template().bytes.len()
+}
+
+pub fn write_common_lazy_trampoline(dst: &mut [u8], engine_ptr: usize, resolve_fn: usize) {
+    let tpl = cached_lazy_template();
+    dst[..tpl.bytes.len()].copy_from_slice(&tpl.bytes);
+    dst[tpl.engine_off..tpl.engine_off + 8].copy_from_slice(&(engine_ptr as u64).to_le_bytes());
+    dst[tpl.resolve_off..tpl.resolve_off + 8].copy_from_slice(&(resolve_fn as u64).to_le_bytes());
+}
+
+pub fn cached_invoke_trampoline() -> &'static [u8] {
+    static INVOKE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    INVOKE.get_or_init(build_invoke_trampoline).as_slice()
+}
+
 pub fn build_common_lazy_trampoline(engine_ptr: usize, resolve_fn: usize) -> Vec<u8> {
     let mut enc = Encoder::new();
     let saved = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9, Gpr::Rax, Gpr::R10];

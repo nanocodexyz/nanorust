@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
+use std::sync::{Mutex, OnceLock};
 
 const RTLD_LOCAL: i32 = 0;
 const RTLD_NOW: i32 = 2;
@@ -14,8 +15,30 @@ unsafe extern "C" {
     fn dlerror() -> *const i8;
 }
 
+fn dlsym_with_handle(handle: *mut u8, name: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if bytes.contains(&0) {
+        return None;
+    }
+    if bytes.len() < 256 {
+        let mut buf = [0u8; 256];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        let ptr = unsafe { dlsym(handle, buf.as_ptr() as *const i8) };
+        return if ptr.is_null() { None } else { Some(ptr as usize) };
+    }
+    let c_name = CString::new(name).ok()?;
+    let ptr = unsafe { dlsym(handle, c_name.as_ptr()) };
+    if ptr.is_null() { None } else { Some(ptr as usize) }
+}
+
+fn shared_lib_cache() -> &'static Mutex<BTreeMap<String, usize>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<String, usize>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 pub struct SharedLib {
     handle: *mut u8,
+    cached: bool,
 }
 
 unsafe impl Send for SharedLib {}
@@ -23,6 +46,12 @@ unsafe impl Sync for SharedLib {}
 
 impl SharedLib {
     pub fn open(path: &str) -> Result<SharedLib, String> {
+        if let Some(&cached) = shared_lib_cache().lock().expect("shared lib cache lock").get(path) {
+            return Ok(SharedLib {
+                handle: cached as *mut u8,
+                cached: true,
+            });
+        }
         let c_path = CString::new(path).map_err(|_| format!("invalid library path: {path}"))?;
         let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         if handle.is_null() {
@@ -34,19 +63,21 @@ impl SharedLib {
             };
             return Err(format!("dlopen({path}): {msg}"));
         }
-        Ok(SharedLib { handle })
+        shared_lib_cache()
+            .lock()
+            .expect("shared lib cache lock")
+            .insert(path.to_string(), handle as usize);
+        Ok(SharedLib { handle, cached: true })
     }
 
     pub fn dlsym(&self, name: &str) -> Option<usize> {
-        let c_name = CString::new(name).ok()?;
-        let ptr = unsafe { dlsym(self.handle, c_name.as_ptr()) };
-        if ptr.is_null() { None } else { Some(ptr as usize) }
+        dlsym_with_handle(self.handle, name)
     }
 }
 
 impl Drop for SharedLib {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if !self.cached && !self.handle.is_null() {
             let _ = unsafe { dlclose(self.handle) };
         }
     }
@@ -268,7 +299,5 @@ pub fn builtin_symbol(name: &str) -> Option<usize> {
 }
 
 pub fn dlsym_default(name: &str) -> Option<usize> {
-    let c_name = CString::new(name).ok()?;
-    let ptr = unsafe { dlsym(std::ptr::null_mut(), c_name.as_ptr()) };
-    if ptr.is_null() { None } else { Some(ptr as usize) }
+    dlsym_with_handle(std::ptr::null_mut(), name)
 }

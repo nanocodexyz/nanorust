@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use trampoline::{
-    CallFrame, ENTRY_STUB_BYTES, LAZY_STUB_BYTES, PLT_STUB_BYTES, TIER_GATE_STUB_BYTES, build_common_lazy_trampoline,
-    build_invoke_trampoline, write_entry_stub, write_lazy_stub, write_plt_stub, write_tier_gate_stub,
+    CallFrame, ENTRY_STUB_BYTES, LAZY_STUB_BYTES, PLT_STUB_BYTES, TIER_GATE_STUB_BYTES, cached_invoke_trampoline,
+    common_lazy_trampoline_len, write_common_lazy_trampoline, write_entry_stub, write_lazy_stub, write_plt_stub, write_tier_gate_stub,
 };
 
 pub use elf::{ElfModule, ElfStats, ElfSymbolInfo, PatchReport, is_relocatable_object, is_shared_object};
@@ -539,33 +539,31 @@ fn optimize_body(module: &Module, func: FuncId, body: &mut Body) {
 }
 
 fn emit_relocated_slice(state: &mut EngineState, stub_addrs: &[usize], code: &[u8], relocs: &[CodeReloc]) -> Result<usize, JitError> {
-    let len = code.len().max(1);
-    let (ptr, aligned) = state.arena.alloc_rw(len)?;
-    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, code.len()) };
-    slice.copy_from_slice(code);
-    let code_base = ptr as usize;
-    for reloc in relocs {
-        apply_code_reloc(state, stub_addrs, slice, code_base, reloc)?;
+    let mut resolved = [0usize; 32];
+    let mut resolved_extra: Vec<usize> = Vec::new();
+    let use_stack = relocs.len() <= resolved.len();
+    if !use_stack {
+        resolved_extra.reserve(relocs.len());
     }
-    state.arena.seal_rx(ptr, aligned)?;
-    Ok(code_base)
+    for (idx, reloc) in relocs.iter().enumerate() {
+        let target_addr = resolve_code_reloc_target(state, stub_addrs, reloc)?;
+        if use_stack {
+            resolved[idx] = target_addr;
+        } else {
+            resolved_extra.push(target_addr);
+        }
+    }
+    let targets: &[usize] = if use_stack { &resolved[..relocs.len()] } else { &resolved_extra };
+    state.arena.emit_code(code.len(), 16, |slice, code_base| {
+        slice.copy_from_slice(code);
+        for (reloc, &target_addr) in relocs.iter().zip(targets.iter()) {
+            patch_code_reloc(slice, code_base, reloc, target_addr)?;
+        }
+        Ok(())
+    })
 }
 
-fn apply_code_reloc(
-    state: &mut EngineState,
-    stub_addrs: &[usize],
-    code: &mut [u8],
-    code_base: usize,
-    reloc: &CodeReloc,
-) -> Result<(), JitError> {
-    let off = reloc.offset as usize;
-    if off + 4 > code.len() {
-        return Err(JitError::InvalidReloc {
-            offset: reloc.offset,
-            what: "relocation past end of function code".to_string(),
-        });
-    }
-    let place = code_base + off;
+fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], reloc: &CodeReloc) -> Result<usize, JitError> {
     let target_addr = match reloc.kind {
         RelocKind::Pc32 | RelocKind::Plt32 => match reloc.target {
             RelocTarget::Symbol(SymbolRef::Func(f)) => {
@@ -638,6 +636,18 @@ fn apply_code_reloc(
             }
         },
     };
+    Ok(target_addr)
+}
+
+fn patch_code_reloc(code: &mut [u8], code_base: usize, reloc: &CodeReloc, target_addr: usize) -> Result<(), JitError> {
+    let off = reloc.offset as usize;
+    if off + 4 > code.len() {
+        return Err(JitError::InvalidReloc {
+            offset: reloc.offset,
+            what: "relocation past end of function code".to_string(),
+        });
+    }
+    let place = code_base + off;
     let delta = (target_addr as i64).wrapping_add(reloc.addend) - (place as i64);
     let disp = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
         offset: reloc.offset,
@@ -668,21 +678,20 @@ fn alloc_got_plt(state: &mut EngineState, key: GotKey, target_addr: usize) -> Re
     if need_chunk {
         let got_bytes = GOT_PLT_CHUNK_ENTRIES * std::mem::size_of::<usize>();
         let plt_bytes = GOT_PLT_CHUNK_ENTRIES * PLT_STUB_BYTES;
-        let (got_ptr, _) = state.arena.alloc_rw(got_bytes)?;
-        let (plt_ptr, plt_aligned) = state.arena.alloc_rw(plt_bytes)?;
-        let plt_slice = unsafe { std::slice::from_raw_parts_mut(plt_ptr, plt_bytes) };
+        let got_ptr = state.arena.alloc_rw_bump(got_bytes, 8)?;
         let got_base = got_ptr as *mut usize;
-        let plt_base = plt_ptr as usize;
-        for idx in 0..GOT_PLT_CHUNK_ENTRIES {
-            let slot_addr = unsafe { got_base.add(idx) } as usize;
-            let stub_addr = plt_base + idx * PLT_STUB_BYTES;
-            write_plt_stub(
-                &mut plt_slice[idx * PLT_STUB_BYTES..(idx + 1) * PLT_STUB_BYTES],
-                stub_addr,
-                slot_addr,
-            );
-        }
-        state.arena.seal_rx(plt_ptr, plt_aligned)?;
+        let plt_base: usize = state.arena.emit_code(plt_bytes, 16, |plt_slice, base| {
+            for idx in 0..GOT_PLT_CHUNK_ENTRIES {
+                let slot_addr = unsafe { got_base.add(idx) } as usize;
+                let stub_addr = base + idx * PLT_STUB_BYTES;
+                write_plt_stub(
+                    &mut plt_slice[idx * PLT_STUB_BYTES..(idx + 1) * PLT_STUB_BYTES],
+                    stub_addr,
+                    slot_addr,
+                );
+            }
+            Ok::<(), JitError>(())
+        })?;
         state.got_chunks.push(GotPltChunk {
             got_base,
             plt_base,
@@ -928,12 +937,20 @@ pub(crate) fn pack_call_frame(sig: &Signature, args: &[u128], frame: &mut CallFr
 }
 
 pub(crate) fn unpack_call_frame(sig: &Signature, frame: &CallFrame) -> Vec<u128> {
-    let mut results = Vec::with_capacity(sig.returns.len());
+    let mut tys = [Type::I64; 4];
+    for (slot, ret) in sig.returns.iter().enumerate() {
+        tys[slot] = ret.ty;
+    }
+    unpack_call_frame_types(&tys[..sig.returns.len()], frame)
+}
+
+fn unpack_call_frame_types(return_tys: &[Type], frame: &CallFrame) -> Vec<u128> {
+    let mut results = Vec::with_capacity(return_tys.len());
     let (mut r_ints, mut r_floats) = (0usize, 0usize);
-    for ret in &sig.returns {
-        let value = match ret.ty {
+    for &ty in return_tys {
+        let value = match ty {
             Type::F32 | Type::F64 => {
-                let bits = frame.ret_xmms[r_floats] & ret.ty.mask();
+                let bits = frame.ret_xmms[r_floats] & ty.mask();
                 r_floats += 1;
                 bits
             }
@@ -947,7 +964,7 @@ pub(crate) fn unpack_call_frame(sig: &Signature, frame: &CallFrame) -> Vec<u128>
                 u128::from(frame.ret_gprs[0]) | (u128::from(frame.ret_gprs[1]) << 64)
             }
             _ => {
-                let bits = u128::from(frame.ret_gprs[r_ints]) & ret.ty.mask();
+                let bits = u128::from(frame.ret_gprs[r_ints]) & ty.mask();
                 r_ints += 1;
                 bits
             }
@@ -1029,7 +1046,7 @@ impl Engine {
         let countdown_table = unsafe { tables_ptr.add(countdown_off) } as *mut AtomicI64;
 
         let stub_count = funcs_len.max(1);
-        let invoke_code = build_invoke_trampoline();
+        let invoke_code = cached_invoke_trampoline();
         let error_code: [u8; 5] = [0x31, 0xc0, 0x31, 0xd2, 0xc3];
         let error_off = invoke_code.len().next_multiple_of(16);
         let entry_off = (error_off + error_code.len()).next_multiple_of(16);
@@ -1040,8 +1057,9 @@ impl Engine {
         let gate_off = (lazy_off + lazy_region_bytes).next_multiple_of(16);
         let gate_region_reserve = common_stub_reserve + stub_count * TIER_GATE_STUB_BYTES;
         let stubs_total = gate_off + gate_region_reserve;
-        let (stubs_ptr, stubs_aligned) = arena.alloc_rw(stubs_total)?;
-        let stubs_base = stubs_ptr as usize;
+        let stubs_res = arena.reserve_code(stubs_total, 16)?;
+        let stubs_ptr = stubs_res.rw_ptr;
+        let stubs_base = stubs_res.rx_addr;
         let entry_base = stubs_base + entry_off;
         let lazy_base = stubs_base + lazy_off;
         let gate_base = stubs_base + gate_off;
@@ -1103,15 +1121,21 @@ impl Engine {
         {
             let inner_ref = unsafe { &*engine.inner };
             let state = inner_ref.state.lock().expect("jit engine lock");
-            let common_code = build_common_lazy_trampoline(engine.inner as usize, jit_resolve as *const () as usize);
-            let common_enqueue_code = build_common_lazy_trampoline(engine.inner as usize, jit_enqueue_tier_up as *const () as usize);
-            assert!(common_code.len() <= common_stub_reserve, "lazy trampoline fits reserve");
-            assert!(common_enqueue_code.len() <= common_stub_reserve, "enqueue trampoline fits reserve");
+            let common_len = common_lazy_trampoline_len();
+            assert!(common_len <= common_stub_reserve, "lazy trampoline fits reserve");
             let stubs_slice = unsafe { std::slice::from_raw_parts_mut(stubs_ptr, stubs_total) };
-            stubs_slice[..invoke_code.len()].copy_from_slice(&invoke_code);
+            stubs_slice[..invoke_code.len()].copy_from_slice(invoke_code);
             stubs_slice[error_off..error_off + error_code.len()].copy_from_slice(&error_code);
-            stubs_slice[lazy_off..lazy_off + common_code.len()].copy_from_slice(&common_code);
-            stubs_slice[gate_off..gate_off + common_enqueue_code.len()].copy_from_slice(&common_enqueue_code);
+            write_common_lazy_trampoline(
+                &mut stubs_slice[lazy_off..lazy_off + common_len],
+                engine.inner as usize,
+                jit_resolve as *const () as usize,
+            );
+            write_common_lazy_trampoline(
+                &mut stubs_slice[gate_off..gate_off + common_len],
+                engine.inner as usize,
+                jit_enqueue_tier_up as *const () as usize,
+            );
             for idx in 0..funcs_len {
                 if inner_ref.stub_addrs[idx] == 0 {
                     continue;
@@ -1150,7 +1174,7 @@ impl Engine {
                     idx as u32,
                 );
             }
-            state.arena.seal_rx(stubs_ptr, stubs_aligned)?;
+            state.arena.commit_code(stubs_res)?;
         }
         Ok(engine)
     }
@@ -1225,17 +1249,6 @@ impl Engine {
             return Err(JitError::FunctionHasNoBody { func });
         }
         LAST_JIT_ERROR.with(|slot| *slot.borrow_mut() = None);
-        let sig = {
-            let state = inner.state.lock().expect("jit engine lock");
-            state.module.funcs[idx].sig.clone()
-        };
-        check_call_signature(&sig)?;
-        if args.len() != sig.params.len() {
-            return Err(JitError::ArgCountMismatch {
-                expected: sig.params.len(),
-                got: args.len(),
-            });
-        }
         let mut frame = CallFrame {
             target: inner.stub_addrs[idx],
             gprs: [0; 6],
@@ -1245,7 +1258,24 @@ impl Engine {
             ret_gprs: [0; 2],
             ret_xmms: [0; 2],
         };
-        let stack = pack_call_frame(&sig, args, &mut frame);
+        let mut ret_tys = [Type::I64; 4];
+        let ret_len;
+        let stack = {
+            let state = inner.state.lock().expect("jit engine lock");
+            let sig = &state.module.funcs[idx].sig;
+            check_call_signature(sig)?;
+            if args.len() != sig.params.len() {
+                return Err(JitError::ArgCountMismatch {
+                    expected: sig.params.len(),
+                    got: args.len(),
+                });
+            }
+            ret_len = sig.returns.len();
+            for (slot, ret) in sig.returns.iter().enumerate() {
+                ret_tys[slot] = ret.ty;
+            }
+            pack_call_frame(sig, args, &mut frame)
+        };
         if !stack.is_empty() {
             frame.stack_ptr = stack.as_ptr();
             frame.stack_words = stack.len();
@@ -1254,7 +1284,7 @@ impl Engine {
         if let Some(error) = LAST_JIT_ERROR.with(|slot| slot.borrow_mut().take()) {
             return Err(error);
         }
-        Ok(unpack_call_frame(&sig, &frame))
+        Ok(unpack_call_frame_types(&ret_tys[..ret_len], &frame))
     }
 
     pub fn compile_now(&self, func: FuncId) -> Result<Tier, JitError> {

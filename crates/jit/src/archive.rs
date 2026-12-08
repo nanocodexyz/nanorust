@@ -1,266 +1,458 @@
 use crate::JitError;
-use crate::table::{find_nul, fx_hash_bytes};
+use crate::table::{IntMap, find_nul, fx_hash_bytes};
 
-const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
-const ARCHIVE_MAGIC: &[u8; 8] = AR_MAGIC;
-const THIN_MAGIC: &[u8; 8] = b"!<thin>\n";
-const HEADER_LEN: usize = 60;
-const HEADER_BYTES: usize = HEADER_LEN;
+const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
+const HEADER_BYTES: usize = 60;
 const SHORT_NAME_BYTES_MAX: usize = 15;
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
-#[derive(Clone)]
+fn ar_err(reason: String) -> JitError {
+    JitError::ElfInvalid { reason }
+}
+
 pub struct ArchiveMember<'a> {
     pub name: String,
     pub bytes: &'a [u8],
     pub header_offset: usize,
 }
 
+#[derive(Clone, Copy)]
+struct SymSlot {
+    hash: u32,
+    str_off: u32,
+    member_off: u32,
+}
+
+const EMPTY_SLOT: SymSlot = SymSlot {
+    hash: 0,
+    str_off: u32::MAX,
+    member_off: 0,
+};
+
 pub struct Archive<'a> {
     pub members: Vec<ArchiveMember<'a>>,
     pub indexed: bool,
+    raw: &'a [u8],
     symtab: Option<(&'a [u8], bool)>,
+    sym_strings_start: usize,
+    sym_count: usize,
+    lazy: bool,
     built: bool,
-    entries: Vec<(u64, &'a [u8], u32)>,
-    slots: Vec<u64>,
+    slots: Vec<SymSlot>,
+    manual_entries: Vec<(&'a [u8], usize)>,
+    manual_slots: Vec<u32>,
+    member_by_off: IntMap<usize>,
 }
 
 impl<'a> Archive<'a> {
     pub fn lookup(&mut self, name: &str) -> Option<usize> {
-        if !self.built {
-            self.build_index();
+        let key = name.as_bytes();
+        if self.lazy {
+            let member_off = self.lookup_symtab_offset(key)?;
+            return self.materialize_member(member_off);
         }
+        if !self.built && self.symtab.is_some() {
+            if let Some(member_off) = self.lookup_symtab_offset(key) {
+                return self.member_by_off.get(member_off as u64).copied();
+            }
+            return None;
+        }
+        self.lookup_manual(key)
+    }
+
+    fn lookup_symtab_offset(&mut self, key: &[u8]) -> Option<usize> {
+        if !self.built {
+            self.build_compact_index();
+        }
+        let (table, _) = self.symtab?;
         if self.slots.is_empty() {
             return None;
         }
-        let key = name.as_bytes();
-        let hash = fx_hash_bytes(key);
-        let tag = hash & 0xffff_ffff_0000_0000;
+        let strings = &table[self.sym_strings_start..];
+        let hash = fx_hash_bytes(key) as u32;
         let mask = self.slots.len() - 1;
-        let mut slot = (hash as usize) & mask;
+        let mut idx = (hash as usize) & mask;
         loop {
-            let entry = self.slots[slot];
+            let slot = self.slots[idx];
+            if slot.str_off == u32::MAX {
+                return None;
+            }
+            if slot.hash == hash {
+                let start = slot.str_off as usize;
+                let end = start + key.len();
+                if end < strings.len() && strings[end] == 0 && &strings[start..end] == key {
+                    return Some(slot.member_off as usize);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn build_compact_index(&mut self) {
+        self.built = true;
+        let Some((table, is_64)) = self.symtab else { return };
+        let count = self.sym_count;
+        if count == 0 {
+            return;
+        }
+        let entry_bytes = if is_64 { 8 } else { 4 };
+        let offsets_start = entry_bytes;
+        let strings = &table[self.sym_strings_start..];
+        let cap = (count * 2).next_power_of_two().max(64);
+        let mask = cap - 1;
+        let mut slots = vec![EMPTY_SLOT; cap];
+        let mut pos = 0usize;
+        for sym_idx in 0..count {
+            if pos >= strings.len() {
+                break;
+            }
+            let rel_nul = find_nul(&strings[pos..]).unwrap_or(strings.len() - pos);
+            let name = &strings[pos..pos + rel_nul];
+            let str_off = pos as u32;
+            pos += rel_nul + 1;
+            if name.is_empty() {
+                continue;
+            }
+            let at = offsets_start + sym_idx * entry_bytes;
+            let member_off = if is_64 {
+                u64::from_be_bytes(table[at..at + 8].try_into().expect("8 bytes")) as u32
+            } else {
+                u32::from_be_bytes(table[at..at + 4].try_into().expect("4 bytes"))
+            };
+            let hash = fx_hash_bytes(name) as u32;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let cur = slots[slot];
+                if cur.str_off == u32::MAX {
+                    slots[slot] = SymSlot { hash, str_off, member_off };
+                    break;
+                }
+                if cur.hash == hash {
+                    let s = cur.str_off as usize;
+                    let e = s + name.len();
+                    if e < strings.len() && strings[e] == 0 && &strings[s..e] == name {
+                        break;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        self.slots = slots;
+    }
+
+    fn materialize_member(&mut self, header_offset: usize) -> Option<usize> {
+        if let Some(&idx) = self.member_by_off.get(header_offset as u64) {
+            return Some(idx);
+        }
+        if header_offset + HEADER_BYTES > self.raw.len() {
+            return None;
+        }
+        let header = &self.raw[header_offset..header_offset + HEADER_BYTES];
+        if header[58] != 0x60 || header[59] != 0x0a {
+            return None;
+        }
+        let size = parse_ascii_usize(&header[48..58])?;
+        let data_start = header_offset + HEADER_BYTES;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > self.raw.len() {
+            return None;
+        }
+        let raw_name = &header[..16];
+        let trimmed = std::str::from_utf8(raw_name).unwrap_or("").trim_end();
+        let data = if let Some(rest) = trimmed.strip_prefix("#1/") {
+            let name_len = rest.parse::<usize>().ok()?;
+            if name_len > size {
+                return None;
+            }
+            &self.raw[data_start + name_len..data_end]
+        } else {
+            &self.raw[data_start..data_end]
+        };
+        if !is_elf_object(data) {
+            return None;
+        }
+        let idx = self.members.len();
+        self.members.push(ArchiveMember {
+            name: String::new(),
+            bytes: data,
+            header_offset,
+        });
+        self.member_by_off.insert(header_offset as u64, idx);
+        Some(idx)
+    }
+
+    fn lookup_manual(&self, key: &[u8]) -> Option<usize> {
+        if self.manual_slots.is_empty() {
+            return None;
+        }
+        let mask = self.manual_slots.len() - 1;
+        let mut slot = (fx_hash_bytes(key) as usize) & mask;
+        loop {
+            let entry = self.manual_slots[slot];
             if entry == 0 {
                 return None;
             }
-            if (entry & 0xffff_ffff_0000_0000) == tag {
-                let (_, stored, member) = self.entries[(entry as u32 - 1) as usize];
-                if stored == key {
-                    return Some(member as usize);
-                }
+            let (stored, member) = self.manual_entries[(entry - 1) as usize];
+            if stored == key {
+                return Some(member);
             }
             slot = (slot + 1) & mask;
         }
     }
 
     pub fn insert_symbol(&mut self, key: &'a [u8], member: usize) {
-        self.built = true;
-        if self.slots.is_empty() {
-            self.slots = vec![0u64; 64];
-        } else if (self.entries.len() + 1) * 2 > self.slots.len() {
-            let new_cap = (self.slots.len() * 2).max(64);
-            self.rehash(new_cap);
+        if self.manual_slots.is_empty() || (self.manual_entries.len() + 1) * 10 >= self.manual_slots.len() * 7 {
+            let next_cap = (self.manual_slots.len() * 2).max(64);
+            self.grow_manual(next_cap);
         }
-        self.insert_raw(key, member as u32);
-    }
-
-    fn insert_raw(&mut self, key: &'a [u8], member: u32) {
-        let hash = fx_hash_bytes(key);
-        let tag = hash & 0xffff_ffff_0000_0000;
-        let mask = self.slots.len() - 1;
-        let mut slot = (hash as usize) & mask;
+        let mask = self.manual_slots.len() - 1;
+        let mut slot = (fx_hash_bytes(key) as usize) & mask;
         loop {
-            let entry = self.slots[slot];
+            let entry = self.manual_slots[slot];
             if entry == 0 {
-                let idx = self.entries.len() as u64;
-                self.entries.push((hash, key, member));
-                self.slots[slot] = tag | (idx + 1);
+                let idx = self.manual_entries.len();
+                self.manual_entries.push((key, member));
+                self.manual_slots[slot] = (idx + 1) as u32;
                 return;
             }
-            if (entry & 0xffff_ffff_0000_0000) == tag && self.entries[(entry as u32 - 1) as usize].1 == key {
+            if self.manual_entries[(entry - 1) as usize].0 == key {
                 return;
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    fn rehash(&mut self, cap: usize) {
-        let mut slots = vec![0u64; cap];
-        let mask = cap - 1;
-        for (idx, &(hash, _, _)) in self.entries.iter().enumerate() {
-            let tag = hash & 0xffff_ffff_0000_0000;
-            let mut slot = (hash as usize) & mask;
-            while slots[slot] != 0 {
+    fn grow_manual(&mut self, next_cap: usize) {
+        let mut next = vec![0u32; next_cap];
+        let mask = next_cap - 1;
+        for (idx, &(key, _)) in self.manual_entries.iter().enumerate() {
+            let mut slot = (fx_hash_bytes(key) as usize) & mask;
+            while next[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            slots[slot] = tag | (idx as u64 + 1);
+            next[slot] = (idx + 1) as u32;
         }
-        self.slots = slots;
-    }
-
-    fn build_index(&mut self) {
-        self.built = true;
-        let Some((data, is_64)) = self.symtab else {
-            return;
-        };
-        let entry_len = if is_64 { 8 } else { 4 };
-        if data.len() < entry_len {
-            return;
-        }
-        let count = if is_64 {
-            u64::from_be_bytes(data[..8].try_into().expect("8")) as usize
-        } else {
-            u32::from_be_bytes(data[..4].try_into().expect("4")) as usize
-        };
-        let Some(offsets_end) = entry_len.checked_add(count.saturating_mul(entry_len)) else {
-            return;
-        };
-        if offsets_end > data.len() || count == 0 {
-            return;
-        }
-        let cap = (count.saturating_mul(2)).next_power_of_two().max(16);
-        self.entries.reserve(count);
-        self.slots = vec![0u64; cap];
-        let mut name_pos = offsets_end;
-        let mut last_off = usize::MAX;
-        let mut last_member = None;
-        for entry in 0..count {
-            let off_at = entry_len + entry * entry_len;
-            let member_off = if is_64 {
-                u64::from_be_bytes(data[off_at..off_at + 8].try_into().expect("8")) as usize
-            } else {
-                u32::from_be_bytes(data[off_at..off_at + 4].try_into().expect("4")) as usize
-            };
-            if name_pos >= data.len() {
-                break;
-            }
-            let nul = find_nul(&data[name_pos..]).unwrap_or(data.len() - name_pos);
-            let name = &data[name_pos..name_pos + nul];
-            name_pos = (name_pos + nul + 1).min(data.len());
-            if name.is_empty() {
-                continue;
-            }
-            let member = if member_off == last_off {
-                last_member
-            } else {
-                last_off = member_off;
-                last_member = self.members.binary_search_by_key(&member_off, |m| m.header_offset).ok();
-                last_member
-            };
-            if let Some(m) = member {
-                self.insert_raw(name, m as u32);
-            }
-        }
+        self.manual_slots = next;
     }
 }
 
 pub fn is_archive(bytes: &[u8]) -> bool {
-    bytes.len() >= 8 && &bytes[..8] == AR_MAGIC
+    bytes.len() >= ARCHIVE_MAGIC.len() && &bytes[..ARCHIVE_MAGIC.len()] == ARCHIVE_MAGIC
 }
 
-fn ar_err(msg: impl Into<String>) -> JitError {
-    JitError::ElfInvalid { reason: msg.into() }
+pub fn is_elf_object(bytes: &[u8]) -> bool {
+    bytes.len() >= ELF_MAGIC.len() && bytes[..ELF_MAGIC.len()] == ELF_MAGIC
 }
 
-fn parse_decimal(field: &[u8]) -> Result<usize, JitError> {
-    let text = std::str::from_utf8(field)
-        .map_err(|_| ar_err("archive header field is not UTF-8".to_string()))?
-        .trim();
-    text.parse::<usize>()
-        .map_err(|_| ar_err(format!("invalid archive decimal field '{text}'")))
+fn parse_ascii_usize(field: &[u8]) -> Option<usize> {
+    let mut val = 0usize;
+    let mut seen = false;
+    for &b in field {
+        if b == b' ' {
+            if seen {
+                break;
+            }
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        seen = true;
+        val = val.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    seen.then_some(val)
 }
 
-fn is_elf_object(bytes: &[u8]) -> bool {
-    bytes.len() >= 18 && &bytes[..4] == b"ELF" && bytes[4] == 2 && bytes[5] == 1 && u16::from_le_bytes([bytes[16], bytes[17]]) == 1
+fn parse_symtab_header(table: &[u8], is_64: bool) -> Option<(usize, usize)> {
+    let entry_bytes = if is_64 { 8 } else { 4 };
+    if table.len() < entry_bytes {
+        return None;
+    }
+    let count = if is_64 {
+        u64::from_be_bytes(table[..8].try_into().ok()?) as usize
+    } else {
+        u32::from_be_bytes(table[..4].try_into().ok()?) as usize
+    };
+    let strings_start = entry_bytes.checked_add(count.checked_mul(entry_bytes)?)?;
+    if strings_start > table.len() {
+        return None;
+    }
+    Some((count, strings_start))
 }
 
 pub fn parse_archive(bytes: &[u8]) -> Result<Vec<ArchiveMember<'_>>, JitError> {
-    Ok(parse_archive_indexed(bytes)?.members)
+    Ok(parse_archive_eager(bytes)?.members)
 }
 
 pub fn parse_archive_indexed(bytes: &[u8]) -> Result<Archive<'_>, JitError> {
-    if bytes.len() >= 8 && &bytes[..8] == THIN_MAGIC {
-        return Err(ar_err("thin archives are not supported".to_string()));
-    }
     if !is_archive(bytes) {
-        return Err(ar_err("not an ar archive".to_string()));
+        return Err(ar_err("not an ar archive (missing !<arch>\n magic)".to_string()));
     }
-    let mut pos = 8usize;
-    let mut long_names: Option<&[u8]> = None;
+    let mut pos = ARCHIVE_MAGIC.len();
     let mut symtab: Option<(&[u8], bool)> = None;
-    let mut members = Vec::new();
-    while pos + HEADER_LEN <= bytes.len() {
-        let header_offset = pos;
-        let hdr = &bytes[pos..pos + HEADER_LEN];
-        if &hdr[58..60] != b"`\n" {
-            return Err(ar_err(format!("corrupt ar member header magic at offset {pos}")));
+    let mut sym_count = 0usize;
+    let mut sym_strings_start = 0usize;
+
+    for _ in 0..3 {
+        if pos + HEADER_BYTES > bytes.len() {
+            break;
         }
-        let raw_name = &hdr[0..16];
-        let size = parse_decimal(&hdr[48..58])?;
-        let data_start = pos + HEADER_LEN;
+        let header = &bytes[pos..pos + HEADER_BYTES];
+        if header[58] != 0x60 || header[59] != 0x0a {
+            return Err(ar_err(format!("corrupt ar member header at offset {pos}")));
+        }
+        let size = parse_ascii_usize(&header[48..58]).ok_or_else(|| ar_err(format!("invalid ar member size at offset {pos}")))?;
+        let data_start = pos + HEADER_BYTES;
         let data_end = data_start
             .checked_add(size)
-            .ok_or_else(|| ar_err("archive member size overflow".to_string()))?;
+            .ok_or_else(|| ar_err("ar member size overflow".to_string()))?;
         if data_end > bytes.len() {
-            return Err(ar_err(format!("archive member extends past EOF ({data_end} > {})", bytes.len())));
+            return Err(ar_err(format!("truncated ar member at offset {pos}")));
         }
-        let mut data = &bytes[data_start..data_end];
+        let data = &bytes[data_start..data_end];
+        let raw_name = &header[..16];
+        let trimmed = std::str::from_utf8(raw_name).unwrap_or("").trim_end();
         pos = data_end + (size & 1);
-
-        let trimmed = std::str::from_utf8(raw_name)
-            .map_err(|_| ar_err("archive member name not UTF-8".to_string()))?
-            .trim_end_matches(' ');
-
         if trimmed == "/" {
-            if symtab.is_none() {
+            if let Some((count, strings_start)) = parse_symtab_header(data, false) {
                 symtab = Some((data, false));
+                sym_count = count;
+                sym_strings_start = strings_start;
             }
             continue;
         }
         if trimmed == "/SYM64/" {
-            symtab = Some((data, true));
+            if let Some((count, strings_start)) = parse_symtab_header(data, true) {
+                symtab = Some((data, true));
+                sym_count = count;
+                sym_strings_start = strings_start;
+            }
+            continue;
+        }
+        if trimmed == "//" {
+            continue;
+        }
+        break;
+    }
+
+    if symtab.is_some() {
+        return Ok(Archive {
+            members: Vec::new(),
+            indexed: true,
+            raw: bytes,
+            symtab,
+            sym_strings_start,
+            sym_count,
+            lazy: true,
+            built: false,
+            slots: Vec::new(),
+            manual_entries: Vec::new(),
+            manual_slots: Vec::new(),
+            member_by_off: IntMap::new(),
+        });
+    }
+
+    parse_archive_eager(bytes)
+}
+
+fn parse_archive_eager(bytes: &[u8]) -> Result<Archive<'_>, JitError> {
+    if !is_archive(bytes) {
+        return Err(ar_err("not an ar archive (missing !<arch>\n magic)".to_string()));
+    }
+    let mut pos = ARCHIVE_MAGIC.len();
+    let mut long_names: Option<&[u8]> = None;
+    let mut symtab: Option<(&[u8], bool)> = None;
+    let mut sym_count = 0usize;
+    let mut sym_strings_start = 0usize;
+    let mut members = Vec::new();
+    let mut member_by_off = IntMap::new();
+
+    while pos < bytes.len() {
+        if pos + HEADER_BYTES > bytes.len() {
+            break;
+        }
+        let header_offset = pos;
+        let header = &bytes[pos..pos + HEADER_BYTES];
+        if header[58] != 0x60 || header[59] != 0x0a {
+            return Err(ar_err(format!("corrupt ar member header at offset {pos}")));
+        }
+        let raw_name = &header[..16];
+        let size = parse_ascii_usize(&header[48..58]).ok_or_else(|| ar_err(format!("invalid ar member size at offset {pos}")))?;
+        let data_start = pos + HEADER_BYTES;
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or_else(|| ar_err("ar member size overflow".to_string()))?;
+        if data_end > bytes.len() {
+            return Err(ar_err(format!("truncated ar member at offset {pos}")));
+        }
+        let data = &bytes[data_start..data_end];
+        pos = data_end + (size & 1);
+
+        let trimmed = std::str::from_utf8(raw_name).unwrap_or("").trim_end();
+        if trimmed == "/" {
+            if let Some((count, strings_start)) = parse_symtab_header(data, false) {
+                symtab = Some((data, false));
+                sym_count = count;
+                sym_strings_start = strings_start;
+            }
+            continue;
+        }
+        if trimmed == "/SYM64/" {
+            if let Some((count, strings_start)) = parse_symtab_header(data, true) {
+                symtab = Some((data, true));
+                sym_count = count;
+                sym_strings_start = strings_start;
+            }
             continue;
         }
         if trimmed == "//" {
             long_names = Some(data);
             continue;
         }
-        if trimmed == "__.SYMDEF" || trimmed == "__.SYMDEF SORTED" {
+        if let Some(rest) = trimmed.strip_prefix("#1/") {
+            let name_len = rest
+                .parse::<usize>()
+                .map_err(|_| ar_err(format!("invalid BSD extended name length: {trimmed}")))?;
+            if name_len > data.len() {
+                return Err(ar_err("BSD extended name exceeds member payload".to_string()));
+            }
+            let payload = &data[name_len..];
+            if !is_elf_object(payload) {
+                continue;
+            }
+            let name_raw = &data[..name_len];
+            let name_end = name_raw.iter().position(|&b| b == 0).unwrap_or(name_raw.len());
+            let name = String::from_utf8_lossy(&name_raw[..name_end]).into_owned();
+            let idx = members.len();
+            member_by_off.insert(header_offset as u64, idx);
+            members.push(ArchiveMember {
+                name,
+                bytes: payload,
+                header_offset,
+            });
             continue;
         }
-
-        let name = if let Some(rest) = trimmed.strip_prefix("#1/") {
-            let nlen = rest
+        if !is_elf_object(data) {
+            continue;
+        }
+        let name = if let Some(off_str) = trimmed.strip_prefix('/') {
+            let off = off_str
                 .parse::<usize>()
-                .map_err(|_| ar_err(format!("bad BSD long name length '{trimmed}'")))?;
-            if nlen > data.len() {
-                return Err(ar_err("BSD long name past member end".to_string()));
-            }
-            let nbytes = &data[..nlen];
-            let end = nbytes.iter().position(|&b| b == 0).unwrap_or(nlen);
-            let s = String::from_utf8_lossy(&nbytes[..end]).into_owned();
-            data = &data[nlen..];
-            s
-        } else if let Some(rest) = trimmed.strip_prefix('/') {
-            let off = rest
-                .trim_end_matches('/')
-                .parse::<usize>()
-                .map_err(|_| ar_err(format!("bad GNU long name offset '{trimmed}'")))?;
+                .map_err(|_| ar_err(format!("invalid GNU long name offset: {trimmed}")))?;
             let table = long_names.ok_or_else(|| ar_err("GNU long name without // table".to_string()))?;
             if off >= table.len() {
                 return Err(ar_err("GNU long name offset out of range".to_string()));
             }
             let tail = &table[off..];
-            let end = tail.iter().position(|&b| b == b'\n' || b == 0).unwrap_or(tail.len());
+            let end = tail.iter().position(|&b| b == 0x0a || b == 0).unwrap_or(tail.len());
             let slice = &tail[..end];
             let slice = slice.strip_suffix(b"/").unwrap_or(slice);
             String::from_utf8_lossy(slice).into_owned()
         } else {
             trimmed.trim_end_matches('/').to_string()
         };
-
-        if !is_elf_object(data) {
-            continue;
-        }
+        let idx = members.len();
+        member_by_off.insert(header_offset as u64, idx);
         members.push(ArchiveMember {
             name,
             bytes: data,
@@ -271,10 +463,16 @@ pub fn parse_archive_indexed(bytes: &[u8]) -> Result<Archive<'_>, JitError> {
     Ok(Archive {
         members,
         indexed,
+        raw: bytes,
         symtab,
+        sym_strings_start,
+        sym_count,
+        lazy: false,
         built: false,
-        entries: Vec::new(),
         slots: Vec::new(),
+        manual_entries: Vec::new(),
+        manual_slots: Vec::new(),
+        member_by_off,
     })
 }
 
@@ -347,6 +545,6 @@ fn push_member(out: &mut Vec<u8>, name_field: &str, payload: &[u8]) {
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(payload);
     if payload.len() & 1 == 1 {
-        out.push(b'\n');
+        out.push(0x0a);
     }
 }

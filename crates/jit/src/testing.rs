@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use nanorust_backend::{OptLevel, Target};
-use nanorust_fncache::{Key, KeyContext, Keyer, SALT_BYTES, digest};
+use nanorust_fncache::{Key, KeyContext, Keyer, SALT_BYTES, StreamDigest, digest};
 use nanorust_ir::{DataInit, FuncId, Module, SymbolRef, Type};
+use std::hash::Hasher;
 
 use crate::archive::{self, Archive};
 use crate::eh::catch_jit_call;
@@ -14,7 +15,7 @@ use crate::elf::{
     ELF_MAGIC, ElfModule, LoadUnit, ParsedObject, ParsedRela, PatchReport, SHN_COMMON, SHN_UNDEF, SHT_NOBITS, STB_GLOBAL, STB_LOCAL,
     STB_WEAK, STT_FUNC, parse_elf,
 };
-use crate::table::{IntMap, StrMap, StrSet};
+use crate::table::{StrMap, StrSet};
 use crate::{Engine, JitError};
 
 pub const CACHE_HEADER: &str = "nanorust-jit-test-cache v1";
@@ -286,22 +287,21 @@ fn combine(name: &str, mut keys: Vec<Key>, mut leaves: Vec<&str>) -> Key {
     combine_with_buf(name, &mut keys, &mut leaves, &mut buf)
 }
 
-fn combine_with_buf(name: &str, keys: &mut [Key], leaves: &mut Vec<&str>, buf: &mut Vec<u8>) -> Key {
+fn combine_with_buf(name: &str, keys: &mut [Key], leaves: &mut Vec<&str>, _buf: &mut Vec<u8>) -> Key {
     keys.sort_unstable();
     leaves.sort_unstable();
     leaves.dedup();
-    buf.clear();
-    buf.reserve(name.len() + 1 + keys.len() * 16 + leaves.len() * 24);
-    buf.extend_from_slice(name.as_bytes());
-    buf.push(0);
+    let mut hasher = StreamDigest::new();
+    hasher.write(name.as_bytes());
+    hasher.write(&[0]);
     for key in keys.iter() {
-        buf.extend_from_slice(&key.to_bytes());
+        hasher.write(&key.to_bytes());
     }
     for leaf in leaves.iter() {
-        buf.extend_from_slice(leaf.as_bytes());
-        buf.push(0);
+        hasher.write(leaf.as_bytes());
+        hasher.write(&[0]);
     }
-    digest(buf)
+    hasher.finish_key()
 }
 
 pub struct IrTestSuite {
@@ -663,15 +663,15 @@ pub struct ElfTestSuite<'a> {
     comdat_seen: StrSet<'a>,
     discarded: Vec<Vec<bool>>,
     init_nodes: Vec<Node>,
+    unit_sec_base: Vec<usize>,
     edge_pool: Vec<Edge<'a>>,
-    edge_span: IntMap<(u32, u32)>,
-    content: IntMap<Key>,
-    own: IntMap<Key>,
+    edge_span: Vec<(u32, u32)>,
+    content: Vec<Option<Key>>,
+    own: Vec<Option<Key>>,
     own_count: usize,
-    seen_stamp: Vec<Vec<u32>>,
+    seen_stamp: Vec<u32>,
     seen_gen: u32,
     scratch_bytes: Vec<u8>,
-    scratch_own_bytes: Vec<u8>,
     scratch_keys: Vec<Key>,
     scratch_leaves: Vec<&'a str>,
     scratch_queue: VecDeque<Node>,
@@ -862,15 +862,15 @@ impl<'a> ElfTestSuite<'a> {
             comdat_seen: StrSet::new(),
             discarded: Vec::with_capacity(objects.len()),
             init_nodes: Vec::new(),
+            unit_sec_base: Vec::with_capacity(objects.len()),
             edge_pool: Vec::with_capacity(512),
-            edge_span: IntMap::new(),
-            content: IntMap::new(),
-            own: IntMap::new(),
+            edge_span: Vec::with_capacity(512),
+            content: Vec::with_capacity(512),
+            own: Vec::with_capacity(512),
             own_count: 0,
-            seen_stamp: Vec::with_capacity(objects.len()),
+            seen_stamp: Vec::with_capacity(512),
             seen_gen: 0,
-            scratch_bytes: Vec::with_capacity(4096),
-            scratch_own_bytes: Vec::with_capacity(1024),
+            scratch_bytes: Vec::new(),
             scratch_keys: Vec::with_capacity(128),
             scratch_leaves: Vec::with_capacity(64),
             scratch_queue: VecDeque::with_capacity(128),
@@ -1037,9 +1037,14 @@ impl<'a> ElfTestSuite<'a> {
 
     fn push_unit(&mut self, unit: Unit<'a>, label: String) -> usize {
         let sec_count = unit.parsed.sections.len();
+        let base = self.seen_stamp.len();
+        self.unit_sec_base.push(base);
+        self.seen_stamp.resize(base + sec_count, 0);
+        self.edge_span.resize(base + sec_count, (u32::MAX, 0));
+        self.content.resize(base + sec_count, None);
+        self.own.resize(base + sec_count, None);
         self.units.push(unit);
         self.unit_labels.push(label);
-        self.seen_stamp.push(vec![0; sec_count]);
         let unit_idx = self.units.len() - 1;
         self.register_unit_comdat_and_defs(unit_idx);
         unit_idx
@@ -1102,6 +1107,9 @@ impl<'a> ElfTestSuite<'a> {
             let Some(member_idx) = self.archives[archive_idx].lookup(name) else {
                 continue;
             };
+            if member_idx >= self.pulled[archive_idx].len() {
+                self.pulled[archive_idx].resize(member_idx + 1, None);
+            }
             if self.pulled[archive_idx][member_idx].is_some() {
                 continue;
             }
@@ -1122,13 +1130,13 @@ impl<'a> ElfTestSuite<'a> {
     }
 
     #[inline]
-    fn node_key(node: Node) -> u64 {
-        (u64::from(node.0) << 32) | u64::from(node.1)
+    fn flat_id(&self, node: Node) -> usize {
+        self.unit_sec_base[node.0 as usize] + node.1 as usize
     }
 
     fn ensure_node_edges(&mut self, node: Node) -> Result<(), JitError> {
-        let nk = Self::node_key(node);
-        if self.edge_span.get(nk).is_some() {
+        let fid = self.flat_id(node);
+        if self.edge_span[fid].0 != u32::MAX {
             return Ok(());
         }
         let unit_idx = node.0 as usize;
@@ -1186,30 +1194,30 @@ impl<'a> ElfTestSuite<'a> {
             }
         }
         let len = self.edge_pool.len() as u32 - start;
-        self.edge_span.insert(nk, (start, len));
+        self.edge_span[fid] = (start, len);
         self.scratch_targets = targets;
         Ok(())
     }
 
     fn content_key(&mut self, node: Node) -> Key {
-        let nk = Self::node_key(node);
-        if let Some(&key) = self.content.get(nk) {
+        let fid = self.flat_id(node);
+        if let Some(key) = self.content[fid] {
             return key;
         }
         let u = node.0 as usize;
         let s = node.1 as usize;
         let unit = &self.units[u];
         let section = &unit.parsed.sections[s];
-        let buf = &mut self.scratch_bytes;
-        buf.clear();
-        buf.reserve(section.size + 32);
-        buf.extend_from_slice(&section.flags.to_le_bytes());
-        buf.extend_from_slice(&section.kind.to_le_bytes());
-        buf.extend_from_slice(&(section.align as u64).to_le_bytes());
-        buf.extend_from_slice(&(section.size as u64).to_le_bytes());
-        buf.extend_from_slice(unit.section_bytes(s));
-        let key = digest(buf);
-        self.content.insert(nk, key);
+        let mut hdr = [0u8; 28];
+        hdr[0..8].copy_from_slice(&section.flags.to_le_bytes());
+        hdr[8..12].copy_from_slice(&section.kind.to_le_bytes());
+        hdr[12..20].copy_from_slice(&(section.align as u64).to_le_bytes());
+        hdr[20..28].copy_from_slice(&(section.size as u64).to_le_bytes());
+        let mut hasher = StreamDigest::new();
+        hasher.write(&hdr);
+        hasher.write(unit.section_bytes(s));
+        let key = hasher.finish_key();
+        self.content[fid] = Some(key);
         key
     }
 
@@ -1242,8 +1250,8 @@ impl<'a> ElfTestSuite<'a> {
     }
 
     fn own_key(&mut self, node: Node) -> Key {
-        let nk = Self::node_key(node);
-        if let Some(&key) = self.own.get(nk) {
+        let fid = self.flat_id(node);
+        if let Some(key) = self.own[fid] {
             return key;
         }
         let u = node.0 as usize;
@@ -1254,7 +1262,7 @@ impl<'a> ElfTestSuite<'a> {
             buf[..5].copy_from_slice(b"merge");
             buf[5..13].copy_from_slice(&flags.to_le_bytes());
             let key = digest(&buf);
-            self.own.insert(nk, key);
+            self.own[fid] = Some(key);
             self.own_count += 1;
             return key;
         }
@@ -1271,21 +1279,24 @@ impl<'a> ElfTestSuite<'a> {
         if relas.len() > 1 && !relas.is_sorted_by_key(|r| r.offset) {
             relas.sort_by_key(|r| r.offset);
         }
-        let mut buf = std::mem::take(&mut self.scratch_own_bytes);
-        buf.clear();
-        buf.extend_from_slice(&self_ck.to_bytes());
+        let mut hasher = StreamDigest::new();
+        hasher.write(&self_ck.to_bytes());
         for rela in &relas {
             let (offset, r_type, addend, sym_idx) = (rela.offset, rela.r_type, rela.addend, rela.sym_idx);
-            buf.extend_from_slice(&(offset as u64).to_le_bytes());
-            buf.extend_from_slice(&r_type.to_le_bytes());
+            let mut rhdr = [0u8; 12];
+            rhdr[0..8].copy_from_slice(&(offset as u64).to_le_bytes());
+            rhdr[8..12].copy_from_slice(&r_type.to_le_bytes());
+            hasher.write(&rhdr);
             let unit = &self.units[u];
             let Some(sym) = unit.parsed.symbols.get(sym_idx) else { continue };
             let local = unit.symbol_section(sym_idx);
             if sym.bind != STB_LOCAL && !sym.name.is_empty() {
-                buf.extend_from_slice(&addend.to_le_bytes());
-                buf.push(b'G');
-                buf.extend_from_slice(sym.name.as_bytes());
-                buf.push(0);
+                let mut tmp = [0u8; 9];
+                tmp[0..8].copy_from_slice(&addend.to_le_bytes());
+                tmp[8] = b'G';
+                hasher.write(&tmp);
+                hasher.write(sym.name.as_bytes());
+                hasher.write(&[0]);
             } else if let Some(local) = local {
                 let target = (node.0, local as u32);
                 let bias = if PC_RELATIVE_RELOCS.contains(&r_type) {
@@ -1296,28 +1307,34 @@ impl<'a> ElfTestSuite<'a> {
                 let element_offset = (sym.value as i64).wrapping_add(addend).wrapping_add(bias);
                 match self.is_merge(target).then(|| self.merge_element(target, element_offset)).flatten() {
                     Some(element) => {
-                        buf.push(b'E');
-                        buf.extend_from_slice(&(element.len() as u64).to_le_bytes());
-                        buf.extend_from_slice(element);
+                        let mut tmp = [0u8; 9];
+                        tmp[0] = b'E';
+                        tmp[1..9].copy_from_slice(&(element.len() as u64).to_le_bytes());
+                        hasher.write(&tmp);
+                        hasher.write(element);
                     }
                     None => {
-                        buf.extend_from_slice(&addend.to_le_bytes());
-                        buf.push(b'L');
-                        buf.extend_from_slice(&sym.value.to_le_bytes());
+                        let sym_val = sym.value;
                         let key = self.content_key(target);
-                        buf.extend_from_slice(&key.to_bytes());
+                        let mut tmp = [0u8; 33];
+                        tmp[0..8].copy_from_slice(&addend.to_le_bytes());
+                        tmp[8] = b'L';
+                        tmp[9..17].copy_from_slice(&sym_val.to_le_bytes());
+                        tmp[17..33].copy_from_slice(&key.to_bytes());
+                        hasher.write(&tmp);
                     }
                 }
             } else {
-                buf.extend_from_slice(&addend.to_le_bytes());
-                buf.push(b'A');
-                buf.extend_from_slice(&sym.value.to_le_bytes());
+                let mut tmp = [0u8; 17];
+                tmp[0..8].copy_from_slice(&addend.to_le_bytes());
+                tmp[8] = b'A';
+                tmp[9..17].copy_from_slice(&sym.value.to_le_bytes());
+                hasher.write(&tmp);
             }
         }
-        let key = digest(&buf);
-        self.scratch_own_bytes = buf;
+        let key = hasher.finish_key();
         self.scratch_relas = relas;
-        self.own.insert(nk, key);
+        self.own[fid] = Some(key);
         self.own_count += 1;
         key
     }
@@ -1325,9 +1342,7 @@ impl<'a> ElfTestSuite<'a> {
     fn reach(&mut self, name: &str, root: Node) -> Result<(Key, Vec<Node>), JitError> {
         self.seen_gen = self.seen_gen.wrapping_add(1);
         if self.seen_gen == 0 {
-            for row in &mut self.seen_stamp {
-                row.fill(0);
-            }
+            self.seen_stamp.fill(0);
             self.seen_gen = 1;
         }
         let stamp = self.seen_gen;
@@ -1338,13 +1353,15 @@ impl<'a> ElfTestSuite<'a> {
         queue.clear();
         keys.clear();
         leaves.clear();
-        self.seen_stamp[root.0 as usize][root.1 as usize] = stamp;
+        let root_fid = self.flat_id(root);
+        self.seen_stamp[root_fid] = stamp;
         nodes.push(root);
         queue.push_back(root);
-        for &init_node in &self.init_nodes {
-            let slot = &mut self.seen_stamp[init_node.0 as usize][init_node.1 as usize];
-            if *slot != stamp {
-                *slot = stamp;
+        for i in 0..self.init_nodes.len() {
+            let init_node = self.init_nodes[i];
+            let fid = self.flat_id(init_node);
+            if self.seen_stamp[fid] != stamp {
+                self.seen_stamp[fid] = stamp;
                 nodes.push(init_node);
                 queue.push_back(init_node);
             }
@@ -1352,14 +1369,14 @@ impl<'a> ElfTestSuite<'a> {
         while let Some(node) = queue.pop_front() {
             keys.push(self.own_key(node));
             self.ensure_node_edges(node)?;
-            let (start, len) = *self.edge_span.get(Self::node_key(node)).expect("edges");
+            let (start, len) = self.edge_span[self.flat_id(node)];
             let end = (start + len) as usize;
             for idx in start as usize..end {
                 match self.edge_pool[idx] {
                     Edge::Node(next) => {
-                        let slot = &mut self.seen_stamp[next.0 as usize][next.1 as usize];
-                        if *slot != stamp {
-                            *slot = stamp;
+                        let nfid = self.flat_id(next);
+                        if self.seen_stamp[nfid] != stamp {
+                            self.seen_stamp[nfid] = stamp;
                             nodes.push(next);
                             queue.push_back(next);
                         }

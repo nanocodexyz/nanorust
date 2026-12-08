@@ -11,14 +11,8 @@ use crate::eh::RegisteredEhFrames;
 use crate::mem::{ARENA_BYTES_DEFAULT, Arena, NearAllocation, page_bytes};
 use crate::runtime::{SharedLib, TlsDesc, builtin_symbol, cleanup_tls_for_engine, current_thread_pointer, dlsym_default};
 use crate::table::{IntMap, OwnedSymTable, StrMap, StrSet, read_cstr_ascii_fast};
-use crate::trampoline::{CallFrame, PLT_STUB_BYTES, build_invoke_trampoline, write_plt_stub};
+use crate::trampoline::{CallFrame, PLT_STUB_BYTES, cached_invoke_trampoline, write_plt_stub};
 use crate::{JitError, check_call_signature, pack_call_frame, unpack_call_frame};
-
-static INVOKE_TRAMPOLINE_CODE: OnceLock<Vec<u8>> = OnceLock::new();
-
-fn cached_invoke_trampoline() -> &'static [u8] {
-    INVOKE_TRAMPOLINE_CODE.get_or_init(build_invoke_trampoline)
-}
 
 pub(crate) const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -346,18 +340,27 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
     if shstrndx == SHN_XINDEX && shoff != 0 {
         shstrndx = read_u32(data, shoff + 40)?;
     }
+    if shentsize < 64 {
+        return Err(elf_err("invalid ELF section header size"));
+    }
+    let sh_total = shnum
+        .checked_mul(shentsize)
+        .and_then(|bytes| shoff.checked_add(bytes))
+        .ok_or_else(|| elf_err("ELF section header table overflow"))?;
+    let sh_table = data
+        .get(shoff..sh_total)
+        .ok_or_else(|| elf_err("truncated ELF section header table"))?;
     let mut sections = Vec::with_capacity(shnum);
-    for idx in 0..shnum {
-        let at = shoff + idx * shentsize;
-        let name_off = read_u32(data, at)? as usize;
-        let kind = read_u32(data, at + 4)?;
-        let flags = read_u64(data, at + 8)?;
-        let offset = read_u64(data, at + 24)? as usize;
-        let size = read_u64(data, at + 32)? as usize;
-        let link = read_u32(data, at + 40)?;
-        let info = read_u32(data, at + 44)?;
-        let align = (read_u64(data, at + 48)? as usize).max(1);
-        let entsize = read_u64(data, at + 56)? as usize;
+    for sh in sh_table.chunks_exact(shentsize) {
+        let name_off = u32::from_le_bytes(sh[0..4].try_into().expect("u32")) as usize;
+        let kind = u32::from_le_bytes(sh[4..8].try_into().expect("u32"));
+        let flags = u64::from_le_bytes(sh[8..16].try_into().expect("u64"));
+        let offset = u64::from_le_bytes(sh[24..32].try_into().expect("u64")) as usize;
+        let size = u64::from_le_bytes(sh[32..40].try_into().expect("u64")) as usize;
+        let link = u32::from_le_bytes(sh[40..44].try_into().expect("u32"));
+        let info = u32::from_le_bytes(sh[44..48].try_into().expect("u32"));
+        let align = (u64::from_le_bytes(sh[48..56].try_into().expect("u64")) as usize).max(1);
+        let entsize = u64::from_le_bytes(sh[56..64].try_into().expect("u64")) as usize;
         let group = if flags & SHF_ALLOC != 0 {
             if flags & SHF_TLS != 0 {
                 Some(PermGroup::Tls)
@@ -434,15 +437,16 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
             .iter()
             .find(|s| s.kind == SHT_SYMTAB_SHNDX && s.link as usize == symtab_idx);
         let count = symtab.size / 24;
+        let sym_end = symtab.offset.checked_add(count * 24).ok_or_else(|| elf_err("symtab overflow"))?;
+        let sym_bytes = data.get(symtab.offset..sym_end).ok_or_else(|| elf_err("truncated ELF symtab"))?;
         symbols.reserve(count);
-        for idx in 0..count {
-            let at = symtab.offset + idx * 24;
-            let name_off = read_u32(data, at)?;
-            let info = read_u8(data, at + 4)?;
+        for (idx, chunk) in sym_bytes.as_chunks::<24>().0.iter().enumerate() {
+            let name_off = u32::from_le_bytes(chunk[0..4].try_into().expect("u32"));
+            let info = chunk[4];
             let bind = info >> 4;
-            let mut shndx = u32::from(read_u16(data, at + 6)?);
-            let value = read_u64(data, at + 8)?;
-            let size = read_u64(data, at + 16)?;
+            let mut shndx = u32::from(u16::from_le_bytes(chunk[6..8].try_into().expect("u16")));
+            let value = u64::from_le_bytes(chunk[8..16].try_into().expect("u64"));
+            let size = u64::from_le_bytes(chunk[16..24].try_into().expect("u64"));
             if shndx == SHN_XINDEX {
                 let table = shndx_sec.ok_or_else(|| elf_err("SHN_XINDEX without SHT_SYMTAB_SHNDX"))?;
                 shndx = read_u32(data, table.offset + idx * 4)?;
@@ -606,7 +610,7 @@ fn write_dead_frame_pointer(r_type: u32, place: usize) {
 struct PatchTable {
     slot_base: *mut usize,
     stub_base: usize,
-    slots: BTreeMap<String, usize>,
+    slots: OwnedSymTable<usize>,
     used: usize,
     cap: usize,
 }
@@ -617,25 +621,24 @@ unsafe impl Sync for PatchTable {}
 impl PatchTable {
     fn new(arena: &mut Arena, cap: usize) -> Result<PatchTable, JitError> {
         let cap = cap.max(64);
-        let (slot_ptr, _) = arena.alloc_rw(cap * std::mem::size_of::<usize>())?;
-        let (stub_ptr, stub_aligned) = arena.alloc_rw(cap * PLT_STUB_BYTES)?;
+        let slot_ptr = arena.alloc_rw_bump(cap * std::mem::size_of::<usize>(), 8)?;
         let slot_base = slot_ptr as *mut usize;
-        let stub_base = stub_ptr as usize;
-        let stub_slice = unsafe { std::slice::from_raw_parts_mut(stub_ptr, cap * PLT_STUB_BYTES) };
-        for idx in 0..cap {
-            let slot_addr = unsafe { slot_base.add(idx) } as usize;
-            let stub_addr = stub_base + idx * PLT_STUB_BYTES;
-            write_plt_stub(
-                &mut stub_slice[idx * PLT_STUB_BYTES..(idx + 1) * PLT_STUB_BYTES],
-                stub_addr,
-                slot_addr,
-            );
-        }
-        arena.seal_rx(stub_ptr, stub_aligned)?;
+        let stub_base: usize = arena.emit_code(cap * PLT_STUB_BYTES, 16, |stub_slice, base| {
+            for idx in 0..cap {
+                let slot_addr = unsafe { slot_base.add(idx) } as usize;
+                let stub_addr = base + idx * PLT_STUB_BYTES;
+                write_plt_stub(
+                    &mut stub_slice[idx * PLT_STUB_BYTES..(idx + 1) * PLT_STUB_BYTES],
+                    stub_addr,
+                    slot_addr,
+                );
+            }
+            Ok::<(), JitError>(())
+        })?;
         Ok(PatchTable {
             slot_base,
             stub_base,
-            slots: BTreeMap::new(),
+            slots: OwnedSymTable::with_capacity(cap, cap * 24),
             used: 0,
             cap,
         })
@@ -656,7 +659,7 @@ impl PatchTable {
         let slot_ptr = unsafe { self.slot_base.add(idx) };
         let atomic = unsafe { AtomicUsize::from_ptr(slot_ptr) };
         atomic.store(target_addr, Ordering::Release);
-        self.slots.insert(name.to_string(), idx);
+        self.slots.insert(name, idx);
         Ok(self.stub_base + idx * PLT_STUB_BYTES)
     }
 }
@@ -772,6 +775,9 @@ impl ElfModule {
             }
             for (ar_idx, ar) in parsed_archives.iter_mut().enumerate() {
                 if let Some(member_idx) = ar.lookup(sym_name) {
+                    if member_idx >= pulled[ar_idx].len() {
+                        pulled[ar_idx].resize(member_idx + 1, false);
+                    }
                     if !pulled[ar_idx][member_idx] {
                         pulled[ar_idx][member_idx] = true;
                         let member_bytes = ar.members[member_idx].bytes;
@@ -1094,39 +1100,48 @@ impl ElfModule {
             );
         }
         let mut global_func_count = 0usize;
-        for bind_pass in [STB_GLOBAL, STB_WEAK] {
-            for (obj_idx, obj) in parsed.iter().enumerate() {
-                for sym in &obj.symbols {
-                    if sym.bind != bind_pass || sym.shndx == SHN_UNDEF || sym.shndx == SHN_COMMON || sym.name.is_empty() {
-                        continue;
-                    }
-                    if !symbol_live(sym, &live[obj_idx]) {
-                        continue;
-                    }
-                    if bind_pass == STB_WEAK && global_symbols.get(sym.name).is_some() {
-                        continue;
-                    }
-                    let addr = if sym.shndx == SHN_ABS {
-                        sym.value as usize
-                    } else {
-                        let base = *section_addrs[obj_idx]
-                            .get(sym.shndx as usize)
-                            .ok_or_else(|| elf_err("symbol section index out of bounds"))?;
-                        base.wrapping_add(sym.value as usize)
-                    };
-                    if sym.kind == STT_FUNC {
-                        global_func_count += 1;
-                    }
-                    global_symbols.insert(
-                        sym.name,
-                        ElfSymbolInfo {
-                            addr,
-                            size: sym.size,
-                            is_func: sym.kind == STT_FUNC,
-                            is_global: true,
-                        },
-                    );
+        let mut global_strong: StrMap<'a, bool> = StrMap::with_capacity(sym_cap_hint / 2 + 16);
+        for (obj_idx, obj) in parsed.iter().enumerate() {
+            let live_secs = &live[obj_idx];
+            let sec_addrs = &section_addrs[obj_idx];
+            for sym in &obj.symbols {
+                if (sym.bind != STB_GLOBAL && sym.bind != STB_WEAK)
+                    || sym.shndx == SHN_UNDEF
+                    || sym.shndx == SHN_COMMON
+                    || sym.name.is_empty()
+                {
+                    continue;
                 }
+                if !symbol_live(sym, live_secs) {
+                    continue;
+                }
+                let is_strong = sym.bind == STB_GLOBAL;
+                if let Some(&existing_strong) = global_strong.get(sym.name)
+                    && (existing_strong || !is_strong)
+                {
+                    continue;
+                }
+                let addr = if sym.shndx == SHN_ABS {
+                    sym.value as usize
+                } else {
+                    let base = *sec_addrs
+                        .get(sym.shndx as usize)
+                        .ok_or_else(|| elf_err("symbol section index out of bounds"))?;
+                    base.wrapping_add(sym.value as usize)
+                };
+                if sym.kind == STT_FUNC && global_strong.get(sym.name).is_none() {
+                    global_func_count += 1;
+                }
+                global_strong.insert(sym.name, is_strong);
+                global_symbols.insert(
+                    sym.name,
+                    ElfSymbolInfo {
+                        addr,
+                        size: sym.size,
+                        is_func: sym.kind == STT_FUNC,
+                        is_global: true,
+                    },
+                );
             }
         }
         let mut patch_table = if patchable {
@@ -1187,8 +1202,11 @@ impl ElfModule {
             slot_ptr as usize
         };
 
+        let mut sym_cache: Vec<(usize, usize, u8)> = Vec::new();
         for (obj_idx, obj) in parsed.iter().enumerate() {
             let raw = objects[obj_idx];
+            sym_cache.clear();
+            sym_cache.resize(obj.symbols.len(), (0, 0, 0));
             for &rela_sec_idx in &obj.rela_secs {
                 let target_section = obj.sections[rela_sec_idx as usize].info as usize;
                 if !live[obj_idx][target_section] {
@@ -1213,18 +1231,25 @@ impl ElfModule {
                         relocs_applied += 1;
                         return Ok(());
                     }
-                    let (mut sym_addr, is_external, tls_len) = if sym.name == "_GLOBAL_OFFSET_TABLE_" {
-                        (got_base_addr, false, 0)
+                    let cached = sym_cache[rela.sym_idx];
+                    let (mut sym_addr, is_external, tls_len) = if cached.2 != 0 {
+                        (cached.0, cached.2 == 2, cached.1)
                     } else {
-                        resolve_elf_symbol(
-                            sym,
-                            &section_addrs[obj_idx],
-                            &obj.sections,
-                            |name| global_symbols.get(name).copied(),
-                            custom_symbols,
-                            &shared_libs,
-                            &mut ext_cache,
-                        )?
+                        let resolved = if sym.name == "_GLOBAL_OFFSET_TABLE_" {
+                            (got_base_addr, false, 0)
+                        } else {
+                            resolve_elf_symbol(
+                                sym,
+                                &section_addrs[obj_idx],
+                                &obj.sections,
+                                |name| global_symbols.get(name).copied(),
+                                custom_symbols,
+                                &shared_libs,
+                                &mut ext_cache,
+                            )?
+                        };
+                        sym_cache[rela.sym_idx] = (resolved.0, resolved.2, if resolved.1 { 2 } else { 1 });
+                        resolved
                     };
                     if patchable
                         && !target_sec.is_eh_frame
@@ -1665,7 +1690,7 @@ impl ElfModule {
         let mut target_global_funcs: Vec<(&str, usize, u64, u64)> = Vec::new();
         if let Some(filter) = changed_symbols {
             let mut worklist: VecDeque<usize> = VecDeque::new();
-            let mut global_func_secs: BTreeSet<usize> = BTreeSet::new();
+            let mut global_func_secs = vec![false; parsed.sections.len()];
             for sym in &parsed.symbols {
                 if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
                     && sym.kind == STT_FUNC
@@ -1674,7 +1699,7 @@ impl ElfModule {
                     && !sym.name.is_empty()
                 {
                     let sec_idx = sym.shndx as usize;
-                    global_func_secs.insert(sec_idx);
+                    global_func_secs[sec_idx] = true;
                     if filter.contains(sym.name) {
                         if !keep[sec_idx] {
                             keep[sec_idx] = true;
@@ -1696,7 +1721,7 @@ impl ElfModule {
                     if dst >= parsed.sections.len() || parsed.sections[dst].group.is_none() {
                         return Ok(());
                     }
-                    if global_func_secs.contains(&dst) && !keep[dst] {
+                    if global_func_secs[dst] && !keep[dst] {
                         return Ok(());
                     }
                     if !keep[dst] {
@@ -1738,32 +1763,32 @@ impl ElfModule {
         let mut sections_loaded = 0usize;
         let mut got_need = 0usize;
         let mut plt_need = 0usize;
-        for &rela_sec_idx in &parsed.rela_secs {
-            let target_sec = parsed.sections[rela_sec_idx as usize].info as usize;
-            if keep.get(target_sec).copied().unwrap_or(false) {
-                let _: Result<(), JitError> = parsed.for_each_rela_in_sec(obj_bytes, rela_sec_idx as usize, |rela| {
-                    match rela.r_type {
-                        R_X86_64_GOTPCREL
-                        | R_X86_64_GOTPCRELX
-                        | R_X86_64_REX_GOTPCRELX
-                        | R_X86_64_GOTPCREL64
-                        | R_X86_64_GOT32
-                        | R_X86_64_GOT64
-                        | R_X86_64_GOTTPOFF => got_need += 1,
-                        R_X86_64_PLT32 | R_X86_64_PC32 => {
-                            plt_need += 1;
-                            got_need += 1;
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                });
-            }
-        }
+        let mut kept_secs: Vec<usize> = Vec::new();
         for (sec_idx, sec) in parsed.sections.iter().enumerate() {
-            if !keep[sec_idx] {
+            if !keep[sec_idx] || sec.group.is_none() {
                 continue;
             }
+            kept_secs.push(sec_idx);
+            let _: Result<(), JitError> = parsed.for_each_section_rela(obj_bytes, sec_idx, |rela| {
+                match rela.r_type {
+                    R_X86_64_GOTPCREL
+                    | R_X86_64_GOTPCRELX
+                    | R_X86_64_REX_GOTPCRELX
+                    | R_X86_64_GOTPCREL64
+                    | R_X86_64_GOT32
+                    | R_X86_64_GOT64
+                    | R_X86_64_GOTTPOFF => got_need += 1,
+                    R_X86_64_PLT32 | R_X86_64_PC32 => {
+                        plt_need += 1;
+                        got_need += 1;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+        }
+        for &sec_idx in &kept_secs {
+            let sec = &parsed.sections[sec_idx];
             let Some(group) = sec.group else { continue };
             sections_loaded += 1;
             match group {
@@ -1788,15 +1813,23 @@ impl ElfModule {
         let plt_cap = plt_need.max(1);
         let plt_off = align_up(rx_size, 16);
         let rx_total = plt_off + plt_cap * PLT_STUB_BYTES;
-        let (rx_ptr, rx_aligned) = self.arena.alloc_rw(rx_total.max(1))?;
-        let plt_ptr = unsafe { rx_ptr.add(plt_off) };
-        let ro_region = if ro_size > 0 { Some(self.arena.alloc_rw(ro_size)?) } else { None };
+        let rx_res = self.arena.reserve_code(rx_total.max(1), 16)?;
+        let rx_rw_ptr = rx_res.rw_ptr;
+        let rx_addr = rx_res.rx_addr;
+        let plt_rw_ptr = unsafe { rx_rw_ptr.add(plt_off) };
+        let plt_rx_addr = rx_addr + plt_off;
+        let ro_ptr = if ro_size > 0 {
+            Some(self.arena.alloc_rw_bump(ro_size, 16)?)
+        } else {
+            None
+        };
         let got_cap = got_need.max(2);
         let got_off = align_up(rw_size, 8);
         let rw_total = got_off + got_cap * 8;
-        let (rw_ptr, _) = self.arena.alloc_rw(rw_total.max(1))?;
+        let rw_ptr = self.arena.alloc_rw_bump(rw_total.max(1), 16)?;
         let got_ptr = unsafe { rw_ptr.add(got_off) };
         let mut section_addrs = vec![0usize; parsed.sections.len()];
+        let mut section_write_addrs = vec![0usize; parsed.sections.len()];
         let mut eh_sections = Vec::new();
         let mut code_bytes = 0usize;
         for (sec_idx, sec) in parsed.sections.iter().enumerate() {
@@ -1805,31 +1838,35 @@ impl ElfModule {
             }
             let Some(group) = sec.group else { continue };
             let off = offsets[sec_idx];
-            let dst = match group {
+            let (dst_write, dst_exec) = match group {
                 PermGroup::Rx => {
                     code_bytes += sec.size;
-                    unsafe { rx_ptr.add(off) }
+                    (unsafe { rx_rw_ptr.add(off) }, rx_addr + off)
                 }
                 PermGroup::Ro => {
-                    let ptr = unsafe { ro_region.expect("ro").0.add(off) };
+                    let ptr = unsafe { ro_ptr.expect("ro").add(off) };
                     if sec.is_eh_frame && sec.size >= 4 {
                         eh_sections.push((ptr as usize, sec.size + 4));
                     }
-                    ptr
+                    (ptr, ptr as usize)
                 }
-                PermGroup::Rw | PermGroup::Tls => unsafe { rw_ptr.add(off) },
+                PermGroup::Rw | PermGroup::Tls => {
+                    let ptr = unsafe { rw_ptr.add(off) };
+                    (ptr, ptr as usize)
+                }
             };
             if sec.kind != SHT_NOBITS && sec.size > 0 {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(obj_bytes.as_ptr().add(sec.offset), dst, sec.size);
+                    std::ptr::copy_nonoverlapping(obj_bytes.as_ptr().add(sec.offset), dst_write, sec.size);
                 }
             }
             if sec.is_eh_frame && sec.size >= 4 {
                 unsafe {
-                    std::ptr::write_bytes(dst.add(sec.size), 0, 4);
+                    std::ptr::write_bytes(dst_write.add(sec.size), 0, 4);
                 }
             }
-            section_addrs[sec_idx] = dst as usize;
+            section_addrs[sec_idx] = dst_exec;
+            section_write_addrs[sec_idx] = dst_write as usize;
         }
         let mut overlay: StrMap<'_, ElfSymbolInfo> = StrMap::with_capacity(target_global_funcs.len());
         let mut patched_names = Vec::with_capacity(target_global_funcs.len());
@@ -1867,24 +1904,22 @@ impl ElfModule {
             got_used += 1;
             slot_ptr as usize
         };
-        for &rela_sec_idx in &parsed.rela_secs {
-            let target_section = parsed.sections[rela_sec_idx as usize].info as usize;
-            if !keep.get(target_section).copied().unwrap_or(false) {
-                continue;
-            }
+        for &target_section in &kept_secs {
             let target_base = section_addrs[target_section];
+            let write_base = section_write_addrs[target_section];
             let target_sec = &parsed.sections[target_section];
-            parsed.for_each_rela_in_sec(obj_bytes, rela_sec_idx as usize, |rela| {
+            parsed.for_each_section_rela(obj_bytes, target_section, |rela| {
                 if rela.r_type == R_X86_64_NONE {
                     return Ok(());
                 }
                 let place = target_base + rela.offset;
+                let write_ptr = (write_base + rela.offset) as *mut u8;
                 let sym = parsed
                     .symbols
                     .get(rela.sym_idx)
                     .ok_or_else(|| elf_err("relocation symbol index out of bounds"))?;
                 if target_sec.is_eh_frame && !symbol_live(sym, &keep) {
-                    write_dead_frame_pointer(rela.r_type, place);
+                    write_dead_frame_pointer(rela.r_type, write_ptr as usize);
                     relocs_applied += 1;
                     return Ok(());
                 }
@@ -1914,9 +1949,9 @@ impl ElfModule {
                         return stub;
                     }
                     let got_slot = get_got(target_addr);
-                    let stub_ptr = unsafe { plt_ptr.add(plt_used * PLT_STUB_BYTES) };
-                    let stub_addr = stub_ptr as usize;
-                    let buf = unsafe { std::slice::from_raw_parts_mut(stub_ptr, PLT_STUB_BYTES) };
+                    let stub_rw = unsafe { plt_rw_ptr.add(plt_used * PLT_STUB_BYTES) };
+                    let stub_addr = plt_rx_addr + plt_used * PLT_STUB_BYTES;
+                    let buf = unsafe { std::slice::from_raw_parts_mut(stub_rw, PLT_STUB_BYTES) };
                     write_plt_stub(buf, stub_addr, got_slot);
                     plt_used += 1;
                     plt_map.insert(target_addr as u64, stub_addr);
@@ -1925,11 +1960,11 @@ impl ElfModule {
                 match rela.r_type {
                     R_X86_64_64 => {
                         let val = (sym_addr as i64).wrapping_add(rela.addend) as u64;
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 8) };
                     }
                     R_X86_64_PC64 => {
                         let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 8) };
                     }
                     R_X86_64_32 => {
                         let full = (sym_addr as i64).wrapping_add(rela.addend);
@@ -1937,7 +1972,7 @@ impl ElfModule {
                             offset: rela.offset as u32,
                             delta: full,
                         })?;
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                     }
                     R_X86_64_32S => {
                         let full = (sym_addr as i64).wrapping_add(rela.addend);
@@ -1945,7 +1980,7 @@ impl ElfModule {
                             offset: rela.offset as u32,
                             delta: full,
                         })?;
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                     }
                     R_X86_64_PC32 => {
                         let raw_delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
@@ -1964,7 +1999,7 @@ impl ElfModule {
                                 delta: raw_delta,
                             });
                         };
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                     }
                     R_X86_64_PLT32 => {
                         let target = if !is_external {
@@ -1978,7 +2013,7 @@ impl ElfModule {
                             offset: rela.offset as u32,
                             delta,
                         })?;
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                     }
                     R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
                         let slot_addr = get_got(sym_addr);
@@ -1987,7 +2022,7 @@ impl ElfModule {
                             offset: rela.offset as u32,
                             delta,
                         })?;
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                     }
                     R_X86_64_GOTTPOFF => {
                         let tpoff = (sym_addr as i64).wrapping_sub(tp as i64);
@@ -2003,7 +2038,7 @@ impl ElfModule {
                             offset: rela.offset as u32,
                             delta,
                         })?;
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                     }
                     R_X86_64_TPOFF32 => {
                         let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64);
@@ -2011,11 +2046,11 @@ impl ElfModule {
                             offset: rela.offset as u32,
                             delta,
                         })?;
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                     }
                     R_X86_64_TPOFF64 => {
                         let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64) as u64;
-                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8) };
+                        unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 8) };
                     }
                     other => {
                         return Err(elf_err(format!("unsupported patch x86_64 ELF relocation type {other}")));
@@ -2025,10 +2060,7 @@ impl ElfModule {
                 Ok(())
             })?;
         }
-        if let Some((ro_ptr, ro_aligned)) = ro_region {
-            self.arena.seal_ro(ro_ptr, ro_aligned)?;
-        }
-        self.arena.seal_rx(rx_ptr, rx_aligned)?;
+        self.arena.commit_code(rx_res)?;
         if !eh_sections.is_empty() {
             self.eh_frames.push(RegisteredEhFrames::register_sections(&eh_sections));
         }

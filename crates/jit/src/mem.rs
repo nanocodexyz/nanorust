@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use crate::JitError;
 
@@ -14,14 +15,23 @@ const PROT_NONE: i32 = 0x0;
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const PROT_EXEC: i32 = 0x4;
+const MAP_SHARED: i32 = 0x01;
 const MAP_PRIVATE: i32 = 0x02;
+const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const SC_PAGESIZE: i32 = 30;
+const SYS_MEMFD_CREATE: i64 = 319;
+const MFD_CLOEXEC: u32 = 1;
+const CODE_SLAB_BYTES: usize = 256 * 1024;
+const RW_BUMP_CHUNK_BYTES: usize = 64 * 1024;
 
 unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn ftruncate(fd: i32, length: i64) -> i32;
+    fn close(fd: i32) -> i32;
+    fn syscall(num: i64, ...) -> i64;
     fn sysconf(name: i32) -> isize;
 }
 
@@ -40,6 +50,11 @@ pub fn page_bytes() -> usize {
     val
 }
 
+fn align_up(value: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
+
 pub struct MappedFile {
     ptr: *mut u8,
     len: usize,
@@ -53,12 +68,9 @@ impl MappedFile {
         let file = File::open(path)?;
         let len = file.metadata()?.len() as usize;
         if len == 0 {
-            return Ok(MappedFile {
-                ptr: std::ptr::null_mut(),
-                len: 0,
-            });
+            return Ok(MappedFile { ptr: null_mut(), len: 0 });
         }
-        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        let ptr = unsafe { mmap(null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
         if ptr.is_null() || ptr as usize == usize::MAX {
             return Err(std::io::Error::last_os_error());
         }
@@ -84,12 +96,32 @@ impl Drop for MappedFile {
     }
 }
 
+pub struct CodeReservation {
+    pub rw_ptr: *mut u8,
+    pub rx_addr: usize,
+    aligned_fallback: usize,
+    prev_used: usize,
+    dual: bool,
+}
+
+struct DualSlab {
+    rw_base: *mut u8,
+    rx_base: usize,
+    len: usize,
+    used: usize,
+}
+
 pub struct Arena {
     base: *mut u8,
     capacity_bytes: usize,
     used_bytes: usize,
     page_bytes: usize,
     already_rw: bool,
+    dual_disabled: bool,
+    slabs: Vec<DualSlab>,
+    rw_bump_ptr: *mut u8,
+    rw_bump_used: usize,
+    rw_bump_cap: usize,
 }
 
 unsafe impl Send for Arena {}
@@ -98,7 +130,7 @@ impl Arena {
     pub fn reserve(capacity_bytes: usize) -> Result<Arena, JitError> {
         let page = page_bytes();
         let capacity = capacity_bytes.max(page).next_multiple_of(page);
-        let base = unsafe { mmap(std::ptr::null_mut(), capacity, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+        let base = unsafe { mmap(null_mut(), capacity, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
         if base.is_null() || base as usize == usize::MAX {
             return Err(JitError::MmapFailed { bytes: capacity });
         }
@@ -108,22 +140,18 @@ impl Arena {
             used_bytes: 0,
             page_bytes: page,
             already_rw: false,
+            dual_disabled: false,
+            slabs: Vec::new(),
+            rw_bump_ptr: null_mut(),
+            rw_bump_used: 0,
+            rw_bump_cap: 0,
         })
     }
 
     pub fn reserve_rw(capacity_bytes: usize) -> Result<Arena, JitError> {
         let page = page_bytes();
         let capacity = capacity_bytes.max(page).next_multiple_of(page);
-        let base = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                capacity,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
+        let base = unsafe { mmap(null_mut(), capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
         if base.is_null() || base as usize == usize::MAX {
             return Err(JitError::MmapFailed { bytes: capacity });
         }
@@ -133,6 +161,11 @@ impl Arena {
             used_bytes: 0,
             page_bytes: page,
             already_rw: true,
+            dual_disabled: false,
+            slabs: Vec::new(),
+            rw_bump_ptr: null_mut(),
+            rw_bump_used: 0,
+            rw_bump_cap: 0,
         })
     }
 
@@ -161,6 +194,134 @@ impl Arena {
         }
         self.used_bytes += aligned;
         Ok((ptr, aligned))
+    }
+
+    pub fn alloc_rw_bump(&mut self, bytes: usize, align: usize) -> Result<*mut u8, JitError> {
+        let align = align.max(8);
+        let need = bytes.max(1);
+        let aligned = align_up(self.rw_bump_used, align);
+        if aligned.checked_add(need).is_some_and(|end| end <= self.rw_bump_cap) {
+            self.rw_bump_used = aligned + need;
+            return Ok(unsafe { self.rw_bump_ptr.add(aligned) });
+        }
+        let chunk = need.max(RW_BUMP_CHUNK_BYTES);
+        let (ptr, cap) = self.alloc_rw(chunk)?;
+        self.rw_bump_ptr = ptr;
+        self.rw_bump_used = need;
+        self.rw_bump_cap = cap;
+        Ok(ptr)
+    }
+
+    fn alloc_dual_slab(&mut self, min_bytes: usize) -> Result<bool, JitError> {
+        let page = self.page_bytes;
+        let slab_len = min_bytes.max(CODE_SLAB_BYTES).next_multiple_of(page);
+        let start = self.used_bytes.next_multiple_of(page);
+        if start.checked_add(slab_len).is_none_or(|end| end > self.capacity_bytes) {
+            return Err(JitError::ArenaExhausted {
+                requested: slab_len,
+                available: self.capacity_bytes.saturating_sub(start),
+            });
+        }
+        let fd = unsafe { syscall(SYS_MEMFD_CREATE, c"jit-code".as_ptr(), MFD_CLOEXEC) };
+        if fd < 0 {
+            self.dual_disabled = true;
+            return Ok(false);
+        }
+        let fd = fd as i32;
+        if unsafe { ftruncate(fd, slab_len as i64) } != 0 {
+            unsafe { close(fd) };
+            self.dual_disabled = true;
+            return Ok(false);
+        }
+        let rx_ptr = unsafe { self.base.add(start) };
+        let rx = unsafe { mmap(rx_ptr, slab_len, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, 0) };
+        if rx as usize == usize::MAX || rx != rx_ptr {
+            unsafe { close(fd) };
+            self.dual_disabled = true;
+            return Ok(false);
+        }
+        let rw = unsafe { mmap(null_mut(), slab_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
+        unsafe { close(fd) };
+        if rw.is_null() || rw as usize == usize::MAX {
+            self.dual_disabled = true;
+            return Ok(false);
+        }
+        self.used_bytes = start + slab_len;
+        self.slabs.push(DualSlab {
+            rw_base: rw,
+            rx_base: rx_ptr as usize,
+            len: slab_len,
+            used: 0,
+        });
+        Ok(true)
+    }
+
+    pub fn reserve_code(&mut self, bytes: usize, align: usize) -> Result<CodeReservation, JitError> {
+        let align = align.max(16);
+        let len = bytes.max(1);
+        if !self.dual_disabled {
+            let need_new = self
+                .slabs
+                .last()
+                .is_none_or(|slab| align_up(slab.used, align).checked_add(len).is_none_or(|end| end > slab.len));
+            let ready = if need_new { self.alloc_dual_slab(len)? } else { true };
+            if ready {
+                let slab = self.slabs.last_mut().expect("dual slab exists");
+                let prev_used = slab.used;
+                let off = align_up(prev_used, align);
+                slab.used = off + len;
+                let rw_ptr = unsafe { slab.rw_base.add(off) };
+                let rx_addr = slab.rx_base + off;
+                return Ok(CodeReservation {
+                    rw_ptr,
+                    rx_addr,
+                    aligned_fallback: 0,
+                    prev_used,
+                    dual: true,
+                });
+            }
+        }
+        let (ptr, aligned) = self.alloc_rw(len)?;
+        Ok(CodeReservation {
+            rw_ptr: ptr,
+            rx_addr: ptr as usize,
+            aligned_fallback: aligned,
+            prev_used: 0,
+            dual: false,
+        })
+    }
+
+    pub fn commit_code(&self, res: CodeReservation) -> Result<(), JitError> {
+        if res.dual {
+            fence(Ordering::Release);
+            Ok(())
+        } else {
+            self.seal_rx(res.rw_ptr, res.aligned_fallback)
+        }
+    }
+
+    pub fn rollback_code(&mut self, res: CodeReservation) {
+        if res.dual
+            && let Some(slab) = self.slabs.last_mut()
+        {
+            slab.used = res.prev_used;
+        }
+    }
+
+    pub fn emit_code<F, E>(&mut self, bytes: usize, align: usize, write: F) -> Result<usize, E>
+    where
+        F: FnOnce(&mut [u8], usize) -> Result<(), E>,
+        E: From<JitError>,
+    {
+        let res = self.reserve_code(bytes, align)?;
+        let slice = unsafe { std::slice::from_raw_parts_mut(res.rw_ptr, bytes) };
+        if let Err(err) = write(slice, res.rx_addr) {
+            self.rollback_code(res);
+            return Err(err);
+        }
+        let rx_addr = res.rx_addr;
+        self.commit_code(res)?;
+        Ok(rx_addr)
     }
 
     pub fn seal_rx(&self, ptr: *mut u8, aligned_bytes: usize) -> Result<(), JitError> {
@@ -196,6 +357,11 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        for slab in &self.slabs {
+            if !slab.rw_base.is_null() && slab.len > 0 {
+                let _ = unsafe { munmap(slab.rw_base, slab.len) };
+            }
+        }
         if !self.base.is_null() {
             let _ = unsafe { munmap(self.base, self.capacity_bytes) };
         }
