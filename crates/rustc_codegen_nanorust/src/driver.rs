@@ -29,6 +29,7 @@ pub struct NanoModule {
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
     pub mono_hits: Vec<crate::monoprelower::MonoHit>,
     pub mono_misses: Vec<(nanorust_ir::FuncId, nanorust_fncache::Key)>,
+    pub preopt_pending: Vec<crate::fncache::PreoptPending>,
     pub local_crate_suffix: Option<String>,
     pub threads: usize,
     pub optimized: bool,
@@ -159,6 +160,7 @@ fn new_module(
         precompiled,
         mono_hits: Vec::new(),
         mono_misses: Vec::new(),
+        preopt_pending: Vec::new(),
         local_crate_suffix,
         threads: 1,
         optimized: false,
@@ -454,7 +456,7 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     let active_pool = pool.or(local_pool.as_ref());
     let mono_info = match active_pool {
         Some(p) => p.mono_info(tcx, target, opt),
-        None => crate::monoprelower::crate_info(tcx, target, opt),
+        None => crate::monoprelower::crate_info(tcx, target, opt, None),
     };
     let mono_active = mono_info.is_some();
     let warm_us = if !in_parallel && ranges.len() == 1 && items.len() >= 16 && frontend_threads(tcx) > 1 {
@@ -599,6 +601,8 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 target,
                 opt,
                 precompiled,
+                mono_hits,
+                preopt_pending,
                 threads,
                 merged_sections,
                 ..
@@ -629,7 +633,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / thread_count);
                 }
                 let start = std::time::Instant::now();
-                let compiled = crate::fncache::generate(&name, &ir, target, opt, threads)?;
+                let compiled = crate::fncache::generate_with_preopt(&name, &ir, target, opt, threads, mono_hits, preopt_pending)?;
                 timing(&format!("generate {name} ({} functions)", ir.funcs.len()), start);
                 if components() {
                     component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
@@ -744,6 +748,159 @@ fn ir_only(cgcx: &CodegenContext, target: Target) -> bool {
         && std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0")
 }
 
+fn dedup_local_rodata(module: &mut Module) {
+    use rustc_data_structures::fx::{FxHashMap, FxHasher};
+    use std::hash::{Hash, Hasher};
+
+    let count = module.datas.len();
+    if count < 2 {
+        return;
+    }
+    let mut remap: Vec<nanorust_ir::DataId> = (0..count).map(nanorust_ir::DataId::new).collect();
+    let mut any_dup = false;
+    for round in 0..2u8 {
+        let mut buckets: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+        let mut round_dup = false;
+        for idx in 0..count {
+            if remap[idx].index() != idx {
+                continue;
+            }
+            let data = &module.datas[idx];
+            if data.linkage != nanorust_ir::Linkage::Local || data.mutable || data.tls || data.section.is_some() {
+                continue;
+            }
+            let Some(init) = &data.init else {
+                continue;
+            };
+            let has_relocs = matches!(init, nanorust_ir::DataInit::Bytes { relocs, .. } if !relocs.is_empty());
+            if (round == 0 && has_relocs) || (round == 1 && !has_relocs) {
+                continue;
+            }
+            let mut hasher = FxHasher::default();
+            data.align.hash(&mut hasher);
+            match init {
+                nanorust_ir::DataInit::Zeros(n) => {
+                    0u8.hash(&mut hasher);
+                    n.hash(&mut hasher);
+                }
+                nanorust_ir::DataInit::Bytes { bytes, relocs } => {
+                    1u8.hash(&mut hasher);
+                    bytes.len().hash(&mut hasher);
+                    bytes.hash(&mut hasher);
+                    relocs.len().hash(&mut hasher);
+                    for r in relocs {
+                        r.offset.hash(&mut hasher);
+                        r.addend.hash(&mut hasher);
+                        match r.target {
+                            nanorust_ir::SymbolRef::Func(f) => {
+                                0u8.hash(&mut hasher);
+                                f.index().hash(&mut hasher);
+                            }
+                            nanorust_ir::SymbolRef::Data(d) => {
+                                1u8.hash(&mut hasher);
+                                remap[d.index()].index().hash(&mut hasher);
+                            }
+                        }
+                    }
+                }
+            }
+            let hash = hasher.finish();
+            let entry = buckets.entry(hash).or_default();
+            let mut matched = None;
+            for &cand in entry.iter() {
+                let other = &module.datas[cand];
+                if other.align != data.align {
+                    continue;
+                }
+                let same = match (&other.init, init) {
+                    (Some(nanorust_ir::DataInit::Zeros(a)), nanorust_ir::DataInit::Zeros(b)) => a == b,
+                    (
+                        Some(nanorust_ir::DataInit::Bytes { bytes: ab, relocs: ar }),
+                        nanorust_ir::DataInit::Bytes { bytes: bb, relocs: br },
+                    ) => {
+                        ab == bb
+                            && ar.len() == br.len()
+                            && ar.iter().zip(br.iter()).all(|(x, y)| {
+                                x.offset == y.offset
+                                    && x.addend == y.addend
+                                    && match (x.target, y.target) {
+                                        (nanorust_ir::SymbolRef::Func(a), nanorust_ir::SymbolRef::Func(b)) => a == b,
+                                        (nanorust_ir::SymbolRef::Data(a), nanorust_ir::SymbolRef::Data(b)) => {
+                                            remap[a.index()] == remap[b.index()]
+                                        }
+                                        _ => false,
+                                    }
+                            })
+                    }
+                    _ => false,
+                };
+                if same {
+                    matched = Some(cand);
+                    break;
+                }
+            }
+            if let Some(canon) = matched {
+                remap[idx] = nanorust_ir::DataId::new(canon);
+                round_dup = true;
+                any_dup = true;
+            } else {
+                entry.push(idx);
+            }
+        }
+        if !round_dup {
+            if round == 0 {
+                continue;
+            }
+            break;
+        }
+        for data in &mut module.datas {
+            if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &mut data.init {
+                for r in relocs.iter_mut() {
+                    if let nanorust_ir::SymbolRef::Data(d) = &mut r.target {
+                        *d = remap[d.index()];
+                    }
+                }
+            }
+        }
+    }
+    if !any_dup {
+        return;
+    }
+    let mut new_ids: Vec<nanorust_ir::DataId> = vec![nanorust_ir::DataId::new(0); count];
+    let mut kept: Vec<nanorust_ir::Data> = Vec::with_capacity(count);
+    let old_datas = std::mem::take(&mut module.datas);
+    for (idx, data) in old_datas.into_iter().enumerate() {
+        if remap[idx].index() == idx {
+            new_ids[idx] = nanorust_ir::DataId::new(kept.len());
+            kept.push(data);
+        }
+    }
+    for idx in 0..count {
+        if remap[idx].index() != idx {
+            new_ids[idx] = new_ids[remap[idx].index()];
+        }
+    }
+    for data in &mut kept {
+        if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &mut data.init {
+            for r in relocs.iter_mut() {
+                if let nanorust_ir::SymbolRef::Data(d) = &mut r.target {
+                    *d = new_ids[d.index()];
+                }
+            }
+        }
+    }
+    for func in &mut module.funcs {
+        if let Some(body) = &mut func.body {
+            for inst in &mut body.insts {
+                if let nanorust_ir::InstData::DataAddr { data, .. } | nanorust_ir::InstData::TlsAddr { data } = inst {
+                    *data = new_ids[data.index()];
+                }
+            }
+        }
+    }
+    module.datas = kept;
+}
+
 pub(crate) fn merge_for_lto(
     parts: Vec<NanoModule>,
     exported_symbols_for_lto: &[String],
@@ -785,6 +942,39 @@ pub(crate) fn merge_for_lto(
             nanorust_ir::internalize_and_prune(&mut own, &keep, &roots);
             component("lto-prune", prune_start, insts * BOUND_NS_PER_INST_LINK);
         }
+        dedup_local_rodata(&mut own);
+        let initial_defined = own.funcs.iter().filter(|function| function.body.is_some()).count();
+        let preopt_threads = if initial_defined < 64 {
+            1
+        } else if initial_defined < 256 {
+            threads.min(2)
+        } else if initial_defined < 1024 {
+            threads.min(4)
+        } else {
+            threads.min(8)
+        };
+        let opt_start = std::time::Instant::now();
+        let own_insts = if components() { instructions(&own) } else { 0 };
+        let (preopt_hits, preopt_pending, pinned_locals) = if opt == OptLevel::Speed
+            && !crate::lower::verify_ir_enabled()
+            && let Some((store, salt)) = crate::fncache::open().filter(|_| !crate::gate::active())
+        {
+            let p_start = std::time::Instant::now();
+            let plan = crate::fncache::preopt_prepare(&store, salt, target, opt, &mut own, preopt_threads);
+            timing(
+                &format!(
+                    "preopt ({} hits / {} eligible / {} cand / {} def)",
+                    plan.hits.len(),
+                    plan.eligible,
+                    plan.candidates,
+                    initial_defined
+                ),
+                p_start,
+            );
+            (plan.hits, plan.pending, plan.pinned_locals)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         let defined = own.funcs.iter().filter(|function| function.body.is_some()).count();
         let thin_threads = if defined < 64 {
             1
@@ -797,15 +987,15 @@ pub(crate) fn merge_for_lto(
         } else {
             threads.min(16)
         };
-        let opt_start = std::time::Instant::now();
-        let own_insts = if components() { instructions(&own) } else { 0 };
         if crate::lower::verify_ir_enabled() {
             nanorust_backend::optimize_module_threads(&mut own, opt, thin_threads).map_err(|error| error.to_string())?;
-        } else {
+        } else if defined > 0 {
             nanorust_backend::optimize_module_unchecked(&mut own, opt, thin_threads, &mut || {});
         }
+        crate::fncache::restore_pinned_locals(&mut own, &pinned_locals);
         timing(&format!("optimize own modules ({} functions)", own.funcs.len()), opt_start);
         component("optimize", opt_start, own_insts * BOUND_NS_PER_INST_OPTIMIZE / thin_threads as u64);
+        let cg_threads = thin_threads.max(preopt_threads);
         return Ok(NanoModule {
             module: own,
             target,
@@ -814,10 +1004,11 @@ pub(crate) fn merge_for_lto(
             lower_only,
             codegen,
             precompiled,
-            mono_hits: Vec::new(),
+            mono_hits: preopt_hits,
             mono_misses: Vec::new(),
+            preopt_pending,
             local_crate_suffix,
-            threads: thin_threads,
+            threads: cg_threads,
             optimized: true,
             merged_sections: false,
         });
@@ -885,6 +1076,7 @@ pub(crate) fn merge_for_lto(
         precompiled,
         mono_hits: Vec::new(),
         mono_misses: Vec::new(),
+        preopt_pending: Vec::new(),
         local_crate_suffix: None,
         threads,
         optimized: true,
@@ -1044,7 +1236,7 @@ impl WriteBackendMethods for Driver {
         let name = format!("{}.lto", name.unwrap_or_else(|| "lto".to_string()));
         let emitted = match crate::ltocache::fat_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto) {
             Ok(crate::ltocache::Output::Object(bytes)) => write_compiled(cgcx, bytes, ModuleKind::Regular, name),
-            Ok(crate::ltocache::Output::Module(module)) => emit_module(cgcx, module, ModuleKind::Regular, name),
+            Ok(crate::ltocache::Output::Module(module)) => emit_module(cgcx, *module, ModuleKind::Regular, name),
             Err(error) => Err(error),
         };
         emitted.unwrap_or_else(|error| dcx.handle().fatal(error))

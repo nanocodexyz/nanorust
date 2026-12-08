@@ -177,6 +177,89 @@ fn compute_empty_cleanup(mir: &Body<'_>, out: &mut Vec<bool>) {
     }
 }
 
+fn is_pure_zst_operand(operand: &Operand<'_>) -> bool {
+    match operand {
+        Operand::Copy(p) | Operand::Move(p) => p.projection.is_empty(),
+        Operand::Constant(_) | Operand::RuntimeChecks(_) => true,
+    }
+}
+
+fn is_pure_zst_rvalue(rvalue: &Rvalue<'_>) -> bool {
+    match rvalue {
+        Rvalue::Use(op, _) => is_pure_zst_operand(op),
+        Rvalue::Aggregate(_, ops) => ops.iter().all(is_pure_zst_operand),
+        Rvalue::Repeat(op, _) => is_pure_zst_operand(op),
+        Rvalue::Cast(CastKind::Transmute | CastKind::BoxDerefTransmute | CastKind::Subtype, op, _) => is_pure_zst_operand(op),
+        _ => false,
+    }
+}
+
+fn compute_cold_blocks<'tcx>(mir: &Body<'tcx>, reachable: &[bool], cold: &mut Vec<bool>) {
+    let count = mir.basic_blocks.len();
+    cold.clear();
+    cold.resize(count, false);
+    for (bb, data) in mir.basic_blocks.iter_enumerated() {
+        let index = bb.index();
+        if !reachable[index] || data.is_cleanup {
+            cold[index] = true;
+            continue;
+        }
+        let is_cold_term = matches!(
+            &data.terminator().kind,
+            TerminatorKind::Unreachable
+                | TerminatorKind::UnwindResume
+                | TerminatorKind::UnwindTerminate(_)
+                | TerminatorKind::Call { target: None, .. }
+        );
+        if is_cold_term && index != 0 {
+            cold[index] = true;
+        }
+    }
+    if count <= 1 {
+        return;
+    }
+    for _ in 0..count {
+        let mut changed = false;
+        for index in (1..count).rev() {
+            if cold[index] {
+                continue;
+            }
+            let data = &mir.basic_blocks[BasicBlock::from_usize(index)];
+            let (has_succ, all_cold) = match &data.terminator().kind {
+                TerminatorKind::Goto { target, .. } => (true, cold[target.index()]),
+                TerminatorKind::SwitchInt { targets, .. } => {
+                    let mut all = true;
+                    let mut any = false;
+                    for target in targets.all_targets() {
+                        if reachable[target.index()] {
+                            any = true;
+                            if !cold[target.index()] {
+                                all = false;
+                                break;
+                            }
+                        }
+                    }
+                    (any, all)
+                }
+                TerminatorKind::Drop { target, .. }
+                | TerminatorKind::Assert { target, .. }
+                | TerminatorKind::Call { target: Some(target), .. } => (true, cold[target.index()]),
+                TerminatorKind::FalseEdge { real_target, .. } | TerminatorKind::FalseUnwind { real_target, .. } => {
+                    (true, cold[real_target.index()])
+                }
+                _ => (false, false),
+            };
+            if has_succ && all_cold {
+                cold[index] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 fn compute_reachable(
     mir: &Body<'_>,
     mono_reachable: &rustc_index::bit_set::DenseBitSet<BasicBlock>,
@@ -359,6 +442,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     let mut const_disqualified = std::mem::take(&mut scratch.const_disqualified);
     let mut worklist = std::mem::take(&mut scratch.worklist);
     let mut reachable = std::mem::take(&mut scratch.reachable);
+    let mut cold = std::mem::take(&mut scratch.cold);
     let mut local_used = std::mem::take(&mut scratch.local_used);
     let mut field_checks = std::mem::take(&mut scratch.field_checks);
     let lcx = mcx.lcx;
@@ -396,6 +480,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         &mut const_disqualified,
         &mut worklist,
         &mut reachable,
+        &mut cold,
         &mut local_used,
         &mut field_checks,
     );
@@ -428,6 +513,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         blocks: blocks.raw,
         extra_trap_blocks,
         reachable,
+        cold,
         local_used,
         field_checks,
         locals: locals.raw,
@@ -585,6 +671,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         const_disqualified_buf: &mut Vec<bool>,
         worklist: &mut Vec<BasicBlock>,
         reachable: &mut Vec<bool>,
+        cold: &mut Vec<bool>,
         local_used: &mut Vec<bool>,
         field_checks: &mut Vec<(Local, FieldIdx)>,
     ) -> R<()> {
@@ -743,13 +830,14 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         prelude_res?;
         let start = self.block(START_BLOCK);
         self.b.jump(start, &[]);
+        compute_cold_blocks(mir, reachable, cold);
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
             if !reachable[bb.index()] {
                 continue;
             }
             let block = self.blocks[bb].expect("reachable block created");
             self.b.switch_to_block(block);
-            if data.is_cleanup {
+            if cold[bb.index()] {
                 self.b.set_cold(block);
             }
             for statement in &data.statements {
@@ -791,10 +879,20 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         match &statement.kind {
             StatementKind::Assign(assign) => {
                 let (place, rvalue) = &**assign;
-                if place.projection.is_empty() && self.const_locals.contains_key(&place.local) {
-                    return Ok(());
+                if place.projection.is_empty() {
+                    if self.const_locals.contains_key(&place.local) {
+                        return Ok(());
+                    }
+                    if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue
+                        && *src == *place
+                    {
+                        return Ok(());
+                    }
                 }
                 let dest = self.lower_place(*place)?;
+                if dest.layout.is_zst() && is_pure_zst_rvalue(rvalue) {
+                    return Ok(());
+                }
                 self.lower_rvalue(dest, rvalue)
             }
             StatementKind::SetDiscriminant { place, variant_index } => {
@@ -953,7 +1051,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 let Some(args) = args.no_bound_vars() else {
                     return unsupported(format!("reify of {from_ty} with bound variables"));
                 };
-                let Some(instance) = Instance::resolve_for_fn_ptr(self.tcx, ty::TypingEnv::fully_monomorphized(), def_id, args) else {
+                let Some(instance) = self.mcx.resolve_for_fn_ptr(def_id, args) else {
                     return unsupported(format!("unresolvable function {from_ty}"));
                 };
                 let func = self.mcx.get_func(instance)?;
@@ -965,7 +1063,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 let ty::Closure(def_id, args) = *operand.layout.ty.kind() else {
                     return unsupported(format!("closure pointer of {}", operand.layout.ty));
                 };
-                let instance = Instance::resolve_closure(self.tcx, def_id, args, ty::ClosureKind::FnOnce);
+                let instance = self.mcx.resolve_closure(def_id, args);
                 let func = self.mcx.get_func(instance)?;
                 let addr = self.b.func_addr(func);
                 dest.write_cvalue(self, CValue::by_val(addr, dest_layout))
@@ -1330,7 +1428,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 if data_a.principal_def_id() == b_principal || b_principal.is_none() {
                     return Ok(old_info);
                 }
-                match self.tcx.supertrait_vtable_slot((source, target)) {
+                match self.mcx.supertrait_vtable_slot(source, target) {
                     Some(index) => Ok(self.vtable_entry(old_info, index)),
                     None => Ok(old_info),
                 }

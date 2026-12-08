@@ -110,8 +110,8 @@ fn extract_v0_crate_suffix(name: &str) -> Option<&str> {
     None
 }
 const MONO_RECORD_BYTES_MAX: usize = 512 * 1024;
-const MONO_LOCAL_DATAS_MAX: usize = 32;
-const MONO_LOCAL_DATA_BYTES_MAX: usize = 64 * 1024;
+const MONO_LOCAL_DATAS_MAX: usize = 128;
+const MONO_LOCAL_DATA_BYTES_MAX: usize = 256 * 1024;
 const MONO_LOCAL_TOTAL_BYTES_MAX: usize = 256 * 1024;
 const MONO_MAX_DEPTH: usize = 16;
 const MONO_LOCAL_DEPTH_MAX: usize = 8;
@@ -150,7 +150,12 @@ impl MonoConfig {
     }
 }
 
-pub fn crate_info(tcx: TyCtxt<'_>, target: Target, opt: OptLevel) -> Option<Arc<MonoCrateInfo>> {
+pub fn crate_info<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    target: Target,
+    opt: OptLevel,
+    shared: Option<&crate::module::SharedQueryCache<'tcx>>,
+) -> Option<Arc<MonoCrateInfo>> {
     if opt == OptLevel::Speed || tcx.sess.lto() != Lto::No {
         return None;
     }
@@ -218,24 +223,36 @@ pub fn crate_info(tcx: TyCtxt<'_>, target: Target, opt: OptLevel) -> Option<Arc<
         }
     }
     let crate_defined_exports = if !tcx.dep_graph.is_fully_enabled() {
-        let partitions = tcx.collect_and_partition_mono_items(());
-        let mut exports = FxHashSet::default();
-        for cgu in partitions.codegen_units {
-            for (&item, data) in cgu.items() {
-                if !matches!(crate::module::map_linkage(data.linkage, data.visibility), Ok((Linkage::Local, _))) {
-                    match item {
-                        rustc_middle::mono::MonoItem::Fn(instance) => {
-                            exports.insert(tcx.symbol_name(instance).name.to_owned());
+        let collect_exports = || {
+            let partitions = tcx.collect_and_partition_mono_items(());
+            let mut exports = FxHashSet::default();
+            for cgu in partitions.codegen_units {
+                for (&item, data) in cgu.items() {
+                    if !matches!(crate::module::map_linkage(data.linkage, data.visibility), Ok((Linkage::Local, _))) {
+                        match item {
+                            rustc_middle::mono::MonoItem::Fn(instance) => {
+                                let name = tcx.symbol_name(instance).name;
+                                if let Some(s) = shared {
+                                    s.symbols.insert(instance, name);
+                                }
+                                exports.insert(name.to_owned());
+                            }
+                            rustc_middle::mono::MonoItem::Static(def_id) => {
+                                let inst = Instance::mono(tcx, def_id);
+                                let name = tcx.symbol_name(inst).name;
+                                if let Some(s) = shared {
+                                    s.symbols.insert(inst, name);
+                                }
+                                exports.insert(name.to_owned());
+                            }
+                            rustc_middle::mono::MonoItem::GlobalAsm(_) => {}
                         }
-                        rustc_middle::mono::MonoItem::Static(def_id) => {
-                            exports.insert(tcx.symbol_name(Instance::mono(tcx, def_id)).name.to_owned());
-                        }
-                        rustc_middle::mono::MonoItem::GlobalAsm(_) => {}
                     }
                 }
             }
-        }
-        Some(exports)
+            exports
+        };
+        Some(collect_exports())
     } else {
         None
     };

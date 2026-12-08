@@ -14,7 +14,7 @@ use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty};
 pub fn lower_constant<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, constant: &ConstOperand<'tcx>) -> R<CValue<'tcx>> {
     let value = fx.monomorphize_const(constant.const_);
     let ty = value.ty();
-    let Ok(evaluated) = value.eval(fx.tcx, ty::TypingEnv::fully_monomorphized(), constant.span) else {
+    let Some(evaluated) = fx.mcx.eval_const(value, constant.span) else {
         return unsupported("constant that fails to evaluate");
     };
     lower_const_value(fx, evaluated, ty)
@@ -183,6 +183,12 @@ pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mut
         return Ok(*id);
     }
     let name = alloc_name(mcx, alloc_id);
+    if !mutability.is_mut()
+        && let Some(SymbolRef::Data(existing)) = mcx.names.get(name.as_str()).copied()
+    {
+        mcx.allocs.insert(alloc_id, existing);
+        return Ok(existing);
+    }
     let id = mcx.declare_data(Data {
         name,
         linkage: Linkage::Local,
@@ -292,9 +298,17 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
             }
         };
         let alloc = alloc.inner();
-        let mut bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len()).to_vec();
+        let raw = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len());
+        let align = alloc.align.bytes().clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX)) as u32;
+        if alloc.provenance().ptrs().is_empty() && is_all_zero(raw) {
+            let data = &mut mcx.module.datas[id.index()];
+            data.align = align;
+            data.init = Some(DataInit::Zeros(raw.len() as u64));
+            continue;
+        }
+        let mut bytes = raw.to_vec();
         let pointer_bytes = tcx.data_layout.pointer_size().bytes() as usize;
-        let mut relocs = Vec::new();
+        let mut relocs = Vec::with_capacity(alloc.provenance().ptrs().len());
         for &(offset, provenance) in alloc.provenance().ptrs().iter() {
             let at = offset.bytes() as usize;
             let Ok(addend) = read_target_uint(tcx.data_layout.endian, &bytes[at..at + pointer_bytes]) else {
@@ -326,14 +340,18 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
             });
         }
         relocs.sort_by_key(|reloc| reloc.offset);
-        let align = alloc.align.bytes().clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX)) as u32;
         let data = &mut mcx.module.datas[id.index()];
         data.align = align;
-        data.init = Some(if relocs.is_empty() && bytes.iter().all(|byte| *byte == 0) {
+        data.init = Some(if relocs.is_empty() && is_all_zero(&bytes) {
             DataInit::Zeros(bytes.len() as u64)
         } else {
             DataInit::Bytes { bytes, relocs }
         });
     }
     Ok(())
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let (prefix, middle, suffix) = unsafe { bytes.align_to::<u64>() };
+    prefix.iter().all(|&b| b == 0) && middle.iter().all(|&w| w == 0) && suffix.iter().all(|&b| b == 0)
 }

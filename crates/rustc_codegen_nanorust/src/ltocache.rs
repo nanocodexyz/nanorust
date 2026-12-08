@@ -15,7 +15,7 @@ pub const BOUND_NS_PER_FUNCTION_INCREMENTAL: u64 = 50;
 
 pub enum Output {
     Object(Vec<u8>),
-    Module(NanoModule),
+    Module(Box<NanoModule>),
 }
 
 fn enabled() -> bool {
@@ -72,13 +72,13 @@ pub fn fat_lto(
 ) -> Result<Output, String> {
     let open = if enabled() { crate::fncache::open() } else { None };
     let Some((store, salt)) = open else {
-        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).map(Output::Module);
+        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).map(|m| Output::Module(Box::new(m)));
     };
     let Some(first) = parts.first() else {
         return Err("nanorust: -C lto without modules".to_string());
     };
     if first.dump.is_some() || first.lower_only || !first.codegen {
-        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).map(Output::Module);
+        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).map(|m| Output::Module(Box::new(m)));
     }
     let (target, opt) = (first.target, first.opt);
     let threads = lto_threads();
@@ -166,7 +166,7 @@ pub fn fat_lto(
         ir.push(own);
         ir.extend(units);
         let linked = nanorust_ir::link_modules_owned(ir).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
-        return Ok(Output::Module(NanoModule {
+        return Ok(Output::Module(Box::new(NanoModule {
             module: linked,
             target,
             opt,
@@ -176,11 +176,12 @@ pub fn fat_lto(
             precompiled,
             mono_hits: Vec::new(),
             mono_misses: Vec::new(),
+            preopt_pending: Vec::new(),
             local_crate_suffix: None,
             threads,
             optimized: true,
             merged_sections: true,
-        }));
+        })));
     }
     let start = Instant::now();
     let upstream_module =
