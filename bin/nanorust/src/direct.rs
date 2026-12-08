@@ -610,17 +610,13 @@ fn changed(plan: &Plan) -> Option<Vec<String>> {
         let mut out = Vec::new();
         for index in 0..count {
             let path = Path::new(std::ffi::OsStr::from_bytes(view.path(index)));
-            if !view.stamp(index).unchanged(stamp(path)) {
+            if !crate::noop::check_entry_stamp(path, view.stamp(index), false).1 {
                 out.push(path.to_string_lossy().into_owned());
             }
         }
         return Some(out);
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .min(8)
-        .min(count.div_ceil(64))
-        .max(1);
+    let threads = crate::noop::parallelism().min(8).min(count.div_ceil(64)).max(1);
     let chunk = count.div_ceil(threads);
     let parts: Vec<Vec<String>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
@@ -630,7 +626,7 @@ fn changed(plan: &Plan) -> Option<Vec<String>> {
                 let mut local = Vec::new();
                 for index in part * chunk..((part + 1) * chunk).min(count) {
                     let path = Path::new(std::ffi::OsStr::from_bytes(view.path(index)));
-                    if !view.stamp(index).unchanged(stamp(path)) {
+                    if !crate::noop::check_entry_stamp(path, view.stamp(index), false).1 {
                         local.push(path.to_string_lossy().into_owned());
                     }
                 }
@@ -1136,8 +1132,7 @@ fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes:
     if let Ok(existing_bytes) = fs::read(&neutral_file)
         && let Some(mut digests) = crate::neutral::decode_journal(&existing_bytes)
         && let Some(ws_path) = plan
-            .worktree
-            .as_ref()
+            .worktree()
             .map(|(ws, _, _)| ws.clone())
             .or_else(|| std::env::current_dir().ok().and_then(|cwd| crate::worktree::workspace_root(&cwd)))
         && let Some(ws_str) = ws_path.to_str()

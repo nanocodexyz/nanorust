@@ -7,10 +7,17 @@ use std::fs;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 pub const STAT_THREADS_MAX: usize = 32;
-pub const STAT_CHUNK_MIN: usize = 256;
+pub const STAT_CHUNK_MIN: usize = 384;
+
+static PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+pub fn parallelism() -> usize {
+    *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, |cores| cores.get()))
+}
 pub const WALK_FILES_MAX: usize = 50_000;
 pub const VOLATILE: [&str; 31] = [
     "_",
@@ -159,7 +166,49 @@ fn build_script_reads_files(directory: &Path) -> bool {
 pub struct Plan {
     pub path: PathBuf,
     pub environment: Digest,
-    pub worktree: Option<(PathBuf, PathBuf, String)>,
+    cwd: PathBuf,
+    args: Vec<String>,
+    llvm: bool,
+    no_store: bool,
+    toolchain: String,
+    custom_target: bool,
+    worktree_cache: OnceLock<Option<(PathBuf, PathBuf, String)>>,
+}
+
+impl Plan {
+    pub fn worktree(&self) -> Option<&(PathBuf, PathBuf, String)> {
+        self.worktree_cache
+            .get_or_init(|| {
+                if self.custom_target {
+                    return None;
+                }
+                let manifest = crate::worktree::manifest_root(&self.cwd)?;
+                let ws = crate::worktree::workspace_scope(&manifest);
+                let relative = self.cwd.strip_prefix(&ws).ok()?.to_string_lossy().into_owned();
+                let movable = environment_digest(true);
+                let mut manifest_hasher = Sha256::new();
+                if let Ok(bytes) = fs::read(ws.join("Cargo.toml")) {
+                    manifest_hasher.field("ws_manifest", &bytes);
+                }
+                if manifest != ws
+                    && let Ok(bytes) = fs::read(manifest.join("Cargo.toml"))
+                {
+                    manifest_hasher.field("pkg_manifest", &bytes);
+                }
+                let manifest_digest = manifest_hasher.finish();
+                let key = crate::worktree::key(
+                    &relative,
+                    &self.args,
+                    self.llvm,
+                    self.no_store,
+                    &self.toolchain,
+                    &movable,
+                    &manifest_digest,
+                );
+                Some((ws, manifest, key))
+            })
+            .as_ref()
+    }
 }
 
 pub fn neutral_path(plan: &Plan) -> PathBuf {
@@ -172,23 +221,20 @@ fn subcommand(args: &[String]) -> Option<&str> {
         .find(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
 }
 
-fn environment_digests() -> (Digest, Digest) {
+fn environment_digest(omit_target_dir: bool) -> Digest {
     let mut variables: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(name, _)| !VOLATILE.contains(&name.as_str()) && !name.starts_with("PYRAMID_"))
+        .filter(|(name, _)| {
+            !VOLATILE.contains(&name.as_str()) && !name.starts_with("PYRAMID_") && (!omit_target_dir || name != "CARGO_TARGET_DIR")
+        })
         .collect();
     variables.sort();
-    let mut full = Sha256::new();
-    let mut movable = Sha256::new();
+    let mut hasher = Sha256::new();
     for (name, value) in &variables {
-        full.field("name", name.as_bytes());
-        full.field("value", value.as_bytes());
-        if name != "CARGO_TARGET_DIR" {
-            movable.field("name", name.as_bytes());
-            movable.field("value", value.as_bytes());
-        }
+        hasher.field("name", name.as_bytes());
+        hasher.field("value", value.as_bytes());
     }
-    (full.finish(), movable.finish())
+    hasher.finish()
 }
 
 pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
@@ -215,22 +261,20 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
     let toolchain = crate::driver::chosen_toolchain();
     hasher.field("toolchain", toolchain.as_bytes());
-    let (environment, movable) = environment_digests();
+    let environment = environment_digest(false);
     hasher.field("environment", &environment.0);
     let key = hasher.finish().hex();
     let custom_target = args.iter().any(|arg| arg.starts_with("--target-dir"));
-    let worktree = crate::worktree::manifest_root(&cwd)
-        .filter(|_| !custom_target)
-        .and_then(|manifest| {
-            let ws = crate::worktree::workspace_scope(&manifest);
-            let relative = cwd.strip_prefix(&ws).ok()?.to_string_lossy().into_owned();
-            let key = crate::worktree::key(&relative, args, llvm, no_store, &toolchain, &movable);
-            Some((ws, manifest, key))
-        });
     Some(Plan {
         path: home.join("journal").join(&key[..32]),
         environment,
-        worktree,
+        cwd,
+        args: args.to_vec(),
+        llvm,
+        no_store,
+        toolchain,
+        custom_target,
+        worktree_cache: OnceLock::new(),
     })
 }
 
@@ -285,7 +329,7 @@ pub fn stamp(path: &Path) -> Stamp {
     }
 }
 
-fn check_entry_stamp(path: &Path, recorded: Stamp, ignore_times: bool) -> (Stamp, bool) {
+pub fn check_entry_stamp(path: &Path, recorded: Stamp, ignore_times: bool) -> (Stamp, bool) {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
             let cur_mtime = metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec();
@@ -348,65 +392,92 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
         return Err(StaleInfo::default());
     }
     let count = view.len();
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .min(STAT_THREADS_MAX)
-        .min(count.div_ceil(STAT_CHUNK_MIN))
-        .max(1);
-    let chunk = count.div_ceil(threads);
+    let threads = parallelism().min(STAT_THREADS_MAX).min(count.div_ceil(STAT_CHUNK_MIN)).max(1);
     let neutral_enabled = crate::neutral::enabled();
-    let aborted = std::sync::atomic::AtomicBool::new(false);
-    let first_stale: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-    let stale_rs: std::sync::Mutex<Vec<(usize, Stamp)>> = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for part in 0..threads {
-            let (view, aborted, first_stale, stale_rs) = (&view, &aborted, &first_stale, &stale_rs);
-            scope.spawn(move || {
-                for index in part * chunk..((part + 1) * chunk).min(count) {
-                    if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                    let raw = view.path(index);
-                    let recorded = view.stamp(index);
-                    let ignore_times = nanorust_sim_core::armed(nanorust_sim_core::Canary::NoopIgnoresTimes);
-                    let (current, unchanged) = check_entry_stamp(path_of(raw), recorded, ignore_times);
-                    if !unchanged {
-                        let candidate = neutral_enabled
-                            && raw.ends_with(b".rs")
-                            && recorded != Stamp::ABSENT
-                            && current != Stamp::ABSENT
-                            && recorded.ctime != journal::CTIME_ANY;
-                        if candidate
-                            && let Ok(mut list) = stale_rs.lock()
-                            && list.len() < NEUTRAL_STALE_MAX
-                        {
-                            list.push((index, current));
-                            continue;
-                        }
-                        if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
-                            eprintln!("nanorust: debug: journal stale at {}", String::from_utf8_lossy(raw));
-                        }
-                        if let Ok(mut slot) = first_stale.lock()
-                            && slot.is_none()
-                        {
-                            *slot = Some(path_of(raw).to_path_buf());
-                        }
-                        aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return;
-                    }
+    let ignore_times = nanorust_sim_core::armed(nanorust_sim_core::Canary::NoopIgnoresTimes);
+    let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
+    let stale_rs: Vec<(usize, Stamp)> = if threads == 1 {
+        let mut local_rs: Vec<(usize, Stamp)> = Vec::new();
+        for index in 0..count {
+            let raw = view.path(index);
+            let recorded = view.stamp(index);
+            let (current, unchanged) = check_entry_stamp(path_of(raw), recorded, ignore_times);
+            if !unchanged {
+                let candidate = neutral_enabled
+                    && raw.ends_with(b".rs")
+                    && recorded != Stamp::ABSENT
+                    && current != Stamp::ABSENT
+                    && recorded.ctime != journal::CTIME_ANY;
+                if candidate && local_rs.len() < NEUTRAL_STALE_MAX {
+                    local_rs.push((index, current));
+                    continue;
                 }
+                if debug {
+                    eprintln!("nanorust: debug: journal stale at {}", String::from_utf8_lossy(raw));
+                }
+                return Err(StaleInfo {
+                    first_stale: Some(path_of(raw).to_path_buf()),
+                    changed_rs: None,
+                    journal_count: count,
+                });
+            }
+        }
+        local_rs
+    } else {
+        let chunk = count.div_ceil(threads);
+        let aborted = std::sync::atomic::AtomicBool::new(false);
+        let first_stale: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+        let stale_rs_box: std::sync::Mutex<Vec<(usize, Stamp)>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for part in 0..threads {
+                let (view, aborted, first_stale, stale_rs_box) = (&view, &aborted, &first_stale, &stale_rs_box);
+                scope.spawn(move || {
+                    for index in part * chunk..((part + 1) * chunk).min(count) {
+                        if aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        let raw = view.path(index);
+                        let recorded = view.stamp(index);
+                        let (current, unchanged) = check_entry_stamp(path_of(raw), recorded, ignore_times);
+                        if !unchanged {
+                            let candidate = neutral_enabled
+                                && raw.ends_with(b".rs")
+                                && recorded != Stamp::ABSENT
+                                && current != Stamp::ABSENT
+                                && recorded.ctime != journal::CTIME_ANY;
+                            if candidate
+                                && let Ok(mut list) = stale_rs_box.lock()
+                                && list.len() < NEUTRAL_STALE_MAX
+                            {
+                                list.push((index, current));
+                                continue;
+                            }
+                            if debug {
+                                eprintln!("nanorust: debug: journal stale at {}", String::from_utf8_lossy(raw));
+                            }
+                            if let Ok(mut slot) = first_stale.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(path_of(raw).to_path_buf());
+                            }
+                            aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if aborted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StaleInfo {
+                first_stale: first_stale.into_inner().ok().flatten(),
+                changed_rs: None,
+                journal_count: count,
             });
         }
-    });
-    if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(StaleInfo {
-            first_stale: first_stale.into_inner().ok().flatten(),
-            changed_rs: None,
-            journal_count: count,
-        });
-    }
-    let Ok(stale_rs) = stale_rs.into_inner() else {
-        return Err(StaleInfo::default());
+        match stale_rs_box.into_inner() {
+            Ok(list) => list,
+            Err(_) => return Err(StaleInfo::default()),
+        }
     };
     if !stale_rs.is_empty() {
         let first_rs_hint = Some(path_of(view.path(stale_rs[0].0)).to_path_buf());
@@ -737,8 +808,7 @@ pub fn record(
     let mut neutral_digests: BTreeMap<String, Digest> = BTreeMap::new();
     if crate::neutral::enabled()
         && let Some(ws_path) = plan
-            .worktree
-            .as_ref()
+            .worktree()
             .map(|(ws, _, _)| ws.clone())
             .or_else(|| crate::worktree::workspace_root(&cwd))
         && let Some(ws_str) = ws_path.to_str()
@@ -767,7 +837,7 @@ pub fn record(
             Err(_) => {}
         }
     }
-    if let (Some((ws, _, key)), Some(target), Some(root)) = (&plan.worktree, &target, &config.store)
+    if let (Some((ws, _, key)), Some(target), Some(root)) = (plan.worktree(), &target, &config.store)
         && let Ok(store) = crate::store::Store::open(root)
     {
         let all: BTreeSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();
@@ -783,7 +853,7 @@ pub fn record(
 }
 
 pub fn restore_with_hint(plan: &Plan, hint: Option<&Path>) -> Option<String> {
-    let (ws, manifest, key) = plan.worktree.as_ref()?;
+    let (ws, manifest, key) = plan.worktree()?;
     let root = Config::from_env().store?;
     let store = crate::store::Store::open_existing(&root).ok()?;
     crate::worktree::restore_with_hint(plan, &store, ws, manifest, key, hint)

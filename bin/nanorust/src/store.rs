@@ -869,6 +869,118 @@ fn scan_worktree_mmap(
     None
 }
 
+struct RelocatedChunk {
+    job_idx: usize,
+    start: i64,
+    end: i64,
+}
+
+struct RelocatedFileJob<'a> {
+    spec_idx: usize,
+    _src_file: fs::File,
+    dst_file: std::sync::Mutex<Option<fs::File>>,
+    #[cfg(target_os = "linux")]
+    src_fd: i32,
+    #[cfg(target_os = "linux")]
+    dst_fd: i32,
+    staging: PathBuf,
+    offsets: &'a [u64],
+    mode: u32,
+    remaining: std::sync::atomic::AtomicUsize,
+    stopped: AtomicBool,
+    failed: AtomicBool,
+    done_ok: AtomicBool,
+}
+
+pub struct RelocatedBatch<'a> {
+    files: Vec<RelocatedFileJob<'a>>,
+    chunks: Vec<RelocatedChunk>,
+    next_chunk: std::sync::atomic::AtomicUsize,
+    sentinel_bytes: Vec<u8>,
+    alias_bytes: Vec<u8>,
+    alias_path: String,
+    ready_aliases: Vec<Option<String>>,
+}
+
+impl<'a> RelocatedBatch<'a> {
+    fn empty(len: usize) -> Self {
+        Self {
+            files: Vec::new(),
+            chunks: Vec::new(),
+            next_chunk: std::sync::atomic::AtomicUsize::new(0),
+            sentinel_bytes: Vec::new(),
+            alias_bytes: Vec::new(),
+            alias_path: String::new(),
+            ready_aliases: vec![None; len],
+        }
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn run_worker(&self, abort: &AtomicBool) {
+        #[cfg(target_os = "linux")]
+        {
+            loop {
+                if abort.load(Ordering::Relaxed) {
+                    return;
+                }
+                let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
+                let Some(chunk) = self.chunks.get(idx) else {
+                    return;
+                };
+                let job = &self.files[chunk.job_idx];
+                if !job.stopped.load(Ordering::Relaxed) && !job.failed.load(Ordering::Relaxed) {
+                    copy_extent_linux(
+                        job.src_fd,
+                        job.dst_fd,
+                        chunk.start,
+                        chunk.end,
+                        Some(abort),
+                        &job.stopped,
+                        &job.failed,
+                    );
+                }
+                if job.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                    && !abort.load(Ordering::Relaxed)
+                    && !job.stopped.load(Ordering::Relaxed)
+                    && !job.failed.load(Ordering::Relaxed)
+                    && let Ok(mut guard) = job.dst_file.lock()
+                    && let Some(mut dst_file) = guard.take()
+                {
+                    let ok = patch_file_offsets(&mut dst_file, job.offsets, &self.sentinel_bytes, &self.alias_bytes).is_ok()
+                        && dst_file.set_permissions(fs::Permissions::from_mode(job.mode)).is_ok();
+                    if ok {
+                        job.done_ok.store(true, Ordering::Release);
+                    } else {
+                        drop(dst_file);
+                        let _ = fs::remove_file(&job.staging);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = abort;
+        }
+    }
+
+    pub fn finish(mut self, aborted: bool) -> Vec<Option<String>> {
+        for job in self.files {
+            if !aborted && job.done_ok.load(Ordering::Acquire) {
+                self.ready_aliases[job.spec_idx] = Some(self.alias_path.clone());
+            } else {
+                if let Ok(mut guard) = job.dst_file.lock() {
+                    let _ = guard.take();
+                }
+                let _ = fs::remove_file(&job.staging);
+            }
+        }
+        self.ready_aliases
+    }
+}
+
 pub struct Store {
     pub layout: Layout,
     existing_only: bool,
@@ -1394,6 +1506,127 @@ impl Store {
         abort: Option<&AtomicBool>,
     ) -> Result<String, StoreError> {
         self.stage_relocated_blob_with_threads(digest, offsets, bytes, staging, executable, ws, abort, PARALLEL_COPY_THREADS_MAX)
+    }
+
+    pub fn prepare_relocated_batch<'a>(
+        &self,
+        specs: &[(Digest, &'a [u64], u64, PathBuf, bool)],
+        ws: &str,
+        abort: &AtomicBool,
+    ) -> RelocatedBatch<'a> {
+        let Ok(alias) = self.ensure_ws_alias(ws) else {
+            return RelocatedBatch::empty(specs.len());
+        };
+        let sentinel = self.ws_sentinel();
+        if alias.len() != sentinel.len() {
+            return RelocatedBatch::empty(specs.len());
+        }
+        let sentinel_bytes = sentinel.into_bytes();
+        let alias_bytes = alias.as_bytes().to_vec();
+        let mut ready_aliases: Vec<Option<String>> = vec![None; specs.len()];
+        let mut files: Vec<RelocatedFileJob<'a>> = Vec::with_capacity(specs.len());
+        let mut chunks: Vec<RelocatedChunk> = Vec::new();
+        let mut order: Vec<usize> = (0..specs.len()).collect();
+        order.sort_by(|&a, &b| specs[b].2.cmp(&specs[a].2).then_with(|| a.cmp(&b)));
+        for spec_idx in order {
+            if abort.load(Ordering::Relaxed) {
+                break;
+            }
+            let (digest, offsets, expected_len, staging, executable) = &specs[spec_idx];
+            let source = self.layout.blob(digest);
+            let Ok(src_file) = fs::File::open(&source) else {
+                continue;
+            };
+            let Ok(src_meta) = src_file.metadata() else {
+                continue;
+            };
+            let size = src_meta.len();
+            if size != *expected_len {
+                continue;
+            }
+            let _ = fs::remove_file(staging);
+            let Ok(mut dst_file) = fs::OpenOptions::new().create_new(true).read(true).write(true).open(staging) else {
+                continue;
+            };
+            let mode = if *executable { 0o755 } else { 0o644 };
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let src_fd = src_file.as_raw_fd();
+                let dst_fd = dst_file.as_raw_fd();
+                if unsafe { ioctl(dst_fd, FICLONE, src_fd) } == 0 {
+                    let ok = patch_file_offsets(&mut dst_file, offsets, &sentinel_bytes, &alias_bytes).is_ok()
+                        && dst_file.set_permissions(fs::Permissions::from_mode(mode)).is_ok();
+                    if ok {
+                        ready_aliases[spec_idx] = Some(alias.clone());
+                    } else {
+                        drop(dst_file);
+                        let _ = fs::remove_file(staging);
+                    }
+                    continue;
+                }
+                let total = size as i64;
+                if dst_file.set_len(size).is_err() {
+                    drop(dst_file);
+                    let _ = fs::remove_file(staging);
+                    continue;
+                }
+                let extents = sparse_extents(src_fd, total).unwrap_or_else(|| if total > 0 { vec![(0, total)] } else { Vec::new() });
+                let mut file_slices: Vec<(i64, i64)> = Vec::new();
+                for (mut s, e) in extents {
+                    while s < e {
+                        let end = (s + PARALLEL_COPY_SLICE_BYTES as i64).min(e);
+                        file_slices.push((s, end));
+                        s = end;
+                    }
+                }
+                if file_slices.is_empty() {
+                    let ok = patch_file_offsets(&mut dst_file, offsets, &sentinel_bytes, &alias_bytes).is_ok()
+                        && dst_file.set_permissions(fs::Permissions::from_mode(mode)).is_ok();
+                    if ok {
+                        ready_aliases[spec_idx] = Some(alias.clone());
+                    } else {
+                        drop(dst_file);
+                        let _ = fs::remove_file(staging);
+                    }
+                    continue;
+                }
+                let job_idx = files.len();
+                let remaining = std::sync::atomic::AtomicUsize::new(file_slices.len());
+                for (start, end) in file_slices {
+                    chunks.push(RelocatedChunk { job_idx, start, end });
+                }
+                files.push(RelocatedFileJob {
+                    spec_idx,
+                    _src_file: src_file,
+                    dst_file: std::sync::Mutex::new(Some(dst_file)),
+                    src_fd,
+                    dst_fd,
+                    staging: staging.clone(),
+                    offsets,
+                    mode,
+                    remaining,
+                    stopped: AtomicBool::new(false),
+                    failed: AtomicBool::new(false),
+                    done_ok: AtomicBool::new(false),
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(dst_file);
+                let _ = fs::remove_file(staging);
+                let _ = (src_file, offsets, mode);
+            }
+        }
+        RelocatedBatch {
+            files,
+            chunks,
+            next_chunk: std::sync::atomic::AtomicUsize::new(0),
+            sentinel_bytes,
+            alias_bytes,
+            alias_path: alias,
+            ready_aliases,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

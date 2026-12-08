@@ -127,7 +127,15 @@ pub fn workspace_root(cwd: &Path) -> Option<PathBuf> {
     manifest_root(cwd).map(|root| workspace_scope(&root))
 }
 
-pub fn key(relative_cwd: &str, args: &[String], llvm: bool, no_store: bool, toolchain: &str, environment: &Digest) -> String {
+pub fn key(
+    relative_cwd: &str,
+    args: &[String],
+    llvm: bool,
+    no_store: bool,
+    toolchain: &str,
+    environment: &Digest,
+    manifest_digest: &Digest,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.field("cwd", relative_cwd.as_bytes());
     for arg in args {
@@ -136,6 +144,7 @@ pub fn key(relative_cwd: &str, args: &[String], llvm: bool, no_store: bool, tool
     hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
     hasher.field("toolchain", toolchain.as_bytes());
     hasher.field("environment", &environment.0);
+    hasher.field("manifest", &manifest_digest.0);
     hasher.finish().hex()[..32].to_string()
 }
 
@@ -496,7 +505,7 @@ pub fn record(
             kind: KIND_OUTPUT,
             path: relative.to_string_lossy().into_owned(),
             digest,
-            stamp: Stamp::ABSENT,
+            stamp: OUTPUT_STAMP_PLAIN,
         });
     }
     if !rows.iter().any(|row| row.kind == KIND_OUTPUT || row.kind == KIND_EXECUTABLE) {
@@ -529,18 +538,23 @@ fn validate_and_stamp(
     ws: &Path,
     store: &Store,
     buffer: &mut [u8; HASH_STACK_BYTES],
+    scratch: &mut PathBuf,
     fresh_ws: Option<&AtomicBool>,
 ) -> Option<Stamp> {
     use std::os::unix::ffi::OsStrExt;
     let raw = std::ffi::OsStr::from_bytes(view.path(index));
     match view.kind(index) {
         KIND_FILE => {
-            let path = ws.join(raw);
-            validate_file_stream(&path, view.stamp(index), view.digest(index), buffer, fresh_ws)
+            scratch.clear();
+            scratch.push(ws);
+            scratch.push(raw);
+            validate_file_stream(scratch, view.stamp(index), view.digest(index), buffer, fresh_ws)
         }
         KIND_DIRECTORY => {
-            let path = ws.join(raw);
-            let metadata = fs::metadata(&path).ok()?;
+            scratch.clear();
+            scratch.push(ws);
+            scratch.push(raw);
+            let metadata = fs::metadata(&*scratch).ok()?;
             if !metadata.is_dir() {
                 return None;
             }
@@ -555,19 +569,26 @@ fn validate_and_stamp(
             {
                 return Some(recorded);
             }
-            let digest = listing(&path);
+            let digest = listing(scratch);
             (digest == view.digest(index)).then_some(stamp_from_dir_listing(&metadata, &digest))
         }
-        KIND_ABSENT => (!ws.join(raw).exists()).then_some(Stamp::ABSENT),
+        KIND_ABSENT => {
+            scratch.clear();
+            scratch.push(ws);
+            scratch.push(raw);
+            (!scratch.exists()).then_some(Stamp::ABSENT)
+        }
         KIND_EXTERNAL => {
             let path = Path::new(raw);
             let recorded = view.stamp(index);
-            let current = stamp(path);
-            let ok = recorded.unchanged(current)
-                || (current != Stamp::ABSENT
-                    && (recorded == Stamp::ABSENT || current.size == recorded.size)
-                    && path.is_file()
-                    && store.file_digest(path).is_ok_and(|digest| digest == view.digest(index)));
+            let (current, unchanged) = crate::noop::check_entry_stamp(path, recorded, false);
+            if unchanged {
+                return Some(current);
+            }
+            let ok = current != Stamp::ABSENT
+                && (recorded == Stamp::ABSENT || current.size == recorded.size)
+                && path.is_file()
+                && store.file_digest(path).is_ok_and(|digest| digest == view.digest(index));
             ok.then_some(current)
         }
         KIND_OUTPUT | KIND_EXECUTABLE => store.has_blob(&view.digest(index)).then_some(Stamp::ABSENT),
@@ -594,18 +615,26 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         && let Ok(rel) = hint_path.strip_prefix(ws)
     {
         let rel_bytes = rel.as_os_str().as_bytes();
+        let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + rel_bytes.len() + 8);
         for index in 0..count {
             let kind = view.kind(index);
             if matches!(kind, KIND_FILE | KIND_DIRECTORY | KIND_ABSENT) && view.path(index) == rel_bytes {
+                if kind == KIND_FILE {
+                    let recorded = view.stamp(index);
+                    if recorded != Stamp::ABSENT
+                        && let Ok(meta) = fs::metadata(hint_path)
+                        && (!meta.is_file() || meta.len() != recorded.size)
+                    {
+                        return None;
+                    }
+                }
                 let mut buffer = [0u8; HASH_STACK_BYTES];
-                validate_and_stamp(&view, index, ws, store, &mut buffer, None)?;
+                validate_and_stamp(&view, index, ws, store, &mut buffer, &mut scratch, None)?;
                 break;
             }
         }
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .clamp(1, THREADS_MAX);
+    let threads = crate::noop::parallelism().clamp(1, THREADS_MAX);
     let target = target_root(manifest);
     let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
     let ws_alias_ok = store.ws_alias_allowed(&ws_plain, None);
@@ -751,41 +780,62 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let stale = AtomicBool::new(false);
     let fresh_ws = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
-    let stage_next = AtomicUsize::new(0);
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
     let prestage_active = can_prestage && !relocated_outputs.is_empty();
-    let valid_threads =
-        (if prestage_active { (threads / 2).clamp(1, 16) } else { threads }).min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
-    let stage_threads = if prestage_active {
-        relocated_outputs.len().min(threads.max(1)).min(STAGE_FILES_CONCURRENT_MAX)
+    let batch_specs: Vec<(Digest, &[u64], u64, PathBuf, bool)> = if prestage_active {
+        relocated_outputs
+            .iter()
+            .map(|spec| {
+                (
+                    spec.digest,
+                    spec.offsets.as_slice(),
+                    spec.len,
+                    spec.staging.clone(),
+                    spec.executable,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let batch = if prestage_active {
+        Some(store.prepare_relocated_batch(&batch_specs, &ws_plain, &stale))
+    } else {
+        None
+    };
+    let batch_chunks = batch.as_ref().map_or(0, |b| b.chunk_count());
+    let valid_threads = (if batch_chunks > 0 { (threads / 2).clamp(1, 16) } else { threads })
+        .min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
+    let stage_threads = if batch_chunks > 0 {
+        threads.min(STAGE_FILES_CONCURRENT_MAX).min(batch_chunks).max(1)
     } else {
         0
     };
-    let per_file_threads = (threads / stage_threads.max(1)).clamp(1, 8);
     let mut stamps = vec![Stamp::ABSENT; count];
     let mat_failed = AtomicBool::new(false);
     let plain_next = AtomicUsize::new(0);
-    let (plain_parts, prestaged_results, dir_ok) = std::thread::scope(|scope| {
+    let (plain_parts, dir_ok) = std::thread::scope(|scope| {
         let mut valid_handles = Vec::with_capacity(valid_threads);
         for _ in 0..valid_threads {
-            let (view, input_indices, stale, next, fresh_ws) = (&view, &input_indices, &stale, &next, &fresh_ws);
+            let (view, input_indices, stale, next, fresh_ws, batch_ref) = (&view, &input_indices, &stale, &next, &fresh_ws, batch.as_ref());
             valid_handles.push(scope.spawn(move || {
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
                 let mut buffer = [0u8; HASH_STACK_BYTES];
+                let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
                 loop {
                     if stale.load(Ordering::Relaxed) {
                         return local;
                     }
                     let start = next.fetch_add(VALIDATE_CHUNK_ITEMS, Ordering::Relaxed);
                     if start >= input_indices.len() {
-                        return local;
+                        break;
                     }
                     let end = (start + VALIDATE_CHUNK_ITEMS).min(input_indices.len());
                     for &index in &input_indices[start..end] {
                         if stale.load(Ordering::Relaxed) {
                             return local;
                         }
-                        match validate_and_stamp(view, index, ws, store, &mut buffer, Some(fresh_ws)) {
+                        match validate_and_stamp(view, index, ws, store, &mut buffer, &mut scratch, Some(fresh_ws)) {
                             Some(current) => local.push((index, current)),
                             None => {
                                 if debug {
@@ -801,34 +851,22 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                         }
                     }
                 }
+                if let Some(batch) = batch_ref
+                    && !stale.load(Ordering::Relaxed)
+                {
+                    batch.run_worker(stale);
+                }
+                local
             }));
         }
         let mut stage_handles = Vec::with_capacity(stage_threads);
-        for _ in 0..stage_threads {
-            let (relocated_outputs, stale, ws_plain, stage_next) = (&relocated_outputs, &stale, &ws_plain, &stage_next);
-            stage_handles.push(scope.spawn(move || {
-                let mut local: Vec<(usize, Option<String>)> = Vec::new();
-                loop {
-                    if stale.load(Ordering::Relaxed) {
-                        return local;
-                    }
-                    let pos = stage_next.fetch_add(1, Ordering::Relaxed);
-                    let Some(spec) = relocated_outputs.get(pos) else {
-                        return local;
-                    };
-                    let staged = store.stage_relocated_blob_with_threads(
-                        &spec.digest,
-                        &spec.offsets,
-                        spec.len,
-                        &spec.staging,
-                        spec.executable,
-                        ws_plain,
-                        Some(stale),
-                        per_file_threads,
-                    );
-                    local.push((pos, staged.ok()));
-                }
-            }));
+        if let Some(batch_ref) = batch.as_ref() {
+            for _ in 0..stage_threads {
+                let stale = &stale;
+                stage_handles.push(scope.spawn(move || {
+                    batch_ref.run_worker(stale);
+                }));
+            }
         }
         for handle in valid_handles {
             for (index, current) in handle.join().unwrap_or_default() {
@@ -839,7 +877,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             for handle in stage_handles {
                 let _ = handle.join();
             }
-            return (Vec::new(), None, false);
+            return (Vec::new(), false);
         }
         let mut unique_parents: BTreeSet<PathBuf> = BTreeSet::new();
         let mut dir_ok = true;
@@ -933,21 +971,12 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         } else {
             Vec::new()
         };
-        let staged = if stage_threads > 0 {
-            let mut aliases = vec![None; relocated_outputs.len()];
-            for handle in stage_handles {
-                if let Ok(list) = handle.join() {
-                    for (pos, alias) in list {
-                        aliases[pos] = alias;
-                    }
-                }
-            }
-            Some(aliases)
-        } else {
-            None
-        };
-        (plain_parts, staged, dir_ok)
+        for handle in stage_handles {
+            let _ = handle.join();
+        }
+        (plain_parts, dir_ok)
     });
+    let prestaged_results = batch.map(|b| b.finish(stale.load(Ordering::Relaxed) || !dir_ok));
 
     if stale.load(Ordering::Relaxed) || !dir_ok {
         if can_prestage {
