@@ -185,16 +185,59 @@ pub(crate) fn section_type_flags(object: &Object, kind: SectionKind) -> (u32, u6
 }
 
 pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
+    write_with_overlay(object, &[], &[], &[])
+}
+
+pub(crate) fn write_with_overlay(
+    object: &Object,
+    extra_sections: &[crate::Section],
+    extra_symbols: &[crate::Symbol],
+    extra_groups: &[crate::Group],
+) -> Result<Vec<u8>, ObjectError> {
     std::thread_local! {
         static ELF_SCRATCH: std::cell::RefCell<ElfScratch> = std::cell::RefCell::new(ElfScratch::new());
     }
     ELF_SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
-        write_with_scratch(object, &mut s)
+        write_with_scratch(object, extra_sections, extra_symbols, extra_groups, &mut s)
     })
 }
 
-fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, ObjectError> {
+fn write_with_scratch(
+    object: &Object,
+    extra_sections: &[crate::Section],
+    extra_symbols: &[crate::Symbol],
+    extra_groups: &[crate::Group],
+    s: &mut ElfScratch,
+) -> Result<Vec<u8>, ObjectError> {
+    let base_secs = object.sections.len();
+    let base_syms = object.symbols.len();
+    let base_grps = object.groups.len();
+    let sec_len = base_secs + extra_sections.len();
+    let sym_len = base_syms + extra_symbols.len();
+    let num_groups = base_grps + extra_groups.len();
+    let sec_at = |i: usize| -> &crate::Section {
+        if i < base_secs {
+            &object.sections[i]
+        } else {
+            &extra_sections[i - base_secs]
+        }
+    };
+    let sym_at = |i: usize| -> &crate::Symbol {
+        if i < base_syms {
+            &object.symbols[i]
+        } else {
+            &extra_symbols[i - base_syms]
+        }
+    };
+    let grp_at = |i: usize| -> &crate::Group {
+        if i < base_grps {
+            &object.groups[i]
+        } else {
+            &extra_groups[i - base_grps]
+        }
+    };
+
     let reloc_type = match object.target.arch() {
         Arch::X86_64 => x86_64_type,
         Arch::Aarch64 => aarch64_type,
@@ -205,34 +248,32 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
     };
 
     s.symbol_order.clear();
-    if s.symbol_order.capacity() < object.symbols.len() {
-        s.symbol_order.reserve(object.symbols.len());
+    if s.symbol_order.capacity() < sym_len {
+        s.symbol_order.reserve(sym_len);
     }
-    for (i, sym) in object.symbols.iter().enumerate() {
-        if sym.binding == Binding::Local {
+    s.symbol_index.clear();
+    s.symbol_index.resize(sym_len, 0);
+    for i in 0..sym_len {
+        if sym_at(i).binding == Binding::Local {
             s.symbol_order.push(i);
+            s.symbol_index[i] = s.symbol_order.len() as u32;
         }
     }
     let first_global = s.symbol_order.len() as u32 + 1;
-    for (i, sym) in object.symbols.iter().enumerate() {
-        if sym.binding != Binding::Local {
+    for i in 0..sym_len {
+        if sym_at(i).binding != Binding::Local {
             s.symbol_order.push(i);
+            s.symbol_index[i] = s.symbol_order.len() as u32;
         }
     }
-    s.symbol_index.clear();
-    s.symbol_index.resize(object.symbols.len(), 0);
-    for (position, &symbol) in s.symbol_order.iter().enumerate() {
-        s.symbol_index[symbol] = position as u32 + 1;
-    }
 
-    let num_groups = object.groups.len();
     let mut group_count = 0u32;
     if num_groups > 0 {
         s.group_counts.clear();
         s.group_counts.resize(num_groups, 0);
         let mut total_members = 0usize;
-        for section in &object.sections {
-            if let Some(group) = section.group {
+        for index in 0..sec_len {
+            if let Some(group) = sec_at(index).group {
                 s.group_counts[group.index()] += 1;
                 total_members += 1;
             }
@@ -251,8 +292,8 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
         s.group_members.clear();
         s.group_members.resize(total_members, 0);
         s.group_counts.fill(0);
-        for (index, section) in object.sections.iter().enumerate() {
-            if let Some(group) = section.group {
+        for index in 0..sec_len {
+            if let Some(group) = sec_at(index).group {
                 let g = group.index();
                 let pos = (s.group_offsets[g] + s.group_counts[g]) as usize;
                 s.group_members[pos] = index;
@@ -261,7 +302,6 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
         }
     }
 
-    let sec_len = object.sections.len();
     s.section_index.clear();
     s.section_index.resize(sec_len, 0);
     s.rela_index.clear();
@@ -269,8 +309,8 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
     let mut next = 1 + group_count;
     let mut has_stack_note = false;
     let mut name_bytes = 64usize;
-    let mut relocation_count = 0usize;
-    for (index, section) in object.sections.iter().enumerate() {
+    for index in 0..sec_len {
+        let section = sec_at(index);
         s.section_index[index] = next;
         next += 1;
         if section.name == ".note.GNU-stack" {
@@ -280,11 +320,10 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
         if !section.relocations.is_empty() {
             s.rela_index[index] = next;
             next += 1;
-            relocation_count += section.relocations.len();
         }
     }
-    for symbol in &object.symbols {
-        name_bytes += symbol.name.len() + 1;
+    for index in 0..sym_len {
+        name_bytes += sym_at(index).name.len() + 1;
     }
     let stack_note_index = next;
     if !has_stack_note {
@@ -300,8 +339,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
     let strtab_index = next;
     let section_count = next + 1;
 
-    let _ = relocation_count;
-    let est_entries = sec_len.saturating_mul(2).saturating_add(object.symbols.len()).saturating_add(8);
+    let est_entries = sec_len.saturating_mul(2).saturating_add(sym_len).saturating_add(8);
     s.strings.reset(name_bytes, est_entries);
     s.section_names.clear();
     s.section_names.resize(sec_len, 0);
@@ -340,7 +378,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
                 words += 1 + usize::from(s.rela_index[member] != 0);
             }
             let body_len = words * 4;
-            let signature = s.symbol_index[object.groups[group].signature.index()];
+            let signature = s.symbol_index[grp_at(group).signature.index()];
             let header = Header {
                 name: group_name,
                 kind: SHT_GROUP,
@@ -356,7 +394,8 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
         }
     }
 
-    for (index, section) in object.sections.iter().enumerate() {
+    for index in 0..sec_len {
+        let section = sec_at(index);
         let (kind, mut flags, entsize) = section_type_flags(object, section.kind);
         if section.group.is_some() {
             flags |= SHF_GROUP;
@@ -437,10 +476,10 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
     }
     for pos in 0..s.symbol_order.len() {
         let index = s.symbol_order[pos];
-        let symbol = &object.symbols[index];
+        let symbol = sym_at(index);
         let name = match symbol.definition {
             Definition::Defined { section, .. } => {
-                let own = object.sections[section.index()].name.as_bytes();
+                let own = sec_at(section.index()).name.as_bytes();
                 let name = symbol.name.as_bytes();
                 if own.len() > name.len() && own.ends_with(name) && own[own.len() - name.len() - 1] == b'.' {
                     s.section_names[section.index()] + (own.len() - name.len()) as u32
@@ -527,29 +566,27 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
     let mut out = Out {
         bytes: Vec::with_capacity(total as usize),
     };
-    out.bytes
-        .extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    out.u16(1);
-    out.u16(machine);
-    out.u32(1);
-    out.u64(0);
-    out.u64(0);
-    out.u64(section_headers_offset);
-    out.u32(0);
-    out.u16(HEADER_SIZE_BYTES as u16);
-    out.u16(0);
-    out.u16(0);
-    out.u16(SECTION_HEADER_SIZE_BYTES as u16);
-    out.u16(if section_count >= SECTION_INDEX_RESERVED_MIN {
-        0
+    let mut ehdr = [0u8; 64];
+    ehdr[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    ehdr[16..18].copy_from_slice(&1u16.to_le_bytes());
+    ehdr[18..20].copy_from_slice(&machine.to_le_bytes());
+    ehdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+    ehdr[40..48].copy_from_slice(&section_headers_offset.to_le_bytes());
+    ehdr[52..54].copy_from_slice(&(HEADER_SIZE_BYTES as u16).to_le_bytes());
+    ehdr[58..60].copy_from_slice(&(SECTION_HEADER_SIZE_BYTES as u16).to_le_bytes());
+    let e_shnum = if section_count >= SECTION_INDEX_RESERVED_MIN {
+        0u16
     } else {
         section_count as u16
-    });
-    out.u16(if strtab_index >= SECTION_INDEX_RESERVED_MIN {
+    };
+    let e_shstrndx = if strtab_index >= SECTION_INDEX_RESERVED_MIN {
         SHN_XINDEX
     } else {
         strtab_index as u16
-    });
+    };
+    ehdr[60..62].copy_from_slice(&e_shnum.to_le_bytes());
+    ehdr[62..64].copy_from_slice(&e_shstrndx.to_le_bytes());
+    out.bytes.extend_from_slice(&ehdr);
     assert_eq!(out.len(), HEADER_SIZE_BYTES);
     let bad_symbol_value = nanorust_sim_core::armed(nanorust_sim_core::Canary::ObjectElfSymbolValue);
     for (header, &body) in s.headers.iter().zip(&s.bodies).skip(1) {
@@ -559,7 +596,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
         assert!(out.len() <= header.offset);
         out.bytes.resize(header.offset as usize, 0);
         match body {
-            BodyKind::Section(idx) => out.bytes.extend_from_slice(&object.sections[idx].bytes),
+            BodyKind::Section(idx) => out.bytes.extend_from_slice(&sec_at(idx).bytes),
             BodyKind::Group(group) => {
                 out.u32(GRP_COMDAT);
                 let start = s.group_offsets[group] as usize;
@@ -573,7 +610,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
                 }
             }
             BodyKind::Rela(idx) => {
-                for relocation in &object.sections[idx].relocations {
+                for relocation in &sec_at(idx).relocations {
                     let Some(kind) = reloc_type(relocation.kind) else {
                         return Err(ObjectError::Unsupported {
                             target: object.target,
@@ -592,7 +629,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
                 out.bytes.extend_from_slice(&[0u8; 24]);
                 for pos in 0..s.symbol_order.len() {
                     let index = s.symbol_order[pos];
-                    let symbol = &object.symbols[index];
+                    let symbol = sym_at(index);
                     let bind: u8 = match symbol.binding {
                         Binding::Local => 0,
                         Binding::Global => 1,
@@ -640,7 +677,7 @@ fn write_with_scratch(object: &Object, s: &mut ElfScratch) -> Result<Vec<u8>, Ob
             BodyKind::Shndx => {
                 out.u32(0);
                 for pos in 0..s.symbol_order.len() {
-                    let symbol = &object.symbols[s.symbol_order[pos]];
+                    let symbol = sym_at(s.symbol_order[pos]);
                     let extended = match symbol.definition {
                         Definition::Defined { section, .. } => {
                             let at = s.section_index[section.index()];

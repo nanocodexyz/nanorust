@@ -35,11 +35,17 @@ impl Writer {
     }
 
     #[inline(always)]
-    pub fn uv(&mut self, mut value: u64) {
+    pub fn uv(&mut self, value: u64) {
         if value < 0x80 {
             self.bytes.push(value as u8);
-            return;
+        } else {
+            self.uv_slow(value);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn uv_slow(&mut self, mut value: u64) {
         loop {
             let byte = (value & 0x7f) as u8;
             value >>= 7;
@@ -623,9 +629,12 @@ impl<'a> Reader<'a> {
     #[inline(always)]
     pub fn uv(&mut self) -> Result<u64, String> {
         let first = self.u8()?;
-        if first < 0x80 {
-            return Ok(u64::from(first));
-        }
+        if first < 0x80 { Ok(u64::from(first)) } else { self.uv_slow(first) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn uv_slow(&mut self, first: u8) -> Result<u64, String> {
         let mut value = u64::from(first & 0x7f);
         let mut shift = 7u32;
         loop {

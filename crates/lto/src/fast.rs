@@ -5,7 +5,7 @@ use crate::thin::{CrossCguInput, optimize_cross_cgu};
 use crate::{DataTable, FxBuild};
 use nanorust_backend::{BackendError, CodeGenerator, CodeTarget, CompiledFunction, OptLevel, Precompiled};
 use nanorust_fncache::{
-    Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode, encode, encode_fnids, link_id, remap_compiled,
+    Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode_view, encode, encode_fnids, link_id, remap_compiled,
 };
 use nanorust_ir::{
     Body, CallConv, Callee, Data, DataId, DataInit, FuncId, Function, InstData, LinkError, Linkage, Module, SigId, Signature, SymbolRef,
@@ -454,7 +454,8 @@ impl Worker {
             && let Some(pack) = input.pack
         {
             if let Some(bytes) = pack.get(key)
-                && let Ok(code) = decode(key, bytes, &self.refs)
+                && let Ok(view) = decode_view(key, bytes)
+                && let Ok(code) = view.materialize(&self.refs)
             {
                 self.hits += 1 + group_dups.len();
                 self.pack_hits += 1;
@@ -471,7 +472,7 @@ impl Worker {
                     let dup_code = if dup_refs.as_slice() == self.refs.as_slice() {
                         code.clone()
                     } else {
-                        decode(key, bytes, dup_refs).expect("validated pack record decodes for dup")
+                        view.materialize(dup_refs).expect("validated pack record decodes for dup")
                     };
                     done.push((dup_idx, Ok((dup_code, key, dup_link))));
                 }
@@ -487,7 +488,8 @@ impl Worker {
         }
 
         if input.store.get(key, &mut self.record)
-            && let Ok(code) = decode(key, &self.record, &self.refs)
+            && let Ok(view) = decode_view(key, &self.record)
+            && let Ok(code) = view.materialize(&self.refs)
         {
             self.hits += 1 + group_dups.len();
             for &dup_idx in group_dups {
@@ -500,7 +502,7 @@ impl Worker {
                 let dup_code = if dup_refs.as_slice() == self.refs.as_slice() {
                     code.clone()
                 } else {
-                    decode(key, &self.record, dup_refs).expect("validated store record decodes for dup")
+                    view.materialize(dup_refs).expect("validated store record decodes for dup")
                 };
                 done.push((dup_idx, Ok((dup_code, key, dup_link))));
             }

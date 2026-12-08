@@ -464,40 +464,66 @@ impl<'a> Cursor<'a> {
     }
 }
 
-pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunction, RecordError> {
+pub struct RecordView<'a> {
+    pub code: &'a [u8],
+    pub align: u64,
+    pub reloc_count: usize,
+    pub cfi_count: usize,
+    pub site_count: usize,
+    relocs_raw: &'a [u8],
+    cfi_raw: &'a [u8],
+    sites_raw: &'a [u8],
+    personality_tag: u32,
+    personality_target: u32,
+    externs: ExternBuf<'a>,
+}
+
+#[inline(always)]
+fn read_u32_at(slice: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([slice[at], slice[at + 1], slice[at + 2], slice[at + 3]])
+}
+
+pub fn decode_view<'a>(key: Key, bytes: &'a [u8]) -> Result<RecordView<'a>, RecordError> {
     if bytes.len() > RECORD_BYTES_MAX {
         return Err(RecordError::Field("length"));
     }
-    let mut cursor = Cursor { bytes, at: 0 };
-    let magic = cursor.u32()?;
+    let header = bytes.get(..HEADER_BYTES).ok_or(RecordError::Truncated)?;
+    let magic = read_u32_at(header, 0);
     if magic != RECORD_MAGIC {
         return Err(RecordError::Magic(magic));
     }
-    let version = cursor.u32()?;
+    let version = read_u32_at(header, 4);
     if version != RECORD_VERSION {
         return Err(RecordError::Version(version));
     }
-    let held: [u8; 16] = cursor.take(16)?.try_into().expect("sixteen bytes");
+    let held: [u8; 16] = header[8..24].try_into().expect("sixteen bytes");
     if Key::from_bytes(held) != key {
         return Err(RecordError::Key);
     }
-    let code_len = cursor.count(1)?;
-    let align = u64::from(cursor.u32()?);
+    let code_len = read_u32_at(header, 24) as usize;
+    let align = u64::from(read_u32_at(header, 28));
     if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
         return Err(RecordError::Field("align"));
     }
-    let reloc_count = cursor.count(18)?;
-    let cfi_count = cursor.count(15)?;
-    let site_count = cursor.count(13)?;
-    let personality_tag = cursor.u32()?;
-    let personality_target = cursor.u32()?;
-    let extern_count = cursor.count(4)?;
+    let reloc_count = read_u32_at(header, 32) as usize;
+    let cfi_count = read_u32_at(header, 36) as usize;
+    let site_count = read_u32_at(header, 40) as usize;
+    let personality_tag = read_u32_at(header, 44);
+    let personality_target = read_u32_at(header, 48);
+    let extern_count = read_u32_at(header, 52) as usize;
 
-    let externs_at = HEADER_BYTES
-        .checked_add(code_len)
-        .and_then(|v| v.checked_add(reloc_count.checked_mul(18)?))
-        .and_then(|v| v.checked_add(cfi_count.checked_mul(15)?))
-        .and_then(|v| v.checked_add(site_count.checked_mul(13)?))
+    let code_end = HEADER_BYTES.checked_add(code_len).ok_or(RecordError::Truncated)?;
+    let relocs_end = reloc_count
+        .checked_mul(18)
+        .and_then(|v| code_end.checked_add(v))
+        .ok_or(RecordError::Truncated)?;
+    let cfi_end = cfi_count
+        .checked_mul(15)
+        .and_then(|v| relocs_end.checked_add(v))
+        .ok_or(RecordError::Truncated)?;
+    let externs_at = site_count
+        .checked_mul(13)
+        .and_then(|v| cfi_end.checked_add(v))
         .ok_or(RecordError::Truncated)?;
     if externs_at > bytes.len() {
         return Err(RecordError::Truncated);
@@ -518,80 +544,119 @@ pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunc
         return Err(RecordError::Field("trailing bytes"));
     }
 
-    let target_of = |tag: u8, target: u32| -> Result<CodeTarget, RecordError> {
+    Ok(RecordView {
+        code: &bytes[HEADER_BYTES..code_end],
+        align,
+        reloc_count,
+        cfi_count,
+        site_count,
+        relocs_raw: &bytes[code_end..relocs_end],
+        cfi_raw: &bytes[relocs_end..cfi_end],
+        sites_raw: &bytes[cfi_end..externs_at],
+        personality_tag,
+        personality_target,
+        externs,
+    })
+}
+
+impl<'a> RecordView<'a> {
+    #[inline(always)]
+    fn resolve_target(&self, refs: &[SymbolRef], tag: u8, target: u32) -> Result<CodeTarget, RecordError> {
         match tag {
             TAG_REF => refs
                 .get(target as usize)
                 .map(|symbol| CodeTarget::Symbol(*symbol))
                 .ok_or(RecordError::Field("reference")),
-            TAG_EXTERN => externs
+            TAG_EXTERN => self
+                .externs
                 .get(target as usize)
                 .map(|name| CodeTarget::Extern(name.to_string()))
                 .ok_or(RecordError::Field("extern")),
             _ => Err(RecordError::Field("target tag")),
         }
-    };
+    }
 
-    let code_end = HEADER_BYTES + code_len;
-    let relocs_end = code_end + reloc_count * 18;
-    let cfi_end = relocs_end + cfi_count * 15;
-    let code = bytes[HEADER_BYTES..code_end].to_vec();
-    let mut relocs = Vec::with_capacity(reloc_count);
-    for chunk in bytes[code_end..relocs_end].as_chunks::<18>().0 {
-        let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let kind = *RelocKind::ALL.get(chunk[4] as usize).ok_or(RecordError::Field("reloc kind"))?;
-        let tag = chunk[5];
-        let target = u32::from_le_bytes([chunk[6], chunk[7], chunk[8], chunk[9]]);
-        let addend = i64::from_le_bytes([
-            chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15], chunk[16], chunk[17],
-        ]);
-        if offset as usize >= code_len {
-            return Err(RecordError::Field("reloc offset"));
-        }
-        relocs.push(CodeReloc {
-            offset: u64::from(offset),
-            kind,
-            target: target_of(tag, target)?,
-            addend,
-        });
-    }
-    let mut cfi = Vec::with_capacity(cfi_count);
-    for chunk in bytes[relocs_end..cfi_end].as_chunks::<15>().0 {
-        let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let tag = chunk[4];
-        let register = u16::from_le_bytes([chunk[5], chunk[6]]);
-        let value = i64::from_le_bytes([chunk[7], chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14]]);
-        cfi.push((offset, cfi_from(tag, register, value).ok_or(RecordError::Field("cfi"))?));
-    }
-    let mut call_sites = Vec::with_capacity(site_count);
-    for chunk in bytes[cfi_end..externs_at].as_chunks::<13>().0 {
-        let start = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        let length = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        let landing = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-        let action = match chunk[12] {
-            0 => Action::Cleanup,
-            1 => Action::CatchAll,
-            _ => return Err(RecordError::Field("call site action")),
+    pub fn materialize(&self, refs: &[SymbolRef]) -> Result<CompiledFunction, RecordError> {
+        let mut dst = CompiledFunction {
+            code: Vec::with_capacity(self.code.len()),
+            align: self.align,
+            relocs: Vec::with_capacity(self.reloc_count),
+            cfi: Vec::with_capacity(self.cfi_count),
+            call_sites: Vec::with_capacity(self.site_count),
+            personality: None,
         };
-        call_sites.push(CallSite {
-            start,
-            length,
-            landing_pad: if landing == NONE_U32 { None } else { Some(landing) },
-            action,
-        });
+        self.materialize_into(refs, &mut dst)?;
+        Ok(dst)
     }
-    let personality = if personality_target == NONE_U32 && personality_tag == u32::from(TAG_REF) {
-        None
-    } else {
-        let tag = u8::try_from(personality_tag).map_err(|_| RecordError::Field("personality"))?;
-        Some(target_of(tag, personality_target)?)
-    };
-    Ok(CompiledFunction {
-        code,
-        align,
-        relocs,
-        cfi,
-        call_sites,
-        personality,
-    })
+
+    pub fn materialize_into(&self, refs: &[SymbolRef], dst: &mut CompiledFunction) -> Result<(), RecordError> {
+        dst.code.clear();
+        dst.code.extend_from_slice(self.code);
+        dst.align = self.align;
+        dst.relocs.clear();
+        dst.relocs.reserve(self.reloc_count);
+        let code_len = self.code.len();
+        for chunk in self.relocs_raw.as_chunks::<18>().0 {
+            let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let kind = *RelocKind::ALL.get(chunk[4] as usize).ok_or(RecordError::Field("reloc kind"))?;
+            let tag = chunk[5];
+            let target = u32::from_le_bytes([chunk[6], chunk[7], chunk[8], chunk[9]]);
+            let addend = i64::from_le_bytes([
+                chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15], chunk[16], chunk[17],
+            ]);
+            if offset as usize >= code_len {
+                return Err(RecordError::Field("reloc offset"));
+            }
+            dst.relocs.push(CodeReloc {
+                offset: u64::from(offset),
+                kind,
+                target: self.resolve_target(refs, tag, target)?,
+                addend,
+            });
+        }
+        dst.cfi.clear();
+        dst.cfi.reserve(self.cfi_count);
+        for chunk in self.cfi_raw.as_chunks::<15>().0 {
+            let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let tag = chunk[4];
+            let register = u16::from_le_bytes([chunk[5], chunk[6]]);
+            let value = i64::from_le_bytes([chunk[7], chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14]]);
+            dst.cfi
+                .push((offset, cfi_from(tag, register, value).ok_or(RecordError::Field("cfi"))?));
+        }
+        dst.call_sites.clear();
+        dst.call_sites.reserve(self.site_count);
+        for chunk in self.sites_raw.as_chunks::<13>().0 {
+            let start = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let length = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let landing = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let action = match chunk[12] {
+                0 => Action::Cleanup,
+                1 => Action::CatchAll,
+                _ => return Err(RecordError::Field("call site action")),
+            };
+            dst.call_sites.push(CallSite {
+                start,
+                length,
+                landing_pad: if landing == NONE_U32 { None } else { Some(landing) },
+                action,
+            });
+        }
+        dst.personality = if self.personality_target == NONE_U32 && self.personality_tag == u32::from(TAG_REF) {
+            None
+        } else {
+            let tag = u8::try_from(self.personality_tag).map_err(|_| RecordError::Field("personality"))?;
+            Some(self.resolve_target(refs, tag, self.personality_target)?)
+        };
+        Ok(())
+    }
+}
+
+pub fn decode_into(key: Key, bytes: &[u8], refs: &[SymbolRef], dst: &mut CompiledFunction) -> Result<(), RecordError> {
+    let view = decode_view(key, bytes)?;
+    view.materialize_into(refs, dst)
+}
+
+pub fn decode(key: Key, bytes: &[u8], refs: &[SymbolRef]) -> Result<CompiledFunction, RecordError> {
+    decode_view(key, bytes)?.materialize(refs)
 }

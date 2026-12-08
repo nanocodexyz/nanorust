@@ -643,27 +643,65 @@ impl Object {
     }
 
     pub fn validate(&self) -> Result<(), ObjectError> {
-        std::thread_local! {
-            static VALIDATE_BUCKETS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        self.validate_with_overlay(&[], &[])
+    }
+
+    fn validate_with_overlay(&self, extra_sections: &[Section], extra_symbols: &[Symbol]) -> Result<(), ObjectError> {
+        struct ValidateTable {
+            buckets: Vec<(u32, u32)>,
+            stamp: u32,
         }
-        let defined_count = self
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.binding != Binding::Local && symbol.definition != Definition::Undefined)
-            .count();
-        VALIDATE_BUCKETS.with(|cell| -> Result<(), ObjectError> {
-            let mut buckets = cell.borrow_mut();
+        std::thread_local! {
+            static VALIDATE_TABLE: std::cell::RefCell<ValidateTable> = const {
+                std::cell::RefCell::new(ValidateTable {
+                    buckets: Vec::new(),
+                    stamp: 0,
+                })
+            };
+        }
+        let base_secs = self.sections.len();
+        let base_syms = self.symbols.len();
+        let sym_at = |idx: usize| -> &Symbol {
+            if idx < base_syms {
+                &self.symbols[idx]
+            } else {
+                &extra_symbols[idx - base_syms]
+            }
+        };
+        let sec_at = |idx: usize| -> &Section {
+            if idx < base_secs {
+                &self.sections[idx]
+            } else {
+                &extra_sections[idx - base_secs]
+            }
+        };
+        let total_syms = base_syms + extra_symbols.len();
+        let mut defined_count = 0usize;
+        for index in 0..total_syms {
+            let symbol = sym_at(index);
+            if symbol.binding != Binding::Local && symbol.definition != Definition::Undefined {
+                defined_count += 1;
+            }
+        }
+        VALIDATE_TABLE.with(|cell| -> Result<(), ObjectError> {
+            let mut table = cell.borrow_mut();
             let table_len = if defined_count == 0 {
                 0
             } else {
                 (defined_count.saturating_mul(2)).next_power_of_two().max(16)
             };
-            buckets.clear();
-            if table_len > 0 {
-                buckets.resize(table_len, u32::MAX);
+            if table.buckets.len() < table_len {
+                table.buckets.resize(table_len, (0, 0));
             }
-            let mask = table_len.saturating_sub(1);
-            for (index, symbol) in self.symbols.iter().enumerate() {
+            table.stamp = table.stamp.wrapping_add(1);
+            if table.stamp == 0 {
+                table.stamp = 1;
+                table.buckets.fill((0, 0));
+            }
+            let stamp = table.stamp;
+            let mask = table.buckets.len().saturating_sub(1);
+            for index in 0..total_syms {
+                let symbol = sym_at(index);
                 if symbol.name.is_empty() {
                     return Err(ObjectError::EmptySymbolName);
                 }
@@ -673,7 +711,7 @@ impl Object {
                         offset_bytes,
                         size_bytes,
                     } => {
-                        let limit = self.sections[section.index()].size_bytes();
+                        let limit = sec_at(section.index()).size_bytes();
                         if offset_bytes.checked_add(size_bytes).is_none_or(|end| end > limit) {
                             return Err(ObjectError::SymbolOutsideSection {
                                 name: symbol.name.clone(),
@@ -695,12 +733,12 @@ impl Object {
                 if symbol.binding != Binding::Local && symbol.definition != Definition::Undefined {
                     let mut slot = (name_hash(b"", symbol.name.as_bytes()) as usize) & mask;
                     loop {
-                        let existing = buckets[slot];
-                        if existing == u32::MAX {
-                            buckets[slot] = index as u32;
+                        let (entry_stamp, existing) = table.buckets[slot];
+                        if entry_stamp != stamp {
+                            table.buckets[slot] = (stamp, index as u32);
                             break;
                         }
-                        if self.symbols[existing as usize].name == symbol.name {
+                        if sym_at(existing as usize).name == symbol.name {
                             return Err(ObjectError::DuplicateSymbol { name: symbol.name.clone() });
                         }
                         slot = (slot + 1) & mask;
@@ -709,7 +747,7 @@ impl Object {
             }
             Ok(())
         })?;
-        for section in &self.sections {
+        for section in self.sections.iter().chain(extra_sections.iter()) {
             if section.size_bytes() > SECTION_SIZE_MAX_BYTES {
                 return Err(ObjectError::TooLarge {
                     what: format!("bytes in {}", section.name),
@@ -764,17 +802,30 @@ impl Object {
     }
 
     pub fn write(&self) -> Result<Vec<u8>, ObjectError> {
-        self.validate()?;
-        let lowered;
-        let object = if self.frames.is_empty() {
-            self
-        } else {
-            lowered = self.lowered()?;
-            &lowered
-        };
-        match object.target.format() {
-            Format::Elf => elf::write(object),
-            Format::MachO => macho::write(object),
+        if self.frames.is_empty() {
+            self.validate()?;
+            return match self.target.format() {
+                Format::Elf => elf::write(self),
+                Format::MachO => macho::write(self),
+            };
+        }
+        match self.target.format() {
+            Format::Elf => {
+                std::thread_local! {
+                    static UNWIND_OVERLAY: std::cell::RefCell<unwind::UnwindOverlay> =
+                        const { std::cell::RefCell::new(unwind::UnwindOverlay::new()) };
+                }
+                UNWIND_OVERLAY.with(|cell| {
+                    let mut overlay = cell.borrow_mut();
+                    unwind::lower_frames_overlay(self, &mut overlay)?;
+                    self.validate_with_overlay(&overlay.sections, &overlay.symbols)?;
+                    elf::write_with_overlay(self, &overlay.sections, &overlay.symbols, &overlay.groups)
+                })
+            }
+            Format::MachO => {
+                let lowered = self.lowered()?;
+                macho::write(&lowered)
+            }
         }
     }
 }
@@ -823,12 +874,14 @@ struct StrBucket {
     stamp: u32,
     hash: u32,
     offset: u32,
+    len: u32,
 }
 
 const EMPTY_STR_BUCKET: StrBucket = StrBucket {
     stamp: 0,
     hash: 0,
     offset: 0,
+    len: 0,
 };
 
 pub(crate) struct StringTable {
@@ -947,13 +1000,18 @@ impl StringTable {
         loop {
             let bucket = self.buckets[slot];
             if bucket.stamp != stamp {
-                self.buckets[slot] = StrBucket { stamp, hash, offset };
+                self.buckets[slot] = StrBucket {
+                    stamp,
+                    hash,
+                    offset,
+                    len: length as u32,
+                };
                 self.used += 1;
                 return;
             }
-            if bucket.hash == hash {
+            if bucket.hash == hash && bucket.len as usize == length {
                 let at = bucket.offset as usize;
-                if at + length < self.bytes.len() && self.bytes[at + length] == 0 && &self.bytes[at..at + length] == name {
+                if &self.bytes[at..at + length] == name {
                     return;
                 }
             }
@@ -980,13 +1038,11 @@ impl StringTable {
                 if bucket.stamp != stamp {
                     break;
                 }
-                if bucket.hash == hash {
+                if bucket.hash == hash && bucket.len as usize == length {
                     let at = bucket.offset as usize;
-                    if at + length < self.bytes.len() && self.bytes[at + length] == 0 {
-                        let stored = &self.bytes[at..at + length];
-                        if stored[..prefix.len()] == *prefix && stored[prefix.len()..] == *name {
-                            return bucket.offset;
-                        }
+                    let stored = &self.bytes[at..at + length];
+                    if stored[..prefix.len()] == *prefix && stored[prefix.len()..] == *name {
+                        return bucket.offset;
                     }
                 }
                 slot = (slot + 1) & mask;
@@ -1004,7 +1060,12 @@ impl StringTable {
         while self.buckets[slot].stamp == stamp {
             slot = (slot + 1) & mask;
         }
-        self.buckets[slot] = StrBucket { stamp, hash, offset };
+        self.buckets[slot] = StrBucket {
+            stamp,
+            hash,
+            offset,
+            len: length as u32,
+        };
         self.used += 1;
         offset
     }

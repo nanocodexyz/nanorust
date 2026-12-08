@@ -210,8 +210,8 @@ struct Conventions {
     pointer_encoding: u8,
 }
 
-fn conventions(object: &Object) -> Conventions {
-    match (object.target.arch(), object.target.format()) {
+fn conventions_for(target: crate::Target) -> Conventions {
+    match (target.arch(), target.format()) {
         (Arch::X86_64, _) => Conventions {
             data_align: -8,
             return_register: X86_64_RIP,
@@ -236,25 +236,28 @@ fn conventions(object: &Object) -> Conventions {
     }
 }
 
-fn bad_frame(object: &Object, frame: &Frame, what: &str) -> ObjectError {
+fn bad_frame_named(name: &str, what: &str) -> ObjectError {
     ObjectError::BadFrame {
-        function: object.symbols[frame.function.index()].name.clone(),
+        function: name.to_string(),
         what: what.to_string(),
     }
 }
 
-fn factored(object: &Object, frame: &Frame, offset: i64, data_align: i64) -> Result<i64, ObjectError> {
+fn bad_frame_sink(sink: &UnwindSink<'_>, frame: &Frame, what: &str) -> ObjectError {
+    bad_frame_named(&sink.symbol(frame.function).name, what)
+}
+
+fn factored(func_name: &str, offset: i64, data_align: i64) -> Result<i64, ObjectError> {
     if offset % data_align != 0 {
-        return Err(bad_frame(
-            object,
-            frame,
+        return Err(bad_frame_named(
+            func_name,
             &format!("offset {offset} is not a multiple of {}", -data_align),
         ));
     }
     Ok(offset / data_align)
 }
 
-fn encode_cfi(object: &Object, frame: &Frame, cfi: Cfi, data_align: i64, out: &mut Vec<u8>) -> Result<(), ObjectError> {
+fn encode_cfi(func_name: &str, cfi: Cfi, data_align: i64, out: &mut Vec<u8>) -> Result<(), ObjectError> {
     match cfi {
         Cfi::DefCfa { register, offset } => {
             if offset >= 0 {
@@ -264,7 +267,7 @@ fn encode_cfi(object: &Object, frame: &Frame, cfi: Cfi, data_align: i64, out: &m
             } else {
                 out.push(0x12);
                 uleb(out, u64::from(register));
-                sleb(out, factored(object, frame, offset, data_align)?);
+                sleb(out, factored(func_name, offset, data_align)?);
             }
         }
         Cfi::DefCfaOffset(offset) => {
@@ -273,7 +276,7 @@ fn encode_cfi(object: &Object, frame: &Frame, cfi: Cfi, data_align: i64, out: &m
                 uleb(out, offset as u64);
             } else {
                 out.push(0x13);
-                sleb(out, factored(object, frame, offset, data_align)?);
+                sleb(out, factored(func_name, offset, data_align)?);
             }
         }
         Cfi::DefCfaRegister(register) => {
@@ -281,7 +284,7 @@ fn encode_cfi(object: &Object, frame: &Frame, cfi: Cfi, data_align: i64, out: &m
             uleb(out, u64::from(register));
         }
         Cfi::Offset { register, cfa_offset } => {
-            let scaled = factored(object, frame, cfa_offset, data_align)?;
+            let scaled = factored(func_name, cfa_offset, data_align)?;
             if scaled >= 0 && register < 64 {
                 out.push(0x80 | register as u8);
                 uleb(out, scaled as u64);
@@ -327,11 +330,48 @@ fn advance(delta: u32, out: &mut Vec<u8>) {
     }
 }
 
-fn finish_entry(entry: &mut Vec<u8>, align: usize) {
-    let total = entry.len().next_multiple_of(align);
-    entry.resize(total, 0);
+fn finish_entry_at(bytes: &mut Vec<u8>, start: usize, align: usize) {
+    let len = bytes.len() - start;
+    let total = len.next_multiple_of(align);
+    bytes.resize(start + total, 0);
     let length = (total - 4) as u32;
-    entry[..4].copy_from_slice(&length.to_le_bytes());
+    bytes[start..start + 4].copy_from_slice(&length.to_le_bytes());
+}
+
+fn push_coalesced_cfi(ops: &mut Vec<(u32, Cfi)>, offset: u32, op: Cfi) {
+    if let Some((last_off, last_op)) = ops.last_mut()
+        && *last_off == offset
+    {
+        match (*last_op, op) {
+            (Cfi::DefCfaOffset(_), Cfi::DefCfaOffset(new_off)) => {
+                *last_op = Cfi::DefCfaOffset(new_off);
+                return;
+            }
+            (Cfi::DefCfaRegister(_), Cfi::DefCfaRegister(new_reg)) => {
+                *last_op = Cfi::DefCfaRegister(new_reg);
+                return;
+            }
+            (Cfi::DefCfa { register, .. }, Cfi::DefCfaOffset(new_off)) => {
+                *last_op = Cfi::DefCfa { register, offset: new_off };
+                return;
+            }
+            (Cfi::DefCfa { offset: cfa_off, .. }, Cfi::DefCfaRegister(new_reg)) => {
+                *last_op = Cfi::DefCfa {
+                    register: new_reg,
+                    offset: cfa_off,
+                };
+                return;
+            }
+            (Cfi::DefCfaOffset(_), Cfi::DefCfa { register, offset: new_off })
+            | (Cfi::DefCfaRegister(_), Cfi::DefCfa { register, offset: new_off })
+            | (Cfi::DefCfa { .. }, Cfi::DefCfa { register, offset: new_off }) => {
+                *last_op = Cfi::DefCfa { register, offset: new_off };
+                return;
+            }
+            _ => {}
+        }
+    }
+    ops.push((offset, op));
 }
 
 const UNWIND_ARM64_MODE_FRAMELESS: u32 = 0x0200_0000;
@@ -460,8 +500,164 @@ pub fn compact_encoding(frame: &Frame) -> u32 {
     UNWIND_ARM64_MODE_DWARF
 }
 
-fn personality_pointer(object: &mut Object, personality: SymbolId, refs: &mut Vec<(SymbolId, SymbolId)>) -> SymbolId {
-    if object.target.format() == Format::MachO {
+pub(crate) struct UnwindOverlay {
+    pub sections: Vec<crate::Section>,
+    pub symbols: Vec<Symbol>,
+    pub groups: Vec<crate::Group>,
+}
+
+impl UnwindOverlay {
+    pub(crate) const fn new() -> UnwindOverlay {
+        UnwindOverlay {
+            sections: Vec::new(),
+            symbols: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.sections.clear();
+        self.symbols.clear();
+        self.groups.clear();
+    }
+}
+
+enum UnwindSink<'a> {
+    InPlace(&'a mut Object),
+    Overlay { base: &'a Object, extra: &'a mut UnwindOverlay },
+}
+
+impl<'a> UnwindSink<'a> {
+    #[inline]
+    fn target(&self) -> crate::Target {
+        match self {
+            UnwindSink::InPlace(object) => object.target,
+            UnwindSink::Overlay { base, .. } => base.target,
+        }
+    }
+
+    #[inline]
+    fn section_len(&self) -> usize {
+        match self {
+            UnwindSink::InPlace(object) => object.sections.len(),
+            UnwindSink::Overlay { base, extra } => base.sections.len() + extra.sections.len(),
+        }
+    }
+
+    #[inline]
+    fn symbol(&self, id: SymbolId) -> &Symbol {
+        let idx = id.index();
+        match self {
+            UnwindSink::InPlace(object) => &object.symbols[idx],
+            UnwindSink::Overlay { base, extra } => {
+                if idx < base.symbols.len() {
+                    &base.symbols[idx]
+                } else {
+                    &extra.symbols[idx - base.symbols.len()]
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn symbol_opt(&self, id: SymbolId) -> Option<&Symbol> {
+        let idx = id.index();
+        match self {
+            UnwindSink::InPlace(object) => object.symbols.get(idx),
+            UnwindSink::Overlay { base, extra } => {
+                if idx < base.symbols.len() {
+                    base.symbols.get(idx)
+                } else {
+                    extra.symbols.get(idx - base.symbols.len())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn symbol_len(&self) -> usize {
+        match self {
+            UnwindSink::InPlace(object) => object.symbols.len(),
+            UnwindSink::Overlay { base, extra } => base.symbols.len() + extra.symbols.len(),
+        }
+    }
+
+    fn reserve_symbols(&mut self, additional: usize) {
+        match self {
+            UnwindSink::InPlace(object) => object.symbols.reserve(additional),
+            UnwindSink::Overlay { extra, .. } => extra.symbols.reserve(additional),
+        }
+    }
+
+    fn add_section(&mut self, name: &str, kind: SectionKind, align_bytes: u64) -> SectionId {
+        match self {
+            UnwindSink::InPlace(object) => object.add_section(name, kind, align_bytes),
+            UnwindSink::Overlay { base, extra } => {
+                let id = SectionId((base.sections.len() + extra.sections.len()) as u32);
+                extra.sections.push(crate::Section {
+                    name: name.to_string(),
+                    kind,
+                    align_bytes,
+                    bytes: Vec::new(),
+                    zero_fill_bytes: 0,
+                    relocations: Vec::new(),
+                    group: None,
+                    retain: false,
+                });
+                id
+            }
+        }
+    }
+
+    fn section_mut(&mut self, id: SectionId) -> &mut crate::Section {
+        let idx = id.index();
+        match self {
+            UnwindSink::InPlace(object) => &mut object.sections[idx],
+            UnwindSink::Overlay { base, extra } => &mut extra.sections[idx - base.sections.len()],
+        }
+    }
+
+    fn append(&mut self, id: SectionId, data: &[u8], align_bytes: u64) -> u64 {
+        let section = self.section_mut(id);
+        let at = crate::align_up(section.bytes.len() as u64, align_bytes);
+        section.bytes.resize(at as usize, 0);
+        section.bytes.extend_from_slice(data);
+        at
+    }
+
+    fn add_symbol(&mut self, symbol: Symbol) -> SymbolId {
+        match self {
+            UnwindSink::InPlace(object) => object.add_symbol(symbol),
+            UnwindSink::Overlay { base, extra } => {
+                let id = SymbolId((base.symbols.len() + extra.symbols.len()) as u32);
+                extra.symbols.push(symbol);
+                id
+            }
+        }
+    }
+
+    fn add_relocation(&mut self, id: SectionId, relocation: Relocation) {
+        self.section_mut(id).relocations.push(relocation);
+    }
+
+    fn add_group(&mut self, signature: SymbolId) -> crate::GroupId {
+        match self {
+            UnwindSink::InPlace(object) => object.add_group(signature),
+            UnwindSink::Overlay { base, extra } => {
+                let id = crate::GroupId((base.groups.len() + extra.groups.len()) as u32);
+                extra.groups.push(crate::Group { signature });
+                id
+            }
+        }
+    }
+
+    fn set_group(&mut self, section: SectionId, group: crate::GroupId) {
+        self.section_mut(section).group = Some(group);
+    }
+}
+
+fn personality_pointer(sink: &mut UnwindSink<'_>, personality: SymbolId, refs: &mut Vec<(SymbolId, SymbolId)>) -> SymbolId {
+    if sink.target().format() == Format::MachO {
         return personality;
     }
     for &(key, existing) in refs.iter() {
@@ -469,10 +665,10 @@ fn personality_pointer(object: &mut Object, personality: SymbolId, refs: &mut Ve
             return existing;
         }
     }
-    let name = format!("DW.ref.{}", object.symbols[personality.index()].name);
-    let section = object.add_section(&format!(".data.rel.ro.{name}"), SectionKind::ReadOnlyRelocated, 8);
-    let offset = object.append(section, &[0; 8], 8);
-    let symbol = object.add_symbol(Symbol {
+    let name = format!("DW.ref.{}", sink.symbol(personality).name);
+    let section = sink.add_section(&format!(".data.rel.ro.{name}"), SectionKind::ReadOnlyRelocated, 8);
+    let offset = sink.append(section, &[0; 8], 8);
+    let symbol = sink.add_symbol(Symbol {
         name,
         binding: Binding::Weak,
         visibility: Visibility::Hidden,
@@ -483,7 +679,7 @@ fn personality_pointer(object: &mut Object, personality: SymbolId, refs: &mut Ve
             size_bytes: 8,
         },
     });
-    object.add_relocation(
+    sink.add_relocation(
         section,
         Relocation {
             offset_bytes: offset,
@@ -492,25 +688,25 @@ fn personality_pointer(object: &mut Object, personality: SymbolId, refs: &mut Ve
             kind: RelocKind::Abs64,
         },
     );
-    let group = object.add_group(symbol);
-    object.set_group(section, group);
+    let group = sink.add_group(symbol);
+    sink.set_group(section, group);
     refs.push((personality, symbol));
     symbol
 }
 
-fn local_alias(object: &mut Object, symbol: SymbolId, section_aliases: &mut [Option<SymbolId>]) -> (SymbolId, i64) {
-    let original = &object.symbols[symbol.index()];
+fn local_alias(sink: &mut UnwindSink<'_>, symbol: SymbolId, section_aliases: &mut [Option<SymbolId>]) -> (SymbolId, i64) {
+    let original = sink.symbol(symbol);
     let Definition::Defined { section, offset_bytes, .. } = original.definition else {
         return (symbol, 0);
     };
-    if object.target.format() == Format::MachO || original.binding == Binding::Local {
+    if sink.target().format() == Format::MachO || original.binding == Binding::Local {
         return (symbol, 0);
     }
     let addend = offset_bytes as i64;
     if let Some(alias) = section_aliases[section.index()] {
         return (alias, addend);
     }
-    let alias = object.add_symbol(Symbol {
+    let alias = sink.add_symbol(Symbol {
         name: String::from(EH_ALIAS_NAME),
         binding: Binding::Local,
         visibility: Visibility::Default,
@@ -533,8 +729,8 @@ fn pointer_reloc(conventions: &Conventions) -> RelocKind {
     }
 }
 
-fn validate_frame(object: &Object, frame: &Frame) -> Result<(), ObjectError> {
-    match object.symbols.get(frame.function.index()).map(|s| s.definition) {
+fn validate_frame(sink: &UnwindSink<'_>, frame: &Frame) -> Result<(), ObjectError> {
+    match sink.symbol_opt(frame.function).map(|s| s.definition) {
         Some(Definition::Defined { .. }) => {}
         _ => {
             return Err(ObjectError::BadFrame {
@@ -547,8 +743,8 @@ fn validate_frame(object: &Object, frame: &Frame) -> Result<(), ObjectError> {
     let mut depth = 0u32;
     for &(offset, cfi) in &frame.cfi {
         if offset < last || u64::from(offset) > frame.size_bytes {
-            return Err(bad_frame(
-                object,
+            return Err(bad_frame_sink(
+                sink,
                 frame,
                 &format!("cfi offset {offset} out of order or past the end"),
             ));
@@ -556,14 +752,16 @@ fn validate_frame(object: &Object, frame: &Frame) -> Result<(), ObjectError> {
         last = offset;
         match cfi {
             Cfi::RememberState => depth += 1,
-            Cfi::RestoreState if depth == 0 => return Err(bad_frame(object, frame, "restore_state without remember_state")),
+            Cfi::RestoreState if depth == 0 => {
+                return Err(bad_frame_sink(sink, frame, "restore_state without remember_state"));
+            }
             Cfi::RestoreState => depth -= 1,
             _ => {}
         }
     }
     for id in [frame.personality, frame.lsda].into_iter().flatten() {
-        if id.index() >= object.symbols.len() {
-            return Err(bad_frame(object, frame, "personality or lsda symbol out of range"));
+        if id.index() >= sink.symbol_len() {
+            return Err(bad_frame_sink(sink, frame, "personality or lsda symbol out of range"));
         }
     }
     Ok(())
@@ -580,16 +778,47 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
     if frames.is_empty() {
         return Ok(());
     }
-    for frame in &frames {
+    let mut sink = UnwindSink::InPlace(object);
+    lower_frames_sink(&mut sink, &frames)
+}
+
+pub(crate) fn lower_frames_overlay(source: &Object, overlay: &mut UnwindOverlay) -> Result<(), ObjectError> {
+    overlay.clear();
+    if source.frames.is_empty() {
+        return Ok(());
+    }
+    let mut sink = UnwindSink::Overlay {
+        base: source,
+        extra: overlay,
+    };
+    lower_frames_sink(&mut sink, &source.frames)
+}
+
+fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<(), ObjectError> {
+    for frame in frames {
         validate_frame(object, frame)?;
     }
-    let conventions = conventions(object);
-    let darwin = object.target.format() == Format::MachO;
+    let conventions = conventions_for(object.target());
+    let darwin = object.target().format() == Format::MachO;
+    const MAX_TRACKED_REGS: usize = 128;
+    const REG_INITIAL: i64 = i64::MIN;
+    const REG_UNKNOWN: i64 = i64::MAX;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct CfiState {
+        cfa_reg: u16,
+        cfa_off: i64,
+        cfa_known: bool,
+        regs: [i64; MAX_TRACKED_REGS],
+    }
+
     struct UnwindScratch {
         dwarf_idx: Vec<usize>,
         refs: Vec<(SymbolId, SymbolId)>,
         aliases: Vec<Option<SymbolId>>,
         cies: Vec<(CieKey, u64)>,
+        ops: Vec<(u32, Cfi)>,
+        saved_states: Vec<(CfiState, usize)>,
         entry: Vec<u8>,
     }
     std::thread_local! {
@@ -599,6 +828,8 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
                 refs: Vec::new(),
                 aliases: Vec::new(),
                 cies: Vec::new(),
+                ops: Vec::new(),
+                saved_states: Vec::new(),
                 entry: Vec::new(),
             })
         };
@@ -613,7 +844,7 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
                 if encoding == UNWIND_ARM64_MODE_DWARF {
                     s.dwarf_idx.push(idx);
                 }
-                let size = u32::try_from(frame.size_bytes).map_err(|_| bad_frame(object, frame, "function larger than 4 GiB"))?;
+                let size = u32::try_from(frame.size_bytes).map_err(|_| bad_frame_sink(object, frame, "function larger than 4 GiB"))?;
                 let mut entry = [0u8; 32];
                 entry[8..12].copy_from_slice(&size.to_le_bytes());
                 entry[12..16].copy_from_slice(&encoding.to_le_bytes());
@@ -640,15 +871,36 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
             return Ok(());
         }
         let dwarf_len = s.dwarf_idx.len();
-        let eh_frame: SectionId = object.add_section(".eh_frame", SectionKind::EhFrame, 8);
-        let section = &mut object.sections[eh_frame.index()];
-        section.bytes.reserve(dwarf_len * FDE_RESERVE_BYTES + 64);
-        section.relocations.reserve(dwarf_len * 2 + 4);
-        let section_count = object.sections.len();
-        object.symbols.reserve(section_count.min(dwarf_len));
+        let mut eh_frame: Option<SectionId> = None;
+        let mut init_regs = [REG_INITIAL; MAX_TRACKED_REGS];
+        let mut init_cfa_reg = 0u16;
+        let mut init_cfa_off = 0i64;
+        let mut init_cfa_known = false;
+        for &cfi in conventions.initial {
+            match cfi {
+                Cfi::DefCfa { register, offset } => {
+                    init_cfa_reg = register;
+                    init_cfa_off = offset;
+                    init_cfa_known = true;
+                }
+                Cfi::Offset { register, cfa_offset } => {
+                    let r = register as usize;
+                    if r < MAX_TRACKED_REGS {
+                        init_regs[r] = cfa_offset;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let init_state = CfiState {
+            cfa_reg: init_cfa_reg,
+            cfa_off: init_cfa_off,
+            cfa_known: init_cfa_known,
+            regs: init_regs,
+        };
         s.refs.clear();
         s.aliases.clear();
-        s.aliases.resize(section_count, None);
+        s.aliases.resize(object.section_len(), None);
         s.cies.clear();
         let pointer_kind = pointer_reloc(&conventions);
         let UnwindScratch {
@@ -656,61 +908,184 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
             refs,
             aliases,
             cies,
+            ops,
+            saved_states,
             entry,
         } = &mut *s;
-        for &frame_i in dwarf_idx.iter() {
+        for (pos, &frame_i) in dwarf_idx.iter().enumerate() {
             let frame = &frames[frame_i];
+            ops.clear();
+            saved_states.clear();
+            let mut state = init_state;
+            let func_name_len_check = object.symbol(frame.function).name.as_str();
+            for &(offset, cfi) in &frame.cfi {
+                match cfi {
+                    Cfi::DefCfa { register, offset: cfa } => {
+                        if cfa < 0 {
+                            let _ = factored(func_name_len_check, cfa, conventions.data_align)?;
+                        }
+                        if state.cfa_known && register == state.cfa_reg && cfa == state.cfa_off {
+                            continue;
+                        }
+                        let op = if state.cfa_known && register == state.cfa_reg {
+                            Cfi::DefCfaOffset(cfa)
+                        } else if state.cfa_known && cfa == state.cfa_off {
+                            Cfi::DefCfaRegister(register)
+                        } else {
+                            Cfi::DefCfa { register, offset: cfa }
+                        };
+                        state.cfa_reg = register;
+                        state.cfa_off = cfa;
+                        state.cfa_known = true;
+                        push_coalesced_cfi(ops, offset, op);
+                    }
+                    Cfi::DefCfaOffset(cfa) => {
+                        if cfa < 0 {
+                            let _ = factored(func_name_len_check, cfa, conventions.data_align)?;
+                        }
+                        if state.cfa_known && cfa == state.cfa_off {
+                            continue;
+                        }
+                        state.cfa_off = cfa;
+                        push_coalesced_cfi(ops, offset, Cfi::DefCfaOffset(cfa));
+                    }
+                    Cfi::DefCfaRegister(register) => {
+                        if state.cfa_known && register == state.cfa_reg {
+                            continue;
+                        }
+                        state.cfa_reg = register;
+                        push_coalesced_cfi(ops, offset, Cfi::DefCfaRegister(register));
+                    }
+                    Cfi::Offset { register, cfa_offset } => {
+                        let _ = factored(func_name_len_check, cfa_offset, conventions.data_align)?;
+                        let r = register as usize;
+                        if r < MAX_TRACKED_REGS && state.regs[r] == cfa_offset {
+                            continue;
+                        }
+                        if r < MAX_TRACKED_REGS && cfa_offset != REG_INITIAL && cfa_offset != REG_UNKNOWN {
+                            state.regs[r] = cfa_offset;
+                        }
+                        ops.push((offset, cfi));
+                    }
+                    Cfi::Restore(register) => {
+                        let r = register as usize;
+                        if r < MAX_TRACKED_REGS && state.regs[r] == init_regs[r] {
+                            continue;
+                        }
+                        if r < MAX_TRACKED_REGS {
+                            state.regs[r] = init_regs[r];
+                        }
+                        ops.push((offset, cfi));
+                    }
+                    Cfi::RememberState => {
+                        saved_states.push((state, ops.len()));
+                        ops.push((offset, Cfi::RememberState));
+                    }
+                    Cfi::RestoreState => {
+                        if let Some((prev_state, remember_idx)) = saved_states.pop() {
+                            if ops.len() == remember_idx + 1 {
+                                ops.pop();
+                            } else if prev_state == state {
+                                ops.remove(remember_idx);
+                            } else {
+                                ops.push((offset, Cfi::RestoreState));
+                                state = prev_state;
+                            }
+                        } else {
+                            ops.push((offset, Cfi::RestoreState));
+                            state.cfa_known = false;
+                            state.regs.fill(REG_UNKNOWN);
+                        }
+                    }
+                }
+            }
+            while let Some((_, remember_idx)) = saved_states.pop() {
+                ops.remove(remember_idx);
+            }
+            let has_lsda = frame.lsda.is_some();
+            if !darwin && !has_lsda && ops.is_empty() {
+                continue;
+            }
+            let eh_sec = match eh_frame {
+                Some(sec) => sec,
+                None => {
+                    let sec: SectionId = object.add_section(".eh_frame", SectionKind::EhFrame, 8);
+                    let rem = dwarf_len - pos;
+                    {
+                        let section = object.section_mut(sec);
+                        section.bytes.reserve(rem * FDE_RESERVE_BYTES + 64);
+                        section.relocations.reserve(rem * 2 + 4);
+                    }
+                    let section_count = object.section_len();
+                    object.reserve_symbols(section_count.min(rem));
+                    if aliases.len() < section_count {
+                        aliases.resize(section_count, None);
+                    }
+                    eh_frame = Some(sec);
+                    sec
+                }
+            };
+            let effective_personality = if !darwin && !has_lsda { None } else { frame.personality };
             let found = cies
                 .iter()
-                .find(|(key, _)| key.personality == frame.personality && key.lsda == frame.lsda.is_some())
+                .find(|(key, _)| key.personality == effective_personality && key.lsda == has_lsda)
                 .map(|(_, at)| *at);
             let cie_at = match found {
                 Some(at) => at,
                 None => {
                     entry.clear();
-                    entry.extend_from_slice(&[0u8; 8]);
-                    entry.push(1);
-                    entry.push(b'z');
-                    if frame.personality.is_some() {
-                        entry.push(b'P');
+                    let fname = object.symbol(frame.function).name.as_str();
+                    for &cfi in conventions.initial {
+                        encode_cfi(fname, cfi, conventions.data_align, entry)?;
                     }
-                    if frame.lsda.is_some() {
-                        entry.push(b'L');
+                    let sec_bytes = &mut object.section_mut(eh_sec).bytes;
+                    let at = crate::align_up(sec_bytes.len() as u64, conventions.pointer_bytes);
+                    let start = at as usize;
+                    sec_bytes.resize(start, 0);
+                    sec_bytes.extend_from_slice(&[0u8; 8]);
+                    sec_bytes.push(1);
+                    sec_bytes.push(b'z');
+                    if effective_personality.is_some() {
+                        sec_bytes.push(b'P');
                     }
-                    entry.push(b'R');
-                    entry.push(0);
-                    uleb(entry, 1);
-                    sleb(entry, conventions.data_align);
-                    uleb(entry, u64::from(conventions.return_register));
+                    if has_lsda {
+                        sec_bytes.push(b'L');
+                    }
+                    sec_bytes.push(b'R');
+                    sec_bytes.push(0);
+                    uleb(sec_bytes, 1);
+                    sleb(sec_bytes, conventions.data_align);
+                    uleb(sec_bytes, u64::from(conventions.return_register));
                     let mut data = [0u8; 16];
                     let mut data_len = 0usize;
                     let mut personality_field = None;
-                    if frame.personality.is_some() {
+                    if effective_personality.is_some() {
                         data[data_len] = 0x9b;
                         data_len += 1;
                         personality_field = Some(data_len);
                         data_len += 4;
                     }
-                    if frame.lsda.is_some() {
+                    if has_lsda {
                         data[data_len] = conventions.pointer_encoding;
                         data_len += 1;
                     }
                     data[data_len] = conventions.pointer_encoding;
                     data_len += 1;
-                    uleb(entry, data_len as u64);
-                    let data_start = entry.len();
-                    entry.extend_from_slice(&data[..data_len]);
-                    for &cfi in conventions.initial {
-                        encode_cfi(object, frame, cfi, conventions.data_align, entry)?;
-                    }
-                    finish_entry(entry, conventions.pointer_bytes as usize);
-                    let at = object.append(eh_frame, entry, conventions.pointer_bytes);
-                    if let (Some(personality), Some(field)) = (frame.personality, personality_field) {
+                    uleb(sec_bytes, data_len as u64);
+                    let data_start = sec_bytes.len() - start;
+                    sec_bytes.extend_from_slice(&data[..data_len]);
+                    sec_bytes.extend_from_slice(entry);
+                    finish_entry_at(sec_bytes, start, conventions.pointer_bytes as usize);
+                    if let (Some(personality), Some(field)) = (effective_personality, personality_field) {
                         let target = personality_pointer(object, personality, refs);
+                        let sec_len = object.section_len();
+                        if aliases.len() < sec_len {
+                            aliases.resize(sec_len, None);
+                        }
                         let kind = if darwin { RelocKind::PointerToGotPc32 } else { RelocKind::Pc32 };
                         let offset_bytes = at + (data_start + field) as u64;
                         object.add_relocation(
-                            eh_frame,
+                            eh_sec,
                             Relocation {
                                 offset_bytes,
                                 symbol: target,
@@ -721,116 +1096,57 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
                     }
                     cies.push((
                         CieKey {
-                            personality: frame.personality,
-                            lsda: frame.lsda.is_some(),
+                            personality: effective_personality,
+                            lsda: has_lsda,
                         },
                         at,
                     ));
                     at
                 }
             };
-            let fde_at = crate::align_up(object.sections[eh_frame.index()].bytes.len() as u64, conventions.pointer_bytes);
-            entry.clear();
-            entry.resize(4, 0);
+            let fde_at = crate::align_up(object.section_mut(eh_sec).bytes.len() as u64, conventions.pointer_bytes);
             let cie_pointer = (fde_at + 4 - cie_at) as u32;
-            entry.extend_from_slice(&cie_pointer.to_le_bytes());
-            let begin_field = entry.len();
-            entry.resize(entry.len() + conventions.pointer_bytes as usize, 0);
-            if conventions.pointer_bytes == 8 {
-                entry.extend_from_slice(&frame.size_bytes.to_le_bytes());
+            let size_u32 = if conventions.pointer_bytes == 8 {
+                0u32
             } else {
-                let size = u32::try_from(frame.size_bytes).map_err(|_| bad_frame(object, frame, "function larger than 4 GiB"))?;
-                entry.extend_from_slice(&size.to_le_bytes());
-            }
-            let mut lsda_field = None;
-            if frame.lsda.is_some() {
-                uleb(entry, conventions.pointer_bytes);
-                lsda_field = Some(entry.len());
-                entry.resize(entry.len() + conventions.pointer_bytes as usize, 0);
-            } else {
-                uleb(entry, 0);
-            }
-            let (mut cfa_reg, mut cfa_off, mut cfa_known) = match conventions.initial.first() {
-                Some(&Cfi::DefCfa { register, offset }) => (register, offset, true),
-                _ => (0u16, 0i64, false),
+                u32::try_from(frame.size_bytes).map_err(|_| bad_frame_sink(object, frame, "function larger than 4 GiB"))?
             };
-            let mut state_stack = [(0u16, 0i64, false); 8];
-            let mut state_depth = 0usize;
-            let mut location = 0u32;
-            for &(offset, cfi) in &frame.cfi {
-                let emitted = match cfi {
-                    Cfi::DefCfa { register, offset: cfa } => {
-                        if cfa < 0 {
-                            let _ = factored(object, frame, cfa, conventions.data_align)?;
-                        }
-                        if cfa_known && register == cfa_reg && cfa == cfa_off {
-                            None
-                        } else if cfa_known && register == cfa_reg {
-                            cfa_off = cfa;
-                            Some(Cfi::DefCfaOffset(cfa))
-                        } else if cfa_known && cfa == cfa_off {
-                            cfa_reg = register;
-                            Some(Cfi::DefCfaRegister(register))
-                        } else {
-                            cfa_reg = register;
-                            cfa_off = cfa;
-                            cfa_known = true;
-                            Some(cfi)
-                        }
-                    }
-                    Cfi::DefCfaOffset(cfa) => {
-                        if cfa < 0 {
-                            let _ = factored(object, frame, cfa, conventions.data_align)?;
-                        }
-                        if cfa_known && cfa == cfa_off {
-                            None
-                        } else {
-                            cfa_off = cfa;
-                            Some(cfi)
-                        }
-                    }
-                    Cfi::DefCfaRegister(register) => {
-                        if cfa_known && register == cfa_reg {
-                            None
-                        } else {
-                            cfa_reg = register;
-                            Some(cfi)
-                        }
-                    }
-                    Cfi::RememberState => {
-                        if state_depth < state_stack.len() {
-                            state_stack[state_depth] = (cfa_reg, cfa_off, cfa_known);
-                        }
-                        state_depth += 1;
-                        Some(cfi)
-                    }
-                    Cfi::RestoreState => {
-                        if state_depth > 0 {
-                            state_depth -= 1;
-                            if state_depth < state_stack.len() {
-                                (cfa_reg, cfa_off, cfa_known) = state_stack[state_depth];
-                            } else {
-                                cfa_known = false;
-                            }
-                        } else {
-                            cfa_known = false;
-                        }
-                        Some(cfi)
-                    }
-                    _ => Some(cfi),
-                };
-                if let Some(op) = emitted {
+            entry.clear();
+            {
+                let fname = object.symbol(frame.function).name.as_str();
+                let mut location = 0u32;
+                for &(offset, op) in ops.iter() {
                     advance(offset - location, entry);
                     location = offset;
-                    encode_cfi(object, frame, op, conventions.data_align, entry)?;
+                    encode_cfi(fname, op, conventions.data_align, entry)?;
                 }
             }
-            finish_entry(entry, conventions.pointer_bytes as usize);
-            let at = object.append(eh_frame, entry, conventions.pointer_bytes);
-            assert_eq!(at, fde_at);
+            let sec_bytes = &mut object.section_mut(eh_sec).bytes;
+            let start = fde_at as usize;
+            sec_bytes.resize(start, 0);
+            sec_bytes.extend_from_slice(&0u32.to_le_bytes());
+            sec_bytes.extend_from_slice(&cie_pointer.to_le_bytes());
+            let begin_field = sec_bytes.len() - start;
+            sec_bytes.resize(sec_bytes.len() + conventions.pointer_bytes as usize, 0);
+            if conventions.pointer_bytes == 8 {
+                sec_bytes.extend_from_slice(&frame.size_bytes.to_le_bytes());
+            } else {
+                sec_bytes.extend_from_slice(&size_u32.to_le_bytes());
+            }
+            let mut lsda_field = None;
+            if has_lsda {
+                uleb(sec_bytes, conventions.pointer_bytes);
+                lsda_field = Some(sec_bytes.len() - start);
+                sec_bytes.resize(sec_bytes.len() + conventions.pointer_bytes as usize, 0);
+            } else {
+                sec_bytes.push(0);
+            }
+            sec_bytes.extend_from_slice(entry);
+            finish_entry_at(sec_bytes, start, conventions.pointer_bytes as usize);
+            let at = fde_at;
             let (begin, begin_addend) = local_alias(object, frame.function, aliases);
             object.add_relocation(
-                eh_frame,
+                eh_sec,
                 Relocation {
                     offset_bytes: at + begin_field as u64,
                     symbol: begin,
@@ -841,7 +1157,7 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
             if let (Some(lsda), Some(field)) = (frame.lsda, lsda_field) {
                 let (lsda_sym, lsda_addend) = local_alias(object, lsda, aliases);
                 object.add_relocation(
-                    eh_frame,
+                    eh_sec,
                     Relocation {
                         offset_bytes: at + field as u64,
                         symbol: lsda_sym,

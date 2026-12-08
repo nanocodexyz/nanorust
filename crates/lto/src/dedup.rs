@@ -170,11 +170,7 @@ fn is_rodata_participant(data: &Data, linkage: Linkage, live: bool) -> bool {
     if !live || data.mutable || data.tls || data.section.is_some() || data.init.is_none() {
         return false;
     }
-    match linkage {
-        Linkage::Local => matches!(data.visibility, Visibility::Hidden | Visibility::Default),
-        Linkage::Export => data.visibility == Visibility::Hidden,
-        _ => false,
-    }
+    matches!(linkage, Linkage::Local | Linkage::Export)
 }
 
 #[inline]
@@ -187,11 +183,7 @@ fn is_func_participant(func: &Function, live: bool) -> bool {
     if !live {
         return false;
     }
-    match func.linkage {
-        Linkage::Local => true,
-        Linkage::Export => func.visibility == Visibility::Hidden,
-        _ => false,
-    }
+    matches!(func.linkage, Linkage::Local | Linkage::Export)
 }
 
 #[inline]
@@ -199,22 +191,32 @@ fn can_eliminate_func(func: &Function, pinned: bool, addr_taken: bool) -> bool {
     !pinned && !addr_taken && func.linkage == Linkage::Local
 }
 
+#[inline]
+fn is_all_zeros(bytes: &[u8]) -> bool {
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    chunks.iter().all(|c| *c == [0u8; 8]) && rest.iter().all(|&b| b == 0)
+}
+
 fn hash_data_base(data: &Data) -> (Key, bool) {
     let mut sink = StreamDigest::new();
-    sink.u32(data.align);
+    sink.push_u64(u64::from(data.align));
     let mut has_relocs = false;
     match &data.init {
-        None => sink.u8(0),
+        None => sink.push_u64(0),
         Some(DataInit::Zeros(len)) => {
-            sink.u8(1);
-            sink.u64(*len);
+            sink.push_u64(1);
+            sink.push_u64(*len);
         }
         Some(DataInit::Bytes { bytes, relocs }) => {
-            sink.u8(2);
-            sink.u64(bytes.len() as u64);
-            sink.write(bytes);
-            sink.u64(relocs.len() as u64);
-            has_relocs = !relocs.is_empty();
+            if relocs.is_empty() && is_all_zeros(bytes) {
+                sink.push_u64(1);
+                sink.push_u64(bytes.len() as u64);
+            } else {
+                sink.push_u64(2 | ((relocs.len() as u64) << 8));
+                sink.push_u64(bytes.len() as u64);
+                sink.write(bytes);
+                has_relocs = !relocs.is_empty();
+            }
         }
     }
     (sink.finish_key(), has_relocs)
@@ -228,20 +230,15 @@ fn hash_data_with_base(base: Key, data: &Data, func_alias: &[FuncId], data_alias
         return base;
     }
     let mut sink = StreamDigest::new();
-    sink.write(&base.to_bytes());
+    sink.push_u64(base.0[0]);
+    sink.push_u64(base.0[1]);
     for reloc in relocs {
-        sink.u32(reloc.offset);
-        sink.u64(reloc.addend as u64);
-        match resolve_sym(reloc.target, func_alias, data_alias) {
-            SymbolRef::Func(f) => {
-                sink.u8(0);
-                sink.u32(f.0);
-            }
-            SymbolRef::Data(d) => {
-                sink.u8(1);
-                sink.u32(d.0);
-            }
-        }
+        let (tag, id) = match resolve_sym(reloc.target, func_alias, data_alias) {
+            SymbolRef::Func(f) => (0u64, f.0),
+            SymbolRef::Data(d) => (1u64, d.0),
+        };
+        sink.push_u64(u64::from(reloc.offset) | (tag << 32) | (u64::from(id) << 33));
+        sink.push_u64(reloc.addend as u64);
     }
     sink.finish_key()
 }
@@ -252,6 +249,10 @@ fn data_equal_canonical(a: &Data, b: &Data, func_alias: &[FuncId], data_alias: &
     }
     match (&a.init, &b.init) {
         (Some(DataInit::Zeros(la)), Some(DataInit::Zeros(lb))) => la == lb,
+        (Some(DataInit::Zeros(la)), Some(DataInit::Bytes { bytes: bb, relocs: rb }))
+        | (Some(DataInit::Bytes { bytes: bb, relocs: rb }), Some(DataInit::Zeros(la))) => {
+            rb.is_empty() && *la == bb.len() as u64 && is_all_zeros(bb)
+        }
         (Some(DataInit::Bytes { bytes: ba, relocs: ra }), Some(DataInit::Bytes { bytes: bb, relocs: rb })) => {
             if ba != bb || ra.len() != rb.len() {
                 return false;
@@ -375,9 +376,12 @@ fn dedup_rodata(
                     let mut merged_into = None;
                     for &rep_u32 in reps.iter() {
                         let rep = rep_u32 as usize;
-                        if data_equal_canonical(datas.get(rep), datas.get(cand), func_alias, data_alias)
-                            && !image_callers.intersects(rep, cand)
-                        {
+                        let rep_local = datas.linkage(rep) == Linkage::Local || datas.get(rep).visibility == Visibility::Hidden;
+                        let cand_local = datas.linkage(cand) == Linkage::Local || datas.get(cand).visibility == Visibility::Hidden;
+                        if (!image_callers.is_empty(cand) && rep_local != cand_local) || image_callers.intersects(rep, cand) {
+                            continue;
+                        }
+                        if data_equal_canonical(datas.get(rep), datas.get(cand), func_alias, data_alias) {
                             merged_into = Some(rep);
                             break;
                         }
@@ -442,11 +446,11 @@ fn compute_func_addr_taken(
 
 fn hash_func_base(func: &Function, info: &FuncDedupInfo<'_>) -> (Key, bool) {
     let mut sink = StreamDigest::new();
-    sink.write(&info.body_hash.to_bytes());
-    sink.u64(func.target_features);
-    sink.u8(u8::from(func.cold));
+    sink.push_u64(info.body_hash.0[0]);
+    sink.push_u64(info.body_hash.0[1]);
+    sink.push_u64(func.target_features);
+    sink.push_u64(u64::from(func.cold) | ((info.refs.len() as u64) << 8));
     func.sig.hash(&mut sink);
-    sink.u64(info.refs.len() as u64);
     (sink.finish_key(), !info.refs.is_empty())
 }
 
@@ -455,20 +459,19 @@ fn hash_func_with_base(base: Key, self_idx: u32, info: &FuncDedupInfo<'_>, func_
         return base;
     }
     let mut sink = StreamDigest::new();
-    sink.write(&base.to_bytes());
+    sink.push_u64(base.0[0]);
+    sink.push_u64(base.0[1]);
     for (&sym, &taken) in info.refs.iter().zip(info.addr_taken.iter()) {
-        sink.u8(u8::from(taken));
+        let t = u64::from(taken);
         match resolve_sym(sym, func_alias, data_alias) {
             SymbolRef::Func(f) if f.0 == self_idx => {
-                sink.u8(2);
+                sink.push_u64(t | (2 << 1));
             }
             SymbolRef::Func(f) => {
-                sink.u8(0);
-                sink.u32(f.0);
+                sink.push_u64(t | (u64::from(f.0) << 32));
             }
             SymbolRef::Data(d) => {
-                sink.u8(1);
-                sink.u32(d.0);
+                sink.push_u64(t | (1 << 1) | (u64::from(d.0) << 32));
             }
         }
     }
@@ -606,7 +609,9 @@ fn dedup_funcs(
                         if image_callers.intersects(rep, cand) {
                             continue;
                         }
-                        if !image_callers.is_empty(cand) && !image_callers.is_empty(rep) && rep_info.is_image != cand_info.is_image {
+                        let rep_local = funcs[rep].linkage == Linkage::Local || funcs[rep].visibility == Visibility::Hidden;
+                        let cand_local = funcs[cand].linkage == Linkage::Local || funcs[cand].visibility == Visibility::Hidden;
+                        if !image_callers.is_empty(cand) && rep_local != cand_local {
                             continue;
                         }
                         merged_into = Some(rep);

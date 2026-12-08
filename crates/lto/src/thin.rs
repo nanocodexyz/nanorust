@@ -19,12 +19,14 @@ pub const THIN_FLAG_IS_PANIC: u8 = 1 << 3;
 pub const THIN_FLAG_IS_PURE: u8 = 1 << 4;
 pub const THIN_FLAG_HAS_BODY: u8 = 1 << 5;
 pub const THIN_FLAG_IS_LEAF: u8 = 1 << 6;
+pub const THIN_FLAG_IS_WRAPPER: u8 = 1 << 7;
 
-const THIN_COST_NORMAL_MAX: u32 = 80;
+const THIN_COST_NORMAL_MAX: u32 = 84;
 const THIN_COST_HINT_MAX: u32 = 128;
 const THIN_COST_ALWAYS_MAX: u32 = 192;
 const THIN_COST_SPEC_MAX: u32 = 192;
-const THIN_SMALL_INSTS_MAX: u32 = 16;
+const THIN_SMALL_INSTS_MAX: u32 = 20;
+const THIN_WRAPPER_INSTS_MAX: u32 = 14;
 const THIN_COLD_INSTS_MAX: u32 = 8;
 const THIN_SLOTS_BYTES_MAX: u32 = 256;
 const THIN_CALLER_GROWTH_MAX: u32 = 320;
@@ -37,12 +39,14 @@ const THIN_EXTRACT_CHUNK: usize = 128;
 const NO_SUMMARY: u32 = u32::MAX;
 
 const BONUS_CONST_ARG: u32 = 16;
-const BONUS_FUNC_ARG: u32 = 40;
+const BONUS_CONST_BRANCH_ARG: u32 = 32;
+const BONUS_FUNC_ARG: u32 = 48;
 const BONUS_DATA_ARG: u32 = 24;
-const BONUS_LOOP_SITE: u32 = 24;
+const BONUS_LOOP_SITE: u32 = 28;
 const BONUS_SINGLE_CALLER: u32 = 32;
 const BONUS_HINT: u32 = 32;
-const BONUS_LEAF: u32 = 16;
+const BONUS_LEAF: u32 = 18;
+const BONUS_WRAPPER: u32 = 28;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RetInfo {
@@ -509,7 +513,7 @@ fn analyze_body_properties(
     let mut const_param_mask = 0u64;
     let mut has_return = false;
     let mut is_pure = true;
-    let mut has_call = false;
+    let mut call_count = 0u32;
 
     for (ord, &block) in body.layout.iter().enumerate() {
         let bdata = &body.blocks[block.index()];
@@ -585,7 +589,7 @@ fn analyze_body_properties(
                 }
                 InstData::Call { callee, args } | InstData::Invoke { callee, args, .. } => {
                     is_pure = false;
-                    has_call = true;
+                    call_count = call_count.saturating_add(1);
                     if let Callee::Indirect(_) = callee {
                         flags |= THIN_FLAG_HAS_INDIRECT_CALL;
                         let slice = body.list(args);
@@ -629,8 +633,10 @@ fn analyze_body_properties(
     if is_pure && has_return {
         flags |= THIN_FLAG_IS_PURE;
     }
-    if !has_call {
+    if call_count == 0 {
         flags |= THIN_FLAG_IS_LEAF;
+    } else if call_count == 1 && body.layout.len() == 1 && placed_insts <= THIN_WRAPPER_INSTS_MAX && has_return && !func.cold {
+        flags |= THIN_FLAG_IS_WRAPPER;
     }
 
     let ret_info =
@@ -1546,6 +1552,7 @@ struct InlineScratch {
     pred_from: Vec<u32>,
     pred_next: Vec<u32>,
     loop_work: Vec<u32>,
+    backedges: Vec<(u32, u32)>,
     val_map: Vec<Value>,
     block_map: Vec<Block>,
     slot_map: Vec<StackSlot>,
@@ -1626,7 +1633,7 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
     scratch.dfs_state[entry as usize] = 1;
     scratch.dfs_stack.push((entry, 0));
 
-    let mut backedges: Vec<(u32, u32)> = Vec::new();
+    scratch.backedges.clear();
     while let Some((u, step)) = scratch.dfs_stack.pop() {
         let mut next_succ: Option<u32> = None;
         let next_step = step + 1;
@@ -1670,7 +1677,7 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
                     scratch.dfs_stack.push((v, 0));
                 }
                 1 => {
-                    backedges.push((u, v));
+                    scratch.backedges.push((u, v));
                 }
                 _ => {}
             }
@@ -1679,7 +1686,8 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
         }
     }
 
-    for (latch, header) in backedges {
+    for idx in 0..scratch.backedges.len() {
+        let (latch, header) = scratch.backedges[idx];
         scratch.in_loop[header as usize] = true;
         if latch == header {
             continue;
@@ -1975,10 +1983,18 @@ fn should_inline_site(
     if (summary.flags & THIN_FLAG_IS_LEAF) != 0 && !callee_func.cold {
         budget = budget.saturating_add(BONUS_LEAF);
     }
+    if (summary.flags & THIN_FLAG_IS_WRAPPER) != 0 && !callee_func.cold {
+        budget = budget.saturating_add(BONUS_WRAPPER);
+    }
     if in_loop && !cold_block && !callee_func.cold {
         budget = budget.saturating_add(BONUS_LOOP_SITE);
     }
     if summary.const_param_mask != 0 {
+        let int_bonus = if (summary.flags & THIN_FLAG_HAS_CONST_BRANCH) != 0 {
+            BONUS_CONST_BRANCH_ARG
+        } else {
+            BONUS_CONST_ARG
+        };
         for (i, &arg) in args.iter().take(64).enumerate() {
             if (summary.const_param_mask & (1u64 << i)) == 0 {
                 continue;
@@ -1986,7 +2002,7 @@ fn should_inline_site(
             match known[arg.index()] {
                 KnownVal::Func(_) => budget = budget.saturating_add(BONUS_FUNC_ARG),
                 KnownVal::Data(_, _) => budget = budget.saturating_add(BONUS_DATA_ARG),
-                KnownVal::Int(_, _) => budget = budget.saturating_add(BONUS_CONST_ARG),
+                KnownVal::Int(_, _) => budget = budget.saturating_add(int_bonus),
                 _ => {}
             }
         }
@@ -2511,12 +2527,9 @@ fn splice_callee(
 
     scratch.new_blocks.clear();
     for &b in &callee.layout {
-        let mapped = scratch.block_map[b.index()];
-        if !caller.layout.contains(&mapped) {
-            scratch.new_blocks.push(mapped);
-        }
+        scratch.new_blocks.push(scratch.block_map[b.index()]);
     }
-    if invoke_targets.is_none() && !caller.layout.contains(&cont_block) {
+    if invoke_targets.is_none() {
         scratch.new_blocks.push(cont_block);
     }
     caller
@@ -2546,12 +2559,11 @@ fn inline_into_body(
     let mut current_insts = initial_insts;
     let growth_limit = initial_insts.saturating_add(THIN_CALLER_GROWTH_MAX).min(THIN_CALLER_TOTAL_MAX);
 
-    compute_loop_blocks(body, scratch);
+    let mut loops_computed = false;
     let mut layout_idx = 0usize;
     while layout_idx < body.layout.len() {
         let block = body.layout[layout_idx];
         let cold_block = body.blocks[block.index()].cold;
-        let in_loop = scratch.in_loop.get(block.index()).copied().unwrap_or(false);
         let mut pos = 0usize;
         while pos < body.blocks[block.index()].insts.len() {
             let inst = body.blocks[block.index()].insts[pos];
@@ -2596,6 +2608,11 @@ fn inline_into_body(
             for &v in body.list(args_list) {
                 scratch.args_vec.push(body.resolve(v));
             }
+            if !loops_computed {
+                compute_loop_blocks(body, scratch);
+                loops_computed = true;
+            }
+            let in_loop = scratch.in_loop.get(block.index()).copied().unwrap_or(false);
             let single_caller = call_counts.get(callee_id.index()).copied().unwrap_or(0) == 1;
             if !should_inline_site(
                 callee_func,
@@ -2755,7 +2772,7 @@ fn collect_specialization_sites(
     scratch: &mut InlineScratch,
     out: &mut Vec<SpecSite>,
 ) {
-    mark_used_values(body, &mut scratch.used_vals);
+    let mut used_marked = false;
     for &b in &body.layout {
         if body.blocks[b.index()].cold {
             continue;
@@ -2831,10 +2848,16 @@ fn collect_specialization_sites(
                 }
             }
             let results = body.inst_results(inst);
-            let drop_return = callee_func.sig.returns.len() == 1
-                && callee_func.sig.returns[0].kind != ParamKind::Sret
-                && results.len() == 1
-                && !scratch.used_vals[results[0].index()];
+            let drop_return =
+                if callee_func.sig.returns.len() == 1 && callee_func.sig.returns[0].kind != ParamKind::Sret && results.len() == 1 {
+                    if !used_marked {
+                        mark_used_values(body, &mut scratch.used_vals);
+                        used_marked = true;
+                    }
+                    !scratch.used_vals[results[0].index()]
+                } else {
+                    false
+                };
 
             let worthwhile = !fixed.is_empty() || (summary.cost >= 12 && (drop_params != 0 || drop_return));
             if !worthwhile {
@@ -3153,6 +3176,15 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     let own_count = own_func_ids.len();
 
     let process_one = |pos: usize, body: &mut Body, scratch: &mut InlineScratch| -> (usize, usize, bool, Vec<SpecSite>) {
+        let has_call = body.layout.iter().any(|&b| {
+            body.blocks[b.index()]
+                .insts
+                .iter()
+                .any(|&i| matches!(body.insts[i.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+        });
+        if !has_call {
+            return (0, 0, false, Vec::new());
+        }
         let fid = own_func_ids[pos].index();
         let caller_func = &funcs_ref[fid];
         let mut total_inlined = 0usize;
