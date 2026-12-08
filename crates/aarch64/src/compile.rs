@@ -162,7 +162,11 @@ impl Compiler {
             return unsupported(format!("encoding: {error}"));
         }
         let emitted = &self.emitted;
-        let mut call_sites = Vec::new();
+        let mut call_sites = if lowered.has_landing_pads {
+            Vec::with_capacity(emitted.calls.len())
+        } else {
+            Vec::new()
+        };
         if lowered.has_landing_pads {
             for &(start, end, pad) in &emitted.calls {
                 let landing_pad = if pad == LANDING_PAD_NONE {

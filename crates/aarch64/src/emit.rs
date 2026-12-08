@@ -1456,7 +1456,7 @@ fn fill_block_order(func: &MachFunction<MInst>, out: &mut Emitted) {
             out.cold[index] = true;
         }
     }
-    for _ in 0..8 {
+    for _ in 0..count {
         let mut changed = false;
         for index in (1..count).rev() {
             if out.cold[index] {
@@ -1595,11 +1595,7 @@ pub fn emit_function(
             assert!(cursor == pregs.len(), "operand order is stable");
             let has_after_edit = inst_edits.iter().any(|e| e.after);
             let mut paired = false;
-            if !has_after_edit
-                && inst + 1 < block.insts_end
-                && !allocation.inst_edits(inst + 1).iter().any(|e| !e.after)
-                && let Some(first) = pair_mem_of(&physical, pregs, frame)
-            {
+            if !has_after_edit && inst + 1 < block.insts_end && !allocation.inst_edits(inst + 1).iter().any(|e| !e.after) {
                 let mut next_phys = func.insts[(inst + 1) as usize];
                 let next_pregs = allocation.inst_pregs(inst + 1);
                 let mut nc = 0usize;
@@ -1607,10 +1603,34 @@ pub fn emit_function(
                     *reg = Reg::Physical(next_pregs[nc]);
                     nc += 1;
                 });
-                if let Some(second) = pair_mem_of(&next_phys, next_pregs, frame)
+                if let Some(first) = pair_mem_of(&physical, pregs, frame)
+                    && let Some(second) = pair_mem_of(&next_phys, next_pregs, frame)
                     && let Some(pair_inst) = combine_pair(first, second)
                 {
-                    emitter.put(pair_inst)?;
+                    let mut final_inst = pair_inst;
+                    if inst + 2 < block.insts_end
+                        && !allocation.inst_edits(inst + 1).iter().any(|e| e.after)
+                        && !allocation.inst_edits(inst + 2).iter().any(|e| !e.after)
+                    {
+                        let mut third_phys = func.insts[(inst + 2) as usize];
+                        let third_pregs = allocation.inst_pregs(inst + 2);
+                        let mut tc = 0usize;
+                        third_phys.visit(&mut |reg, _| {
+                            *reg = Reg::Physical(third_pregs[tc]);
+                            tc += 1;
+                        });
+                        if let Some(post_pair) = combine_pair_post_index(pair_inst, &third_phys, third_pregs) {
+                            final_inst = post_pair;
+                            inst += 1;
+                        }
+                    }
+                    emitter.put(final_inst)?;
+                    inst += 1;
+                    paired = true;
+                } else if let Some(fused_mem) = combine_post_index(&physical, pregs, &next_phys, next_pregs)
+                    .or_else(|| combine_pre_index(&physical, pregs, &next_phys, next_pregs))
+                {
+                    emitter.put(fused_mem)?;
                     inst += 1;
                     paired = true;
                 }
@@ -1755,6 +1775,127 @@ fn combine_pair(a: PairMem, b: PairMem) -> Option<Inst> {
         base: a.base,
         offset: base_off as i16,
         mode: PairMode::Offset,
+    })
+}
+
+fn zero_offset_mem(inst: &MInst, pregs: &[PReg]) -> Option<(MemOp, Hw, Hw)> {
+    let MInst::Op { inst, .. } = *inst else {
+        return None;
+    };
+    let Inst::Mem { op, rt, addr } = map_regs(&inst, &mut |placeholder| hw(pregs[placeholder.number() as usize])) else {
+        return None;
+    };
+    let base = match addr {
+        Addr::Scaled { base, offset: 0 } | Addr::Unscaled { base, offset: 0 } => base,
+        _ => return None,
+    };
+    if base.is_sp() || base.is_zr() || base.is_vector() {
+        return None;
+    }
+    Some((op, rt, base))
+}
+
+fn base_step_imm(inst: &MInst, pregs: &[PReg]) -> Option<(Hw, i64)> {
+    let MInst::Op { inst, .. } = *inst else {
+        return None;
+    };
+    let Inst::AddImm {
+        op,
+        flags: false,
+        size: Size::X,
+        rd,
+        rn,
+        imm12,
+        shift12: false,
+    } = map_regs(&inst, &mut |placeholder| hw(pregs[placeholder.number() as usize]))
+    else {
+        return None;
+    };
+    if rd != rn || rd.is_sp() || rd.is_zr() || rd.is_vector() || imm12 == 0 {
+        return None;
+    }
+    let delta = match op {
+        AddOp::Add => i64::from(imm12),
+        AddOp::Sub => -i64::from(imm12),
+    };
+    Some((rd, delta))
+}
+
+fn combine_post_index(first: &MInst, first_pregs: &[PReg], second: &MInst, second_pregs: &[PReg]) -> Option<Inst> {
+    let (op, rt, base) = zero_offset_mem(first, first_pregs)?;
+    let (step_reg, delta) = base_step_imm(second, second_pregs)?;
+    if step_reg != base || !(-256..=255).contains(&delta) {
+        return None;
+    }
+    if !op.info().vector && rt == base {
+        return None;
+    }
+    Some(Inst::Mem {
+        op,
+        rt,
+        addr: Addr::PostIndex {
+            base,
+            offset: delta as i16,
+        },
+    })
+}
+
+fn combine_pre_index(first: &MInst, first_pregs: &[PReg], second: &MInst, second_pregs: &[PReg]) -> Option<Inst> {
+    let (step_reg, delta) = base_step_imm(first, first_pregs)?;
+    let (op, rt, base) = zero_offset_mem(second, second_pregs)?;
+    if step_reg != base || !(-256..=255).contains(&delta) {
+        return None;
+    }
+    if !op.info().vector && rt == base {
+        return None;
+    }
+    Some(Inst::Mem {
+        op,
+        rt,
+        addr: Addr::PreIndex {
+            base,
+            offset: delta as i16,
+        },
+    })
+}
+
+fn combine_pair_post_index(pair: Inst, next: &MInst, next_pregs: &[PReg]) -> Option<Inst> {
+    let Inst::Pair {
+        op,
+        class,
+        rt,
+        rt2,
+        base,
+        offset: 0,
+        mode: PairMode::Offset,
+    } = pair
+    else {
+        return None;
+    };
+    if base.is_sp() || base.is_zr() || base.is_vector() {
+        return None;
+    }
+    let (step_reg, delta) = base_step_imm(next, next_pregs)?;
+    let step = match class {
+        PairClass::W | PairClass::S => 4i64,
+        PairClass::X | PairClass::D => 8i64,
+        PairClass::Q => 16i64,
+    };
+    if step_reg != base || delta % step != 0 || !(-64..=63).contains(&(delta / step)) {
+        return None;
+    }
+    let vector = matches!(class, PairClass::S | PairClass::D | PairClass::Q);
+    if !vector && (rt == base || rt2 == base) {
+        return None;
+    }
+    Some(Inst::Pair {
+        op,
+        class,
+        rt,
+        rt2,
+        base,
+        offset: delta as i16,
+        mode: PairMode::PostIndex,
     })
 }
 

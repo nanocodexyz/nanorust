@@ -8,7 +8,7 @@ use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, use_, v, x};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{
-    AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, Inst as IrInst, InstData, IntCC, OverflowOp, RmwOp, Signature, SymbolRef, Type,
+    AbiParam, AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, Inst as IrInst, InstData, IntCC, OverflowOp, RmwOp, SymbolRef, Type,
     UnaryOp, Value,
 };
 
@@ -1106,9 +1106,28 @@ impl Lower<'_> {
     }
 
     fn libcall(&mut self, name: &'static str, params: &[Type], returns: &[Type], args: &[Value], results: Option<IrInst>) -> Lowered<()> {
-        let sig = Signature::new(params, returns);
+        const MAX_LIBCALL_PARAMS: usize = 6;
+        const MAX_LIBCALL_RETURNS: usize = 2;
+        assert!(params.len() <= MAX_LIBCALL_PARAMS);
+        assert!(returns.len() <= MAX_LIBCALL_RETURNS);
+        let mut param_buf = [AbiParam::new(Type::I64); MAX_LIBCALL_PARAMS];
+        for (slot, &ty) in param_buf.iter_mut().zip(params.iter()) {
+            *slot = AbiParam::new(ty);
+        }
+        let mut ret_buf = [AbiParam::new(Type::I64); MAX_LIBCALL_RETURNS];
+        for (slot, &ty) in ret_buf.iter_mut().zip(returns.iter()) {
+            *slot = AbiParam::new(ty);
+        }
         let symbol = self.extern_symbol(name);
-        self.emit_call(CallTarget::Symbol(symbol), &sig, args, results)
+        self.emit_call_parts(
+            CallTarget::Symbol(symbol),
+            &param_buf[..params.len()],
+            &ret_buf[..returns.len()],
+            None,
+            args,
+            results,
+            crate::minst::LANDING_PAD_NONE,
+        )
     }
 
     fn lower_unary(&mut self, inst: IrInst, op: UnaryOp, arg: Value) -> Lowered<()> {
@@ -1652,6 +1671,38 @@ impl Lower<'_> {
                         dst,
                         lhs,
                         rhs,
+                    );
+                    return Ok(());
+                }
+                Fused::Bitfield {
+                    op: bf_op,
+                    src,
+                    immr,
+                    imms,
+                } => {
+                    let src = self.get_one(src)?;
+                    self.bitfield(bf_op, size, dst, src, immr, imms);
+                    return Ok(());
+                }
+                Fused::BitfieldInsert {
+                    dst: base_val,
+                    src,
+                    immr,
+                    imms,
+                } => {
+                    let base = self.get_one(base_val)?;
+                    let src = self.get_one(src)?;
+                    self.copy(RegClass::Int, dst, base);
+                    self.op(
+                        Inst::Bitfield {
+                            op: BitfieldOp::Bfm,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            immr,
+                            imms,
+                        },
+                        &[crate::minst::mod_(dst), use_(src)],
                     );
                     return Ok(());
                 }
@@ -3087,7 +3138,8 @@ impl Lower<'_> {
     }
 
     fn lower_switch(&mut self, arg: Value, table: nanorust_ir::JumpTable) -> Lowered<()> {
-        let data = self.body.jump_tables[table.index()].clone();
+        let body = self.body;
+        let data = &body.jump_tables[table.index()];
         let ty = self.value_type(arg);
         if ty == Type::I128 {
             return self.lower_wide_switch(arg, data);
@@ -3270,9 +3322,9 @@ impl Lower<'_> {
             (false, Type::F32) => "__fixunssfti",
             (false, _) => "__fixunsdfti",
         };
-        let sig = Signature::new(&[from], &[Type::I128]);
+        let params = [AbiParam::new(from)];
         let symbol = self.extern_symbol(name);
-        let uses = self.call_args(&sig, &[arg])?;
+        let uses = self.call_args_parts(&params, None, &[arg])?;
         let mut defs = nanorust_codegen::PRegSet::EMPTY;
         defs.insert(crate::minst::int_preg(0));
         defs.insert(crate::minst::int_preg(1));
@@ -3384,7 +3436,7 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn lower_wide_switch(&mut self, arg: Value, data: nanorust_ir::JumpTableData) -> Lowered<()> {
+    fn lower_wide_switch(&mut self, arg: Value, data: &nanorust_ir::JumpTableData) -> Lowered<()> {
         let (lo, hi) = self.get_two(arg)?;
         let count = data.cases.len();
         for (index, (case, call)) in data.cases.iter().enumerate() {

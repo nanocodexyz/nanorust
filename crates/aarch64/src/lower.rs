@@ -167,6 +167,18 @@ pub enum Fused {
         rm: Value,
         invert: bool,
     },
+    Bitfield {
+        op: BitfieldOp,
+        src: Value,
+        immr: u8,
+        imms: u8,
+    },
+    BitfieldInsert {
+        dst: Value,
+        src: Value,
+        immr: u8,
+        imms: u8,
+    },
 }
 
 #[derive(Default)]
@@ -426,11 +438,12 @@ impl<'a> Lower<'a> {
                 };
                 let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64AbsorbsSharedAdd);
                 if let Some((addr, offset)) = folded
-                    && (planted || lower.use_count(addr) == 1 && lower.offset_fold(addr, i64::from(offset)).is_some())
                     && let Some(InstData::Binary {
-                        op: nanorust_ir::BinaryOp::Iadd,
+                        op: op @ (nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub),
                         ..
                     }) = lower.defining(addr)
+                    && ((planted && *op == nanorust_ir::BinaryOp::Iadd)
+                        || (lower.use_count(addr) == 1 && lower.offset_fold(addr, i64::from(offset)).is_some()))
                     && let ValueDef::Result(add, 0) = body.values[body.resolve(addr).index()].def
                 {
                     lower.absorbed[add.index()] = true;
@@ -538,6 +551,54 @@ impl<'a> Lower<'a> {
                                         prod,
                                         Fused::CondSelOp {
                                             op: crate::inst::CselOp::Csinc,
+                                            cond: args[0],
+                                            rn: other,
+                                            rm: base,
+                                            invert,
+                                        },
+                                    ))
+                                }
+                                InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Isub,
+                                    args: [a, b],
+                                } if lower.const_of(b).is_some_and(|imm| imm & ty.mask() == ty.mask()) => Some((
+                                    prod,
+                                    Fused::CondSelOp {
+                                        op: crate::inst::CselOp::Csinc,
+                                        cond: args[0],
+                                        rn: other,
+                                        rm: a,
+                                        invert,
+                                    },
+                                )),
+                                InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Isub,
+                                    args: [a, b],
+                                } if lower.const_of(a).is_some_and(|imm| imm & ty.mask() == 0) => Some((
+                                    prod,
+                                    Fused::CondSelOp {
+                                        op: crate::inst::CselOp::Csneg,
+                                        cond: args[0],
+                                        rn: other,
+                                        rm: b,
+                                        invert,
+                                    },
+                                )),
+                                InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Bxor,
+                                    args: [a, b],
+                                } => {
+                                    let base = if lower.const_of(b).is_some_and(|imm| imm & ty.mask() == ty.mask()) {
+                                        Some(a)
+                                    } else if lower.const_of(a).is_some_and(|imm| imm & ty.mask() == ty.mask()) {
+                                        Some(b)
+                                    } else {
+                                        None
+                                    }?;
+                                    Some((
+                                        prod,
+                                        Fused::CondSelOp {
+                                            op: crate::inst::CselOp::Csinv,
                                             cond: args[0],
                                             rn: other,
                                             rm: base,
@@ -915,48 +976,308 @@ impl<'a> Lower<'a> {
                         }
                     }
                     nanorust_ir::BinaryOp::Band | nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Bxor => {
-                        let (normal, inverted) = match op {
-                            nanorust_ir::BinaryOp::Band => (LogicOp::And, LogicOp::Bic),
-                            nanorust_ir::BinaryOp::Bor => (LogicOp::Orr, LogicOp::Orn),
-                            _ => (LogicOp::Eor, LogicOp::Eon),
+                        let bits = ty.bits() as u8;
+                        let mask_all = ty.mask();
+                        let const_shift = |v: Value| -> Option<u8> {
+                            let imm = lower.const_of(v)?;
+                            let s = (imm % u128::from(bits)) as u8;
+                            (s > 0 && s < bits).then_some(s)
                         };
-                        let mut matched = None;
-                        for (lhs, rhs) in [(args[0], args[1]), (args[1], args[0])] {
-                            if let Some(prod) = can_absorb(&lower, rhs)
-                                && let InstData::Unary {
-                                    op: nanorust_ir::UnaryOp::Bnot,
-                                    arg,
-                                } = body.insts[prod.index()]
-                            {
-                                matched = Some((
-                                    prod,
-                                    Fused::LogicShifted {
-                                        op: inverted,
-                                        lhs,
-                                        rhs: arg,
-                                        shift: Shift::Lsl,
-                                        amount: 0,
-                                    },
-                                ));
-                                break;
+                        let low_width = |m: u128| -> Option<u8> {
+                            let m = m & mask_all;
+                            if m == 0 || (m & (m + 1)) != 0 {
+                                return None;
                             }
-                            if let Some((prod, inner, shift, amount)) = shift_of(&lower, rhs, true) {
-                                matched = Some((
-                                    prod,
-                                    Fused::LogicShifted {
-                                        op: normal,
-                                        lhs,
-                                        rhs: inner,
-                                        shift,
-                                        amount,
-                                    },
-                                ));
-                                break;
+                            let w = m.trailing_ones() as u8;
+                            (w >= 1 && w < bits).then_some(w)
+                        };
+                        let band_const = |prod: IrInst| -> Option<(Value, u128)> {
+                            let InstData::Binary {
+                                op: nanorust_ir::BinaryOp::Band,
+                                args: [a, b],
+                            } = body.insts[prod.index()]
+                            else {
+                                return None;
+                            };
+                            if let Some(imm) = lower.const_of(b) {
+                                Some((a, imm & mask_all))
+                            } else {
+                                lower.const_of(a).map(|imm| (b, imm & mask_all))
+                            }
+                        };
+
+                        let mut fused_bf = false;
+                        if op == nanorust_ir::BinaryOp::Band && wide_int {
+                            for (val, mask_val) in [(args[0], args[1]), (args[1], args[0])] {
+                                if let Some(mask_raw) = lower.const_of(mask_val)
+                                    && let Some(width) = low_width(mask_raw)
+                                    && let Some(prod) = can_absorb(&lower, val)
+                                    && let InstData::Binary {
+                                        op: nanorust_ir::BinaryOp::Ushr,
+                                        args: [src, sh],
+                                    } = body.insts[prod.index()]
+                                    && let Some(lsb) = const_shift(sh)
+                                {
+                                    let w = width.min(bits - lsb);
+                                    lower.absorbed[prod.index()] = true;
+                                    lower.fused[inst.index()] = Some(Fused::Bitfield {
+                                        op: BitfieldOp::Ubfm,
+                                        src,
+                                        immr: lsb,
+                                        imms: lsb + w - 1,
+                                    });
+                                    fused_bf = true;
+                                    break;
+                                }
+                            }
+                        } else if op == nanorust_ir::BinaryOp::Bor && wide_int {
+                            for (lhs, rhs) in [(args[0], args[1]), (args[1], args[0])] {
+                                let Some(dst_and) = can_absorb(&lower, lhs) else {
+                                    continue;
+                                };
+                                let Some((dst_val, clear)) = band_const(dst_and) else {
+                                    continue;
+                                };
+                                let field_mask = (!clear) & mask_all;
+                                if field_mask == 0 || field_mask == mask_all {
+                                    continue;
+                                }
+                                let lsb = field_mask.trailing_zeros() as u8;
+                                let shifted = field_mask >> lsb;
+                                if (shifted & (shifted + 1)) != 0 {
+                                    continue;
+                                }
+                                let width = shifted.trailing_ones() as u8;
+                                if width == 0 || width >= bits || lsb + width > bits {
+                                    continue;
+                                }
+                                let low_mask = (1u128 << width) - 1;
+                                let Some(rhs_prod) = can_absorb(&lower, rhs) else {
+                                    continue;
+                                };
+                                if rhs_prod == dst_and {
+                                    continue;
+                                }
+                                let mut insert_match: Option<(Value, u8, u8, Option<IrInst>)> = None;
+                                if lsb > 0 {
+                                    let immr = bits - lsb;
+                                    let imms = width - 1;
+                                    match body.insts[rhs_prod.index()] {
+                                        InstData::Binary {
+                                            op: nanorust_ir::BinaryOp::Ishl,
+                                            args: [inner, sh],
+                                        } if const_shift(sh) == Some(lsb) => {
+                                            if lsb + width == bits {
+                                                insert_match = Some((inner, immr, imms, None));
+                                            } else if let Some(src_and) = can_absorb(&lower, inner)
+                                                && src_and != dst_and
+                                                && src_and != rhs_prod
+                                                && let Some((src, m)) = band_const(src_and)
+                                                && m == low_mask
+                                            {
+                                                insert_match = Some((src, immr, imms, Some(src_and)));
+                                            }
+                                        }
+                                        _ => {
+                                            if let Some((inner, m)) = band_const(rhs_prod)
+                                                && m == field_mask
+                                                && let Some(sh_inst) = can_absorb(&lower, inner)
+                                                && sh_inst != dst_and
+                                                && sh_inst != rhs_prod
+                                                && let InstData::Binary {
+                                                    op: nanorust_ir::BinaryOp::Ishl,
+                                                    args: [src, sh],
+                                                } = body.insts[sh_inst.index()]
+                                                && const_shift(sh) == Some(lsb)
+                                            {
+                                                insert_match = Some((src, immr, imms, Some(sh_inst)));
+                                            }
+                                        }
+                                    }
+                                } else if let Some((inner, m)) = band_const(rhs_prod)
+                                    && m == low_mask
+                                {
+                                    if let Some(sh_inst) = can_absorb(&lower, inner)
+                                        && sh_inst != dst_and
+                                        && sh_inst != rhs_prod
+                                        && let InstData::Binary {
+                                            op: nanorust_ir::BinaryOp::Ushr,
+                                            args: [src, sh],
+                                        } = body.insts[sh_inst.index()]
+                                        && let Some(src_lsb) = const_shift(sh)
+                                        && src_lsb + width <= bits
+                                    {
+                                        insert_match = Some((src, src_lsb, src_lsb + width - 1, Some(sh_inst)));
+                                    } else {
+                                        insert_match = Some((inner, 0, width - 1, None));
+                                    }
+                                } else if let InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Ushr,
+                                    args: [src, sh],
+                                } = body.insts[rhs_prod.index()]
+                                    && let Some(src_lsb) = const_shift(sh)
+                                    && src_lsb + width == bits
+                                {
+                                    insert_match = Some((src, src_lsb, bits - 1, None));
+                                }
+                                if let Some((src, immr, imms, extra)) = insert_match {
+                                    lower.absorbed[dst_and.index()] = true;
+                                    lower.absorbed[rhs_prod.index()] = true;
+                                    if let Some(extra) = extra {
+                                        lower.absorbed[extra.index()] = true;
+                                    }
+                                    lower.fused[inst.index()] = Some(Fused::BitfieldInsert {
+                                        dst: dst_val,
+                                        src,
+                                        immr,
+                                        imms,
+                                    });
+                                    fused_bf = true;
+                                    break;
+                                }
                             }
                         }
-                        if let Some((prod, fused)) = matched {
-                            lower.absorbed[prod.index()] = true;
-                            lower.fused[inst.index()] = Some(fused);
+
+                        if !fused_bf {
+                            let (normal, inverted) = match op {
+                                nanorust_ir::BinaryOp::Band => (LogicOp::And, LogicOp::Bic),
+                                nanorust_ir::BinaryOp::Bor => (LogicOp::Orr, LogicOp::Orn),
+                                _ => (LogicOp::Eor, LogicOp::Eon),
+                            };
+                            let mut matched = None;
+                            for (lhs, rhs) in [(args[0], args[1]), (args[1], args[0])] {
+                                if let Some(prod) = can_absorb(&lower, rhs)
+                                    && let InstData::Unary {
+                                        op: nanorust_ir::UnaryOp::Bnot,
+                                        arg,
+                                    } = body.insts[prod.index()]
+                                {
+                                    matched = Some((
+                                        prod,
+                                        Fused::LogicShifted {
+                                            op: inverted,
+                                            lhs,
+                                            rhs: arg,
+                                            shift: Shift::Lsl,
+                                            amount: 0,
+                                        },
+                                    ));
+                                    break;
+                                }
+                                if let Some((prod, inner, shift, amount)) = shift_of(&lower, rhs, true) {
+                                    matched = Some((
+                                        prod,
+                                        Fused::LogicShifted {
+                                            op: normal,
+                                            lhs,
+                                            rhs: inner,
+                                            shift,
+                                            amount,
+                                        },
+                                    ));
+                                    break;
+                                }
+                            }
+                            if let Some((prod, fused)) = matched {
+                                lower.absorbed[prod.index()] = true;
+                                lower.fused[inst.index()] = Some(fused);
+                            }
+                        }
+                    }
+                    nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr if wide_int => {
+                        let bits = ty.bits() as u8;
+                        let mask_all = ty.mask();
+                        let const_shift = |v: Value| -> Option<u8> {
+                            let imm = lower.const_of(v)?;
+                            let s = (imm % u128::from(bits)) as u8;
+                            (s > 0 && s < bits).then_some(s)
+                        };
+                        if let Some(right) = const_shift(args[1])
+                            && let Some(prod) = can_absorb(&lower, args[0])
+                        {
+                            match body.insts[prod.index()] {
+                                InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Ishl,
+                                    args: [src, left_val],
+                                } if const_shift(left_val).is_some_and(|left| right >= left) => {
+                                    let left = const_shift(left_val).expect("checked shift");
+                                    let bf_op = if op == nanorust_ir::BinaryOp::Sshr {
+                                        BitfieldOp::Sbfm
+                                    } else {
+                                        BitfieldOp::Ubfm
+                                    };
+                                    lower.absorbed[prod.index()] = true;
+                                    lower.fused[inst.index()] = Some(Fused::Bitfield {
+                                        op: bf_op,
+                                        src,
+                                        immr: right - left,
+                                        imms: bits - 1 - left,
+                                    });
+                                }
+                                InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Band,
+                                    args: [a, b],
+                                } if op == nanorust_ir::BinaryOp::Ushr => {
+                                    let pair = if let Some(imm) = lower.const_of(b) {
+                                        Some((a, imm & mask_all))
+                                    } else {
+                                        lower.const_of(a).map(|imm| (b, imm & mask_all))
+                                    };
+                                    if let Some((src, m)) = pair {
+                                        let shifted = m >> right;
+                                        if shifted != 0 && (shifted & (shifted + 1)) == 0 {
+                                            let width = shifted.trailing_ones() as u8;
+                                            if width >= 1 && right + width <= bits {
+                                                lower.absorbed[prod.index()] = true;
+                                                lower.fused[inst.index()] = Some(Fused::Bitfield {
+                                                    op: BitfieldOp::Ubfm,
+                                                    src,
+                                                    immr: right,
+                                                    imms: right + width - 1,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    nanorust_ir::BinaryOp::Ishl if wide_int => {
+                        let bits = ty.bits() as u8;
+                        let mask_all = ty.mask();
+                        if let Some(imm) = lower.const_of(args[1]) {
+                            let shift = (imm % u128::from(bits)) as u8;
+                            if shift > 0
+                                && shift < bits
+                                && let Some(prod) = can_absorb(&lower, args[0])
+                                && let InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Band,
+                                    args: [a, b],
+                                } = body.insts[prod.index()]
+                            {
+                                let pair = if let Some(m) = lower.const_of(b) {
+                                    Some((a, m & mask_all))
+                                } else {
+                                    lower.const_of(a).map(|m| (b, m & mask_all))
+                                };
+                                if let Some((src, m)) = pair
+                                    && m != 0
+                                    && (m & (m + 1)) == 0
+                                {
+                                    let width = m.trailing_ones() as u8;
+                                    if width >= 1 && width < bits {
+                                        let w = width.min(bits - shift);
+                                        lower.absorbed[prod.index()] = true;
+                                        lower.fused[inst.index()] = Some(Fused::Bitfield {
+                                            op: BitfieldOp::Ubfm,
+                                            src,
+                                            immr: bits - shift,
+                                            imms: w - 1,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1003,6 +1324,20 @@ impl<'a> Lower<'a> {
     }
 
     pub fn symbol(&mut self, target: RelocTarget) -> Sym {
+        if self.symbol_ids.is_empty() {
+            if let Some(index) = self.symbols.iter().position(|existing| *existing == target) {
+                return Sym(index as u32);
+            }
+            let id = self.symbols.len() as u32;
+            self.symbols.push(target);
+            if self.symbols.len() > 8 {
+                self.symbol_ids.reserve(self.symbols.len() * 2);
+                for (index, &existing) in self.symbols.iter().enumerate() {
+                    self.symbol_ids.insert(existing, index as u32);
+                }
+            }
+            return Sym(id);
+        }
         if let Some(id) = self.symbol_ids.get(&target) {
             return Sym(*id);
         }
@@ -1769,12 +2104,16 @@ impl<'a> Lower<'a> {
         if sig.call_conv == nanorust_ir::CallConv::PreserveNone {
             return unsupported("calling convention preserve_none");
         }
+        self.call_args_parts(&sig.params, sig.variadic, args)
+    }
+
+    pub fn call_args_parts(&mut self, params: &[nanorust_ir::AbiParam], variadic: Option<u32>, args: &[Value]) -> Lowered<PRegSet> {
         let mut locs = std::mem::take(&mut self.arg_locs);
-        let stack_bytes = classify_params(self.abi, &sig.params, sig.variadic, &mut locs)?;
+        let stack_bytes = classify_params(self.abi, params, variadic, &mut locs)?;
         assert!(args.len() == locs.len());
         for (index, (arg, loc)) in args.iter().zip(locs.iter()).enumerate() {
             if let ArgLoc::ByVal { offset, size } = *loc {
-                if let ParamKind::ByVal { align, .. } = sig.params[index].kind {
+                if let ParamKind::ByVal { align, .. } = params[index].kind {
                     self.outgoing_align = self.outgoing_align.max(align);
                 }
                 let pointer = self.get_one(*arg)?;
@@ -1818,7 +2157,7 @@ impl<'a> Lower<'a> {
             }
             let vals = self.get(*arg)?;
             let ty = self.value_type(*arg);
-            let kind = sig.params[index].kind;
+            let kind = params[index].kind;
             match (*loc, vals) {
                 (ArgLoc::Int(number), Vals::One(reg)) => {
                     let reg = self.extend_for_abi(kind, ty, reg);
@@ -1842,7 +2181,7 @@ impl<'a> Lower<'a> {
                 }
                 (ArgLoc::Stack { offset }, Vals::One(reg)) => {
                     let reg = if ty.is_float() { reg } else { self.extend_for_abi(kind, ty, reg) };
-                    let anonymous = sig.variadic.is_some_and(|fixed| index as u32 >= fixed);
+                    let anonymous = variadic.is_some_and(|fixed| index as u32 >= fixed);
                     let op = match (self.abi, ty) {
                         (_, Type::V128) => MemOp::StrQ,
                         (_, Type::F32) if self.abi == Abi::Aapcs64 || anonymous => MemOp::StrS,
@@ -1912,9 +2251,26 @@ impl<'a> Lower<'a> {
         results: Option<IrInst>,
         landing_pad: u32,
     ) -> Lowered<()> {
-        let uses = self.call_args(sig, args)?;
+        if sig.call_conv == nanorust_ir::CallConv::PreserveNone {
+            return unsupported("calling convention preserve_none");
+        }
+        self.emit_call_parts(target, &sig.params, &sig.returns, sig.variadic, args, results, landing_pad)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_call_parts(
+        &mut self,
+        target: CallTarget,
+        params: &[nanorust_ir::AbiParam],
+        return_params: &[nanorust_ir::AbiParam],
+        variadic: Option<u32>,
+        args: &[Value],
+        results: Option<IrInst>,
+        landing_pad: u32,
+    ) -> Lowered<()> {
+        let uses = self.call_args_parts(params, variadic, args)?;
         let mut returns = std::mem::take(&mut self.arg_locs);
-        classify_returns(&sig.returns, &mut returns)?;
+        classify_returns(return_params, &mut returns)?;
         let mut defs = PRegSet::EMPTY;
         for loc in &returns {
             match *loc {
@@ -2040,21 +2396,32 @@ impl<'a> Lower<'a> {
 
     fn extend_index_i32(&self, val: Value) -> Option<(Value, IndexExtend, IrInst)> {
         let resolved = self.body.resolve(val);
-        let ValueDef::Result(cast, 0) = self.body.values[resolved.index()].def else {
+        let ValueDef::Result(prod, 0) = self.body.values[resolved.index()].def else {
             return None;
         };
-        let InstData::Cast { op, arg, .. } = self.body.insts[cast.index()] else {
-            return None;
-        };
-        if self.value_type(arg) != Type::I32 {
-            return None;
+        match self.body.insts[prod.index()] {
+            InstData::Cast { op, arg, .. } if self.value_type(arg) == Type::I32 => {
+                let extend = match op {
+                    nanorust_ir::CastOp::Zext => IndexExtend::Uxtw,
+                    nanorust_ir::CastOp::Sext => IndexExtend::Sxtw,
+                    _ => return None,
+                };
+                Some((arg, extend, prod))
+            }
+            InstData::Binary {
+                op: nanorust_ir::BinaryOp::Band,
+                args: [a, b],
+            } if matches!(self.value_type(resolved), Type::I64 | Type::Ptr) => {
+                if self.const_of(b).is_some_and(|c| c == 0xffff_ffff) {
+                    Some((a, IndexExtend::Uxtw, prod))
+                } else if self.const_of(a).is_some_and(|c| c == 0xffff_ffff) {
+                    Some((b, IndexExtend::Uxtw, prod))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        let extend = match op {
-            nanorust_ir::CastOp::Zext => IndexExtend::Uxtw,
-            nanorust_ir::CastOp::Sext => IndexExtend::Sxtw,
-            _ => return None,
-        };
-        Some((arg, extend, cast))
     }
 
     pub fn index_plan(&self, addr: Value, offset: i64, ty: Type) -> Option<IndexPlan> {
@@ -2182,27 +2549,42 @@ impl<'a> Lower<'a> {
     }
 
     fn offset_fold(&self, addr: Value, offset: i64) -> Option<OffsetFold> {
-        let Some(InstData::Binary {
-            op: nanorust_ir::BinaryOp::Iadd,
-            args,
-        }) = self.defining(addr).copied()
-        else {
-            return None;
+        let (base_val, imm) = match self.defining(addr).copied()? {
+            InstData::Binary {
+                op: nanorust_ir::BinaryOp::Iadd,
+                args: [a, b],
+            } => {
+                if let Some(raw) = self.const_of(b) {
+                    let imm = i64::try_from(self.value_type(b).sign_extend(raw)).ok()?;
+                    (a, imm)
+                } else {
+                    let raw = self.const_of(a)?;
+                    let imm = i64::try_from(self.value_type(a).sign_extend(raw)).ok()?;
+                    (b, imm)
+                }
+            }
+            InstData::Binary {
+                op: nanorust_ir::BinaryOp::Isub,
+                args: [a, b],
+            } => {
+                let raw = self.const_of(b)?;
+                let imm = i64::try_from(self.value_type(b).sign_extend(raw)).ok()?;
+                (a, imm.checked_neg()?)
+            }
+            _ => return None,
         };
-        let imm = self.const_of(args[1])?;
-        let imm = i64::try_from(self.value_type(args[1]).sign_extend(imm)).ok()?;
-        if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(args[0]).copied() {
+        if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(base_val).copied() {
             let total = imm.checked_add(offset).and_then(|total| total.checked_add(i64::from(base)))?;
             return Some(OffsetFold::Slot {
                 slot: slot.0,
                 offset: total,
             });
         }
-        if self.use_count(addr) != 1 || self.is_remat(args[0]) {
+        if self.use_count(addr) != 1 || self.is_remat(base_val) {
             return None;
         }
         Some(OffsetFold::Base {
-            base: args[0],
+            base: base_val,
             offset: imm.checked_add(offset)?,
         })
     }
