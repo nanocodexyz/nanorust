@@ -544,5 +544,203 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             }
         }
     }
+    check_parallel_link_small_sections(seed, stats)?;
+    Ok(())
+}
+
+fn build_small_section_objects(seed: u64, target: Target) -> BTreeMap<String, Vec<u8>> {
+    use nanorust_object::{Binding, Object, RelocKind, Relocation, SectionKind, SymbolKind};
+
+    let small_counts = [1usize, 2, 3, 4, 5, 7, 11];
+    let count = small_counts[(seed as usize) % small_counts.len()];
+    let is_a64 = target == Target::Aarch64Linux;
+    let ret_bytes: &[u8] = if is_a64 { &[0xc0, 0x03, 0x5f, 0xd6] } else { &[0xc3] };
+    let nop_ret: &[u8] = if is_a64 {
+        &[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]
+    } else {
+        &[0x90, 0xc3]
+    };
+
+    let mut obj_a = Object::new(target);
+    let str_sec_a = obj_a.add_section(".rodata.str1.1", SectionKind::ReadOnlyStrings, 1);
+    let s0_off = obj_a.append(str_sec_a, b"alpha\0", 1);
+    let s1_off = obj_a.append(str_sec_a, b"beta\0", 1);
+    let _s2_off = obj_a.append(str_sec_a, b"alpha\0", 1);
+    let str_sym_0 = obj_a.define("str_a0", Binding::Local, SymbolKind::Data, str_sec_a, s0_off, 6);
+    let str_sym_1 = obj_a.define("str_a1", Binding::Local, SymbolKind::Data, str_sec_a, s1_off, 5);
+
+    let cst_sec_a = obj_a.add_section(".rodata.cst8", SectionKind::ReadOnly, 8);
+    let c0_val = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let c0_off = obj_a.append(cst_sec_a, &c0_val.to_le_bytes(), 8);
+    let cst_sym = obj_a.define("cst_a0", Binding::Global, SymbolKind::Data, cst_sec_a, c0_off, 8);
+
+    let mut live_syms = Vec::new();
+    for i in 0..count {
+        let sec = obj_a.add_section_owned(format!(".text.icf_a_{i}"), SectionKind::Text, 4);
+        let code = if i % 2 == 0 { ret_bytes } else { nop_ret };
+        let off = obj_a.append(sec, code, 4);
+        let sym = obj_a.define_owned(format!("icf_a_{i}"), Binding::Global, SymbolKind::Func, sec, off, code.len() as u64);
+        if i <= count / 2 {
+            live_syms.push(sym);
+        }
+        let dead_sec = obj_a.add_section_owned(format!(".text.dead_a_{i}"), SectionKind::Text, 4);
+        let doff = obj_a.append(dead_sec, nop_ret, 4);
+        let _ = obj_a.define_owned(
+            format!("dead_a_{i}"),
+            Binding::Global,
+            SymbolKind::Func,
+            dead_sec,
+            doff,
+            nop_ret.len() as u64,
+        );
+    }
+
+    let b_ext = obj_a.import("icf_b_0", SymbolKind::Func);
+    live_syms.push(b_ext);
+
+    let start_sec = obj_a.add_section(".text._start", SectionKind::Text, 4);
+    let mut start_bytes = Vec::new();
+    let mut start_relocs = Vec::new();
+    for &sym in &live_syms {
+        if is_a64 {
+            let at = start_bytes.len() as u64;
+            start_bytes.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+            start_relocs.push((at, sym, RelocKind::A64Call26, 0i64));
+        } else {
+            start_bytes.push(0xe8);
+            let at = start_bytes.len() as u64;
+            start_bytes.extend_from_slice(&0u32.to_le_bytes());
+            start_relocs.push((at, sym, RelocKind::X86Plt32, -4i64));
+        }
+    }
+    start_bytes.extend_from_slice(ret_bytes);
+    let start_off = obj_a.append(start_sec, &start_bytes, 4);
+    for (at, sym, kind, addend) in start_relocs {
+        obj_a.add_relocation(
+            start_sec,
+            Relocation {
+                offset_bytes: start_off + at,
+                symbol: sym,
+                addend,
+                kind,
+            },
+        );
+    }
+    let _ = obj_a.define(
+        "_start",
+        Binding::Global,
+        SymbolKind::Func,
+        start_sec,
+        start_off,
+        start_bytes.len() as u64,
+    );
+
+    let tbl_sec = obj_a.add_section(".data.live_refs", SectionKind::Data, 8);
+    let tbl_off = obj_a.append(tbl_sec, &[0u8; 24], 8);
+    for (slot, sym) in [str_sym_0, str_sym_1, cst_sym].into_iter().enumerate() {
+        obj_a.add_relocation(
+            tbl_sec,
+            Relocation {
+                offset_bytes: tbl_off + (slot as u64) * 8,
+                symbol: sym,
+                addend: 0,
+                kind: RelocKind::Abs64,
+            },
+        );
+    }
+    let tbl_sym = obj_a.define("live_refs", Binding::Global, SymbolKind::Data, tbl_sec, tbl_off, 24);
+    let b_refs_ext = obj_a.import("str_refs_b", SymbolKind::Data);
+    let lea_a = obj_a.append(start_sec, &[0x48, 0x8d, 0x05, 0, 0, 0, 0], 1);
+    obj_a.add_relocation(
+        start_sec,
+        Relocation {
+            offset_bytes: lea_a + 3,
+            symbol: tbl_sym,
+            addend: -4,
+            kind: RelocKind::Pc32,
+        },
+    );
+    let lea_b = obj_a.append(start_sec, &[0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3], 1);
+    obj_a.add_relocation(
+        start_sec,
+        Relocation {
+            offset_bytes: lea_b + 3,
+            symbol: b_refs_ext,
+            addend: -4,
+            kind: RelocKind::Pc32,
+        },
+    );
+
+    let mut obj_b = Object::new(target);
+    let str_sec_b = obj_b.add_section(".rodata.str1.1", SectionKind::ReadOnlyStrings, 1);
+    let sb0_off = obj_b.append(str_sec_b, b"beta\0", 1);
+    let sb1_off = obj_b.append(str_sec_b, b"delta\0", 1);
+    let sb2_off = obj_b.append(str_sec_b, b"alpha\0", 1);
+    let sb0 = obj_b.define("str_b0", Binding::Local, SymbolKind::Data, str_sec_b, sb0_off, 5);
+    let sb1 = obj_b.define("str_b1", Binding::Local, SymbolKind::Data, str_sec_b, sb1_off, 6);
+    let sb2 = obj_b.define("str_b2", Binding::Local, SymbolKind::Data, str_sec_b, sb2_off, 6);
+
+    for i in 0..count {
+        let sec = obj_b.add_section_owned(format!(".text.icf_b_{i}"), SectionKind::Text, 4);
+        let code = if i % 2 == 0 { ret_bytes } else { nop_ret };
+        let off = obj_b.append(sec, code, 4);
+        let _ = obj_b.define_owned(format!("icf_b_{i}"), Binding::Global, SymbolKind::Func, sec, off, code.len() as u64);
+    }
+    let tbl_b = obj_b.add_section(".rodata.str_refs_b", SectionKind::ReadOnlyRelocated, 8);
+    let tb_off = obj_b.append(tbl_b, &[0u8; 24], 8);
+    for (slot, sym) in [sb0, sb1, sb2].into_iter().enumerate() {
+        obj_b.add_relocation(
+            tbl_b,
+            Relocation {
+                offset_bytes: tb_off + (slot as u64) * 8,
+                symbol: sym,
+                addend: 0,
+                kind: RelocKind::Abs64,
+            },
+        );
+    }
+    let _ = obj_b.define("str_refs_b", Binding::Global, SymbolKind::Data, tbl_b, tb_off, 24);
+
+    let mut entries = BTreeMap::new();
+    entries.insert("a.o".to_string(), obj_a.write().expect("emit small section obj_a"));
+    entries.insert("b.o".to_string(), obj_b.write().expect("emit small section obj_b"));
+    entries
+}
+
+pub fn check_parallel_link_small_sections(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let target = Target::X86_64Linux;
+    let entries = build_small_section_objects(seed, target);
+    let files = MemFiles { entries };
+    let objs = ["a.o", "b.o"];
+    for icf_mode in ["--icf=all", "--icf=safe"] {
+        let out_1 = link_in_memory(&files, &["-e", "_start", "--gc-sections", icf_mode, "--threads=1"], &objs)
+            .map_err(|e| fail("ParallelLinkFailed", seed, format!("{target:?} {icf_mode} threads=1: {e}")))?;
+        let out_96 = link_in_memory(&files, &["-e", "_start", "--gc-sections", icf_mode, "--threads=96"], &objs)
+            .map_err(|e| fail("ParallelLinkFailed", seed, format!("{target:?} {icf_mode} threads=96: {e}")))?;
+        if out_1.len() < 64 || &out_1[..4] != b"\x7fELF" {
+            return Err(fail(
+                "ParallelLinkInvalidElf",
+                seed,
+                format!("{target:?} {icf_mode}: output too small or bad ELF header ({} bytes)", out_1.len()),
+            ));
+        }
+        if out_1 != out_96 {
+            let diff_at = out_1
+                .iter()
+                .zip(out_96.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(out_1.len().min(out_96.len()));
+            return Err(fail(
+                "ParallelLinkNonDeterministic",
+                seed,
+                format!(
+                    "{target:?} {icf_mode}: threads=1 ({} bytes) != threads=96 ({} bytes), first diff at byte {diff_at}",
+                    out_1.len(),
+                    out_96.len()
+                ),
+            ));
+        }
+        stats.object_bytes += out_1.len() as u64;
+    }
     Ok(())
 }

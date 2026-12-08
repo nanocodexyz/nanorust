@@ -7,7 +7,7 @@ use crate::inst::{
 use crate::minst::{CallTarget, MInst, PAIR_LOOP_REGS, PairLoopOp, RmwKind};
 use crate::regmap::map_regs;
 use crate::regs::{Cond, Fp, Reg as Hw, Size};
-use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, Reg, RegClass};
+use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, RegClass};
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::Cfi;
 
@@ -55,19 +55,45 @@ impl Frame {
         vector: bool,
     ) -> bool {
         self.int_pairs.clear();
-        self.int_pairs.extend(
-            INT_PAIRS
-                .iter()
-                .copied()
-                .filter(|&(a, b)| used.contains(PReg::new(RegClass::Int, a)) || used.contains(PReg::new(RegClass::Int, b))),
-        );
+        let mut used_ints = [0u8; 10];
+        let mut used_int_len = 0usize;
+        let mut spare_int = 20u8;
+        for reg in 19u8..=28 {
+            if used.contains(PReg::new(RegClass::Int, reg)) {
+                used_ints[used_int_len] = reg;
+                used_int_len += 1;
+            } else {
+                spare_int = reg;
+            }
+        }
+        let mut idx = 0usize;
+        while idx + 1 < used_int_len {
+            self.int_pairs.push((used_ints[idx], used_ints[idx + 1]));
+            idx += 2;
+        }
+        if idx < used_int_len {
+            self.int_pairs.push((used_ints[idx], spare_int));
+        }
         self.float_pairs.clear();
-        self.float_pairs.extend(
-            FLOAT_PAIRS
-                .iter()
-                .copied()
-                .filter(|&(a, b)| used.contains(PReg::new(RegClass::Float, a)) || used.contains(PReg::new(RegClass::Float, b))),
-        );
+        let mut used_floats = [0u8; 8];
+        let mut used_float_len = 0usize;
+        let mut spare_float = 9u8;
+        for reg in 8u8..=15 {
+            if used.contains(PReg::new(RegClass::Float, reg)) {
+                used_floats[used_float_len] = reg;
+                used_float_len += 1;
+            } else {
+                spare_float = reg;
+            }
+        }
+        let mut fidx = 0usize;
+        while fidx + 1 < used_float_len {
+            self.float_pairs.push((used_floats[fidx], used_floats[fidx + 1]));
+            fidx += 2;
+        }
+        if fidx < used_float_len {
+            self.float_pairs.push((used_floats[fidx], spare_float));
+        }
         let spill_base = u64::from(outgoing_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
         let slot_bytes = if vector { VECTOR_SPILL_SLOT_BYTES } else { SPILL_SLOT_BYTES };
         let spill_end = spill_base + u64::from(spill_slots) * u64::from(slot_bytes);
@@ -168,10 +194,6 @@ fn hw(preg: PReg) -> Hw {
         RegClass::Int => Hw::x(preg.hardware()),
         RegClass::Float => Hw::v(preg.hardware()),
     }
-}
-
-fn phys(reg: Reg) -> Hw {
-    hw(reg.as_physical().expect("allocated register"))
 }
 
 pub struct Emitter<'a> {
@@ -489,14 +511,47 @@ impl Emitter<'_> {
                 neg_chunks += 1;
             }
         }
-        if pos_chunks > 1 && neg_chunks > 1 && rd != Hw::SP && rd != Hw::ZR && logical_immediate(value, Size::X).is_some() {
-            return self.put(Inst::LogicalImm {
-                op: LogicImmOp::Orr,
-                size: Size::X,
-                rd,
-                rn: Hw::ZR,
-                imm: value,
-            });
+        if pos_chunks > 1 && neg_chunks > 1 && rd != Hw::SP && rd != Hw::ZR {
+            if logical_immediate(value, Size::X).is_some() {
+                return self.put(Inst::LogicalImm {
+                    op: LogicImmOp::Orr,
+                    size: Size::X,
+                    rd,
+                    rn: Hw::ZR,
+                    imm: value,
+                });
+            }
+            if value <= u64::from(u32::MAX) {
+                let lo = value as u16;
+                let hi = (value >> 16) as u16;
+                if hi == 0xffff {
+                    return self.put(Inst::MovWide {
+                        op: MovOp::Movn,
+                        size: Size::W,
+                        rd,
+                        imm16: !lo,
+                        shift: 0,
+                    });
+                }
+                if lo == 0xffff {
+                    return self.put(Inst::MovWide {
+                        op: MovOp::Movn,
+                        size: Size::W,
+                        rd,
+                        imm16: !hi,
+                        shift: 16,
+                    });
+                }
+                if logical_immediate(value, Size::W).is_some() {
+                    return self.put(Inst::LogicalImm {
+                        op: LogicImmOp::Orr,
+                        size: Size::W,
+                        rd,
+                        rn: Hw::ZR,
+                        imm: value,
+                    });
+                }
+            }
         }
         if neg_chunks < pos_chunks {
             let mut first = true;
@@ -1799,13 +1854,10 @@ impl Emitter<'_> {
     pub fn inst(&mut self, inst: &MInst, pregs: &[PReg], labels: &[Label], next_block: Option<u32>) -> Result<(), EncodeError> {
         match *inst {
             MInst::Op { inst, ops } => {
-                assert!(pregs.len() == ops.len as usize);
+                debug_assert!(pregs.len() == ops.len as usize);
                 let mapped = map_regs(&inst, &mut |placeholder| {
                     let preg = pregs[placeholder.number() as usize];
-                    assert!(
-                        placeholder.is_vector() == (preg.class() == RegClass::Float),
-                        "placeholder class matches its operand"
-                    );
+                    debug_assert!(placeholder.is_vector() == (preg.class() == RegClass::Float));
                     hw(preg)
                 });
                 if self.is_redundant_op(&mapped) {
@@ -1813,9 +1865,9 @@ impl Emitter<'_> {
                 }
                 self.put(mapped)
             }
-            MInst::Copy { class, dst, src } => self.copy(class, phys(dst), phys(src)),
-            MInst::SymAddr { dst, symbol, addend, got } => {
-                let dst = phys(dst);
+            MInst::Copy { class, .. } => self.copy(class, hw(pregs[0]), hw(pregs[1])),
+            MInst::SymAddr { symbol, addend, got, .. } => {
+                let dst = hw(pregs[0]);
                 self.clear_zext(dst);
                 if got {
                     self.encoder
@@ -1841,25 +1893,26 @@ impl Emitter<'_> {
                     self.encoder.emit_reloc(&add, RelocKind::A64AddLo12, symbol, addend)
                 }
             }
-            MInst::SlotAddr { dst, slot, offset } => {
+            MInst::SlotAddr { slot, offset, .. } => {
+                let dst = hw(pregs[0]);
                 let total = self.slot_offset(slot, offset);
                 if total >= 0 {
-                    self.add_sp(phys(dst), Hw::SP, total as u64, false)
+                    self.add_sp(dst, Hw::SP, total as u64, false)
                 } else {
-                    self.add_sp(phys(dst), Hw::SP, total.unsigned_abs(), true)
+                    self.add_sp(dst, Hw::SP, total.unsigned_abs(), true)
                 }
             }
-            MInst::SlotMem { op, rt, slot, offset } => {
+            MInst::SlotMem { op, slot, offset, .. } => {
                 let total = self.slot_offset(slot, offset);
-                self.base_mem(op, phys(rt), Hw::SP, total)
+                self.base_mem(op, hw(pregs[0]), Hw::SP, total)
             }
             MInst::SlotZero { op, slot, offset } => {
                 let total = self.slot_offset(slot, offset);
                 self.base_mem(op, Hw::ZR, Hw::SP, total)
             }
-            MInst::SymMem { op, rt, symbol, addend } => {
+            MInst::SymMem { op, symbol, addend, .. } => {
                 let scratch = Hw::x(EMIT_SCRATCH);
-                let rt = phys(rt);
+                let rt = hw(pregs[0]);
                 self.clear_zext(scratch);
                 self.update_mem_zext(op, rt);
                 self.encoder.emit_reloc(
@@ -1893,68 +1946,52 @@ impl Emitter<'_> {
                 self.encoder
                     .emit_reloc(&mem, ldst_lo12_reloc(op.info().access_bytes), symbol, i64::from(addend))
             }
-            MInst::ArgMem { op, rt, offset, incoming } => {
+            MInst::ArgMem { op, offset, incoming, .. } => {
                 let (base, total) = if incoming {
                     let (arg_reg, arg_base) = self.frame.incoming_arg_base();
                     (arg_reg, arg_base + i64::from(offset))
                 } else {
                     (Hw::SP, i64::from(offset))
                 };
-                self.base_mem(op, phys(rt), base, total)
+                self.base_mem(op, hw(pregs[0]), base, total)
             }
-            MInst::ArgAddr { dst, offset, incoming } => {
+            MInst::ArgAddr { offset, incoming, .. } => {
                 let (base, total) = if incoming {
                     let (arg_reg, arg_base) = self.frame.incoming_arg_base();
                     (arg_reg, (arg_base + i64::from(offset)) as u64)
                 } else {
                     (Hw::SP, u64::from(offset))
                 };
-                self.add_sp(phys(dst), base, total, false)
+                self.add_sp(hw(pregs[0]), base, total, false)
             }
             MInst::RmwLoop {
                 op,
                 size,
                 acquire,
                 release,
-                old,
-                temp,
-                status,
-                addr,
-                value,
+                ..
             } => self.rmw_loop(
                 op,
                 size,
                 acquire,
                 release,
-                [phys(old), phys(temp), phys(status), phys(addr), phys(value)],
+                [hw(pregs[0]), hw(pregs[1]), hw(pregs[2]), hw(pregs[3]), hw(pregs[4])],
             ),
             MInst::CasLoop {
-                size,
-                acquire,
-                release,
-                old,
-                status,
-                addr,
-                expected,
-                new,
+                size, acquire, release, ..
             } => self.cas_loop(
                 size,
                 acquire,
                 release,
-                [phys(old), phys(status), phys(addr), phys(expected), phys(new)],
+                [hw(pregs[0]), hw(pregs[1]), hw(pregs[2]), hw(pregs[3]), hw(pregs[4])],
             ),
-            MInst::PairLoop {
-                op,
-                acquire,
-                release,
-                regs,
-            } => self.pair_loop(op, acquire, release, regs.map(phys)),
+            MInst::PairLoop { op, acquire, release, .. } => self.pair_loop(op, acquire, release, std::array::from_fn(|i| hw(pregs[i]))),
             MInst::Call { target, landing_pad, .. } => {
                 let start = self.encoder.offset();
                 self.reset_zext();
                 match target {
                     CallTarget::Symbol(symbol) => self.encoder.emit_reloc(&Inst::Bl { offset: 0 }, RelocKind::A64Call26, symbol, 0)?,
-                    CallTarget::Reg(reg) => self.put(Inst::Blr { rn: phys(reg) })?,
+                    CallTarget::Reg(_) => self.put(Inst::Blr { rn: hw(pregs[0]) })?,
                 }
                 self.calls.push((start, self.encoder.offset(), landing_pad));
                 Ok(())
@@ -1989,11 +2026,11 @@ impl Emitter<'_> {
             MInst::CbzJump {
                 nonzero,
                 size,
-                rt,
                 taken,
                 not_taken,
+                ..
             } => {
-                let rt = phys(rt);
+                let rt = hw(pregs[0]);
                 if next_block == Some(taken) {
                     return self.encoder.emit_to_label(
                         &Inst::Cbz {
@@ -2021,12 +2058,12 @@ impl Emitter<'_> {
             }
             MInst::TbzJump {
                 nonzero,
-                rt,
                 bit,
                 taken,
                 not_taken,
+                ..
             } => {
-                let rt = phys(rt);
+                let rt = hw(pregs[0]);
                 if next_block == Some(taken) {
                     return self.encoder.emit_to_label(
                         &Inst::Tbz {
@@ -2057,9 +2094,9 @@ impl Emitter<'_> {
                     self.epilogue_unwind()?;
                     self.encoder.emit_reloc(&Inst::B { offset: 0 }, RelocKind::A64Jump26, symbol, 0)
                 }
-                CallTarget::Reg(reg) => {
+                CallTarget::Reg(_) => {
                     let scratch = Hw::x(17);
-                    self.copy(RegClass::Int, scratch, phys(reg))?;
+                    self.copy(RegClass::Int, scratch, hw(pregs[0]))?;
                     self.epilogue_unwind()?;
                     self.put(Inst::Br { rn: scratch })
                 }
@@ -2081,7 +2118,7 @@ pub struct Emitted {
     order: Vec<u32>,
 }
 
-fn fill_block_order(func: &MachFunction<MInst>, out: &mut Emitted) {
+fn fill_block_order(func: &MachFunction<MInst>, has_landing_pads: bool, out: &mut Emitted) {
     let count = func.blocks.len();
     out.cold.clear();
     out.loop_header.clear();
@@ -2091,50 +2128,58 @@ fn fill_block_order(func: &MachFunction<MInst>, out: &mut Emitted) {
         return;
     }
     out.cold.resize(count, false);
+    let mut any_cold = false;
     for (index, &flag) in func.cold.iter().enumerate() {
         if index < count && flag {
             out.cold[index] = true;
+            any_cold = true;
         }
     }
-    for block in &func.blocks {
-        for inst in block.insts_start..block.insts_end {
-            if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
-                && landing_pad != crate::minst::LANDING_PAD_NONE
-                && (landing_pad as usize) < count
-            {
-                out.cold[landing_pad as usize] = true;
+    if has_landing_pads {
+        for block in &func.blocks {
+            for inst in block.insts_start..block.insts_end {
+                if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
+                    && landing_pad != crate::minst::LANDING_PAD_NONE
+                    && (landing_pad as usize) < count
+                {
+                    out.cold[landing_pad as usize] = true;
+                    any_cold = true;
+                }
             }
         }
     }
     for (index, block) in func.blocks.iter().enumerate() {
         if block.insts_start < block.insts_end && matches!(func.insts[(block.insts_end - 1) as usize], MInst::Trap) {
             out.cold[index] = true;
+            any_cold = true;
         }
     }
-    for _ in 0..count {
-        let mut changed = false;
-        for index in (1..count).rev() {
-            if out.cold[index] {
-                continue;
+    if any_cold {
+        for _ in 0..count {
+            let mut changed = false;
+            for index in (1..count).rev() {
+                if out.cold[index] {
+                    continue;
+                }
+                let block = func.blocks[index];
+                if block.insts_start >= block.insts_end {
+                    continue;
+                }
+                let all_cold = match func.insts[(block.insts_end - 1) as usize] {
+                    MInst::Jump { target } => out.cold[target as usize],
+                    MInst::CondJump { taken, not_taken, .. }
+                    | MInst::CbzJump { taken, not_taken, .. }
+                    | MInst::TbzJump { taken, not_taken, .. } => out.cold[taken as usize] && out.cold[not_taken as usize],
+                    _ => false,
+                };
+                if all_cold {
+                    out.cold[index] = true;
+                    changed = true;
+                }
             }
-            let block = func.blocks[index];
-            if block.insts_start >= block.insts_end {
-                continue;
+            if !changed {
+                break;
             }
-            let all_cold = match func.insts[(block.insts_end - 1) as usize] {
-                MInst::Jump { target } => out.cold[target as usize],
-                MInst::CondJump { taken, not_taken, .. }
-                | MInst::CbzJump { taken, not_taken, .. }
-                | MInst::TbzJump { taken, not_taken, .. } => out.cold[taken as usize] && out.cold[not_taken as usize],
-                _ => false,
-            };
-            if all_cold {
-                out.cold[index] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
         }
     }
     out.cold[0] = false;
@@ -2164,7 +2209,8 @@ fn fill_block_order(func: &MachFunction<MInst>, out: &mut Emitted) {
     if out.order.capacity() < count {
         out.order.reserve(count - out.order.len());
     }
-    for cold_pass in [false, true] {
+    let passes: &[bool] = if any_cold { &[false, true] } else { &[false] };
+    for &cold_pass in passes {
         for seed in 0..count {
             if out.placed[seed] || out.cold[seed] != cold_pass {
                 continue;
@@ -2206,12 +2252,18 @@ pub fn emit_function(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
     frame: &Frame,
+    has_landing_pads: bool,
     encoder: &mut Encoder,
     out: &mut Emitted,
 ) -> Result<(), EncodeError> {
+    let est_bytes = func.insts.len() * 6 + 64;
+    encoder.reserve(est_bytes, func.blocks.len());
     out.labels.clear();
-    out.labels.extend((0..func.blocks.len()).map(|_| encoder.label()));
-    fill_block_order(func, out);
+    out.labels.reserve(func.blocks.len());
+    for _ in 0..func.blocks.len() {
+        out.labels.push(encoder.label());
+    }
+    fill_block_order(func, has_landing_pads, out);
     let mut cfi = std::mem::take(&mut out.cfi);
     cfi.clear();
     let mut calls = std::mem::take(&mut out.calls);
@@ -2260,12 +2312,12 @@ pub fn emit_function(
             let pregs = allocation.inst_pregs(inst);
             let mut paired = false;
             let mut advance = 1u32;
-            let first_pair = if !has_after_edit {
+            let first_step_or_mem = !has_after_edit && may_step_or_mem(raw_inst);
+            let first_pair = if first_step_or_mem && may_pair_mem(raw_inst) {
                 pair_mem_of_raw(raw_inst, pregs, frame)
             } else {
                 None
             };
-            let first_step_or_mem = !has_after_edit && (first_pair.is_some() || may_step_or_mem(raw_inst));
             if first_step_or_mem
                 && inst + 1 < block.insts_end
                 && (skip_mask & 2) == 0
@@ -2327,66 +2379,31 @@ pub fn emit_function(
                     let Some(pair_inst) = combine_pair(first, second) else {
                         continue;
                     };
-                    let mut cand_phys = *cand_raw;
-                    let mut cc = 0usize;
-                    cand_phys.visit(&mut |reg, _| {
-                        *reg = Reg::Physical(cand_pregs[cc]);
-                        cc += 1;
-                    });
-                    if can_hoist_pair_partner(func, allocation, frame, inst, cand, skip_mask, &cand_phys, second) {
+                    if can_hoist_pair_partner(func, allocation, frame, inst, cand, skip_mask, cand_raw, second) {
                         emitter.put(pair_inst)?;
                         skip_mask |= 1u16 << delta;
                         paired = true;
                         break;
                     }
-                    if !first.load {
-                        let mut physical = *raw_inst;
-                        let mut cursor = 0usize;
-                        physical.visit(&mut |reg, _| {
-                            *reg = Reg::Physical(pregs[cursor]);
-                            cursor += 1;
-                        });
-                        if can_sink_pair_first(func, allocation, frame, inst, cand, skip_mask, &physical, first) {
-                            for mid_idx in (inst + 1)..cand {
-                                let bit = mid_idx - inst;
-                                if (skip_mask & (1u16 << bit)) != 0 {
-                                    continue;
-                                }
-                                let mid_raw = &func.insts[mid_idx as usize];
-                                let mid_pregs = allocation.inst_pregs(mid_idx);
-                                if matches!(mid_raw, MInst::Op { .. }) {
-                                    emitter.inst(mid_raw, mid_pregs, labels, next_block)?;
-                                } else {
-                                    let mut mid_phys = *mid_raw;
-                                    let mut mc = 0usize;
-                                    mid_phys.visit(&mut |reg, _| {
-                                        *reg = Reg::Physical(mid_pregs[mc]);
-                                        mc += 1;
-                                    });
-                                    emitter.inst(&mid_phys, mid_pregs, labels, next_block)?;
-                                }
+                    if !first.load && can_sink_pair_first(func, allocation, frame, inst, cand, skip_mask, raw_inst, first) {
+                        for mid_idx in (inst + 1)..cand {
+                            let bit = mid_idx - inst;
+                            if (skip_mask & (1u16 << bit)) != 0 {
+                                continue;
                             }
-                            emitter.put(pair_inst)?;
-                            advance = delta + 1;
-                            paired = true;
-                            break;
+                            let mid_raw = &func.insts[mid_idx as usize];
+                            let mid_pregs = allocation.inst_pregs(mid_idx);
+                            emitter.inst(mid_raw, mid_pregs, labels, next_block)?;
                         }
+                        emitter.put(pair_inst)?;
+                        advance = delta + 1;
+                        paired = true;
+                        break;
                     }
                 }
             }
             if !paired {
-                if matches!(raw_inst, MInst::Op { .. }) {
-                    emitter.inst(raw_inst, pregs, labels, next_block)?;
-                } else {
-                    let mut physical = *raw_inst;
-                    let mut cursor = 0usize;
-                    physical.visit(&mut |reg, _| {
-                        *reg = Reg::Physical(pregs[cursor]);
-                        cursor += 1;
-                    });
-                    assert!(cursor == pregs.len(), "operand order is stable");
-                    emitter.inst(&physical, pregs, labels, next_block)?;
-                }
+                emitter.inst(raw_inst, pregs, labels, next_block)?;
             }
             let last_emitted = inst + advance - 1;
             let after_edits = if advance == 1 {
@@ -2868,6 +2885,42 @@ fn is_pure_reg_inst(inst: &MInst) -> bool {
     }
 }
 
+#[inline(always)]
+fn inst_conflicts_regs(inst: &MInst, pregs: &[PReg], base: Hw, rt: Hw, check_rt_reads: bool) -> bool {
+    let check_rt = rt != Hw::ZR;
+    let check_one = |r: Hw, writes: bool| -> bool {
+        if writes && r == base {
+            return true;
+        }
+        if check_rt {
+            if check_rt_reads {
+                if r == rt {
+                    return true;
+                }
+            } else if writes && r == rt {
+                return true;
+            }
+        }
+        false
+    };
+    match *inst {
+        MInst::Op { ops, .. } => {
+            let len = ops.len as usize;
+            for (i, operand) in ops.list[..len].iter().enumerate() {
+                if check_one(hw(pregs[i]), operand.kind != nanorust_codegen::OperandKind::Use) {
+                    return true;
+                }
+            }
+            false
+        }
+        MInst::Copy { .. } => check_one(hw(pregs[0]), true) || check_one(hw(pregs[1]), false),
+        MInst::SymAddr { .. } | MInst::SlotAddr { .. } | MInst::ArgAddr { .. } => check_one(hw(pregs[0]), true),
+        MInst::SlotMem { op, .. } | MInst::ArgMem { op, .. } | MInst::SymMem { op, .. } => check_one(hw(pregs[0]), op.info().load),
+        MInst::SlotZero { .. } | MInst::SymZero { .. } => false,
+        _ => true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn can_hoist_pair_partner(
     func: &MachFunction<MInst>,
@@ -2883,7 +2936,6 @@ fn can_hoist_pair_partner(
         return true;
     }
     let cand_slot = slot_mem_range(cand_phys, frame);
-    let second_rt_is_zr = second.rt == Hw::ZR;
     for mid_idx in (first_idx + 1)..cand_idx {
         let bit = mid_idx - first_idx;
         if (skip_mask & (1u16 << bit)) != 0 {
@@ -2892,14 +2944,8 @@ fn can_hoist_pair_partner(
         if !allocation.inst_edits(mid_idx).is_empty() {
             return false;
         }
-        let mut mid_phys = func.insts[mid_idx as usize];
-        let mid_pregs = allocation.inst_pregs(mid_idx);
-        let mut mc = 0usize;
-        mid_phys.visit(&mut |reg, _| {
-            *reg = Reg::Physical(mid_pregs[mc]);
-            mc += 1;
-        });
-        if let Some((mid_load, mid_start, mid_end)) = slot_mem_range(&mid_phys, frame) {
+        let mid_raw = &func.insts[mid_idx as usize];
+        if let Some((mid_load, mid_start, mid_end)) = slot_mem_range(mid_raw, frame) {
             let Some((_, cand_start, cand_end)) = cand_slot else {
                 return false;
             };
@@ -2909,27 +2955,11 @@ fn can_hoist_pair_partner(
             if second.load && !mid_load {
                 return false;
             }
-        } else if !is_pure_reg_inst(&mid_phys) {
+        } else if !is_pure_reg_inst(mid_raw) {
             return false;
         }
-        let mut conflict = false;
-        mid_phys.visit(&mut |reg, kind| {
-            let r = phys(*reg);
-            let writes = kind != nanorust_codegen::OperandKind::Use;
-            if writes && r == second.base {
-                conflict = true;
-            }
-            if !second_rt_is_zr {
-                if second.load {
-                    if r == second.rt {
-                        conflict = true;
-                    }
-                } else if writes && r == second.rt {
-                    conflict = true;
-                }
-            }
-        });
-        if conflict {
+        let mid_pregs = allocation.inst_pregs(mid_idx);
+        if inst_conflicts_regs(mid_raw, mid_pregs, second.base, second.rt, second.load) {
             return false;
         }
     }
@@ -2951,7 +2981,6 @@ fn can_sink_pair_first(
         return true;
     }
     let first_slot = slot_mem_range(first_phys, frame);
-    let first_rt_is_zr = first.rt == Hw::ZR;
     for mid_idx in (first_idx + 1)..cand_idx {
         let bit = mid_idx - first_idx;
         if (skip_mask & (1u16 << bit)) != 0 {
@@ -2960,35 +2989,19 @@ fn can_sink_pair_first(
         if !allocation.inst_edits(mid_idx).is_empty() {
             return false;
         }
-        let mut mid_phys = func.insts[mid_idx as usize];
-        let mid_pregs = allocation.inst_pregs(mid_idx);
-        let mut mc = 0usize;
-        mid_phys.visit(&mut |reg, _| {
-            *reg = Reg::Physical(mid_pregs[mc]);
-            mc += 1;
-        });
-        if let Some((_, mid_start, mid_end)) = slot_mem_range(&mid_phys, frame) {
+        let mid_raw = &func.insts[mid_idx as usize];
+        if let Some((_, mid_start, mid_end)) = slot_mem_range(mid_raw, frame) {
             let Some((_, first_start, first_end)) = first_slot else {
                 return false;
             };
             if !(mid_end <= first_start || first_end <= mid_start) {
                 return false;
             }
-        } else if !is_pure_reg_inst(&mid_phys) {
+        } else if !is_pure_reg_inst(mid_raw) {
             return false;
         }
-        let mut conflict = false;
-        mid_phys.visit(&mut |reg, kind| {
-            let r = phys(*reg);
-            let writes = kind != nanorust_codegen::OperandKind::Use;
-            if writes && r == first.base {
-                conflict = true;
-            }
-            if !first_rt_is_zr && writes && r == first.rt {
-                conflict = true;
-            }
-        });
-        if conflict {
+        let mid_pregs = allocation.inst_pregs(mid_idx);
+        if inst_conflicts_regs(mid_raw, mid_pregs, first.base, first.rt, false) {
             return false;
         }
     }

@@ -862,7 +862,8 @@ impl Neon {
         }
     }
 
-    pub fn map_regs(self, f: &mut dyn FnMut(Reg) -> Reg) -> Neon {
+    #[inline(always)]
+    pub fn map_regs<F: FnMut(Reg) -> Reg>(self, f: &mut F) -> Neon {
         let mut g = |reg: Reg| if reg.is_zr() || reg.is_sp() { reg } else { f(reg) };
         match self {
             Neon::Op3 { op, arr, rd, rn, rm } => Neon::Op3 {

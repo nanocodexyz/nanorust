@@ -90,6 +90,8 @@ impl fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
+#[cold]
+#[inline(never)]
 fn fail<T>(location: Location, reason: VerifyReason) -> Result<T, VerifyError> {
     Err(VerifyError { location, reason })
 }
@@ -273,9 +275,15 @@ struct Checker<'a, 's> {
     body: &'a Body,
     sig: &'a Signature,
     scratch: &'s mut VerifyScratch,
+    use_block: Block,
+    use_index: u32,
+    use_reachable: bool,
+    use_tin: u32,
+    use_tout: u32,
 }
 
 const NONE_U32: u32 = u32::MAX;
+const INVOKE_BIT: u32 = 1 << 31;
 
 #[derive(Default)]
 pub struct VerifyScratch {
@@ -353,6 +361,11 @@ pub fn verify_function_scratch(module: &Module, func: FuncId, scratch: &mut Veri
         body,
         sig: &function.sig,
         scratch,
+        use_block: Block(0),
+        use_index: 0,
+        use_reachable: false,
+        use_tin: 0,
+        use_tout: 0,
     };
     checker.check_layout().and_then(|()| {
         checker.compute_dominators();
@@ -418,22 +431,30 @@ impl<'a, 's> Checker<'a, 's> {
             if data.insts.is_empty() {
                 return fail(self.at_block(block), VerifyReason::BlockEmpty);
             }
+            let last_idx = data.insts.len() - 1;
             for (inst_index, inst) in data.insts.iter().enumerate() {
-                if inst.index() >= body.insts.len() {
+                let idx = inst.index();
+                if idx >= body.insts.len() {
                     return fail(self.at_block(block), VerifyReason::InstOutOfRange { inst: *inst });
                 }
-                if self.scratch.position[inst.index()].0 != NONE_U32 {
+                if self.scratch.position[idx].0 != NONE_U32 {
                     return fail(self.at_block(block), VerifyReason::InstPlacedTwice { inst: *inst });
                 }
-                self.scratch.position[inst.index()] = (block.0, inst_index as u32);
-                let is_last = inst_index + 1 == data.insts.len();
-                let is_terminator = body.insts[inst.index()].is_terminator();
+                let inst_data = &body.insts[idx];
+                let is_last = inst_index == last_idx;
+                let is_terminator = inst_data.is_terminator();
                 if is_terminator && !is_last {
                     return fail(self.at_block(block), VerifyReason::TerminatorInMiddle { inst: *inst });
                 }
                 if !is_terminator && is_last {
                     return fail(self.at_block(block), VerifyReason::BlockUnterminated);
                 }
+                let pos_flags = if is_last && matches!(inst_data, InstData::Invoke { .. }) {
+                    (inst_index as u32) | INVOKE_BIT
+                } else {
+                    inst_index as u32
+                };
+                self.scratch.position[idx] = (block.0, pos_flags);
             }
         }
         let entry = body.entry();
@@ -644,54 +665,65 @@ impl<'a, 's> Checker<'a, 's> {
         self.scratch.rpo_index[block.index()] != NONE_U32
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn check_invoke_use(&self, inst: Inst, value: Value, def_inst: Inst, ty: Type) -> Result<Type, VerifyError> {
+        if let InstData::Invoke { normal, .. } = self.body.insts[def_inst.index()] {
+            let normal_block = self.body.block_calls[normal.index()].block;
+            if def_inst == inst || (self.use_reachable && !self.dominates(normal_block, self.use_block)) {
+                return fail(self.at_inst(inst), VerifyReason::InvokeResultMisused { value });
+            }
+        }
+        Ok(ty)
+    }
+
+    #[inline(always)]
     fn use_value(&self, inst: Inst, value: Value) -> Result<Type, VerifyError> {
         let body = self.body;
-        let location = self.at_inst(inst);
-        if value.index() >= body.values.len() {
-            return fail(location, VerifyReason::ValueOutOfRange { value });
+        let idx = value.index();
+        if idx >= body.values.len() {
+            return fail(self.at_inst(inst), VerifyReason::ValueOutOfRange { value });
         }
-        let (use_block_raw, use_index) = self.scratch.position[inst.index()];
-        debug_assert!(use_block_raw != NONE_U32);
-        let use_block = Block(use_block_raw);
-        let data = body.values[value.index()];
+        let data = body.values[idx];
         match data.def {
-            ValueDef::Alias(_) | ValueDef::Unused => fail(location, VerifyReason::ValueNotDefined { value }),
-            ValueDef::Param(block, _) => {
-                if self.scratch.block_order[block.index()] == NONE_U32 {
-                    return fail(location, VerifyReason::ValueNotDefined { value });
-                }
-                if self.reachable(use_block) && !self.dominates(block, use_block) {
-                    return fail(location, VerifyReason::ValueNotDominating { value });
-                }
-                Ok(data.ty)
-            }
             ValueDef::Result(def_inst, _) => {
                 let (def_block_raw, def_index) = self.scratch.position[def_inst.index()];
                 if def_block_raw == NONE_U32 {
-                    return fail(location, VerifyReason::ValueNotDefined { value });
+                    return fail(self.at_inst(inst), VerifyReason::ValueNotDefined { value });
                 }
-                let def_block = Block(def_block_raw);
-                if let InstData::Invoke { normal, .. } = body.insts[def_inst.index()] {
-                    let normal_block = body.block_calls[normal.index()].block;
-                    if def_inst == inst || (self.reachable(use_block) && !self.dominates(normal_block, use_block)) {
-                        return fail(location, VerifyReason::InvokeResultMisused { value });
+                if (def_index & INVOKE_BIT) != 0 {
+                    return self.check_invoke_use(inst, value, def_inst, data.ty);
+                }
+                if self.use_reachable {
+                    let dominated = if def_block_raw == self.use_block.0 {
+                        def_index < self.use_index
+                    } else {
+                        let ta = self.scratch.dom_tin[def_block_raw as usize];
+                        ta != 0 && ta <= self.use_tin && self.use_tout <= self.scratch.dom_tout[def_block_raw as usize]
+                    };
+                    if !dominated {
+                        return fail(self.at_inst(inst), VerifyReason::ValueNotDominating { value });
                     }
-                    return Ok(data.ty);
-                }
-                let dominated = if def_block == use_block {
-                    def_index < use_index
-                } else {
-                    self.dominates(def_block, use_block)
-                };
-                if self.reachable(use_block) && !dominated {
-                    return fail(location, VerifyReason::ValueNotDominating { value });
                 }
                 Ok(data.ty)
             }
+            ValueDef::Param(block, _) => {
+                if self.scratch.block_order[block.index()] == NONE_U32 {
+                    return fail(self.at_inst(inst), VerifyReason::ValueNotDefined { value });
+                }
+                if self.use_reachable && block != self.use_block {
+                    let ta = self.scratch.dom_tin[block.index()];
+                    if ta == 0 || ta > self.use_tin || self.use_tout > self.scratch.dom_tout[block.index()] {
+                        return fail(self.at_inst(inst), VerifyReason::ValueNotDominating { value });
+                    }
+                }
+                Ok(data.ty)
+            }
+            ValueDef::Alias(_) | ValueDef::Unused => fail(self.at_inst(inst), VerifyReason::ValueNotDefined { value }),
         }
     }
 
+    #[inline(always)]
     fn expect_type(&self, inst: Inst, value: Value, expected: Type) -> Result<(), VerifyError> {
         let found = self.use_value(inst, value)?;
         if found != expected {
@@ -700,6 +732,7 @@ impl<'a, 's> Checker<'a, 's> {
         Ok(())
     }
 
+    #[inline(always)]
     fn expect_int(&self, inst: Inst, value: Value) -> Result<Type, VerifyError> {
         let ty = self.use_value(inst, value)?;
         if !ty.is_int() {
@@ -708,6 +741,7 @@ impl<'a, 's> Checker<'a, 's> {
         Ok(ty)
     }
 
+    #[inline(always)]
     fn expect_results(&self, inst: Inst, expected: &[Type]) -> Result<(), VerifyError> {
         let results = self.body.inst_results(inst);
         if results.len() != expected.len() {
@@ -718,6 +752,24 @@ impl<'a, 's> Checker<'a, 's> {
                     found: results.len(),
                 },
             );
+        }
+        if expected.len() == 1 {
+            let value = results[0];
+            let data = self.body.values[value.index()];
+            if data.def != ValueDef::Result(inst, 0) {
+                return fail(self.at_inst(inst), VerifyReason::ValueNotDefined { value });
+            }
+            if data.ty != expected[0] {
+                return fail(
+                    self.at_inst(inst),
+                    VerifyReason::TypeMismatch {
+                        value,
+                        expected: expected[0],
+                        found: data.ty,
+                    },
+                );
+            }
+            return Ok(());
         }
         for (index, value) in results.iter().enumerate() {
             let data = self.body.values[value.index()];
@@ -868,10 +920,16 @@ impl<'a, 's> Checker<'a, 's> {
         Ok(&sig.returns)
     }
 
-    fn check_insts(&self) -> Result<(), VerifyError> {
-        for block in &self.body.layout {
-            for inst in &self.body.blocks[block.index()].insts {
-                self.check_inst(*inst)?;
+    fn check_insts(&mut self) -> Result<(), VerifyError> {
+        for &block in &self.body.layout {
+            self.use_block = block;
+            self.use_reachable = self.reachable(block);
+            self.use_tin = self.scratch.dom_tin[block.index()];
+            self.use_tout = self.scratch.dom_tout[block.index()];
+            let insts = &self.body.blocks[block.index()].insts;
+            for (idx, &inst) in insts.iter().enumerate() {
+                self.use_index = idx as u32;
+                self.check_inst(inst)?;
             }
         }
         Ok(())

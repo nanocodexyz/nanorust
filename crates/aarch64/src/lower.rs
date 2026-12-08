@@ -412,19 +412,24 @@ impl<'a> Lower<'a> {
             }
         }
         let mut pinned = reset(&mut spare.pinned, body.insts.len(), false);
+        let mut def_block = reset(&mut spare.def_block, body.insts.len(), u32::MAX);
+        let planted_shared_add = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64AbsorbsSharedAdd);
         for block in &body.layout {
             if !lower.reachable[block.index()] {
                 continue;
             }
+            let bid = block.index() as u32;
             for inst in &body.blocks[block.index()].insts {
-                let plan = match body.insts[inst.index()] {
-                    InstData::Load { ty, offset, addr, .. } => lower.index_plan(addr, i64::from(offset), ty),
-                    InstData::Store { offset, args, .. } => lower.index_plan(args[1], i64::from(offset), lower.value_type(args[0])),
-                    _ => None,
+                let idx = inst.index();
+                def_block[idx] = bid;
+                let (addr, offset, ty) = match body.insts[idx] {
+                    InstData::Load { ty, offset, addr, .. } => (addr, offset, ty),
+                    InstData::Store { offset, args, .. } => (args[1], offset, lower.value_type(args[0])),
+                    _ => continue,
                 };
-                if let Some(plan) = plan {
-                    for inst in plan.absorbed.into_iter().flatten() {
-                        lower.absorbed[inst.index()] = true;
+                if let Some(plan) = lower.index_plan(addr, i64::from(offset), ty) {
+                    for absorbed_inst in plan.absorbed.into_iter().flatten() {
+                        lower.absorbed[absorbed_inst.index()] = true;
                     }
                     for val in [plan.base, plan.index] {
                         if let ValueDef::Result(def, _) = body.values[body.resolve(val).index()].def {
@@ -433,33 +438,16 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
-                let folded = match body.insts[inst.index()] {
-                    InstData::Load { offset, addr, .. } => Some((addr, offset)),
-                    InstData::Store { offset, args, .. } => Some((args[1], offset)),
-                    _ => None,
-                };
-                let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64AbsorbsSharedAdd);
-                if let Some((addr, offset)) = folded
-                    && let Some(InstData::Binary {
-                        op: op @ (nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub),
-                        ..
-                    }) = lower.defining(addr)
-                    && ((planted && *op == nanorust_ir::BinaryOp::Iadd)
+                if let Some(InstData::Binary {
+                    op: op @ (nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub),
+                    ..
+                }) = lower.defining(addr)
+                    && ((planted_shared_add && *op == nanorust_ir::BinaryOp::Iadd)
                         || (lower.use_count(addr) == 1 && lower.offset_fold(addr, i64::from(offset)).is_some()))
                     && let ValueDef::Result(add, 0) = body.values[body.resolve(addr).index()].def
                 {
                     lower.absorbed[add.index()] = true;
                 }
-            }
-        }
-        let mut def_block = reset(&mut spare.def_block, body.insts.len(), u32::MAX);
-        for block in &body.layout {
-            if !lower.reachable[block.index()] {
-                continue;
-            }
-            let bid = block.index() as u32;
-            for inst in &body.blocks[block.index()].insts {
-                def_block[inst.index()] = bid;
             }
         }
         for block in &body.layout {
@@ -1440,18 +1428,63 @@ impl<'a> Lower<'a> {
         let halves = &all_halves[..chunks];
         let zeros = halves.iter().filter(|&&h| h == 0).count();
         let ones = halves.iter().filter(|&&h| h == 0xffff).count();
-        if zeros < chunks - 1 && ones < chunks - 1 && logical_immediate(value, size).is_some() {
-            self.op(
-                Inst::LogicalImm {
-                    op: LogicImmOp::Orr,
-                    size,
-                    rd: x(0),
-                    rn: Hw::ZR,
-                    imm: value,
-                },
-                &[def(dst)],
-            );
-            return;
+        if zeros < chunks - 1 && ones < chunks - 1 {
+            if logical_immediate(value, size).is_some() {
+                self.op(
+                    Inst::LogicalImm {
+                        op: LogicImmOp::Orr,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        imm: value,
+                    },
+                    &[def(dst)],
+                );
+                return;
+            }
+            if size == Size::X && value <= u64::from(u32::MAX) {
+                let lo = all_halves[0];
+                let hi = all_halves[1];
+                if hi == 0xffff {
+                    self.op(
+                        Inst::MovWide {
+                            op: MovOp::Movn,
+                            size: Size::W,
+                            rd: x(0),
+                            imm16: !lo,
+                            shift: 0,
+                        },
+                        &[def(dst)],
+                    );
+                    return;
+                }
+                if lo == 0xffff {
+                    self.op(
+                        Inst::MovWide {
+                            op: MovOp::Movn,
+                            size: Size::W,
+                            rd: x(0),
+                            imm16: !hi,
+                            shift: 16,
+                        },
+                        &[def(dst)],
+                    );
+                    return;
+                }
+                if logical_immediate(value, Size::W).is_some() {
+                    self.op(
+                        Inst::LogicalImm {
+                            op: LogicImmOp::Orr,
+                            size: Size::W,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            imm: value,
+                        },
+                        &[def(dst)],
+                    );
+                    return;
+                }
+            }
         }
         let inverted = ones > zeros;
         let mut first = true;

@@ -48,6 +48,7 @@ impl std::error::Error for EncodeError {}
 
 type Encoded = Result<u32, EncodeError>;
 
+#[inline(always)]
 fn gz(reg: Reg, what: &'static str) -> Encoded {
     if reg.is_gpr() || reg.is_zr() {
         Ok(u32::from(reg.number()))
@@ -56,6 +57,7 @@ fn gz(reg: Reg, what: &'static str) -> Encoded {
     }
 }
 
+#[inline(always)]
 fn gs(reg: Reg, what: &'static str) -> Encoded {
     if reg.is_gpr() || reg.is_sp() {
         Ok(u32::from(reg.number()))
@@ -64,6 +66,7 @@ fn gs(reg: Reg, what: &'static str) -> Encoded {
     }
 }
 
+#[inline(always)]
 fn gpr(reg: Reg, what: &'static str) -> Encoded {
     if reg.is_gpr() {
         Ok(u32::from(reg.number()))
@@ -72,6 +75,7 @@ fn gpr(reg: Reg, what: &'static str) -> Encoded {
     }
 }
 
+#[inline(always)]
 fn vr(reg: Reg, what: &'static str) -> Encoded {
     if reg.is_vector() {
         Ok(u32::from(reg.number()))
@@ -80,6 +84,7 @@ fn vr(reg: Reg, what: &'static str) -> Encoded {
     }
 }
 
+#[inline(always)]
 fn range(what: &'static str, value: i64, min: i64, max: i64) -> Result<(), EncodeError> {
     if value < min || value > max {
         Err(EncodeError::ImmediateOutOfRange { what, value })
@@ -88,6 +93,7 @@ fn range(what: &'static str, value: i64, min: i64, max: i64) -> Result<(), Encod
     }
 }
 
+#[inline(always)]
 fn branch_field(what: &'static str, offset: i32, bits: u32) -> Encoded {
     if offset % 4 != 0 {
         return Err(EncodeError::ImmediateOutOfRange {
@@ -910,34 +916,49 @@ impl Encoder {
         self.fixups.clear();
     }
 
+    pub fn reserve(&mut self, bytes: usize, labels: usize) {
+        if self.bytes.capacity() < bytes {
+            self.bytes.reserve(bytes - self.bytes.len());
+        }
+        if self.labels.capacity() < labels {
+            self.labels.reserve(labels - self.labels.len());
+        }
+    }
+
     pub fn new() -> Encoder {
         Encoder::default()
     }
 
+    #[inline(always)]
     pub fn offset(&self) -> u32 {
         self.bytes.len() as u32
     }
 
+    #[inline(always)]
     pub fn label(&mut self) -> Label {
         assert!(self.labels.len() < LABEL_COUNT_MAX as usize);
         self.labels.push(None);
         Label(self.labels.len() as u32 - 1)
     }
 
+    #[inline(always)]
     pub fn bind(&mut self, label: Label) {
         let slot = &mut self.labels[label.0 as usize];
         assert!(slot.is_none());
         *slot = Some(self.bytes.len() as u32);
     }
 
+    #[inline(always)]
     pub fn label_offset(&self, label: Label) -> Option<u32> {
         self.labels[label.0 as usize]
     }
 
+    #[inline(always)]
     pub fn word(&mut self, word: u32) {
         self.bytes.extend_from_slice(&word.to_le_bytes());
     }
 
+    #[inline(always)]
     pub fn emit(&mut self, inst: &Inst) -> Result<(), EncodeError> {
         let word = encode(inst)?;
         self.word(word);

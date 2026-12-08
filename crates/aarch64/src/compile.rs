@@ -153,6 +153,7 @@ impl Compiler {
             &lowered.scratch.func,
             &self.allocation,
             &self.frame,
+            lowered.has_landing_pads,
             &mut self.encoder,
             &mut self.emitted,
         ) {

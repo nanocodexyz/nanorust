@@ -717,6 +717,14 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
 pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
     check_regalloc_edge_cycles(seed, settings, stats)?;
     check_regalloc_remat_split(seed, settings, stats)?;
+    super::workloads::check_invoke_unwind_live_values(seed, settings, stats)?;
+    super::workloads::check_pow2_udiv_urem(seed, settings, stats)?;
+    super::workloads::check_nullable_noalias(seed, settings, stats)?;
+    crate::link_gc::check_parallel_link_small_sections(seed, stats)?;
+    super::workloads::check_invoke_unwind_live_values(seed, settings, stats)?;
+    super::workloads::check_pow2_udiv_urem(seed, settings, stats)?;
+    super::workloads::check_nullable_noalias(seed, settings, stats)?;
+    crate::link_gc::check_parallel_link_small_sections(seed, stats)?;
     let generated = generate(seed);
     let module = &generated.module;
     let calls = calls_for(seed, module, &generated.exports);

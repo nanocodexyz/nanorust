@@ -1,11 +1,13 @@
 use crate::inst::{Addr, CcmpOperand, Inst};
 use crate::regs::Reg;
 
-fn g(f: &mut dyn FnMut(Reg) -> Reg, reg: Reg) -> Reg {
+#[inline(always)]
+fn g<F: FnMut(Reg) -> Reg>(f: &mut F, reg: Reg) -> Reg {
     if reg.is_zr() || reg.is_sp() { reg } else { f(reg) }
 }
 
-fn addr(f: &mut dyn FnMut(Reg) -> Reg, addr: Addr) -> Addr {
+#[inline(always)]
+fn addr<F: FnMut(Reg) -> Reg>(f: &mut F, addr: Addr) -> Addr {
     match addr {
         Addr::Scaled { base, offset } => Addr::Scaled { base: g(f, base), offset },
         Addr::Unscaled { base, offset } => Addr::Unscaled { base: g(f, base), offset },
@@ -26,7 +28,8 @@ fn addr(f: &mut dyn FnMut(Reg) -> Reg, addr: Addr) -> Addr {
     }
 }
 
-pub fn map_regs(inst: &Inst, f: &mut dyn FnMut(Reg) -> Reg) -> Inst {
+#[inline(always)]
+pub fn map_regs<F: FnMut(Reg) -> Reg>(inst: &Inst, f: &mut F) -> Inst {
     match *inst {
         Inst::AddImm {
             op,

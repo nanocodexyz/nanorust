@@ -603,16 +603,17 @@ impl<'a> P<'a> {
 
     fn item_kind(&mut self, ctx: Ctx) -> Result<N, Stop> {
         self.vis()?;
-        if self.at_word(b"default")
-            && matches!(
+        if self.at(T::Ident) {
+            if matches!(
                 self.nth(1),
                 T::KwFn | T::KwType | T::KwConst | T::KwUnsafe | T::KwImpl | T::KwAsync | T::KwExtern | T::KwPub
-            )
-        {
-            self.bump();
-        }
-        if self.at_word(b"final") {
-            self.bump();
+            ) && self.at_word(b"default")
+            {
+                self.bump();
+            }
+            if self.at(T::Ident) && self.at_word(b"final") {
+                self.bump();
+            }
         }
         match self.k() {
             T::KwUse => {
@@ -697,7 +698,7 @@ impl<'a> P<'a> {
                 return Ok(N::ItemImpl);
             }
             T::KwTrait => return self.trait_item(),
-            T::Ident if self.at_word(b"auto") && self.nth(1) == T::KwTrait => {
+            T::Ident if self.nth(1) == T::KwTrait && self.at_word(b"auto") => {
                 self.bump();
                 return self.trait_item();
             }
@@ -742,7 +743,7 @@ impl<'a> P<'a> {
                 }
                 Ok(N::ItemStruct)
             }
-            T::Ident if self.at_word(b"union") && P::is_ident(self.nth(1)) => {
+            T::Ident if P::is_ident(self.nth(1)) && self.at_word(b"union") => {
                 self.bump();
                 self.ident()?;
                 self.generics_opt()?;
@@ -780,7 +781,7 @@ impl<'a> P<'a> {
                 self.expect(T::Semi, "expected ; after type")?;
                 Ok(N::ItemType)
             }
-            T::Ident if self.at_word(b"macro_rules") && self.nth(1) == T::Bang && P::is_ident(self.nth(2)) => {
+            T::Ident if self.nth(1) == T::Bang && P::is_ident(self.nth(2)) && self.at_word(b"macro_rules") => {
                 self.pos += 3;
                 let braces = self.at(T::OpenBrace);
                 self.mac_args()?;
@@ -822,7 +823,7 @@ impl<'a> P<'a> {
         match self.k() {
             T::KwStatic => !matches!(self.nth(1), T::Or | T::KwMove) && !self.at2(T::Or, T::Or),
             T::KwUnsafe => self.nth(1) == T::KwStatic,
-            T::Ident => self.at_word(b"safe") && self.nth(1) == T::KwStatic,
+            T::Ident => self.nth(1) == T::KwStatic && self.at_word(b"safe"),
             _ => false,
         }
     }
@@ -1354,6 +1355,21 @@ impl<'a> P<'a> {
     }
 
     pub fn path(&mut self, style: PathStyle) -> R {
+        if self.k() == T::Ident {
+            let next = self.nth(1);
+            let simple = match style {
+                PathStyle::Mod | PathStyle::Expr => next != T::Colon,
+                PathStyle::Type => next != T::Colon && next != T::Lt && next != T::OpenParen,
+            };
+            if simple {
+                let mark = self.mark();
+                let lo = self.pos;
+                self.pos = lo + 1;
+                self.finish(N::PathSeg, mark, lo);
+                self.finish(N::Path, mark, lo);
+                return Ok(());
+            }
+        }
         let mark = self.mark();
         let lo = self.pos;
         if self.at(T::Lt) {
@@ -1575,26 +1591,42 @@ impl<'a> P<'a> {
         self.ty_with(true)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn at_ty_start(&self) -> bool {
-        match self.k() {
-            T::OpenParen
-            | T::OpenBracket
-            | T::Bang
-            | T::Star
-            | T::And
-            | T::KwUnderscore
-            | T::KwFn
-            | T::KwUnsafe
-            | T::KwExtern
-            | T::KwImpl
-            | T::KwDyn
-            | T::KwFor
-            | T::Question
-            | T::Lifetime
-            | T::KwTypeof => true,
-            T::Ident if self.at_word(b"safe") => true,
-            _ => self.at_path_start(),
+        const fn table() -> [u8; 256] {
+            let mut t = [0u8; 256];
+            t[T::Ident as usize] = 1;
+            t[T::RawIdent as usize] = 1;
+            t[T::KwSelfValue as usize] = 1;
+            t[T::KwSelfType as usize] = 1;
+            t[T::KwSuper as usize] = 1;
+            t[T::KwCrate as usize] = 1;
+            t[T::Lt as usize] = 1;
+            t[T::OpenParen as usize] = 1;
+            t[T::OpenBracket as usize] = 1;
+            t[T::Bang as usize] = 1;
+            t[T::Star as usize] = 1;
+            t[T::And as usize] = 1;
+            t[T::KwUnderscore as usize] = 1;
+            t[T::KwFn as usize] = 1;
+            t[T::KwUnsafe as usize] = 1;
+            t[T::KwExtern as usize] = 1;
+            t[T::KwImpl as usize] = 1;
+            t[T::KwDyn as usize] = 1;
+            t[T::KwFor as usize] = 1;
+            t[T::Question as usize] = 1;
+            t[T::Lifetime as usize] = 1;
+            t[T::KwTypeof as usize] = 1;
+            t[T::Colon as usize] = 2;
+            t[T::Dollar as usize] = 3;
+            t
+        }
+        const TABLE: [u8; 256] = table();
+        match TABLE[self.k() as usize] {
+            0 => false,
+            1 => true,
+            2 => self.at_path_sep(),
+            _ => self.nth(1) == T::KwCrate,
         }
     }
 
@@ -1691,7 +1723,7 @@ impl<'a> P<'a> {
                 if matches!(self.k(), T::Lifetime | T::RawLifetime) {
                     self.leaf(N::Lifetime);
                 }
-                if self.at_word(b"pin") && matches!(self.nth(1), T::KwMut | T::KwConst) {
+                if self.at(T::Ident) && matches!(self.nth(1), T::KwMut | T::KwConst) && self.at_word(b"pin") {
                     self.pos += 2;
                 } else {
                     self.eat(T::KwMut);
@@ -1703,7 +1735,7 @@ impl<'a> P<'a> {
                 self.fn_ptr()?;
                 N::TyFnPtr
             }
-            T::Ident if self.at_word(b"safe") && matches!(self.nth(1), T::KwFn | T::KwExtern) => {
+            T::Ident if matches!(self.nth(1), T::KwFn | T::KwExtern) && self.at_word(b"safe") => {
                 self.fn_ptr()?;
                 N::TyFnPtr
             }

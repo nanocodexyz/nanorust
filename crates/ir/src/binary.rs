@@ -49,7 +49,60 @@ impl Writer {
     }
 
     #[inline(always)]
-    fn uv(&mut self, mut value: u64) {
+    unsafe fn write_uv_raw(mut p: *mut u8, mut value: u64) -> *mut u8 {
+        unsafe {
+            if value < 0x80 {
+                *p = value as u8;
+                return p.add(1);
+            }
+            if value < 0x4000 {
+                *p = (value as u8) | 0x80;
+                *p.add(1) = (value >> 7) as u8;
+                return p.add(2);
+            }
+            if value < 0x20_0000 {
+                *p = (value as u8) | 0x80;
+                *p.add(1) = ((value >> 7) as u8) | 0x80;
+                *p.add(2) = (value >> 14) as u8;
+                return p.add(3);
+            }
+            loop {
+                let byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value == 0 {
+                    *p = byte;
+                    return p.add(1);
+                }
+                *p = byte | 0x80;
+                p = p.add(1);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write_u32_raw(p: *mut u8, value: u32) -> *mut u8 {
+        unsafe {
+            if value < 0x80 {
+                *p = value as u8;
+                return p.add(1);
+            }
+            if value < 0x4000 {
+                *p = (value as u8) | 0x80;
+                *p.add(1) = (value >> 7) as u8;
+                return p.add(2);
+            }
+            if value < 0x20_0000 {
+                *p = (value as u8) | 0x80;
+                *p.add(1) = ((value >> 7) as u8) | 0x80;
+                *p.add(2) = (value >> 14) as u8;
+                return p.add(3);
+            }
+            Self::write_uv_raw(p, u64::from(value))
+        }
+    }
+
+    #[inline(always)]
+    fn uv(&mut self, value: u64) {
         if value < 0x80 {
             self.out.push(value as u8);
             return;
@@ -58,6 +111,17 @@ impl Writer {
             self.out.extend_from_slice(&[(value as u8) | 0x80, (value >> 7) as u8]);
             return;
         }
+        if value < 0x20_0000 {
+            self.out
+                .extend_from_slice(&[(value as u8) | 0x80, ((value >> 7) as u8) | 0x80, (value >> 14) as u8]);
+            return;
+        }
+        self.uv_slow(value);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn uv_slow(&mut self, mut value: u64) {
         let mut buf = [0u8; 10];
         let mut len = 0usize;
         loop {
@@ -107,8 +171,14 @@ impl Writer {
 
     fn values(&mut self, values: &[Value]) {
         self.uv(values.len() as u64);
-        for value in values {
-            self.u32(value.0);
+        self.out.reserve(values.len() * 5);
+        unsafe {
+            let base = self.out.as_mut_ptr();
+            let mut p = base.add(self.out.len());
+            for value in values {
+                p = Self::write_u32_raw(p, value.0);
+            }
+            self.out.set_len(p.offset_from(base) as usize);
         }
     }
 
@@ -395,54 +465,92 @@ impl Writer {
     }
 
     fn body(&mut self, body: &Body) {
+        let est = body.insts.len() * 20 + body.values.len() * 10 + body.pool.len() * 4 + 256;
+        self.out.reserve(est);
         self.uv(body.values.len() as u64);
-        for value in &body.values {
-            self.uv(value.ty as u64);
-            match value.def {
-                ValueDef::Param(block, index) => {
-                    self.u8(0);
-                    self.u32(block.0);
-                    self.u32(index);
+        self.out.reserve(body.values.len() * 12);
+        unsafe {
+            let base = self.out.as_mut_ptr();
+            let mut p = base.add(self.out.len());
+            for value in &body.values {
+                *p = value.ty as u8;
+                p = p.add(1);
+                match value.def {
+                    ValueDef::Param(block, index) => {
+                        *p = 0;
+                        p = Self::write_u32_raw(p.add(1), block.0);
+                        p = Self::write_u32_raw(p, index);
+                    }
+                    ValueDef::Result(inst, index) => {
+                        *p = 1;
+                        p = Self::write_u32_raw(p.add(1), inst.0);
+                        p = Self::write_u32_raw(p, index);
+                    }
+                    ValueDef::Alias(target) => {
+                        *p = 2;
+                        p = Self::write_u32_raw(p.add(1), target.0);
+                    }
+                    ValueDef::Unused => {
+                        *p = 3;
+                        p = p.add(1);
+                    }
                 }
-                ValueDef::Result(inst, index) => {
-                    self.u8(1);
-                    self.u32(inst.0);
-                    self.u32(index);
-                }
-                ValueDef::Alias(target) => {
-                    self.u8(2);
-                    self.u32(target.0);
-                }
-                ValueDef::Unused => self.u8(3),
             }
+            self.out.set_len(p.offset_from(base) as usize);
         }
         self.uv(body.insts.len() as u64);
         for inst in &body.insts {
             self.inst(inst);
         }
         self.uv(body.results.len() as u64);
-        for list in &body.results {
-            self.list(*list);
+        self.out.reserve(body.results.len() * 10);
+        unsafe {
+            let base = self.out.as_mut_ptr();
+            let mut p = base.add(self.out.len());
+            for list in &body.results {
+                p = Self::write_u32_raw(p, list.start);
+                p = Self::write_u32_raw(p, list.len);
+            }
+            self.out.set_len(p.offset_from(base) as usize);
         }
         self.uv(body.blocks.len() as u64);
         for block in &body.blocks {
             self.values(&block.params);
             self.uv(block.insts.len() as u64);
-            for inst in &block.insts {
-                self.u32(inst.0);
+            self.out.reserve(block.insts.len() * 5 + 2);
+            unsafe {
+                let base = self.out.as_mut_ptr();
+                let mut p = base.add(self.out.len());
+                for inst in &block.insts {
+                    p = Self::write_u32_raw(p, inst.0);
+                }
+                *p = u8::from(block.cold);
+                *p.add(1) = u8::from(block.catch);
+                self.out.set_len(p.add(2).offset_from(base) as usize);
             }
-            self.bool(block.cold);
-            self.bool(block.catch);
         }
         self.uv(body.layout.len() as u64);
-        for block in &body.layout {
-            self.u32(block.0);
+        self.out.reserve(body.layout.len() * 5);
+        unsafe {
+            let base = self.out.as_mut_ptr();
+            let mut p = base.add(self.out.len());
+            for block in &body.layout {
+                p = Self::write_u32_raw(p, block.0);
+            }
+            self.out.set_len(p.offset_from(base) as usize);
         }
         self.values(&body.pool);
         self.uv(body.block_calls.len() as u64);
-        for call in &body.block_calls {
-            self.u32(call.block.0);
-            self.list(call.args);
+        self.out.reserve(body.block_calls.len() * 15);
+        unsafe {
+            let base = self.out.as_mut_ptr();
+            let mut p = base.add(self.out.len());
+            for call in &body.block_calls {
+                p = Self::write_u32_raw(p, call.block.0);
+                p = Self::write_u32_raw(p, call.args.start);
+                p = Self::write_u32_raw(p, call.args.len);
+            }
+            self.out.set_len(p.offset_from(base) as usize);
         }
         self.uv(body.jump_tables.len() as u64);
         for table in &body.jump_tables {
@@ -523,7 +631,7 @@ fn estimate_body_bytes(module: &Module) -> usize {
         .funcs
         .iter()
         .filter_map(|f| f.body.as_ref())
-        .map(|body| body.insts.len() * 8 + body.values.len() * 4 + 64)
+        .map(|body| body.insts.len() * 20 + body.values.len() * 10 + body.pool.len() * 4 + 256)
         .sum()
 }
 
@@ -701,6 +809,8 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[cold]
+    #[inline(never)]
     fn fail<T>(&self, what: &'static str) -> Result<T, DecodeError> {
         Err(DecodeError { at: self.at, what })
     }
@@ -716,10 +826,35 @@ impl<'a> Reader<'a> {
 
     #[inline(always)]
     fn uv(&mut self) -> Result<u64, DecodeError> {
-        let Some(&first) = self.data.get(self.at) else {
-            return self.fail("truncated");
-        };
-        self.at += 1;
+        let at = self.at;
+        let len = self.data.len();
+        if at + 3 <= len {
+            let ptr = self.data.as_ptr();
+            unsafe {
+                let b0 = *ptr.add(at);
+                if b0 < 0x80 {
+                    self.at = at + 1;
+                    return Ok(u64::from(b0));
+                }
+                let b1 = *ptr.add(at + 1);
+                if b1 < 0x80 {
+                    self.at = at + 2;
+                    return Ok(u64::from(b0 & 0x7f) | (u64::from(b1) << 7));
+                }
+                let b2 = *ptr.add(at + 2);
+                if b2 < 0x80 {
+                    self.at = at + 3;
+                    return Ok(u64::from(b0 & 0x7f) | (u64::from(b1 & 0x7f) << 7) | (u64::from(b2) << 14));
+                }
+            }
+        }
+        self.uv_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn uv_slow(&mut self) -> Result<u64, DecodeError> {
+        let first = self.u8()?;
         if first < 0x80 {
             return Ok(u64::from(first));
         }
@@ -740,15 +875,45 @@ impl<'a> Reader<'a> {
 
     #[inline(always)]
     fn u32(&mut self) -> Result<u32, DecodeError> {
-        let value = self.uv()?;
+        let at = self.at;
+        let len = self.data.len();
+        if at + 3 <= len {
+            let ptr = self.data.as_ptr();
+            unsafe {
+                let b0 = *ptr.add(at);
+                if b0 < 0x80 {
+                    self.at = at + 1;
+                    return Ok(u32::from(b0));
+                }
+                let b1 = *ptr.add(at + 1);
+                if b1 < 0x80 {
+                    self.at = at + 2;
+                    return Ok(u32::from(b0 & 0x7f) | (u32::from(b1) << 7));
+                }
+                let b2 = *ptr.add(at + 2);
+                if b2 < 0x80 {
+                    self.at = at + 3;
+                    return Ok(u32::from(b0 & 0x7f) | (u32::from(b1 & 0x7f) << 7) | (u32::from(b2) << 14));
+                }
+            }
+        }
+        self.u32_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn u32_slow(&mut self) -> Result<u32, DecodeError> {
+        let value = self.uv_slow()?;
         u32::try_from(value).or_else(|_| self.fail("value exceeds u32"))
     }
 
+    #[inline(always)]
     fn i32(&mut self) -> Result<i32, DecodeError> {
         let value = self.iv()?;
         i32::try_from(value).or_else(|_| self.fail("value exceeds i32"))
     }
 
+    #[inline(always)]
     fn iv(&mut self) -> Result<i64, DecodeError> {
         let value = self.uv()?;
         Ok(((value >> 1) as i64) ^ -((value & 1) as i64))
@@ -791,22 +956,45 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline(always)]
     fn named<T: Copy>(&mut self, all: &[T]) -> Result<T, DecodeError> {
-        let index = self.uv()?;
+        let Some(&b) = self.data.get(self.at) else {
+            return self.fail("truncated");
+        };
+        if (b as usize) < all.len() {
+            self.at += 1;
+            return Ok(all[b as usize]);
+        }
+        self.named_slow(all)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn named_slow<T: Copy>(&mut self, all: &[T]) -> Result<T, DecodeError> {
+        let index = self.uv_slow()?;
         match all.get(index as usize) {
             Some(value) => Ok(*value),
             None => self.fail("bad enum index"),
         }
     }
 
+    #[inline(always)]
     fn value(&mut self) -> Result<Value, DecodeError> {
         Ok(Value(self.u32()?))
     }
 
+    #[inline(always)]
     fn fixed<const N: usize>(&mut self) -> Result<[Value; N], DecodeError> {
-        let len = self.len()?;
-        if len != N {
-            return self.fail("bad operand count");
+        if N < 0x80 {
+            let b = self.u8()?;
+            if b as usize != N {
+                return self.fail("bad operand count");
+            }
+        } else {
+            let len = self.len()?;
+            if len != N {
+                return self.fail("bad operand count");
+            }
         }
         let mut values = [Value(0); N];
         for slot in values.iter_mut() {

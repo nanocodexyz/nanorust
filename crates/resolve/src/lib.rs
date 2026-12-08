@@ -5,15 +5,60 @@ use nanorust_syntax::Edition;
 use nanorust_syntax::expand::{Library, STANDARD_CRATES};
 use nanorust_syntax::resolve::{Externs, Ns, Res};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::RwLock;
 
 pub const IMPLICIT_EXTERNS: [&str; 2] = ["std", "core"];
 
+#[derive(Default)]
+struct FxHasher {
+    state: u64,
+}
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.state;
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let word = u64::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x517cc1b727220a95);
+            i += 8;
+        }
+        while i < bytes.len() {
+            h = (h.rotate_left(5) ^ bytes[i] as u64).wrapping_mul(0x517cc1b727220a95);
+            i += 1;
+        }
+        self.state = h;
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, value: u64) {
+        self.state = (self.state.rotate_left(5) ^ value).wrapping_mul(0x517cc1b727220a95);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.state ^ (self.state >> 32)
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
 pub struct World<'a> {
     pub universe: Universe<'a>,
-    externs: HashMap<String, Def>,
-    globals: HashMap<String, Def>,
-    res_cache: RwLock<HashMap<u64, Res>>,
+    externs: FastMap<String, Def>,
+    globals: FastMap<String, Def>,
+    res_cache: RwLock<FastMap<u64, Res>>,
     prelude: Option<Def>,
 }
 
@@ -88,7 +133,7 @@ fn prelude_module(edition: Edition) -> &'static str {
 impl<'a> World<'a> {
     pub fn new(blobs: &[&'a [u8]], externs: &[&str], edition: Edition) -> Result<World<'a>, UniverseError> {
         let universe = Universe::new(blobs)?;
-        let mut globals = HashMap::with_capacity(universe.records.len());
+        let mut globals = FastMap::with_capacity_and_hasher(universe.records.len(), BuildHasherDefault::default());
         for (index, record) in universe.records.iter().enumerate() {
             let name = record.krate();
             if !globals.contains_key(name)
@@ -97,7 +142,7 @@ impl<'a> World<'a> {
                 globals.insert(name.to_string(), root);
             }
         }
-        let mut roots = HashMap::with_capacity(IMPLICIT_EXTERNS.len() + externs.len());
+        let mut roots = FastMap::with_capacity_and_hasher(IMPLICIT_EXTERNS.len() + externs.len(), BuildHasherDefault::default());
         for &name in IMPLICIT_EXTERNS.iter().chain(externs) {
             if !roots.contains_key(name)
                 && let Some(&root) = globals.get(name)
@@ -109,7 +154,7 @@ impl<'a> World<'a> {
             universe,
             externs: roots,
             globals,
-            res_cache: RwLock::new(HashMap::with_capacity(128)),
+            res_cache: RwLock::new(FastMap::with_capacity_and_hasher(256, BuildHasherDefault::default())),
             prelude: None,
         };
         world.prelude = world
@@ -182,7 +227,7 @@ impl Externs for World<'_> {
 }
 
 pub fn load_macros(world: &World, library: &mut Library, read: &mut dyn FnMut(&str) -> Option<String>) -> usize {
-    let mut files: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    let mut files: FastMap<String, Option<String>> = FastMap::with_capacity_and_hasher(64, BuildHasherDefault::default());
     let mut scratch = String::with_capacity(256);
     let mut loaded = 0;
     for record in &world.universe.records {

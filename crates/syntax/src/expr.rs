@@ -67,8 +67,12 @@ impl<'a> P<'a> {
     fn assoc(&mut self, r: u8, min: u8) -> Result<N, Stop> {
         let mark = self.mark();
         let lo = self.pos;
-        self.outer_attrs()?;
-        let attrs = self.mark() - mark;
+        let attrs = if self.at(T::Pound) {
+            self.outer_attrs()?;
+            self.mark() - mark
+        } else {
+            0
+        };
         if self.at_range_op() {
             self.pos += self.range_op_len();
             if self.at_range_rhs_start(r) {
@@ -94,55 +98,99 @@ impl<'a> P<'a> {
         self.at_expr_start()
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn at_expr_start(&self) -> bool {
-        match self.k() {
-            T::Ident
-            | T::RawIdent
-            | T::Lifetime
-            | T::RawLifetime
-            | T::OpenParen
-            | T::OpenBracket
-            | T::OpenBrace
-            | T::Bang
-            | T::Minus
-            | T::Star
-            | T::Or
-            | T::And
-            | T::Lt
-            | T::Pound => true,
-            T::Dot => self.at_range_op(),
-            T::Colon => self.at_path_sep(),
-            T::KwSelfValue | T::KwSelfType | T::KwSuper | T::KwCrate => true,
-            T::KwAsync
-            | T::KwDo
-            | T::KwBox
-            | T::KwBreak
-            | T::KwConst
-            | T::KwContinue
-            | T::KwFalse
-            | T::KwFor
-            | T::KwGen
-            | T::KwIf
-            | T::KwLet
-            | T::KwLoop
-            | T::KwMatch
-            | T::KwMove
-            | T::KwReturn
-            | T::KwTrue
-            | T::KwTry
-            | T::KwUnsafe
-            | T::KwWhile
-            | T::KwYield
-            | T::KwStatic => true,
-            T::Dollar => self.nth(1) == T::KwCrate,
-            t => t.is_literal(),
+        const fn table() -> [u8; 256] {
+            let mut t = [0u8; 256];
+            t[T::Ident as usize] = 1;
+            t[T::RawIdent as usize] = 1;
+            t[T::Lifetime as usize] = 1;
+            t[T::RawLifetime as usize] = 1;
+            t[T::OpenParen as usize] = 1;
+            t[T::OpenBracket as usize] = 1;
+            t[T::OpenBrace as usize] = 1;
+            t[T::Bang as usize] = 1;
+            t[T::Minus as usize] = 1;
+            t[T::Star as usize] = 1;
+            t[T::Or as usize] = 1;
+            t[T::And as usize] = 1;
+            t[T::Lt as usize] = 1;
+            t[T::Pound as usize] = 1;
+            t[T::KwSelfValue as usize] = 1;
+            t[T::KwSelfType as usize] = 1;
+            t[T::KwSuper as usize] = 1;
+            t[T::KwCrate as usize] = 1;
+            t[T::KwAsync as usize] = 1;
+            t[T::KwDo as usize] = 1;
+            t[T::KwBox as usize] = 1;
+            t[T::KwBreak as usize] = 1;
+            t[T::KwConst as usize] = 1;
+            t[T::KwContinue as usize] = 1;
+            t[T::KwFalse as usize] = 1;
+            t[T::KwFor as usize] = 1;
+            t[T::KwGen as usize] = 1;
+            t[T::KwIf as usize] = 1;
+            t[T::KwLet as usize] = 1;
+            t[T::KwLoop as usize] = 1;
+            t[T::KwMatch as usize] = 1;
+            t[T::KwMove as usize] = 1;
+            t[T::KwReturn as usize] = 1;
+            t[T::KwTrue as usize] = 1;
+            t[T::KwTry as usize] = 1;
+            t[T::KwUnsafe as usize] = 1;
+            t[T::KwWhile as usize] = 1;
+            t[T::KwYield as usize] = 1;
+            t[T::KwStatic as usize] = 1;
+            t[T::Int as usize] = 1;
+            t[T::Float as usize] = 1;
+            t[T::Char as usize] = 1;
+            t[T::Byte as usize] = 1;
+            t[T::Str as usize] = 1;
+            t[T::RawStr as usize] = 1;
+            t[T::ByteStr as usize] = 1;
+            t[T::RawByteStr as usize] = 1;
+            t[T::CStr as usize] = 1;
+            t[T::RawCStr as usize] = 1;
+            t[T::Dot as usize] = 2;
+            t[T::Colon as usize] = 3;
+            t[T::Dollar as usize] = 4;
+            t
+        }
+        const TABLE: [u8; 256] = table();
+        match TABLE[self.k() as usize] {
+            0 => false,
+            1 => true,
+            2 => self.at_range_op(),
+            3 => self.at_path_sep(),
+            _ => self.nth(1) == T::KwCrate,
         }
     }
 
     #[inline(always)]
     fn assoc_op(&self) -> Option<(Op, usize, u8)> {
+        const fn op_maybe() -> [bool; 256] {
+            let mut m = [false; 256];
+            m[T::Eq as usize] = true;
+            m[T::Bang as usize] = true;
+            m[T::Lt as usize] = true;
+            m[T::Gt as usize] = true;
+            m[T::Plus as usize] = true;
+            m[T::Minus as usize] = true;
+            m[T::Star as usize] = true;
+            m[T::Slash as usize] = true;
+            m[T::Percent as usize] = true;
+            m[T::Caret as usize] = true;
+            m[T::And as usize] = true;
+            m[T::Or as usize] = true;
+            m[T::Dot as usize] = true;
+            m[T::KwAs as usize] = true;
+            m
+        }
+        const OP_MAYBE: [bool; 256] = op_maybe();
         let t = self.k();
+        if !OP_MAYBE[t as usize] {
+            return None;
+        }
         match t {
             T::Eq => {
                 let n1 = self.nth(1);
@@ -303,7 +351,7 @@ impl<'a> P<'a> {
                     self.finish(N::ExprRef, mark, lo);
                     return Ok(N::ExprRef);
                 }
-                if (self.at_word(b"raw") || self.at_word(b"pin")) && matches!(self.nth(1), T::KwConst | T::KwMut) {
+                if self.at(T::Ident) && matches!(self.nth(1), T::KwConst | T::KwMut) && (self.at_word(b"raw") || self.at_word(b"pin")) {
                     self.pos += 2;
                 } else {
                     self.eat(T::KwMut);
@@ -330,7 +378,9 @@ impl<'a> P<'a> {
 
     fn prefix_operand(&mut self, r: u8) -> Result<N, Stop> {
         let mark = self.mark();
-        self.outer_attrs()?;
+        if self.at(T::Pound) {
+            self.outer_attrs()?;
+        }
         let _ = mark;
         self.prefix(r & !STMT)
     }
@@ -623,7 +673,7 @@ impl<'a> P<'a> {
                 self.bump();
                 N::ExprUnderscore
             }
-            T::Ident if (self.at_word(b"builtin") || self.at_word(b"k")) && self.nth(1) == T::Pound => {
+            T::Ident if self.nth(1) == T::Pound && (self.at_word(b"builtin") || self.at_word(b"k")) => {
                 self.pos += 2;
                 self.ident()?;
                 self.mac_args()?;
@@ -1040,7 +1090,7 @@ impl<'a> P<'a> {
             }
             T::And => {
                 self.bump();
-                if self.at_word(b"pin") && matches!(self.nth(1), T::KwMut | T::KwConst) {
+                if self.at(T::Ident) && matches!(self.nth(1), T::KwMut | T::KwConst) && self.at_word(b"pin") {
                     self.pos += 2;
                 } else {
                     self.eat(T::KwMut);

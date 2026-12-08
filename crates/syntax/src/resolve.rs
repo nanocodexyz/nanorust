@@ -3,7 +3,6 @@ use crate::lex::Tokens;
 use crate::parse::{Fragment, fragment_end};
 use crate::token::{Edition, T};
 use nanorust_sim_core::{Canary, armed};
-use std::collections::BTreeMap;
 
 pub const RIBS_MAX: usize = 1 << 20;
 pub const IMPORT_DEPTH_MAX: usize = 64;
@@ -55,20 +54,133 @@ pub enum Ns {
     Value,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum IRes {
+    Def(&'static str, u32),
+    Local(u32),
+    Prim(&'static str),
+    SelfTy,
+    Extern(u32),
+    #[default]
+    Err,
+}
+
+#[inline(always)]
+fn hash_str(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h ^ word).wrapping_mul(0x517cc1b727220a95);
+        i += 8;
+    }
+    while i < bytes.len() {
+        h = (h ^ bytes[i] as u64).wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    h ^ (h >> 32)
+}
+
+#[derive(Clone, Default)]
+struct StrMap<'a, V: Copy> {
+    keys: Vec<&'a str>,
+    vals: Vec<V>,
+    len: usize,
+}
+
+impl<'a, V: Copy> StrMap<'a, V> {
+    #[inline(always)]
+    fn get(&self, key: &str) -> Option<V> {
+        let cap = self.keys.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = (hash_str(key) as usize) & mask;
+        loop {
+            let k = self.keys[idx];
+            if k.is_empty() {
+                return None;
+            }
+            if k == key {
+                return Some(self.vals[idx]);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: &'a str, val: V) {
+        if key.is_empty() {
+            return;
+        }
+        let cap = self.keys.len();
+        if cap == 0 {
+            self.grow(8, val);
+        } else if (self.len + 1) * 4 >= cap * 3 {
+            self.grow(cap * 2, val);
+        }
+        let mask = self.keys.len() - 1;
+        let mut idx = (hash_str(key) as usize) & mask;
+        loop {
+            let k = self.keys[idx];
+            if k.is_empty() {
+                self.keys[idx] = key;
+                self.vals[idx] = val;
+                self.len += 1;
+                return;
+            }
+            if k == key {
+                self.vals[idx] = val;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, new_cap: usize, dummy: V) {
+        let old_keys = std::mem::replace(&mut self.keys, vec![""; new_cap]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![dummy; new_cap]);
+        let mask = new_cap - 1;
+        for (k, v) in old_keys.into_iter().zip(old_vals) {
+            if k.is_empty() {
+                continue;
+            }
+            let mut idx = (hash_str(k) as usize) & mask;
+            while !self.keys[idx].is_empty() {
+                idx = (idx + 1) & mask;
+            }
+            self.keys[idx] = k;
+            self.vals[idx] = v;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Import<'a> {
     name: &'a str,
-    segments: Vec<&'a str>,
+    seg_start: u32,
+    seg_len: u32,
     glob: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 struct Module<'a> {
     parent: Option<usize>,
     named: usize,
-    path: String,
-    types: BTreeMap<&'a str, Res>,
-    values: BTreeMap<&'a str, Res>,
+    path_id: u32,
+    types: StrMap<'a, IRes>,
+    values: StrMap<'a, IRes>,
     imports: Vec<Import<'a>>,
 }
 
@@ -89,9 +201,46 @@ pub struct Resolution {
     pub res: Res,
 }
 
-const PRIMITIVES: [&str; 17] = [
-    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
-];
+#[inline(always)]
+fn primitive(name: &str) -> Option<&'static str> {
+    match name.as_bytes() {
+        b"bool" => Some("bool"),
+        b"char" => Some("char"),
+        b"str" => Some("str"),
+        b"u8" => Some("u8"),
+        b"u16" => Some("u16"),
+        b"u32" => Some("u32"),
+        b"u64" => Some("u64"),
+        b"u128" => Some("u128"),
+        b"usize" => Some("usize"),
+        b"i8" => Some("i8"),
+        b"i16" => Some("i16"),
+        b"i32" => Some("i32"),
+        b"i64" => Some("i64"),
+        b"i128" => Some("i128"),
+        b"isize" => Some("isize"),
+        b"f32" => Some("f32"),
+        b"f64" => Some("f64"),
+        _ => None,
+    }
+}
+
+struct FormatArgs {
+    entries: Vec<(u32, u32, u32)>,
+    indices: Vec<usize>,
+}
+
+impl FormatArgs {
+    #[inline(always)]
+    fn get(&self, token: u32) -> Option<&[usize]> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let pos = self.entries.binary_search_by_key(&token, |e| e.0).ok()?;
+        let (_, start, len) = self.entries[pos];
+        Some(&self.indices[start as usize..(start + len) as usize])
+    }
+}
 
 struct Resolver<'a> {
     source: &'a str,
@@ -99,14 +248,20 @@ struct Resolver<'a> {
     ast: &'a Ast,
     contexts: &'a [u32],
     subs: &'a [Ast],
-    format_args: &'a BTreeMap<u32, Vec<usize>>,
+    format_args: &'a FormatArgs,
     externs: &'a dyn Externs,
     modules: Vec<Module<'a>>,
-    module_of_def: BTreeMap<String, usize>,
-    ribs: Vec<(Ns, &'a str, Res)>,
+    def_paths: Vec<String>,
+    module_of_def: Vec<u32>,
+    extern_res: Vec<Res>,
+    import_segs: Vec<&'a str>,
+    use_seg_stack: Vec<&'a str>,
+    type_ribs: Vec<(&'a str, IRes)>,
+    value_ribs: Vec<(&'a str, IRes)>,
+    type_rib_base: usize,
+    value_rib_base: usize,
     self_allowed: usize,
     out: Vec<Resolution>,
-    children: Vec<u32>,
     child_stack: Vec<u32>,
     seg_stack: Vec<u32>,
     bind_stack: Vec<(&'a str, u32)>,
@@ -139,21 +294,89 @@ fn visited_insert<'a>(visited: &mut Vec<(usize, &'a str, Ns)>, entry: (usize, &'
 impl<'a> Resolver<'a> {
     #[inline(always)]
     fn text(&self, token: u32) -> &'a str {
-        let text = &self.source[self.tokens.start[token as usize] as usize..self.tokens.end[token as usize] as usize];
-        text.strip_prefix("r#").unwrap_or(text)
+        let idx = token as usize;
+        let lo = self.tokens.start[idx] as usize;
+        let hi = self.tokens.end[idx] as usize;
+        let text = &self.source[lo..hi];
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2 && bytes[0] == b'r' && bytes[1] == b'#' {
+            &text[2..]
+        } else {
+            text
+        }
     }
 
     #[inline(always)]
     fn push_kids(&mut self, node: u32) -> (usize, usize) {
         let lo = self.child_stack.len();
-        self.ast.children(node, &mut self.children);
-        self.child_stack.extend_from_slice(&self.children);
-        (lo, self.child_stack.len())
+        let size = self.ast.size[node as usize];
+        if size <= 1 {
+            return (lo, lo);
+        }
+        let start = node + 1 - size;
+        let mut cursor = node;
+        while cursor > start {
+            cursor -= 1;
+            self.child_stack.push(cursor);
+            cursor -= self.ast.size[cursor as usize] - 1;
+        }
+        let hi = self.child_stack.len();
+        self.child_stack[lo..hi].reverse();
+        (lo, hi)
     }
 
     #[inline(always)]
     fn kind(&self, node: u32) -> N {
         self.ast.kind[node as usize]
+    }
+
+    #[inline(always)]
+    fn intern_def(&mut self, path: String) -> u32 {
+        let id = self.def_paths.len() as u32;
+        self.def_paths.push(path);
+        self.module_of_def.push(u32::MAX);
+        id
+    }
+
+    #[inline(always)]
+    fn intern_extern(&mut self, res: Res) -> IRes {
+        match res {
+            Res::Extern(..) => {
+                let id = self.extern_res.len() as u32;
+                self.extern_res.push(res);
+                IRes::Extern(id)
+            }
+            Res::Def(k, p) => {
+                let id = self.intern_def(p);
+                IRes::Def(k, id)
+            }
+            Res::Local(tok) => IRes::Local(tok),
+            Res::Prim(p) => IRes::Prim(primitive(&p).unwrap_or("")),
+            Res::SelfTy => IRes::SelfTy,
+            Res::Err => IRes::Err,
+        }
+    }
+
+    #[inline(always)]
+    fn materialize(&self, res: IRes) -> Res {
+        match res {
+            IRes::Def(kind, id) => Res::Def(kind, self.def_paths[id as usize].clone()),
+            IRes::Local(tok) => Res::Local(tok),
+            IRes::Prim(name) => Res::Prim(name.to_string()),
+            IRes::SelfTy => Res::SelfTy,
+            IRes::Extern(id) => self.extern_res[id as usize].clone(),
+            IRes::Err => Res::Err,
+        }
+    }
+
+    #[inline(always)]
+    fn emit_res(&mut self, token_lo: u32, token_hi: u32, res: IRes) {
+        let materialized = self.materialize(res);
+        self.out.push(Resolution {
+            token_lo,
+            token_hi,
+            res: materialized,
+        });
     }
 
     fn item_name(&self, node: u32) -> Option<&'a str> {
@@ -185,33 +408,40 @@ impl<'a> Resolver<'a> {
         None
     }
 
-    fn new_module(&mut self, parent: Option<usize>, named: Option<usize>, path: String) -> usize {
+    fn new_module(&mut self, parent: Option<usize>, named: Option<usize>, path_id: u32) -> usize {
         let index = self.modules.len();
         self.modules.push(Module {
             parent,
             named: named.unwrap_or(index),
-            path,
-            ..Module::default()
+            path_id,
+            types: StrMap::default(),
+            values: StrMap::default(),
+            imports: Vec::new(),
         });
         index
     }
 
-    fn use_tree(&mut self, node: u32, prefix: &[&'a str], module: usize) {
+    fn use_tree(&mut self, node: u32, prefix_lo: usize, prefix_hi: usize, module: usize) {
         let (klo, khi) = self.push_kids(node);
-        let mut segments = Vec::with_capacity(prefix.len() + 4);
-        segments.extend_from_slice(prefix);
+        let seg_lo = self.use_seg_stack.len();
+        for p in prefix_lo..prefix_hi {
+            let s = self.use_seg_stack[p];
+            self.use_seg_stack.push(s);
+        }
         let mut has_nested = false;
         for i in klo..khi {
             let kid = self.child_stack[i];
             match self.kind(kid) {
                 N::Path => {
-                    self.ast.children(kid, &mut self.children);
-                    for j in 0..self.children.len() {
-                        let seg = self.children[j];
+                    let (pklo, pkhi) = self.push_kids(kid);
+                    for j in pklo..pkhi {
+                        let seg = self.child_stack[j];
                         if self.kind(seg) == N::PathSeg {
-                            segments.push(self.text(self.ast.lo[seg as usize]));
+                            let s = self.text(self.ast.lo[seg as usize]);
+                            self.use_seg_stack.push(s);
                         }
                     }
+                    self.child_stack.truncate(pklo);
                 }
                 N::UseTree => {
                     has_nested = true;
@@ -219,13 +449,15 @@ impl<'a> Resolver<'a> {
                 _ => {}
             }
         }
+        let seg_hi = self.use_seg_stack.len();
         if has_nested {
             for i in klo..khi {
                 let kid = self.child_stack[i];
                 if self.kind(kid) == N::UseTree {
-                    self.use_tree(kid, &segments, module);
+                    self.use_tree(kid, seg_lo, seg_hi, module);
                 }
             }
+            self.use_seg_stack.truncate(seg_lo);
             self.child_stack.truncate(klo);
             return;
         }
@@ -234,43 +466,57 @@ impl<'a> Resolver<'a> {
         let hi = self.ast.hi[node as usize];
         let last = hi - 1;
         if self.tokens.kind[last as usize] == T::Star {
+            let start = self.import_segs.len() as u32;
+            let len = (seg_hi - seg_lo) as u32;
+            self.import_segs.extend_from_slice(&self.use_seg_stack[seg_lo..seg_hi]);
+            self.use_seg_stack.truncate(seg_lo);
             self.modules[module].imports.push(Import {
                 name: "",
-                segments,
+                seg_start: start,
+                seg_len: len,
                 glob: true,
             });
             return;
         }
         let renamed = last > lo && self.tokens.kind[last as usize - 1] == T::KwAs;
+        let mut seg_end = seg_hi;
         let mut name = if renamed {
             self.text(last)
+        } else if seg_end > seg_lo {
+            self.use_seg_stack[seg_end - 1]
         } else {
-            segments.last().copied().unwrap_or("")
+            ""
         };
-        if name == "self" && segments.len() >= 2 {
-            segments.pop();
+        if name == "self" && seg_end - seg_lo >= 2 {
+            seg_end -= 1;
             if !renamed {
-                name = segments.last().copied().unwrap_or("");
+                name = self.use_seg_stack[seg_end - 1];
             }
         }
         if name != "_" {
+            let start = self.import_segs.len() as u32;
+            let len = (seg_end - seg_lo) as u32;
+            self.import_segs.extend_from_slice(&self.use_seg_stack[seg_lo..seg_end]);
             self.modules[module].imports.push(Import {
                 name,
-                segments,
+                seg_start: start,
+                seg_len: len,
                 glob: false,
             });
         }
+        self.use_seg_stack.truncate(seg_lo);
     }
 
-    fn collect_items(&mut self, items: &[u32], module: usize, def_prefix: &str) {
-        for &item in items {
+    fn collect_items(&mut self, items_lo: usize, items_hi: usize, module: usize, def_prefix_id: u32) {
+        for idx in items_lo..items_hi {
+            let item = self.child_stack[idx];
             let kind = self.kind(item);
             if kind == N::ItemUse {
                 let (klo, khi) = self.push_kids(item);
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     if self.kind(kid) == N::UseTree {
-                        self.use_tree(kid, &[], module);
+                        self.use_tree(kid, 0, 0, module);
                     }
                 }
                 self.child_stack.truncate(klo);
@@ -289,48 +535,57 @@ impl<'a> Resolver<'a> {
                     krate
                 };
                 if let Some(res) = self.externs.krate(krate) {
-                    self.modules[module].types.insert(alias, res);
+                    let ires = self.intern_extern(res);
+                    self.modules[module].types.insert(alias, ires);
                 }
                 continue;
             }
             let Some(name) = self.item_name(item) else { continue };
-            let path = join_path(def_prefix, name);
+            let path = join_path(&self.def_paths[def_prefix_id as usize], name);
+            let path_id = self.intern_def(path);
             match kind {
                 N::ItemFn => {
-                    self.modules[module].values.insert(name, Res::Def("Fn", path));
+                    self.modules[module].values.insert(name, IRes::Def("Fn", path_id));
                 }
                 N::ItemConst => {
                     if name != "_" {
-                        self.modules[module].values.insert(name, Res::Def("Const", path));
+                        self.modules[module].values.insert(name, IRes::Def("Const", path_id));
                     }
                 }
                 N::ItemStatic => {
-                    self.modules[module].values.insert(name, Res::Def("Static", path));
+                    self.modules[module].values.insert(name, IRes::Def("Static", path_id));
                 }
                 N::ItemType => {
-                    self.modules[module].types.insert(name, Res::Def("TyAlias", path));
+                    self.modules[module].types.insert(name, IRes::Def("TyAlias", path_id));
                 }
                 N::ItemUnion => {
-                    self.modules[module].types.insert(name, Res::Def("Union", path));
+                    self.modules[module].types.insert(name, IRes::Def("Union", path_id));
                 }
                 N::ItemStruct => {
                     let hi = self.ast.hi[item as usize];
-                    self.ast.children(item, &mut self.children);
-                    let tuple = self.children.iter().any(|&kid| self.kind(kid) == N::TupleField)
-                        || self.tokens.kind[hi as usize - 2] == T::CloseParen;
-                    let named = self.children.iter().any(|&kid| self.kind(kid) == N::NamedField)
-                        || self.tokens.kind[hi as usize - 1] == T::CloseBrace;
-                    self.modules[module].types.insert(name, Res::Def("Struct", path.clone()));
+                    let (klo, khi) = self.push_kids(item);
+                    let mut tuple = self.tokens.kind[hi as usize - 2] == T::CloseParen;
+                    let mut named = self.tokens.kind[hi as usize - 1] == T::CloseBrace;
+                    for i in klo..khi {
+                        let k = self.kind(self.child_stack[i]);
+                        if k == N::TupleField {
+                            tuple = true;
+                        } else if k == N::NamedField {
+                            named = true;
+                        }
+                    }
+                    self.child_stack.truncate(klo);
+                    self.modules[module].types.insert(name, IRes::Def("Struct", path_id));
                     if tuple {
-                        self.modules[module].values.insert(name, Res::Def("Ctor(Struct,Fn)", path));
+                        self.modules[module].values.insert(name, IRes::Def("Ctor(Struct,Fn)", path_id));
                     } else if !named {
-                        self.modules[module].values.insert(name, Res::Def("Ctor(Struct,Const)", path));
+                        self.modules[module].values.insert(name, IRes::Def("Ctor(Struct,Const)", path_id));
                     }
                 }
                 N::ItemEnum => {
-                    self.modules[module].types.insert(name, Res::Def("Enum", path.clone()));
-                    let child = self.new_module(Some(module), None, path.clone());
-                    self.module_of_def.insert(path.clone(), child);
+                    self.modules[module].types.insert(name, IRes::Def("Enum", path_id));
+                    let child = self.new_module(Some(module), None, path_id);
+                    self.module_of_def[path_id as usize] = child as u32;
                     let (klo, khi) = self.push_kids(item);
                     for i in klo..khi {
                         let kid = self.child_stack[i];
@@ -343,42 +598,48 @@ impl<'a> Resolver<'a> {
                             at += 1;
                         }
                         let variant = self.text(at);
-                        let variant_path = join_path(&path, variant);
-                        self.ast.children(kid, &mut self.children);
-                        let tuple = self.children.iter().any(|&field| self.kind(field) == N::TupleField)
-                            || self.tokens.kind[at as usize + 1] == T::OpenParen;
+                        let variant_path = join_path(&self.def_paths[path_id as usize], variant);
+                        let v_id = self.intern_def(variant_path);
+                        let mut tuple = self.tokens.kind[at as usize + 1] == T::OpenParen;
                         let named = self.tokens.kind[at as usize + 1] == T::OpenBrace;
-                        self.modules[child].types.insert(variant, Res::Def("Variant", variant_path.clone()));
+                        if !tuple {
+                            let (vklo, vkhi) = self.push_kids(kid);
+                            for j in vklo..vkhi {
+                                if self.kind(self.child_stack[j]) == N::TupleField {
+                                    tuple = true;
+                                    break;
+                                }
+                            }
+                            self.child_stack.truncate(vklo);
+                        }
+                        self.modules[child].types.insert(variant, IRes::Def("Variant", v_id));
                         if tuple {
-                            self.modules[child]
-                                .values
-                                .insert(variant, Res::Def("Ctor(Variant,Fn)", variant_path));
+                            self.modules[child].values.insert(variant, IRes::Def("Ctor(Variant,Fn)", v_id));
                         } else if !named {
-                            self.modules[child]
-                                .values
-                                .insert(variant, Res::Def("Ctor(Variant,Const)", variant_path));
+                            self.modules[child].values.insert(variant, IRes::Def("Ctor(Variant,Const)", v_id));
                         }
                     }
                     self.child_stack.truncate(klo);
                 }
                 N::ItemTrait => {
-                    self.modules[module].types.insert(name, Res::Def("Trait", path.clone()));
-                    let child = self.new_module(Some(module), None, path.clone());
-                    self.module_of_def.insert(path.clone(), child);
+                    self.modules[module].types.insert(name, IRes::Def("Trait", path_id));
+                    let child = self.new_module(Some(module), None, path_id);
+                    self.module_of_def[path_id as usize] = child as u32;
                     let (klo, khi) = self.push_kids(item);
                     for i in klo..khi {
                         let kid = self.child_stack[i];
                         let Some(member) = self.item_name(kid) else { continue };
-                        let member_path = join_path(&path, member);
+                        let member_path = join_path(&self.def_paths[path_id as usize], member);
+                        let m_id = self.intern_def(member_path);
                         match self.kind(kid) {
                             N::ItemFn => {
-                                self.modules[child].values.insert(member, Res::Def("AssocFn", member_path));
+                                self.modules[child].values.insert(member, IRes::Def("AssocFn", m_id));
                             }
                             N::ItemConst => {
-                                self.modules[child].values.insert(member, Res::Def("AssocConst", member_path));
+                                self.modules[child].values.insert(member, IRes::Def("AssocConst", m_id));
                             }
                             N::ItemType => {
-                                self.modules[child].types.insert(member, Res::Def("AssocTy", member_path));
+                                self.modules[child].types.insert(member, IRes::Def("AssocTy", m_id));
                             }
                             _ => {}
                         }
@@ -386,54 +647,60 @@ impl<'a> Resolver<'a> {
                     self.child_stack.truncate(klo);
                 }
                 N::ItemMod => {
-                    self.modules[module].types.insert(name, Res::Def("Mod", path.clone()));
-                    let child = self.new_module(Some(module), None, path.clone());
-                    self.module_of_def.insert(path.clone(), child);
+                    self.modules[module].types.insert(name, IRes::Def("Mod", path_id));
+                    let child = self.new_module(Some(module), None, path_id);
+                    self.module_of_def[path_id as usize] = child as u32;
                     let (klo, khi) = self.push_kids(item);
-                    let mut inner = Vec::new();
+                    let ilo = self.child_stack.len();
                     for i in klo..khi {
                         let kid = self.child_stack[i];
                         if self.kind(kid).is_item() {
-                            inner.push(kid);
+                            self.child_stack.push(kid);
                         }
                     }
+                    let ihi = self.child_stack.len();
+                    if ilo < ihi {
+                        self.collect_items(ilo, ihi, child, path_id);
+                    }
                     self.child_stack.truncate(klo);
-                    self.collect_items(&inner, child, &path);
                 }
                 _ => {}
             }
         }
     }
 
-    fn lookup_in_module(&self, module: usize, name: &'a str, ns: Ns, visited: &mut Vec<(usize, &'a str, Ns)>) -> Option<Res> {
-        let table = if ns == Ns::Type {
-            &self.modules[module].types
+    fn lookup_in_module(&mut self, module: usize, name: &'a str, ns: Ns) -> Option<IRes> {
+        let found = if ns == Ns::Type {
+            self.modules[module].types.get(name)
         } else {
-            &self.modules[module].values
+            self.modules[module].values.get(name)
         };
-        if let Some(res) = table.get(name) {
-            return Some(res.clone());
+        if found.is_some() {
+            return found;
         }
-        if self.modules[module].imports.is_empty() {
+        let import_count = self.modules[module].imports.len();
+        if import_count == 0 {
             return None;
         }
-        if !visited_insert(visited, (module, name, ns)) {
+        if !visited_insert(&mut self.visited, (module, name, ns)) {
             return None;
         }
-        for import in &self.modules[module].imports {
-            if !import.glob
-                && import.name == name
-                && let Some(res) = self.resolve_import(module, &import.segments, ns, visited)
+        for i in 0..import_count {
+            let imp = self.modules[module].imports[i];
+            if !imp.glob
+                && imp.name == name
+                && let Some(res) = self.resolve_import(module, imp.seg_start, imp.seg_len, ns)
             {
                 return Some(res);
             }
         }
-        for import in &self.modules[module].imports {
-            if import.glob
+        for i in 0..import_count {
+            let imp = self.modules[module].imports[i];
+            if imp.glob
                 && let Some(target) = self
-                    .resolve_import(module, &import.segments, Ns::Type, visited)
-                    .and_then(|res| self.scope_for(&res))
-                && let Some(res) = self.lookup_scope(target, name, ns, visited)
+                    .resolve_import(module, imp.seg_start, imp.seg_len, Ns::Type)
+                    .and_then(|res| self.scope_for(res))
+                && let Some(res) = self.lookup_scope(target, name, ns)
             {
                 return Some(res);
             }
@@ -441,25 +708,29 @@ impl<'a> Resolver<'a> {
         None
     }
 
+    #[inline(always)]
     fn named_parent(&self, module: usize) -> Option<usize> {
         let named = self.modules[module].named;
         self.modules[named].parent.map(|parent| self.modules[parent].named)
     }
 
-    fn first_segment(&self, module: usize, name: &'a str, ns: Ns, single: bool, visited: &mut Vec<(usize, &'a str, Ns)>) -> Option<Res> {
+    fn first_segment(&mut self, module: usize, name: &'a str, ns: Ns, single: bool) -> Option<IRes> {
         match name {
-            "crate" => return Some(Res::Def("Mod", String::new())),
-            "self" if !single || ns == Ns::Type => return Some(Res::Def("Mod", self.modules[self.modules[module].named].path.clone())),
+            "crate" => return Some(IRes::Def("Mod", 0)),
+            "self" if !single || ns == Ns::Type => {
+                let named = self.modules[module].named;
+                return Some(IRes::Def("Mod", self.modules[named].path_id));
+            }
             "super" => {
                 return self
                     .named_parent(module)
-                    .map(|parent| Res::Def("Mod", self.modules[parent].path.clone()));
+                    .map(|parent| IRes::Def("Mod", self.modules[parent].path_id));
             }
             _ => {}
         }
         let mut scope = Some(module);
         while let Some(current) = scope {
-            if let Some(res) = self.lookup_in_module(current, name, ns, visited) {
+            if let Some(res) = self.lookup_in_module(current, name, ns) {
                 return Some(res);
             }
             if self.modules[current].named == current {
@@ -470,43 +741,57 @@ impl<'a> Resolver<'a> {
         if ns == Ns::Type
             && let Some(res) = self.externs.krate(name)
         {
-            return Some(res);
+            return Some(self.intern_extern(res));
         }
         if let Some(res) = self.externs.prelude(name, ns) {
-            return Some(res);
+            return Some(self.intern_extern(res));
         }
-        if ns == Ns::Type && PRIMITIVES.contains(&name) {
-            return Some(Res::Prim(name.to_string()));
+        if ns == Ns::Type
+            && let Some(p) = primitive(name)
+        {
+            return Some(IRes::Prim(p));
         }
         None
     }
 
-    fn scope_for(&self, res: &Res) -> Option<Scope> {
+    #[inline(always)]
+    fn scope_for(&self, res: IRes) -> Option<Scope> {
         match res {
-            Res::Def("Mod", path) if path.is_empty() => Some(Scope::Local(0)),
-            Res::Def(kind, path) if matches!(*kind, "Mod" | "Enum" | "Trait") => self.module_of_def.get(path).copied().map(Scope::Local),
-            Res::Extern(handle, kind, _) if matches!(*kind, "Mod" | "Enum" | "Trait") => Some(Scope::Extern(*handle)),
+            IRes::Def("Mod", 0) => Some(Scope::Local(0)),
+            IRes::Def("Mod" | "Enum" | "Trait", id) => {
+                let m = self.module_of_def[id as usize];
+                if m != u32::MAX { Some(Scope::Local(m as usize)) } else { None }
+            }
+            IRes::Extern(id) => match &self.extern_res[id as usize] {
+                Res::Extern(handle, kind, _) if matches!(*kind, "Mod" | "Enum" | "Trait") => Some(Scope::Extern(*handle)),
+                _ => None,
+            },
             _ => None,
         }
     }
 
-    fn lookup_scope(&self, scope: Scope, name: &'a str, ns: Ns, visited: &mut Vec<(usize, &'a str, Ns)>) -> Option<Res> {
+    #[inline(always)]
+    fn lookup_scope(&mut self, scope: Scope, name: &'a str, ns: Ns) -> Option<IRes> {
         match scope {
-            Scope::Local(module) => self.lookup_in_module(module, name, ns, visited),
-            Scope::Extern(handle) => self.externs.child(handle, name, ns),
+            Scope::Local(module) => self.lookup_in_module(module, name, ns),
+            Scope::Extern(handle) => self.externs.child(handle, name, ns).map(|r| self.intern_extern(r)),
         }
     }
 
-    fn resolve_import(&self, module: usize, segments: &[&'a str], ns: Ns, visited: &mut Vec<(usize, &'a str, Ns)>) -> Option<Res> {
-        if segments.is_empty() {
+    fn resolve_import(&mut self, module: usize, seg_start: u32, seg_len: u32, ns: Ns) -> Option<IRes> {
+        let count = seg_len as usize;
+        if count == 0 {
             return None;
         }
-        let single = segments.len() == 1;
-        let mut res = self.first_segment(module, segments[0], if single { ns } else { Ns::Type }, false, visited)?;
-        for (index, &segment) in segments.iter().enumerate().skip(1) {
-            let target = self.scope_for(&res)?;
-            let last = index + 1 == segments.len();
-            res = self.lookup_scope(target, segment, if last { ns } else { Ns::Type }, visited)?;
+        let start = seg_start as usize;
+        let single = count == 1;
+        let first = self.import_segs[start];
+        let mut res = self.first_segment(module, first, if single { ns } else { Ns::Type }, false)?;
+        for idx in 1..count {
+            let target = self.scope_for(res)?;
+            let last = idx + 1 == count;
+            let seg = self.import_segs[start + idx];
+            res = self.lookup_scope(target, seg, if last { ns } else { Ns::Type })?;
         }
         Some(res)
     }
@@ -516,24 +801,72 @@ impl<'a> Resolver<'a> {
         self.contexts.get(token as usize).copied().unwrap_or(0)
     }
 
-    fn lexical(&self, name: &str, ns: Ns, token: u32) -> Option<Res> {
-        if name == "Self" && ns == Ns::Type && self.self_allowed > 0 {
-            return Some(Res::SelfTy);
-        }
-        let context = self.context(token);
-        let hygienic = !armed(Canary::SyntaxResolveIgnoresHygiene);
-        let matches = |(rib_ns, rib_name, res): &&(Ns, &'a str, Res)| {
-            *rib_ns == ns
-                && *rib_name == name
-                && match res {
-                    Res::Local(binding) => !hygienic || self.context(*binding) == context,
-                    _ => true,
+    #[inline]
+    fn lexical(&self, name: &str, ns: Ns, token: u32) -> Option<IRes> {
+        if ns == Ns::Type {
+            if name == "Self" && self.self_allowed > 0 {
+                return Some(IRes::SelfTy);
+            }
+            let slice = &self.type_ribs[self.type_rib_base..];
+            if slice.is_empty() {
+                return None;
+            }
+            if armed(Canary::SyntaxResolveOldestLocal) {
+                for &(rib_name, res) in slice {
+                    if rib_name == name {
+                        return Some(res);
+                    }
                 }
-        };
-        if armed(Canary::SyntaxResolveOldestLocal) {
-            return self.ribs.iter().find(matches).map(|(_, _, res)| res.clone());
+            } else {
+                for &(rib_name, res) in slice.iter().rev() {
+                    if rib_name == name {
+                        return Some(res);
+                    }
+                }
+            }
+            return None;
         }
-        self.ribs.iter().rev().find(matches).map(|(_, _, res)| res.clone())
+        let slice = &self.value_ribs[self.value_rib_base..];
+        if slice.is_empty() {
+            return None;
+        }
+        let hygienic = !armed(Canary::SyntaxResolveIgnoresHygiene) && !self.contexts.is_empty();
+        let context = if hygienic { self.context(token) } else { 0 };
+        if armed(Canary::SyntaxResolveOldestLocal) {
+            for &(rib_name, res) in slice {
+                if rib_name == name {
+                    if let IRes::Local(binding) = res
+                        && hygienic
+                        && self.context(binding) != context
+                    {
+                        continue;
+                    }
+                    return Some(res);
+                }
+            }
+        } else {
+            for &(rib_name, res) in slice.iter().rev() {
+                if rib_name == name {
+                    if let IRes::Local(binding) = res
+                        && hygienic
+                        && self.context(binding) != context
+                    {
+                        continue;
+                    }
+                    return Some(res);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn is_enum_or_trait(&self, res: IRes) -> bool {
+        match res {
+            IRes::Def(kind, _) => kind == "Enum" || kind == "Trait",
+            IRes::Extern(id) => matches!(&self.extern_res[id as usize], Res::Extern(_, kind, _) if *kind == "Enum" || *kind == "Trait"),
+            _ => false,
+        }
     }
 
     fn resolve_path_node(&mut self, path: u32, ns: Ns, module: usize) {
@@ -566,53 +899,49 @@ impl<'a> Resolver<'a> {
         let first_seg = self.seg_stack[slo];
         let first_tok = self.ast.lo[first_seg as usize];
         let first_name = self.text(first_tok);
-        let mut visited = std::mem::take(&mut self.visited);
-        visited.clear();
+        self.visited.clear();
         let first_ns = if single { ns } else { Ns::Type };
         let mut res = if global {
-            self.externs.global(first_name)
+            self.externs.global(first_name).map(|r| self.intern_extern(r))
         } else {
             self.lexical(first_name, first_ns, first_tok)
-                .or_else(|| self.first_segment(module, first_name, first_ns, single, &mut visited))
+                .or_else(|| self.first_segment(module, first_name, first_ns, single))
         }
-        .unwrap_or(Res::Err);
+        .unwrap_or(IRes::Err);
         let mut resolved = 1usize;
         while resolved < seg_count {
-            let Some(target) = self.scope_for(&res) else { break };
+            let Some(target) = self.scope_for(res) else { break };
             let last = resolved + 1 == seg_count;
             let seg = self.seg_stack[slo + resolved];
             let seg_name = self.text(self.ast.lo[seg as usize]);
-            visited.clear();
-            match self.lookup_scope(target, seg_name, if last { ns } else { Ns::Type }, &mut visited) {
+            self.visited.clear();
+            match self.lookup_scope(target, seg_name, if last { ns } else { Ns::Type }) {
                 Some(next) => res = next,
                 None => {
-                    if matches!(&res, Res::Def(kind, _) | Res::Extern(_, kind, _) if *kind == "Enum" || *kind == "Trait") {
+                    if self.is_enum_or_trait(res) {
                         break;
                     }
-                    res = Res::Err;
+                    res = IRes::Err;
                     resolved = seg_count;
                     break;
                 }
             }
             resolved += 1;
         }
-        self.visited = visited;
         let lo = self.ast.lo[path as usize];
         let last_seg = self.seg_stack[slo + resolved.min(seg_count) - 1];
         let hi = self.ast.hi[last_seg as usize];
-        self.out.push(Resolution {
-            token_lo: lo,
-            token_hi: hi,
-            res,
-        });
+        self.emit_res(lo, hi, res);
         for i in slo..shi {
             let seg = self.seg_stack[i];
-            let (sklo, skhi) = self.push_kids(seg);
-            for j in sklo..skhi {
-                let kid = self.child_stack[j];
-                self.walk(kid, module);
+            if self.ast.size[seg as usize] > 1 {
+                let (sklo, skhi) = self.push_kids(seg);
+                for j in sklo..skhi {
+                    let kid = self.child_stack[j];
+                    self.walk(kid, module);
+                }
+                self.child_stack.truncate(sklo);
             }
-            self.child_stack.truncate(sklo);
         }
         self.seg_stack.truncate(slo);
     }
@@ -628,22 +957,24 @@ impl<'a> Resolver<'a> {
                     .unwrap_or(lo);
                 let name = self.text(name_token);
                 if plain {
-                    let mut visited = std::mem::take(&mut self.visited);
-                    visited.clear();
+                    self.visited.clear();
                     let found = self
                         .lexical(name, Ns::Value, name_token)
-                        .or_else(|| self.first_segment(module, name, Ns::Value, true, &mut visited));
-                    self.visited = visited;
-                    if let Some(res @ (Res::Def(kind, _) | Res::Extern(_, kind, _))) = found
-                        && matches!(kind, "Ctor(Struct,Const)" | "Ctor(Variant,Const)" | "Const" | "AssocConst")
-                    {
-                        self.out.push(Resolution {
-                            token_lo: lo,
-                            token_hi: self.ast.hi[pat as usize],
-                            res,
-                        });
-                        self.child_stack.truncate(klo);
-                        return;
+                        .or_else(|| self.first_segment(module, name, Ns::Value, true));
+                    if let Some(res) = found {
+                        let is_const_or_unit = match res {
+                            IRes::Def(kind, _) => matches!(kind, "Ctor(Struct,Const)" | "Ctor(Variant,Const)" | "Const" | "AssocConst"),
+                            IRes::Extern(id) => matches!(
+                                &self.extern_res[id as usize],
+                                Res::Extern(_, kind, _) if matches!(*kind, "Ctor(Struct,Const)" | "Ctor(Variant,Const)" | "Const" | "AssocConst")
+                            ),
+                            _ => false,
+                        };
+                        if is_const_or_unit {
+                            self.emit_res(lo, self.ast.hi[pat as usize], res);
+                            self.child_stack.truncate(klo);
+                            return;
+                        }
                     }
                 }
                 self.bind_stack.push((name, lo));
@@ -674,6 +1005,9 @@ impl<'a> Resolver<'a> {
                 self.child_stack.truncate(klo);
             }
             _ => {
+                if self.ast.size[pat as usize] <= 1 {
+                    return;
+                }
                 let (klo, khi) = self.push_kids(pat);
                 for i in klo..khi {
                     let kid = self.child_stack[i];
@@ -690,15 +1024,16 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    #[inline(always)]
     fn commit_bindings(&mut self, blo: usize) {
         for &(name, token) in &self.bind_stack[blo..] {
-            self.ribs.push((Ns::Value, name, Res::Local(token)));
+            self.value_ribs.push((name, IRes::Local(token)));
         }
         self.bind_stack.truncate(blo);
-        assert!(self.ribs.len() < RIBS_MAX);
+        assert!(self.type_ribs.len() + self.value_ribs.len() < RIBS_MAX);
     }
 
-    fn generics(&mut self, node: u32, owner: &str, module: usize) {
+    fn generics(&mut self, node: u32, owner_id: u32, module: usize) {
         let (klo, khi) = self.push_kids(node);
         for i in klo..khi {
             let kid = self.child_stack[i];
@@ -706,91 +1041,140 @@ impl<'a> Resolver<'a> {
                 N::TypeParam => {
                     let lo = crate::spans::skip_outer_attrs(self.tokens, self.ast.lo[kid as usize], self.ast.hi[kid as usize]);
                     let name = self.text(lo);
-                    self.ribs.push((Ns::Type, name, Res::Def("TyParam", join_path(owner, name))));
+                    let p = join_path(&self.def_paths[owner_id as usize], name);
+                    let pid = self.intern_def(p);
+                    self.type_ribs.push((name, IRes::Def("TyParam", pid)));
                 }
                 N::ConstParam => {
                     let lo = crate::spans::skip_outer_attrs(self.tokens, self.ast.lo[kid as usize], self.ast.hi[kid as usize]);
                     let name = self.text(lo + 1);
-                    self.ribs.push((Ns::Value, name, Res::Def("ConstParam", join_path(owner, name))));
+                    let p = join_path(&self.def_paths[owner_id as usize], name);
+                    let pid = self.intern_def(p);
+                    self.value_ribs.push((name, IRes::Def("ConstParam", pid)));
                 }
                 _ => {}
             }
         }
         for i in klo..khi {
             let kid = self.child_stack[i];
-            let (ilo, ihi) = self.push_kids(kid);
-            for j in ilo..ihi {
-                let part = self.child_stack[j];
-                self.walk(part, module);
+            if self.ast.size[kid as usize] > 1 {
+                let (ilo, ihi) = self.push_kids(kid);
+                for j in ilo..ihi {
+                    let part = self.child_stack[j];
+                    self.walk(part, module);
+                }
+                self.child_stack.truncate(ilo);
             }
-            self.child_stack.truncate(ilo);
         }
         self.child_stack.truncate(klo);
     }
 
-    fn block_module(&mut self, block: u32, module: usize, owner: &str) -> usize {
+    fn block_module(&mut self, block: u32, module: usize, owner_id: u32) -> usize {
         let (klo, khi) = self.push_kids(block);
-        let has_stmt_item = (klo..khi).any(|i| self.kind(self.child_stack[i]) == N::StmtItem);
+        let mut has_stmt_item = false;
+        for i in klo..khi {
+            if self.kind(self.child_stack[i]) == N::StmtItem {
+                has_stmt_item = true;
+                break;
+            }
+        }
         if !has_stmt_item {
             self.child_stack.truncate(klo);
             return module;
         }
-        let mut items = Vec::new();
+        let ilo = self.child_stack.len();
         for i in klo..khi {
             let kid = self.child_stack[i];
             if self.kind(kid) == N::StmtItem {
-                self.ast.children(kid, &mut self.children);
-                for &inner in &self.children {
+                let (sklo, skhi) = self.push_kids(kid);
+                for j in sklo..skhi {
+                    let inner = self.child_stack[j];
                     if self.kind(inner).is_item() {
-                        items.push(inner);
+                        self.child_stack.push(inner);
                     }
                 }
+                let copied = self.child_stack.len() - skhi;
+                if copied > 0 {
+                    self.child_stack.copy_within(skhi.., sklo);
+                }
+                self.child_stack.truncate(sklo + copied);
             }
         }
-        self.child_stack.truncate(klo);
-        if items.is_empty() {
+        let ihi = self.child_stack.len();
+        if ilo == ihi {
+            self.child_stack.truncate(klo);
             return module;
         }
         let named = self.modules[module].named;
-        let child = self.new_module(Some(module), Some(named), owner.to_string());
+        let child = self.new_module(Some(module), Some(named), owner_id);
         self.modules[child].named = named;
-        self.collect_items(&items, child, owner);
+        self.collect_items(ilo, ihi, child, owner_id);
+        self.child_stack.truncate(klo);
         child
     }
 
-    fn item(&mut self, item: u32, module: usize, owner_prefix: &str) {
+    fn item(&mut self, item: u32, module: usize, owner_prefix_id: u32) {
         let kind = self.kind(item);
+        if matches!(kind, N::ItemUse | N::ItemMacroRules | N::ItemMacCall | N::ItemExternCrate) {
+            return;
+        }
         let name = self.item_name(item).unwrap_or("");
-        let owner = join_path(owner_prefix, name);
-        let mark = self.ribs.len();
+        let owner_id = if name.is_empty() {
+            owner_prefix_id
+        } else if let Some(IRes::Def(_, id)) = self.modules[module]
+            .types
+            .get(name)
+            .or_else(|| self.modules[module].values.get(name))
+        {
+            if kind == N::ItemMod || self.def_paths[owner_prefix_id as usize] == self.def_paths[self.modules[module].path_id as usize] {
+                id
+            } else {
+                let p = join_path(&self.def_paths[owner_prefix_id as usize], name);
+                self.intern_def(p)
+            }
+        } else {
+            let p = join_path(&self.def_paths[owner_prefix_id as usize], name);
+            self.intern_def(p)
+        };
+        let t_mark = self.type_ribs.len();
+        let v_mark = self.value_ribs.len();
         let saved_self = self.self_allowed;
         let (klo, khi) = self.push_kids(item);
         match kind {
             N::ItemMod => {
-                let child = self.module_of_def.get(&owner).copied().unwrap_or(module);
-                let saved = std::mem::take(&mut self.ribs);
+                let child = if let Some(IRes::Def("Mod", id)) = self.modules[module].types.get(name) {
+                    let m = self.module_of_def[id as usize];
+                    if m != u32::MAX { m as usize } else { module }
+                } else {
+                    module
+                };
+                let saved_t_base = self.type_rib_base;
+                let saved_v_base = self.value_rib_base;
+                self.type_rib_base = self.type_ribs.len();
+                self.value_rib_base = self.value_ribs.len();
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     if self.kind(kid).is_item() {
-                        self.item(kid, child, &owner);
+                        self.item(kid, child, owner_id);
                     }
                 }
-                self.ribs = saved;
+                self.type_rib_base = saved_t_base;
+                self.value_rib_base = saved_v_base;
             }
             N::ItemImpl | N::ItemTrait => {
                 self.self_allowed += 1;
-                let impl_owner = if kind == N::ItemTrait { owner.as_str() } else { owner_prefix };
+                let impl_owner_id = if kind == N::ItemTrait { owner_id } else { owner_prefix_id };
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     if self.kind(kid) == N::Generics {
-                        self.generics(kid, impl_owner, module);
+                        self.generics(kid, impl_owner_id, module);
                     }
                 }
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     match self.kind(kid) {
                         N::Generics => {}
-                        k if k.is_item() => self.item(kid, module, impl_owner),
+                        k if k.is_item() => self.item(kid, module, impl_owner_id),
                         N::TraitRef => {
                             let (ilo, ihi) = self.push_kids(kid);
                             for j in ilo..ihi {
@@ -809,7 +1193,7 @@ impl<'a> Resolver<'a> {
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     if self.kind(kid) == N::Generics {
-                        self.generics(kid, &owner, module);
+                        self.generics(kid, owner_id, module);
                     }
                 }
                 for i in klo..khi {
@@ -837,19 +1221,18 @@ impl<'a> Resolver<'a> {
                             self.commit_bindings(blo);
                         }
                         N::Block => {
-                            let inner = self.block_module(kid, module, &owner);
-                            self.block(kid, inner, &owner);
+                            let inner = self.block_module(kid, module, owner_id);
+                            self.block(kid, inner, owner_id);
                         }
                         _ => self.walk(kid, module),
                     }
                 }
             }
-            N::ItemUse | N::ItemMacroRules | N::ItemMacCall | N::ItemExternCrate => {}
             _ => {
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     if self.kind(kid) == N::Generics {
-                        self.generics(kid, &owner, module);
+                        self.generics(kid, owner_id, module);
                     }
                 }
                 for i in klo..khi {
@@ -861,12 +1244,14 @@ impl<'a> Resolver<'a> {
             }
         }
         self.child_stack.truncate(klo);
-        self.ribs.truncate(mark);
+        self.type_ribs.truncate(t_mark);
+        self.value_ribs.truncate(v_mark);
         self.self_allowed = saved_self;
     }
 
-    fn block(&mut self, block: u32, module: usize, owner: &str) {
-        let mark = self.ribs.len();
+    fn block(&mut self, block: u32, module: usize, owner_id: u32) {
+        let t_mark = self.type_ribs.len();
+        let v_mark = self.value_ribs.len();
         let (klo, khi) = self.push_kids(block);
         for i in klo..khi {
             let stmt = self.child_stack[i];
@@ -882,8 +1267,8 @@ impl<'a> Resolver<'a> {
                                 let (elo, ehi) = self.push_kids(part);
                                 for e in elo..ehi {
                                     let else_block = self.child_stack[e];
-                                    let child = self.block_module(else_block, module, owner);
-                                    self.block(else_block, child, owner);
+                                    let child = self.block_module(else_block, module, owner_id);
+                                    self.block(else_block, child, owner_id);
                                 }
                                 self.child_stack.truncate(elo);
                             }
@@ -899,21 +1284,30 @@ impl<'a> Resolver<'a> {
                 }
                 N::StmtItem => {
                     let (ilo, ihi) = self.push_kids(stmt);
-                    let saved = std::mem::take(&mut self.ribs);
+                    let saved_t_base = self.type_rib_base;
+                    let saved_v_base = self.value_rib_base;
+                    let saved_t_len = self.type_ribs.len();
+                    let saved_v_len = self.value_ribs.len();
+                    self.type_rib_base = saved_t_len;
+                    self.value_rib_base = saved_v_len;
                     for j in ilo..ihi {
                         let item = self.child_stack[j];
                         if self.kind(item).is_item() {
-                            self.item(item, module, owner);
+                            self.item(item, module, owner_id);
                         }
                     }
-                    self.ribs = saved;
+                    self.type_ribs.truncate(saved_t_len);
+                    self.value_ribs.truncate(saved_v_len);
+                    self.type_rib_base = saved_t_base;
+                    self.value_rib_base = saved_v_base;
                     self.child_stack.truncate(ilo);
                 }
                 _ => self.walk(stmt, module),
             }
         }
         self.child_stack.truncate(klo);
-        self.ribs.truncate(mark);
+        self.type_ribs.truncate(t_mark);
+        self.value_ribs.truncate(v_mark);
     }
 
     fn walk(&mut self, node: u32, module: usize) {
@@ -921,7 +1315,7 @@ impl<'a> Resolver<'a> {
         match kind {
             N::PatMac | N::TyMac | N::MacArgs | N::Attr | N::InnerAttr | N::DocAttr => return,
             N::ExprMac | N::StmtMac => {
-                let Some(arguments) = self.format_args.get(&self.ast.lo[node as usize]) else {
+                let Some(arguments) = self.format_args.get(self.ast.lo[node as usize]) else {
                     return;
                 };
                 let saved = self.ast;
@@ -933,9 +1327,9 @@ impl<'a> Resolver<'a> {
                 return;
             }
             N::Block => {
-                let owner = self.modules[module].path.clone();
-                let child = self.block_module(node, module, &owner);
-                self.block(node, child, &owner);
+                let owner_id = self.modules[module].path_id;
+                let child = self.block_module(node, module, owner_id);
+                self.block(node, child, owner_id);
                 return;
             }
             N::ExprLet => {
@@ -943,37 +1337,33 @@ impl<'a> Resolver<'a> {
                 return;
             }
             k if k.is_item() => {
-                let owner = self.modules[module].path.clone();
-                self.item(node, module, &owner);
+                let owner_id = self.modules[module].path_id;
+                self.item(node, module, owner_id);
                 return;
             }
             N::Path => {
                 self.resolve_path_node(node, Ns::Type, module);
                 return;
             }
+            N::ExprPath if self.ast.size[node as usize] == 1 => {
+                let token = self.ast.lo[node as usize];
+                let name = self.text(token);
+                self.visited.clear();
+                let res = self
+                    .lexical(name, Ns::Value, token)
+                    .or_else(|| self.first_segment(module, name, Ns::Value, true))
+                    .unwrap_or(IRes::Err);
+                self.emit_res(token, token + 1, res);
+                return;
+            }
             _ => {}
+        }
+        if self.ast.size[node as usize] == 1 {
+            return;
         }
         let (klo, khi) = self.push_kids(node);
         match kind {
             N::ExprPath => {
-                if klo == khi {
-                    let token = self.ast.lo[node as usize];
-                    let name = self.text(token);
-                    let mut visited = std::mem::take(&mut self.visited);
-                    visited.clear();
-                    let res = self
-                        .lexical(name, Ns::Value, token)
-                        .or_else(|| self.first_segment(module, name, Ns::Value, true, &mut visited))
-                        .unwrap_or(Res::Err);
-                    self.visited = visited;
-                    self.out.push(Resolution {
-                        token_lo: token,
-                        token_hi: token + 1,
-                        res,
-                    });
-                    self.child_stack.truncate(klo);
-                    return;
-                }
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     if self.kind(kid) == N::Path {
@@ -994,7 +1384,8 @@ impl<'a> Resolver<'a> {
                 }
             }
             N::ExprClosure => {
-                let mark = self.ribs.len();
+                let t_mark = self.type_ribs.len();
+                let v_mark = self.value_ribs.len();
                 let blo = self.bind_stack.len();
                 for i in klo..khi {
                     let kid = self.child_stack[i];
@@ -1018,10 +1409,12 @@ impl<'a> Resolver<'a> {
                         self.walk(kid, module);
                     }
                 }
-                self.ribs.truncate(mark);
+                self.type_ribs.truncate(t_mark);
+                self.value_ribs.truncate(v_mark);
             }
             N::Arm => {
-                let mark = self.ribs.len();
+                let t_mark = self.type_ribs.len();
+                let v_mark = self.value_ribs.len();
                 let mut seen_pattern = false;
                 for i in klo..khi {
                     let kid = self.child_stack[i];
@@ -1034,10 +1427,12 @@ impl<'a> Resolver<'a> {
                         self.walk(kid, module);
                     }
                 }
-                self.ribs.truncate(mark);
+                self.type_ribs.truncate(t_mark);
+                self.value_ribs.truncate(v_mark);
             }
             N::ExprIf | N::ExprWhile => {
-                let mark = self.ribs.len();
+                let t_mark = self.type_ribs.len();
+                let v_mark = self.value_ribs.len();
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     match self.kind(kid) {
@@ -1045,15 +1440,18 @@ impl<'a> Resolver<'a> {
                         N::ExprBinary => self.walk_condition(kid, module),
                         N::Block => {
                             self.walk(kid, module);
-                            self.ribs.truncate(mark);
+                            self.type_ribs.truncate(t_mark);
+                            self.value_ribs.truncate(v_mark);
                         }
                         _ => self.walk(kid, module),
                     }
                 }
-                self.ribs.truncate(mark);
+                self.type_ribs.truncate(t_mark);
+                self.value_ribs.truncate(v_mark);
             }
             N::ExprFor => {
-                let mark = self.ribs.len();
+                let t_mark = self.type_ribs.len();
+                let v_mark = self.value_ribs.len();
                 let pattern = self.child_stack[klo];
                 for i in (klo + 1)..(khi - 1) {
                     let kid = self.child_stack[i];
@@ -1064,7 +1462,8 @@ impl<'a> Resolver<'a> {
                 self.commit_bindings(blo);
                 let body = self.child_stack[khi - 1];
                 self.walk(body, module);
-                self.ribs.truncate(mark);
+                self.type_ribs.truncate(t_mark);
+                self.value_ribs.truncate(v_mark);
             }
             _ => {
                 let is_pat = kind.category() == crate::ast::Category::Pat;
@@ -1110,23 +1509,31 @@ impl<'a> Resolver<'a> {
     }
 }
 
-fn format_arguments(input: &Input, subs: &mut Vec<Ast>, starts: &mut BTreeMap<u32, Vec<usize>>) {
+fn format_arguments(input: &Input, subs: &mut Vec<Ast>, out: &mut FormatArgs) {
     let tokens = input.tokens;
-    let count = tokens.kind.len();
+    let kinds = &tokens.kind;
+    let count = kinds.len();
+    if count < 3 {
+        return;
+    }
     let text = |at: usize| &input.source[tokens.start[at] as usize..tokens.end[at] as usize];
-    for at in 0..count.saturating_sub(2) {
-        if tokens.kind[at] != T::Ident
-            || tokens.kind[at + 1] != T::Bang
-            || tokens.kind[at + 2] != T::OpenParen
-            || !FORMAT_MACROS.contains(&text(at))
-        {
+    for bang in 1..count - 1 {
+        if kinds[bang] != T::Bang || kinds[bang - 1] != T::Ident || kinds[bang + 1] != T::OpenParen {
+            continue;
+        }
+        let at = bang - 1;
+        let len = tokens.end[at] - tokens.start[at];
+        if len != 11 && len != 14 && len != 17 {
+            continue;
+        }
+        if !FORMAT_MACROS.contains(&text(at)) {
             continue;
         }
         let mut depth = 0usize;
         let mut cursor = at + 2;
-        let mut list = Vec::new();
+        let start_idx = out.indices.len() as u32;
         while cursor < count {
-            let kind = tokens.kind[cursor];
+            let kind = kinds[cursor];
             if kind.is_open() {
                 depth += 1;
             } else if kind.is_close() {
@@ -1136,24 +1543,25 @@ fn format_arguments(input: &Input, subs: &mut Vec<Ast>, starts: &mut BTreeMap<u3
                 }
             } else if kind == T::Comma && depth == 1 {
                 let mut start = cursor + 1;
-                if tokens.kind[start].is_ident_like() && tokens.kind[start + 1] == T::Eq {
+                if kinds[start].is_ident_like() && kinds[start + 1] == T::Eq {
                     start += 2;
                 }
-                if tokens.kind[start].is_close() {
+                if kinds[start].is_close() {
                     break;
                 }
                 let mut ast = Ast::default();
                 let Some(end) = fragment_end(tokens, input.source, input.edition, start, Fragment::Expr, &mut ast) else {
                     break;
                 };
-                list.push(subs.len());
+                out.indices.push(subs.len());
                 subs.push(ast);
                 cursor = end;
                 continue;
             }
             cursor += 1;
         }
-        starts.insert(at as u32, list);
+        let entry_len = out.indices.len() as u32 - start_idx;
+        out.entries.push((at as u32, start_idx, entry_len));
     }
 }
 
@@ -1162,7 +1570,10 @@ pub fn resolve(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>) 
     let ast = input.ast;
     assert!(ast.error.is_none());
     let mut subs = Vec::new();
-    let mut format_args = BTreeMap::new();
+    let mut format_args = FormatArgs {
+        entries: Vec::new(),
+        indices: Vec::new(),
+    };
     format_arguments(input, &mut subs, &mut format_args);
     let node_count = ast.kind.len();
     let mut reused_out = std::mem::take(out);
@@ -1170,6 +1581,10 @@ pub fn resolve(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>) 
     if reused_out.capacity() < out_est {
         reused_out.reserve(out_est);
     }
+    let mut def_paths = Vec::with_capacity((node_count / 32).max(16));
+    let mut module_of_def = Vec::with_capacity((node_count / 32).max(16));
+    def_paths.push(String::new());
+    module_of_def.push(0);
     let mut resolver = Resolver {
         source: input.source,
         tokens: input.tokens,
@@ -1179,30 +1594,40 @@ pub fn resolve(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>) 
         format_args: &format_args,
         externs,
         modules: Vec::with_capacity((node_count / 64).max(8)),
-        module_of_def: BTreeMap::new(),
-        ribs: Vec::with_capacity(64),
+        def_paths,
+        module_of_def,
+        extern_res: Vec::new(),
+        import_segs: Vec::with_capacity(64),
+        use_seg_stack: Vec::with_capacity(16),
+        type_ribs: Vec::with_capacity(32),
+        value_ribs: Vec::with_capacity(64),
+        type_rib_base: 0,
+        value_rib_base: 0,
         self_allowed: 0,
         out: reused_out,
-        children: Vec::with_capacity(32),
         child_stack: Vec::with_capacity(256),
         seg_stack: Vec::with_capacity(32),
         bind_stack: Vec::with_capacity(32),
         visited: Vec::with_capacity(16),
     };
-    let root = resolver.new_module(None, None, String::new());
-    resolver.module_of_def.insert(String::new(), root);
+    let root = resolver.new_module(None, None, 0);
     let (klo, khi) = resolver.push_kids(ast.root());
-    let mut top = Vec::with_capacity(khi - klo);
-    for &kid in &resolver.child_stack[klo..khi] {
+    let top_lo = resolver.child_stack.len();
+    for i in klo..khi {
+        let kid = resolver.child_stack[i];
         if ast.kind[kid as usize].is_item() {
-            top.push(kid);
+            resolver.child_stack.push(kid);
         }
     }
-    resolver.child_stack.truncate(klo);
-    resolver.collect_items(&top, root, "");
-    for item in top {
-        resolver.item(item, root, "");
+    let top_hi = resolver.child_stack.len();
+    resolver.collect_items(top_lo, top_hi, root, 0);
+    for i in top_lo..top_hi {
+        let item = resolver.child_stack[i];
+        resolver.item(item, root, 0);
     }
-    resolver.out.sort_by_key(|resolution| (resolution.token_lo, resolution.token_hi));
+    resolver.child_stack.truncate(klo);
+    if !resolver.out.is_sorted_by_key(|r| (r.token_lo, r.token_hi)) {
+        resolver.out.sort_by_key(|r| (r.token_lo, r.token_hi));
+    }
     *out = resolver.out;
 }
