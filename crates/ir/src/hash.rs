@@ -19,10 +19,40 @@ impl Hasher for FastHasher {
             self.add(u64::from_le_bytes(*chunk));
         }
         if !rest.is_empty() {
-            let mut word = [0u8; 8];
-            word[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(word));
+            let word = match rest.len() {
+                1 => u64::from(rest[0]),
+                2 => u64::from(u16::from_le_bytes([rest[0], rest[1]])),
+                3 => u64::from(u16::from_le_bytes([rest[0], rest[1]])) | (u64::from(rest[2]) << 16),
+                4 => u64::from(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]])),
+                5 => u64::from(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]])) | (u64::from(rest[4]) << 32),
+                6 => {
+                    u64::from(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))
+                        | (u64::from(u16::from_le_bytes([rest[4], rest[5]])) << 32)
+                }
+                _ => {
+                    u64::from(u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]))
+                        | (u64::from(u16::from_le_bytes([rest[4], rest[5]])) << 32)
+                        | (u64::from(rest[6]) << 48)
+                }
+            };
+            self.add(word);
         }
+    }
+
+    #[inline(always)]
+    fn write_i8(&mut self, value: i8) {
+        self.add(u64::from(value as u8));
+    }
+
+    #[inline(always)]
+    fn write_i16(&mut self, value: i16) {
+        self.add(u64::from(value as u16));
+    }
+
+    #[inline(always)]
+    fn write_i128(&mut self, value: i128) {
+        self.add(value as u64);
+        self.add(((value as u128) >> 64) as u64);
     }
 
     #[inline(always)]

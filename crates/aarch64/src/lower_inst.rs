@@ -3154,7 +3154,7 @@ impl Lower<'_> {
         let count = data.cases.len();
         for (index, (case, call)) in data.cases.iter().enumerate() {
             let taken = self.block_target(*call, false)?;
-            self.cmp_imm(size, value, *case as u64 & bits_mask(ty));
+            let masked = *case as u64 & bits_mask(ty);
             let not_taken = if index + 1 == count {
                 self.block_target(data.default, false)?
             } else {
@@ -3162,11 +3162,22 @@ impl Lower<'_> {
                 self.func.edge(chain, &[]);
                 chain
             };
-            self.push(MInst::CondJump {
-                cond: Cond::Eq,
-                taken,
-                not_taken,
-            });
+            if masked == 0 {
+                self.push(MInst::CbzJump {
+                    nonzero: false,
+                    size,
+                    rt: Reg::Virtual(value),
+                    taken,
+                    not_taken,
+                });
+            } else {
+                self.cmp_imm(size, value, masked);
+                self.push(MInst::CondJump {
+                    cond: Cond::Eq,
+                    taken,
+                    not_taken,
+                });
+            }
             self.end();
             if index + 1 < count {
                 self.begin(not_taken, &[]);

@@ -80,6 +80,19 @@ impl FunctionBuilder {
     pub fn reserve_blocks(&mut self, count: usize) {
         self.body.blocks.reserve(count);
         self.body.layout.reserve(count);
+        if self.body.insts.capacity() < count.saturating_mul(4) {
+            self.body.insts.reserve(count.saturating_mul(4));
+            self.body.results.reserve(count.saturating_mul(4));
+        }
+        if self.body.values.capacity() < count.saturating_mul(4) {
+            self.body.values.reserve(count.saturating_mul(4));
+        }
+        if self.body.pool.capacity() < count.saturating_mul(6) {
+            self.body.pool.reserve(count.saturating_mul(6));
+        }
+        if self.body.block_calls.capacity() < count.saturating_mul(2) {
+            self.body.block_calls.reserve(count.saturating_mul(2));
+        }
         self.sealed.reserve(count);
         self.variable_params.reserve(count);
         if self.preds.len() < count {
@@ -362,7 +375,7 @@ impl FunctionBuilder {
 
     pub fn finish_with_scratch(mut self) -> (Body, FunctionBuilderScratch) {
         self.seal_all_blocks();
-        self.body.resolve_aliases();
+        self.body.resolve_aliases_with_scratch(&mut self.tmp_args);
         let scratch = FunctionBuilderScratch {
             variables: self.variables,
             last_def: self.last_def,

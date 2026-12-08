@@ -106,13 +106,18 @@ struct Resolver<'a> {
     self_allowed: usize,
     out: Vec<Resolution>,
     children: Vec<u32>,
+    child_stack: Vec<u32>,
 }
 
 fn join_path(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_string()
     } else {
-        format!("{prefix}::{name}")
+        let mut s = String::with_capacity(prefix.len() + 2 + name.len());
+        s.push_str(prefix);
+        s.push_str("::");
+        s.push_str(name);
+        s
     }
 }
 
@@ -120,6 +125,14 @@ impl<'a> Resolver<'a> {
     fn text(&self, token: u32) -> &'a str {
         let text = &self.source[self.tokens.start[token as usize] as usize..self.tokens.end[token as usize] as usize];
         text.strip_prefix("r#").unwrap_or(text)
+    }
+
+    #[inline]
+    fn push_kids(&mut self, node: u32) -> (usize, usize) {
+        let lo = self.child_stack.len();
+        self.ast.children(node, &mut self.children);
+        self.child_stack.extend_from_slice(&self.children);
+        (lo, self.child_stack.len())
     }
 
     fn kids(&mut self, node: u32) -> Vec<u32> {
@@ -360,9 +373,6 @@ impl<'a> Resolver<'a> {
     }
 
     fn lookup_in_module(&self, module: usize, name: &str, ns: Ns, visited: &mut BTreeSet<(usize, String, Ns)>) -> Option<Res> {
-        if !visited.insert((module, name.to_string(), ns)) || visited.len() > IMPORT_DEPTH_MAX * 64 {
-            return None;
-        }
         let table = if ns == Ns::Type {
             &self.modules[module].types
         } else {
@@ -370,6 +380,12 @@ impl<'a> Resolver<'a> {
         };
         if let Some(res) = table.get(name) {
             return Some(res.clone());
+        }
+        if self.modules[module].imports.is_empty() {
+            return None;
+        }
+        if !visited.insert((module, name.to_string(), ns)) || visited.len() > IMPORT_DEPTH_MAX * 64 {
+            return None;
         }
         for import in &self.modules[module].imports {
             if !import.glob
@@ -640,17 +656,25 @@ impl<'a> Resolver<'a> {
     }
 
     fn block_module(&mut self, block: u32, module: usize, owner: &str) -> usize {
-        let kids = self.kids(block);
-        let items: Vec<u32> = kids
-            .iter()
-            .filter(|&&kid| self.kind(kid) == N::StmtItem)
-            .flat_map(|&kid| {
-                let mut inner = Vec::new();
-                self.ast.children(kid, &mut inner);
-                inner
-            })
-            .filter(|&kid| self.kind(kid).is_item())
-            .collect();
+        let (klo, khi) = self.push_kids(block);
+        let has_stmt_item = (klo..khi).any(|i| self.kind(self.child_stack[i]) == N::StmtItem);
+        if !has_stmt_item {
+            self.child_stack.truncate(klo);
+            return module;
+        }
+        let mut items = Vec::new();
+        for i in klo..khi {
+            let kid = self.child_stack[i];
+            if self.kind(kid) == N::StmtItem {
+                self.ast.children(kid, &mut self.children);
+                for &inner in &self.children {
+                    if self.kind(inner).is_item() {
+                        items.push(inner);
+                    }
+                }
+            }
+        }
+        self.child_stack.truncate(klo);
         if items.is_empty() {
             return module;
         }
@@ -788,20 +812,16 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 N::StmtItem => {
-                    let inner = self.kids(stmt);
+                    let (ilo, ihi) = self.push_kids(stmt);
                     let saved = std::mem::take(&mut self.ribs);
-                    let generic_ribs: Vec<(Ns, String, Res)> = saved
-                        .iter()
-                        .filter(|(ns, _, res)| *ns == Ns::Type && matches!(res, Res::Def("TyParam", _)))
-                        .cloned()
-                        .collect();
-                    let _ = generic_ribs;
-                    for item in inner {
+                    for i in ilo..ihi {
+                        let item = self.child_stack[i];
                         if self.kind(item).is_item() {
                             self.item(item, module, owner);
                         }
                     }
                     self.ribs = saved;
+                    self.child_stack.truncate(ilo);
                 }
                 _ => self.walk(stmt, module),
             }
@@ -811,25 +831,62 @@ impl<'a> Resolver<'a> {
 
     fn walk(&mut self, node: u32, module: usize) {
         let kind = self.kind(node);
-        let kids = self.kids(node);
+        match kind {
+            N::PatMac | N::TyMac | N::MacArgs | N::Attr | N::InnerAttr | N::DocAttr => return,
+            N::ExprMac | N::StmtMac => {
+                let Some(arguments) = self.format_args.get(&self.ast.lo[node as usize]) else {
+                    return;
+                };
+                let saved = self.ast;
+                for &sub in arguments {
+                    self.ast = &self.subs[sub];
+                    self.walk(self.ast.root(), module);
+                }
+                self.ast = saved;
+                return;
+            }
+            N::Block => {
+                let owner = self.modules[module].path.clone();
+                let child = self.block_module(node, module, &owner);
+                self.block(node, child, &owner);
+                return;
+            }
+            N::ExprLet => {
+                self.walk_let(node, module);
+                return;
+            }
+            k if k.is_item() => {
+                let owner = self.modules[module].path.clone();
+                self.item(node, module, &owner);
+                return;
+            }
+            N::Path => {
+                self.resolve_path_node(node, Ns::Type, module);
+                return;
+            }
+            _ => {}
+        }
+        let (klo, khi) = self.push_kids(node);
         match kind {
             N::ExprPath => {
-                if kids.is_empty() {
+                if klo == khi {
                     let token = self.ast.lo[node as usize];
-                    let name = self.text(token).to_string();
+                    let name = self.text(token);
                     let mut visited = BTreeSet::new();
                     let res = self
-                        .lexical(&name, Ns::Value, token)
-                        .or_else(|| self.first_segment(module, &name, Ns::Value, true, &mut visited))
+                        .lexical(name, Ns::Value, token)
+                        .or_else(|| self.first_segment(module, name, Ns::Value, true, &mut visited))
                         .unwrap_or(Res::Err);
                     self.out.push(Resolution {
                         token_lo: token,
                         token_hi: token + 1,
                         res,
                     });
+                    self.child_stack.truncate(klo);
                     return;
                 }
-                for kid in kids {
+                for i in klo..khi {
+                    let kid = self.child_stack[i];
                     if self.kind(kid) == N::Path {
                         self.resolve_path_node(kid, Ns::Value, module);
                     } else {
@@ -838,7 +895,8 @@ impl<'a> Resolver<'a> {
                 }
             }
             N::TyPath | N::ExprStruct | N::TraitBound | N::TraitRef => {
-                for kid in kids {
+                for i in klo..khi {
+                    let kid = self.child_stack[i];
                     if self.kind(kid) == N::Path {
                         self.resolve_path_node(kid, Ns::Type, module);
                     } else {
@@ -846,28 +904,27 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            N::Block | N::ExprBlock if kind == N::Block => {
-                let owner = self.modules[module].path.clone();
-                let child = self.block_module(node, module, &owner);
-                self.block(node, child, &owner);
-            }
             N::ExprClosure => {
                 let mark = self.ribs.len();
                 let mut bindings = Vec::new();
-                for kid in &kids {
-                    if self.kind(*kid) == N::ClosureParam {
-                        let parts = self.kids(*kid);
-                        for part in parts {
+                for i in klo..khi {
+                    let kid = self.child_stack[i];
+                    if self.kind(kid) == N::ClosureParam {
+                        let (plo, phi) = self.push_kids(kid);
+                        for j in plo..phi {
+                            let part = self.child_stack[j];
                             if self.kind(part).category() == crate::ast::Category::Pat {
                                 self.bind_pattern(part, module, &mut bindings);
                             } else {
                                 self.walk(part, module);
                             }
                         }
+                        self.child_stack.truncate(plo);
                     }
                 }
                 self.push_bindings(bindings);
-                for kid in kids {
+                for i in klo..khi {
+                    let kid = self.child_stack[i];
                     if self.kind(kid) != N::ClosureParam {
                         self.walk(kid, module);
                     }
@@ -878,7 +935,8 @@ impl<'a> Resolver<'a> {
                 let mark = self.ribs.len();
                 let mut bindings = Vec::new();
                 let mut seen_pattern = false;
-                for kid in kids {
+                for i in klo..khi {
+                    let kid = self.child_stack[i];
                     if !seen_pattern && self.kind(kid).category() == crate::ast::Category::Pat {
                         self.bind_pattern(kid, module, &mut bindings);
                         self.push_bindings(std::mem::take(&mut bindings));
@@ -891,7 +949,8 @@ impl<'a> Resolver<'a> {
             }
             N::ExprIf | N::ExprWhile => {
                 let mark = self.ribs.len();
-                for kid in kids {
+                for i in klo..khi {
+                    let kid = self.child_stack[i];
                     match self.kind(kid) {
                         N::ExprLet => self.walk_let(kid, module),
                         N::ExprBinary => self.walk_condition(kid, module),
@@ -906,37 +965,23 @@ impl<'a> Resolver<'a> {
             }
             N::ExprFor => {
                 let mark = self.ribs.len();
-                let pattern = kids[0];
-                for &kid in &kids[1..kids.len() - 1] {
+                let pattern = self.child_stack[klo];
+                for i in (klo + 1)..(khi - 1) {
+                    let kid = self.child_stack[i];
                     self.walk(kid, module);
                 }
                 let mut bindings = Vec::new();
                 self.bind_pattern(pattern, module, &mut bindings);
                 self.push_bindings(bindings);
-                self.walk(kids[kids.len() - 1], module);
+                let body = self.child_stack[khi - 1];
+                self.walk(body, module);
                 self.ribs.truncate(mark);
             }
-            N::ExprLet => self.walk_let(node, module),
-            N::ExprMac | N::StmtMac => {
-                let Some(arguments) = self.format_args.get(&self.ast.lo[node as usize]) else {
-                    return;
-                };
-                let saved = self.ast;
-                for &sub in arguments {
-                    self.ast = &self.subs[sub];
-                    self.walk(self.ast.root(), module);
-                }
-                self.ast = saved;
-            }
-            N::PatMac | N::TyMac | N::MacArgs | N::Attr | N::InnerAttr | N::DocAttr => {}
-            k if k.is_item() => {
-                let owner = self.modules[module].path.clone();
-                self.item(node, module, &owner);
-            }
-            N::Path => self.resolve_path_node(node, Ns::Type, module),
             _ => {
-                for kid in kids {
-                    if kind.category() == crate::ast::Category::Pat {
+                let is_pat = kind.category() == crate::ast::Category::Pat;
+                for i in klo..khi {
+                    let kid = self.child_stack[i];
+                    if is_pat {
                         let mut bindings = Vec::new();
                         self.bind_pattern(kid, module, &mut bindings);
                     } else {
@@ -945,28 +990,33 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
+        self.child_stack.truncate(klo);
     }
 
     fn walk_condition(&mut self, node: u32, module: usize) {
-        let kids = self.kids(node);
-        for kid in kids {
+        let (klo, khi) = self.push_kids(node);
+        for i in klo..khi {
+            let kid = self.child_stack[i];
             match self.kind(kid) {
                 N::ExprLet => self.walk_let(kid, module),
                 N::ExprBinary => self.walk_condition(kid, module),
                 _ => self.walk(kid, module),
             }
         }
+        self.child_stack.truncate(klo);
     }
 
     fn walk_let(&mut self, node: u32, module: usize) {
-        let kids = self.kids(node);
-        let pattern = kids[0];
-        for &kid in &kids[1..] {
+        let (klo, khi) = self.push_kids(node);
+        let pattern = self.child_stack[klo];
+        for i in (klo + 1)..khi {
+            let kid = self.child_stack[i];
             self.walk(kid, module);
         }
         let mut bindings = Vec::new();
         self.bind_pattern(pattern, module, &mut bindings);
         self.push_bindings(bindings);
+        self.child_stack.truncate(klo);
     }
 }
 
@@ -1024,6 +1074,12 @@ pub fn resolve(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>) 
     let mut subs = Vec::new();
     let mut format_args = BTreeMap::new();
     format_arguments(input, &mut subs, &mut format_args);
+    let node_count = ast.kind.len();
+    let mut reused_out = std::mem::take(out);
+    let out_est = (node_count / 6).max(32);
+    if reused_out.capacity() < out_est {
+        reused_out.reserve(out_est);
+    }
     let mut resolver = Resolver {
         source: input.source,
         tokens: input.tokens,
@@ -1032,12 +1088,13 @@ pub fn resolve(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>) 
         subs: &subs,
         format_args: &format_args,
         externs,
-        modules: Vec::new(),
+        modules: Vec::with_capacity((node_count / 64).max(8)),
         module_of_def: BTreeMap::new(),
-        ribs: Vec::new(),
+        ribs: Vec::with_capacity(64),
         self_allowed: 0,
-        out: Vec::new(),
-        children: Vec::new(),
+        out: reused_out,
+        children: Vec::with_capacity(32),
+        child_stack: Vec::with_capacity(256),
     };
     let root = resolver.new_module(None, None, String::new());
     resolver.module_of_def.insert(String::new(), root);

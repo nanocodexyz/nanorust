@@ -467,7 +467,7 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let bid = block.index() as u32;
-            for inst in &body.blocks[block.index()].insts {
+            for (pos, inst) in body.blocks[block.index()].insts.iter().enumerate() {
                 if lower.absorbed[inst.index()] {
                     continue;
                 }
@@ -628,12 +628,9 @@ impl<'a> Lower<'a> {
                         let mask_all = cmp_ty.mask();
                         let res_val = body.resolve(body.inst_results(*inst)[0]);
                         let insts = &body.blocks[block.index()].insts;
-                        let pos = insts.iter().position(|other| *other == *inst);
-                        let feeds_brif = pos.is_some_and(|p| {
-                            p + 1 < insts.len()
-                                && lower.use_counts[res_val.index()] == 1
-                                && matches!(body.insts[insts[p + 1].index()], InstData::Brif { cond, .. } if body.resolve(cond) == res_val)
-                        });
+                        let feeds_brif = pos + 1 < insts.len()
+                            && lower.use_counts[res_val.index()] == 1
+                            && matches!(body.insts[insts[pos + 1].index()], InstData::Brif { cond, .. } if body.resolve(cond) == res_val);
                         let other_zero = if lower.const_of(args[1]).is_some_and(|imm| imm & mask_all == 0) {
                             Some(args[0])
                         } else if lower.const_of(args[0]).is_some_and(|imm| imm & mask_all == 0) {

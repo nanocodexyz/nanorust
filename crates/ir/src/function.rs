@@ -374,12 +374,34 @@ impl Body {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.values.clear();
+        self.insts.clear();
+        self.results.clear();
+        self.pool.clear();
+        self.block_calls.clear();
+        self.jump_tables.clear();
+        self.slots.clear();
+        self.layout.clear();
+        self.shuffles.clear();
+    }
+
     pub fn resolve_aliases(&mut self) {
+        let mut scratch = Vec::new();
+        self.resolve_aliases_with_scratch(&mut scratch);
+    }
+
+    pub fn resolve_aliases_with_scratch(&mut self, resolved: &mut Vec<Value>) {
         let has_alias = self.values.iter().any(|data| matches!(data.def, ValueDef::Alias(_)));
         if !has_alias {
             return;
         }
-        let resolved: Vec<Value> = (0..self.values.len()).map(|index| self.resolve(Value::new(index))).collect();
+        resolved.clear();
+        resolved.reserve(self.values.len());
+        for index in 0..self.values.len() {
+            resolved.push(self.resolve(Value::new(index)));
+        }
         for value in self.pool.iter_mut() {
             *value = resolved[value.index()];
         }

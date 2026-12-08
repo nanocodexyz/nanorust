@@ -179,10 +179,301 @@ pub struct Emitter<'a> {
     pub frame: &'a Frame,
     pub cfi: Vec<(u32, Cfi)>,
     pub calls: Vec<(u32, u32, u32)>,
+    zext32: u32,
+    zext16: u32,
+    zext8: u32,
+    zext1: u32,
 }
 
 impl Emitter<'_> {
+    #[inline]
+    fn gpr_bit(reg: Hw) -> u32 {
+        if reg.is_vector() || reg == Hw::SP || reg == Hw::ZR {
+            0
+        } else {
+            1u32 << reg.number()
+        }
+    }
+
+    #[inline]
+    fn reset_zext(&mut self) {
+        self.zext32 = 0;
+        self.zext16 = 0;
+        self.zext8 = 0;
+        self.zext1 = 0;
+    }
+
+    #[inline]
+    fn clear_zext(&mut self, reg: Hw) {
+        let mask = !Self::gpr_bit(reg);
+        self.zext32 &= mask;
+        self.zext16 &= mask;
+        self.zext8 &= mask;
+        self.zext1 &= mask;
+    }
+
+    #[inline]
+    fn set_zext(&mut self, reg: Hw, z32: bool, z16: bool, z8: bool, z1: bool) {
+        let bit = Self::gpr_bit(reg);
+        if bit == 0 {
+            return;
+        }
+        let clear = !bit;
+        self.zext32 = (self.zext32 & clear) | if z32 { bit } else { 0 };
+        self.zext16 = (self.zext16 & clear) | if z16 { bit } else { 0 };
+        self.zext8 = (self.zext8 & clear) | if z8 { bit } else { 0 };
+        self.zext1 = (self.zext1 & clear) | if z1 { bit } else { 0 };
+    }
+
+    #[inline]
+    fn copy_zext(&mut self, dst: Hw, src: Hw, w32: bool) {
+        let dbit = Self::gpr_bit(dst);
+        if dbit == 0 {
+            return;
+        }
+        let sbit = Self::gpr_bit(src);
+        let z32 = w32 || (sbit != 0 && (self.zext32 & sbit) != 0);
+        let z16 = sbit != 0 && (self.zext16 & sbit) != 0;
+        let z8 = sbit != 0 && (self.zext8 & sbit) != 0;
+        let z1 = sbit != 0 && (self.zext1 & sbit) != 0;
+        self.set_zext(dst, z32, z16, z8, z1);
+    }
+
+    #[inline]
+    fn update_mem_zext(&mut self, op: MemOp, rt: Hw) {
+        match op {
+            MemOp::Ldrb => self.set_zext(rt, true, true, true, false),
+            MemOp::Ldrh => self.set_zext(rt, true, true, false, false),
+            MemOp::LdrW | MemOp::LdrsbW | MemOp::LdrshW => self.set_zext(rt, true, false, false, false),
+            MemOp::LdrX | MemOp::LdrsbX | MemOp::LdrshX | MemOp::Ldrsw => self.clear_zext(rt),
+            MemOp::Strb
+            | MemOp::Strh
+            | MemOp::StrW
+            | MemOp::StrX
+            | MemOp::StrB
+            | MemOp::StrH
+            | MemOp::StrS
+            | MemOp::StrD
+            | MemOp::StrQ
+            | MemOp::LdrB
+            | MemOp::LdrH
+            | MemOp::LdrS
+            | MemOp::LdrD
+            | MemOp::LdrQ => {}
+        }
+    }
+
+    fn update_zext(&mut self, inst: Inst) {
+        match inst {
+            Inst::AddImm { size, rd, .. }
+            | Inst::AddShifted { size, rd, .. }
+            | Inst::AddExtended { size, rd, .. }
+            | Inst::AddCarry { size, rd, .. }
+            | Inst::Extr { size, rd, .. }
+            | Inst::DataProc2 { size, rd, .. }
+            | Inst::DataProc1 { size, rd, .. }
+            | Inst::FpToInt { size, rd, .. }
+            | Inst::FmovToGpr { size, rd, .. } => {
+                self.set_zext(rd, size == Size::W, false, false, false);
+            }
+            Inst::MulAdd { op, size, rd, .. } => {
+                let z32 = size == Size::W && matches!(op, crate::inst::MulOp::Madd | crate::inst::MulOp::Msub);
+                self.set_zext(rd, z32, false, false, false);
+            }
+            Inst::Logical {
+                op,
+                size,
+                rd,
+                rn,
+                rm,
+                shift,
+                amount,
+            } => {
+                if op == LogicOp::Orr && rn == Hw::ZR && shift == Shift::Lsl && amount == 0 {
+                    if rm == Hw::ZR {
+                        self.set_zext(rd, true, true, true, true);
+                    } else {
+                        self.copy_zext(rd, rm, size == Size::W);
+                    }
+                } else {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+            }
+            Inst::LogicalImm { op, size, rd, imm, .. } => {
+                if matches!(op, LogicImmOp::And | LogicImmOp::Ands) {
+                    let eff = if size == Size::W { imm & 0xffff_ffff } else { imm };
+                    self.set_zext(
+                        rd,
+                        size == Size::W || eff <= u64::from(u32::MAX),
+                        eff <= u64::from(u16::MAX),
+                        eff <= u64::from(u8::MAX),
+                        eff <= 1,
+                    );
+                } else {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+            }
+            Inst::MovWide {
+                op,
+                size,
+                rd,
+                imm16,
+                shift,
+            } => match op {
+                MovOp::Movz => {
+                    let val = u64::from(imm16) << u32::from(shift);
+                    self.set_zext(
+                        rd,
+                        size == Size::W || val <= u64::from(u32::MAX),
+                        val <= u64::from(u16::MAX),
+                        val <= u64::from(u8::MAX),
+                        val <= 1,
+                    );
+                }
+                MovOp::Movk => {
+                    if size == Size::W {
+                        self.set_zext(rd, true, false, false, false);
+                    } else {
+                        self.clear_zext(rd);
+                    }
+                }
+                MovOp::Movn => {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+            },
+            Inst::Bitfield {
+                op, size, rd, immr, imms, ..
+            } => {
+                if op == BitfieldOp::Ubfm && immr == 0 {
+                    self.set_zext(rd, size == Size::W || imms <= 31, imms <= 15, imms <= 7, imms == 0);
+                } else {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+            }
+            Inst::CondSel { op, size, rd, rn, rm, .. } => {
+                if op == CselOp::Csinc && rn == Hw::ZR && rm == Hw::ZR {
+                    self.set_zext(rd, true, true, true, true);
+                } else {
+                    self.set_zext(rd, size == Size::W, false, false, false);
+                }
+            }
+            Inst::Mem { op, rt, addr } => {
+                if let Addr::PreIndex { base, .. } | Addr::PostIndex { base, .. } = addr {
+                    self.clear_zext(base);
+                }
+                self.update_mem_zext(op, rt);
+            }
+            Inst::Pair {
+                op,
+                class,
+                rt,
+                rt2,
+                base,
+                mode,
+                ..
+            } => {
+                if mode != PairMode::Offset {
+                    self.clear_zext(base);
+                }
+                match (op, class) {
+                    (PairOp::Ldp, PairClass::W) => {
+                        self.set_zext(rt, true, false, false, false);
+                        self.set_zext(rt2, true, false, false, false);
+                    }
+                    (PairOp::Ldp, PairClass::X) | (PairOp::Ldpsw, _) => {
+                        self.clear_zext(rt);
+                        self.clear_zext(rt2);
+                    }
+                    _ => {}
+                }
+            }
+            Inst::Adr { rd, .. } | Inst::Adrp { rd, .. } | Inst::Mrs { rt: rd, .. } => {
+                self.clear_zext(rd);
+            }
+            Inst::LoadExclusive { size, rt, .. } | Inst::LoadAcquire { size, rt, .. } => match size {
+                MemSize::B => self.set_zext(rt, true, true, true, false),
+                MemSize::H => self.set_zext(rt, true, true, false, false),
+                MemSize::W => self.set_zext(rt, true, false, false, false),
+                MemSize::X => self.clear_zext(rt),
+            },
+            Inst::StoreExclusive { rs, .. } | Inst::StoreExclusivePair { rs, .. } => {
+                self.clear_zext(rs);
+            }
+            Inst::LoadExclusivePair { rt, rt2, .. } => {
+                self.clear_zext(rt);
+                self.clear_zext(rt2);
+            }
+            Inst::AtomicRmw { rt, .. } => self.clear_zext(rt),
+            Inst::Cas { rs, .. } => self.clear_zext(rs),
+            Inst::Bl { .. } | Inst::Blr { .. } | Inst::Neon(_) => self.reset_zext(),
+            Inst::CondCmp { .. }
+            | Inst::B { .. }
+            | Inst::BCond { .. }
+            | Inst::Cbz { .. }
+            | Inst::Tbz { .. }
+            | Inst::Br { .. }
+            | Inst::Ret { .. }
+            | Inst::StoreRelease { .. }
+            | Inst::Barrier { .. }
+            | Inst::Nop
+            | Inst::Brk { .. }
+            | Inst::Udf { .. }
+            | Inst::Svc { .. }
+            | Inst::Msr { .. }
+            | Inst::FpBinary { .. }
+            | Inst::FpUnary { .. }
+            | Inst::FpConvert { .. }
+            | Inst::FpCompare { .. }
+            | Inst::FpCondSel { .. }
+            | Inst::FpMulAdd { .. }
+            | Inst::IntToFp { .. }
+            | Inst::FmovFromGpr { .. }
+            | Inst::FmovImm { .. }
+            | Inst::VecMov { .. }
+            | Inst::Cnt8 { .. }
+            | Inst::Uaddlv8 { .. } => {}
+        }
+    }
+
+    fn is_redundant_op(&self, inst: &Inst) -> bool {
+        match *inst {
+            Inst::Logical {
+                op: LogicOp::Orr,
+                size,
+                rd,
+                rn,
+                rm,
+                shift: Shift::Lsl,
+                amount: 0,
+            } if rn == Hw::ZR && rd == rm && !rd.is_vector() && rd != Hw::SP && rd != Hw::ZR => match size {
+                Size::X => true,
+                Size::W => (self.zext32 & Self::gpr_bit(rd)) != 0,
+            },
+            Inst::Bitfield {
+                op: BitfieldOp::Ubfm,
+                size: Size::W,
+                rd,
+                rn,
+                immr: 0,
+                imms,
+            } if rd == rn && !rd.is_vector() && rd != Hw::SP && rd != Hw::ZR => match imms {
+                7 => (self.zext8 & Self::gpr_bit(rd)) != 0,
+                15 => (self.zext16 & Self::gpr_bit(rd)) != 0,
+                _ => false,
+            },
+            Inst::LogicalImm {
+                op: LogicImmOp::And,
+                size: Size::W | Size::X,
+                rd,
+                rn,
+                imm: 1,
+            } if rd == rn && !rd.is_vector() && rd != Hw::SP && rd != Hw::ZR => (self.zext1 & Self::gpr_bit(rd)) != 0,
+            _ => false,
+        }
+    }
+
     fn put(&mut self, inst: Inst) -> Result<(), EncodeError> {
+        self.update_zext(inst);
         self.encoder.emit(&inst)
     }
 
@@ -1450,11 +1741,15 @@ impl Emitter<'_> {
                     );
                     hw(preg)
                 });
+                if self.is_redundant_op(&mapped) {
+                    return Ok(());
+                }
                 self.put(mapped)
             }
             MInst::Copy { class, dst, src } => self.copy(class, phys(dst), phys(src)),
             MInst::SymAddr { dst, symbol, addend, got } => {
                 let dst = phys(dst);
+                self.clear_zext(dst);
                 if got {
                     self.encoder
                         .emit_reloc(&Inst::Adrp { rd: dst, pages: 0 }, RelocKind::A64GotPage21, symbol, 0)?;
@@ -1498,6 +1793,8 @@ impl Emitter<'_> {
             MInst::SymMem { op, rt, symbol, addend } => {
                 let scratch = Hw::x(EMIT_SCRATCH);
                 let rt = phys(rt);
+                self.clear_zext(scratch);
+                self.update_mem_zext(op, rt);
                 self.encoder.emit_reloc(
                     &Inst::Adrp { rd: scratch, pages: 0 },
                     RelocKind::A64AdrPage21,
@@ -1514,6 +1811,7 @@ impl Emitter<'_> {
             }
             MInst::SymZero { op, symbol, addend } => {
                 let scratch = Hw::x(EMIT_SCRATCH);
+                self.clear_zext(scratch);
                 self.encoder.emit_reloc(
                     &Inst::Adrp { rd: scratch, pages: 0 },
                     RelocKind::A64AdrPage21,
@@ -1586,6 +1884,7 @@ impl Emitter<'_> {
             } => self.pair_loop(op, acquire, release, regs.map(phys)),
             MInst::Call { target, landing_pad, .. } => {
                 let start = self.encoder.offset();
+                self.reset_zext();
                 match target {
                     CallTarget::Symbol(symbol) => self.encoder.emit_reloc(&Inst::Bl { offset: 0 }, RelocKind::A64Call26, symbol, 0)?,
                     CallTarget::Reg(reg) => self.put(Inst::Blr { rn: phys(reg) })?,
@@ -1593,7 +1892,10 @@ impl Emitter<'_> {
                 self.calls.push((start, self.encoder.offset(), landing_pad));
                 Ok(())
             }
-            MInst::TlsAddr { symbol, darwin, .. } => self.tls_address(symbol, darwin),
+            MInst::TlsAddr { symbol, darwin, .. } => {
+                self.reset_zext();
+                self.tls_address(symbol, darwin)
+            }
             MInst::Jump { target } => {
                 if next_block == Some(target) || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64ColdBlockFallthrough) {
                     return Ok(());
@@ -1855,6 +2157,10 @@ pub fn emit_function(
         frame,
         cfi,
         calls,
+        zext32: 0,
+        zext16: 0,
+        zext8: 0,
+        zext1: 0,
     };
     emitter.prologue()?;
     for (pos, &block_id) in order.iter().enumerate() {
@@ -1866,9 +2172,10 @@ pub fn emit_function(
             }
         }
         emitter.encoder.bind(labels[block_index]);
+        emitter.reset_zext();
         let next_block = order.get(pos + 1).copied();
         let mut inst = block.insts_start;
-        let mut skip_mask = 0u8;
+        let mut skip_mask = 0u16;
         while inst < block.insts_end {
             if skip_mask & 1 != 0 {
                 skip_mask >>= 1;
@@ -1940,9 +2247,9 @@ pub fn emit_function(
                 && !has_after_edit
                 && let Some(first) = pair_mem_of(&physical, pregs, frame)
             {
-                let max_delta = (block.insts_end - inst - 1).min(4);
+                let max_delta = (block.insts_end - inst - 1).min(8);
                 for delta in 2..=max_delta {
-                    if (skip_mask & (1u8 << delta)) != 0 {
+                    if (skip_mask & (1u16 << delta)) != 0 {
                         continue;
                     }
                     let cand = inst + delta;
@@ -1964,14 +2271,14 @@ pub fn emit_function(
                     };
                     if can_hoist_pair_partner(func, allocation, frame, inst, cand, skip_mask, &cand_phys, second) {
                         emitter.put(pair_inst)?;
-                        skip_mask |= 1u8 << delta;
+                        skip_mask |= 1u16 << delta;
                         paired = true;
                         break;
                     }
                     if !first.load && can_sink_pair_first(func, allocation, frame, inst, cand, skip_mask, &physical, first) {
                         for mid_idx in (inst + 1)..cand {
                             let bit = mid_idx - inst;
-                            if (skip_mask & (1u8 << bit)) != 0 {
+                            if (skip_mask & (1u16 << bit)) != 0 {
                                 continue;
                             }
                             let mut mid_phys = func.insts[mid_idx as usize];
@@ -2279,25 +2586,59 @@ fn edit_pair_mem(edit: &nanorust_codegen::Edit, frame: &Frame) -> Option<PairMem
 }
 
 fn emit_edits(emitter: &mut Emitter<'_>, edits: &[nanorust_codegen::Edit], after: bool) -> Result<(), EncodeError> {
+    let mut done_mask = 0u64;
     let mut index = 0usize;
     while index < edits.len() {
+        if index < 64 && (done_mask & (1u64 << index)) != 0 {
+            index += 1;
+            continue;
+        }
         let first = &edits[index];
         if first.after != after {
             index += 1;
             continue;
         }
-        if index + 1 < edits.len()
-            && edits[index + 1].after == after
-            && first.class == edits[index + 1].class
-            && let Some(m1) = edit_pair_mem(first, emitter.frame)
-            && let Some(m2) = edit_pair_mem(&edits[index + 1], emitter.frame)
-            && let Some(pair) = combine_pair(m1, m2)
-        {
-            emitter.put(pair)?;
-            index += 2;
-            continue;
+        let mut paired = false;
+        if let Some(m1) = edit_pair_mem(first, emitter.frame) {
+            let limit = edits.len().min(index + 8).min(64);
+            for cand in (index + 1)..limit {
+                if (done_mask & (1u64 << cand)) != 0 {
+                    continue;
+                }
+                let second = &edits[cand];
+                if second.after != after || first.class != second.class {
+                    continue;
+                }
+                let Some(m2) = edit_pair_mem(second, emitter.frame) else {
+                    continue;
+                };
+                let Some(pair) = combine_pair(m1, m2) else {
+                    continue;
+                };
+                let mut blocked = false;
+                for (mid_idx, mid) in edits.iter().enumerate().take(cand).skip(index + 1) {
+                    if (done_mask & (1u64 << mid_idx)) != 0 {
+                        continue;
+                    }
+                    if mid.after != after {
+                        continue;
+                    }
+                    if mid.from == second.from || mid.to == second.from || mid.from == second.to || mid.to == second.to {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if !blocked {
+                    emitter.put(pair)?;
+                    done_mask |= 1u64 << cand;
+                    paired = true;
+                    break;
+                }
+            }
         }
-        emitter.location_move(first.class, first.from, first.to)?;
+        if !paired {
+            emitter.location_move(first.class, first.from, first.to)?;
+        }
         index += 1;
     }
     Ok(())
@@ -2382,7 +2723,7 @@ fn can_hoist_pair_partner(
     frame: &Frame,
     first_idx: u32,
     cand_idx: u32,
-    skip_mask: u8,
+    skip_mask: u16,
     cand_phys: &MInst,
     second: PairMem,
 ) -> bool {
@@ -2393,7 +2734,7 @@ fn can_hoist_pair_partner(
     let second_rt_is_zr = second.rt == Hw::ZR;
     for mid_idx in (first_idx + 1)..cand_idx {
         let bit = mid_idx - first_idx;
-        if (skip_mask & (1u8 << bit)) != 0 {
+        if (skip_mask & (1u16 << bit)) != 0 {
             continue;
         }
         if !allocation.inst_edits(mid_idx).is_empty() {
@@ -2450,7 +2791,7 @@ fn can_sink_pair_first(
     frame: &Frame,
     first_idx: u32,
     cand_idx: u32,
-    skip_mask: u8,
+    skip_mask: u16,
     first_phys: &MInst,
     first: PairMem,
 ) -> bool {
@@ -2461,7 +2802,7 @@ fn can_sink_pair_first(
     let first_rt_is_zr = first.rt == Hw::ZR;
     for mid_idx in (first_idx + 1)..cand_idx {
         let bit = mid_idx - first_idx;
-        if (skip_mask & (1u8 << bit)) != 0 {
+        if (skip_mask & (1u16 << bit)) != 0 {
             continue;
         }
         if !allocation.inst_edits(mid_idx).is_empty() {

@@ -45,32 +45,31 @@ pub fn kind_name(record: &Record, def: u32) -> &'static str {
             (false, false) => "Ctor(Struct,Const)",
         };
     }
-    const NAMES: [(DefKind, &str); 19] = [
-        (DefKind::Mod, "Mod"),
-        (DefKind::Struct, "Struct"),
-        (DefKind::Union, "Union"),
-        (DefKind::Enum, "Enum"),
-        (DefKind::Variant, "Variant"),
-        (DefKind::Trait, "Trait"),
-        (DefKind::TyAlias, "TyAlias"),
-        (DefKind::ForeignTy, "ForeignTy"),
-        (DefKind::TraitAlias, "TraitAlias"),
-        (DefKind::AssocTy, "AssocTy"),
-        (DefKind::TyParam, "TyParam"),
-        (DefKind::Fn, "Fn"),
-        (DefKind::Const, "Const"),
-        (DefKind::ConstParam, "ConstParam"),
-        (DefKind::Static, "Static"),
-        (DefKind::AssocFn, "AssocFn"),
-        (DefKind::AssocConst, "AssocConst"),
-        (DefKind::Macro, "Macro"),
-        (DefKind::ExternCrate, "ExternCrate"),
-    ];
-    NAMES
-        .iter()
-        .find(|(candidate, _)| *candidate as u8 == kind)
-        .map(|(_, name)| *name)
-        .unwrap_or("Other")
+    const fn kind_table() -> [&'static str; 256] {
+        let mut table = ["Other"; 256];
+        table[DefKind::Mod as usize] = "Mod";
+        table[DefKind::Struct as usize] = "Struct";
+        table[DefKind::Union as usize] = "Union";
+        table[DefKind::Enum as usize] = "Enum";
+        table[DefKind::Variant as usize] = "Variant";
+        table[DefKind::Trait as usize] = "Trait";
+        table[DefKind::TyAlias as usize] = "TyAlias";
+        table[DefKind::ForeignTy as usize] = "ForeignTy";
+        table[DefKind::TraitAlias as usize] = "TraitAlias";
+        table[DefKind::AssocTy as usize] = "AssocTy";
+        table[DefKind::TyParam as usize] = "TyParam";
+        table[DefKind::Fn as usize] = "Fn";
+        table[DefKind::Const as usize] = "Const";
+        table[DefKind::ConstParam as usize] = "ConstParam";
+        table[DefKind::Static as usize] = "Static";
+        table[DefKind::AssocFn as usize] = "AssocFn";
+        table[DefKind::AssocConst as usize] = "AssocConst";
+        table[DefKind::Macro as usize] = "Macro";
+        table[DefKind::ExternCrate as usize] = "ExternCrate";
+        table
+    }
+    const TABLE: [&str; 256] = kind_table();
+    TABLE[kind as usize]
 }
 
 fn prelude_module(edition: Edition) -> &'static str {
@@ -85,7 +84,7 @@ fn prelude_module(edition: Edition) -> &'static str {
 impl<'a> World<'a> {
     pub fn new(blobs: &[&'a [u8]], externs: &[&str], edition: Edition) -> Result<World<'a>, UniverseError> {
         let universe = Universe::new(blobs)?;
-        let mut roots = Vec::new();
+        let mut roots = Vec::with_capacity(IMPLICIT_EXTERNS.len() + externs.len());
         for name in IMPLICIT_EXTERNS.iter().chain(externs) {
             if roots.iter().any(|(known, _)| known == name) {
                 continue;
@@ -170,7 +169,8 @@ impl Externs for World<'_> {
 }
 
 pub fn load_macros(world: &World, library: &mut Library, read: &mut dyn FnMut(&str) -> Option<String>) -> usize {
-    let mut files: Vec<(String, Option<String>)> = Vec::new();
+    let mut files: std::collections::BTreeMap<String, Option<String>> = std::collections::BTreeMap::new();
+    let mut scratch = String::with_capacity(256);
     let mut loaded = 0;
     for record in &world.universe.records {
         if STANDARD_CRATES.contains(&record.krate()) {
@@ -191,24 +191,27 @@ pub fn load_macros(world: &World, library: &mut Library, read: &mut dyn FnMut(&s
             } else {
                 lo
             };
-            let at = match files.iter().position(|(name, _)| name == file) {
-                Some(at) => at,
-                None => {
-                    files.push((file.to_string(), read(file)));
-                    files.len() - 1
-                }
-            };
-            let Some(text) = files[at].1.as_deref().and_then(|text| text.get(lo as usize..hi as usize)) else {
+            if !files.contains_key(file) {
+                files.insert(file.to_string(), read(file));
+            }
+            let Some(text) = files
+                .get(file)
+                .and_then(|content| content.as_deref())
+                .and_then(|text| text.get(lo as usize..hi as usize))
+            else {
                 continue;
             };
             let module_path = record.def_path_string(record.u32(S::ChildModule, row));
             let module = module_path.split_once("::").map(|(_, rest)| rest).unwrap_or("");
-            let definition = if text.starts_with("macro_rules") && !text.contains("macro_export") {
-                format!("#[macro_export]\n{text}")
+            let definition: &str = if text.starts_with("macro_rules") && !text.contains("macro_export") {
+                scratch.clear();
+                scratch.push_str("#[macro_export]\n");
+                scratch.push_str(text);
+                &scratch
             } else {
-                text.to_string()
+                text
             };
-            loaded += library.add_source_edition(record.krate(), module, &definition, Edition::E2021);
+            loaded += library.add_source_edition(record.krate(), module, definition, Edition::E2021);
         }
     }
     loaded

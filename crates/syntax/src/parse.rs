@@ -64,7 +64,7 @@ pub fn parse(tokens: &Tokens, source: &str, edition: Edition, ast: &mut Ast) {
         ast.error = Some(ParseError { token, what: error.what });
         return;
     }
-    let estimate = tokens.kind.len() * 3 / 4 + 32;
+    let estimate = tokens.kind.len() + 32;
     let mut p = P::new(tokens, source, edition, 0, ast, estimate);
     let _ = p.file();
 }

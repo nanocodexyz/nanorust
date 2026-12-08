@@ -170,21 +170,56 @@ fn find_either_swar(src: &[u8], from: usize, first: u8, second: u8) -> usize {
 }
 
 #[inline(always)]
+fn swar_ident_hi(word: u64) -> u64 {
+    let ascii = word & !HIGH_BITS;
+    let lower = ascii | (LOW_BITS * 0x20);
+    let letter = (lower + LOW_BITS * 0x1f) & !(lower + LOW_BITS * 0x05);
+    let digit = (ascii + LOW_BITS * 0x50) & !(ascii + LOW_BITS * 0x46);
+    let under = zero_bytes(word ^ (LOW_BITS * b'_' as u64));
+    (letter | digit | under) & !word & HIGH_BITS
+}
+
+#[inline(always)]
+fn swar_space_hi(word: u64) -> u64 {
+    let ascii = word & !HIGH_BITS;
+    let ctrl = (ascii + LOW_BITS * 0x77) & !(ascii + LOW_BITS * 0x72);
+    let sp = zero_bytes(word ^ SPACES);
+    (ctrl | sp) & !word & HIGH_BITS
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn swar_pack8(hi: u64) -> u32 {
+    (hi.wrapping_mul(0x0002_0408_1020_4081) >> 56) as u32
+}
+
+#[inline(always)]
+fn eat_ident_swar(src: &[u8], mut at: usize) -> usize {
+    let len = src.len();
+    while at + 8 <= len {
+        let non_ident = !swar_ident_hi(word_at(src, at)) & HIGH_BITS;
+        if non_ident != 0 {
+            return at + (non_ident.trailing_zeros() / 8) as usize;
+        }
+        at += 8;
+    }
+    while at < len && IDENT_CONTINUE[src[at] as usize] {
+        at += 1;
+    }
+    at
+}
+
+#[inline(always)]
 fn skip_spaces_swar(src: &[u8], mut at: usize) -> usize {
-    while at < src.len() {
-        let b = src[at];
-        if b == b' ' && at + 8 <= src.len() {
-            let word = word_at(src, at) ^ SPACES;
-            if word == 0 {
-                at += 8;
-            } else {
-                at += (word.trailing_zeros() / 8) as usize;
-            }
-            continue;
+    let len = src.len();
+    while at + 8 <= len {
+        let non_space = !swar_space_hi(word_at(src, at)) & HIGH_BITS;
+        if non_space != 0 {
+            return at + (non_space.trailing_zeros() / 8) as usize;
         }
-        if CLASS[b as usize] != C_SPACE {
-            break;
-        }
+        at += 8;
+    }
+    while at < len && CLASS[src[at] as usize] == C_SPACE {
         at += 1;
     }
     at
@@ -460,13 +495,10 @@ fn masks16(src: &[u8], at: usize) -> (u32, u32) {
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
 fn masks16(src: &[u8], at: usize) -> (u32, u32) {
-    let mut ident = 0u32;
-    let mut space = 0u32;
-    for offset in 0..16 {
-        let b = src[at + offset];
-        ident |= (IDENT_CONTINUE[b as usize] as u32) << offset;
-        space |= ((CLASS[b as usize] == C_SPACE) as u32) << offset;
-    }
+    let w0 = word_at(src, at);
+    let w1 = word_at(src, at + 8);
+    let ident = swar_pack8(swar_ident_hi(w0)) | (swar_pack8(swar_ident_hi(w1)) << 8);
+    let space = swar_pack8(swar_space_hi(w0)) | (swar_pack8(swar_space_hi(w1)) << 8);
     (ident, space)
 }
 
@@ -526,10 +558,9 @@ impl<'a> Lexer<'a> {
 
     fn eat_ident_rest(&mut self) {
         loop {
+            self.pos = eat_ident_swar(self.src, self.pos);
             let b = self.byte(self.pos);
-            if IDENT_CONTINUE[b as usize] {
-                self.pos += 1;
-            } else if b >= 0x80 && self.pos < self.src.len() {
+            if b >= 0x80 && self.pos < self.src.len() {
                 let (c, width) = decode(self.src, self.pos);
                 if is_id_continue_char(c) {
                     self.pos += width;
@@ -1042,18 +1073,30 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
             if fk == FK_IDENT {
                 let length = (ends >> offset).trailing_zeros() as usize + 1;
                 let after = unsafe { *at.add(length) };
-                if !AFTER_IDENT_SPECIAL[after as usize] && (offset + length < 64 || !IDENT_CONTINUE[after as usize]) {
-                    let mask = if length <= KEYWORD_BYTES_MAX {
-                        u64::MAX >> (64 - 8 * length)
-                    } else {
-                        0
-                    };
-                    let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
-                    let kind = keyword_packed(word & mask, edition);
-                    unsafe {
-                        sink.write_unchecked(kind, start as u32, (start + length) as u32);
+                if !AFTER_IDENT_SPECIAL[after as usize] {
+                    if offset + length < 64 || !IDENT_CONTINUE[after as usize] {
+                        let mask = if length <= KEYWORD_BYTES_MAX {
+                            u64::MAX >> (64 - 8 * length)
+                        } else {
+                            0
+                        };
+                        let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
+                        let kind = keyword_packed(word & mask, edition);
+                        unsafe {
+                            sink.write_unchecked(kind, start as u32, (start + length) as u32);
+                        }
+                        continue;
                     }
-                    continue;
+                    let end = eat_ident_swar(src, start + length);
+                    let tail = if end < src.len() { src[end] } else { 0 };
+                    if !AFTER_IDENT_SPECIAL[tail as usize] {
+                        let kind = ident_kind(src, start, end, edition);
+                        unsafe {
+                            sink.write_unchecked(kind, start as u32, end as u32);
+                        }
+                        pos = end;
+                        continue 'blocks;
+                    }
                 }
                 return start;
             }
@@ -1071,25 +1114,33 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
                 }
                 return start;
             }
-            if b == b'/' && unsafe { *at.add(1) } == b'/' {
-                let nl = unsafe { scanner.find_byte(src, start + 2, b'\n') };
-                let third = unsafe { *at.add(2) };
-                if third == b'/' && unsafe { *at.add(3) } != b'/' && start + 2 < nl {
-                    unsafe {
-                        sink.write_unchecked(T::DocOuterLine, start as u32, nl as u32);
+            if b == b'/' {
+                let next = unsafe { *at.add(1) };
+                if next == b'/' {
+                    let nl = unsafe { scanner.find_byte(src, start + 2, b'\n') };
+                    let third = unsafe { *at.add(2) };
+                    if third == b'/' && unsafe { *at.add(3) } != b'/' && start + 2 < nl {
+                        unsafe {
+                            sink.write_unchecked(T::DocOuterLine, start as u32, nl as u32);
+                        }
+                    } else if third == b'!' && start + 2 < nl {
+                        unsafe {
+                            sink.write_unchecked(T::DocInnerLine, start as u32, nl as u32);
+                        }
                     }
-                } else if third == b'!' && start + 2 < nl {
-                    unsafe {
-                        sink.write_unchecked(T::DocInnerLine, start as u32, nl as u32);
+                    if nl < pos + 64 {
+                        let next_off = nl - pos + 1;
+                        starts = if next_off < 64 { starts & (!0u64 << next_off) } else { 0 };
+                        continue;
                     }
-                }
-                if nl < pos + 64 {
-                    let next_off = nl - pos + 1;
-                    starts = if next_off < 64 { starts & (!0u64 << next_off) } else { 0 };
+                    pos = if nl < src.len() { nl + 1 } else { nl };
+                    continue 'blocks;
+                } else if next != b'*' {
+                    unsafe {
+                        sink.write_unchecked(T::Slash, start as u32, (start + 1) as u32);
+                    }
                     continue;
                 }
-                pos = if nl < src.len() { nl + 1 } else { nl };
-                continue 'blocks;
             } else if b == b'"' {
                 let hit = unsafe { scanner.find_either(src, start + 1, b'"', b'\\') };
                 if hit < src.len() && src[hit] == b'"' {
@@ -1105,6 +1156,37 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
                         }
                         pos = end;
                         continue 'blocks;
+                    }
+                }
+            } else if b == b'\'' {
+                let first = unsafe { *at.add(1) };
+                let second = unsafe { *at.add(2) };
+                if second == b'\'' && first < 0x80 && first != b'\\' && first != b'\'' {
+                    let after = unsafe { *at.add(3) };
+                    if after < 0x80 && !IDENT_CONTINUE[after as usize] {
+                        let end = start + 3;
+                        unsafe {
+                            sink.write_unchecked(T::Char, start as u32, end as u32);
+                        }
+                        if end < pos + 64 {
+                            starts &= !0u64 << (end - pos);
+                            continue;
+                        }
+                        pos = end;
+                        continue 'blocks;
+                    }
+                } else if second != b'\'' && FAST_KIND[first as usize] == FK_IDENT && offset + 1 < 64 {
+                    let ident_len = (ends >> (offset + 1)).trailing_zeros() as usize + 1;
+                    if offset + 1 + ident_len < 64 {
+                        let after = unsafe { *at.add(1 + ident_len) };
+                        if !AFTER_IDENT_SPECIAL[after as usize] {
+                            let end = start + 1 + ident_len;
+                            unsafe {
+                                sink.write_unchecked(T::Lifetime, start as u32, end as u32);
+                            }
+                            starts &= !0u64 << (end - pos);
+                            continue;
+                        }
                     }
                 }
             }
