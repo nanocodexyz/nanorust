@@ -1898,10 +1898,12 @@ fn restore_from_view(
                 })
             });
             let neutral_handle = scope.spawn(|| {
-                let units_file = crate::direct::units_path(plan);
-                let _ = fs::remove_file(&units_file);
-                let _ = fs::remove_file(crate::direct::index_path(&units_file));
-                let _ = fs::remove_file(units_file.with_extension("units-held"));
+                if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
+                    let units_file = crate::direct::units_path(plan);
+                    let _ = fs::remove_file(&units_file);
+                    let _ = fs::remove_file(crate::direct::index_path(&units_file));
+                    let _ = fs::remove_file(units_file.with_extension("units-held"));
+                }
                 let neutral_file = crate::noop::neutral_path(plan);
                 let raw_owned;
                 let raw_opt = if let Some(bytes) = embedded_neutral {
@@ -1934,10 +1936,12 @@ fn restore_from_view(
             }
         });
     } else {
-        let units_file = crate::direct::units_path(plan);
-        let _ = fs::remove_file(&units_file);
-        let _ = fs::remove_file(crate::direct::index_path(&units_file));
-        let _ = fs::remove_file(units_file.with_extension("units-held"));
+        if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
+            let units_file = crate::direct::units_path(plan);
+            let _ = fs::remove_file(&units_file);
+            let _ = fs::remove_file(crate::direct::index_path(&units_file));
+            let _ = fs::remove_file(units_file.with_extension("units-held"));
+        }
         let _ = fs::remove_file(crate::noop::neutral_path(plan));
         let _ = write_atomic(&plan.path, &journal_bytes, 0o644);
     }
