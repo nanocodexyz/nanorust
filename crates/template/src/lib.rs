@@ -428,10 +428,12 @@ struct Emitter {
     block_serial: u32,
     forwarded_stamps: Vec<u32>,
     reg_cache: [Option<i32>; 4],
+    reg_cache_mask: u8,
     reg_cache_dirty: u8,
     reg_lru: u8,
     pinned_inv_count: usize,
     pinned_params: [Option<i32>; 2],
+    pinned_params_mask: u8,
     home_count: usize,
     home_save_disps: [i32; 5],
     hoisted_stamps: Vec<u32>,
@@ -546,10 +548,12 @@ impl Emitter {
             block_serial: 0,
             forwarded_stamps: Vec::new(),
             reg_cache: [None; 4],
+            reg_cache_mask: 0,
             reg_cache_dirty: 0,
             reg_lru: 0,
             pinned_inv_count: 0,
             pinned_params: [None; 2],
+            pinned_params_mask: 0,
             home_count: 0,
             home_save_disps: [0; 5],
             hoisted_stamps: Vec::new(),
@@ -603,49 +607,65 @@ impl Emitter {
         self.home_save_disps[..self.home_count].iter().position(|&d| d == disp)
     }
 
-    #[inline]
+    #[inline(always)]
     fn find_cached_reg(&self, slot: i32) -> Option<usize> {
         if is_home_disp(slot) {
             return Some(6 + home_idx_of(slot));
         }
-        if self.reg_cache[0] == Some(slot) {
-            return Some(0);
+        if (self.reg_cache_mask | self.pinned_params_mask) == 0 {
+            return None;
         }
-        if self.reg_cache[1] == Some(slot) {
-            return Some(1);
+        if self.reg_cache_mask != 0 {
+            if self.reg_cache[0] == Some(slot) {
+                return Some(0);
+            }
+            if self.reg_cache[1] == Some(slot) {
+                return Some(1);
+            }
+            if self.reg_cache[2] == Some(slot) {
+                return Some(2);
+            }
+            if self.reg_cache[3] == Some(slot) {
+                return Some(3);
+            }
         }
-        if self.reg_cache[2] == Some(slot) {
-            return Some(2);
-        }
-        if self.reg_cache[3] == Some(slot) {
-            return Some(3);
-        }
-        if self.pinned_params[0] == Some(slot) {
-            return Some(4);
-        }
-        if self.pinned_params[1] == Some(slot) {
-            return Some(5);
+        if self.pinned_params_mask != 0 {
+            if self.pinned_params[0] == Some(slot) {
+                return Some(4);
+            }
+            if self.pinned_params[1] == Some(slot) {
+                return Some(5);
+            }
         }
         None
     }
 
-    #[inline]
+    #[inline(always)]
     fn clear_volatile_cache(&mut self) {
+        if self.reg_cache_mask == 0 {
+            self.reg_cache_dirty = 0;
+            return;
+        }
         let start = self.pinned_inv_count;
-        for slot in &mut self.reg_cache[start..4] {
-            *slot = None;
+        for idx in start..4 {
+            self.reg_cache[idx] = None;
+            self.reg_cache_mask &= !(1u8 << idx);
         }
         self.reg_cache_dirty = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     fn invalidate_cache_slot(&mut self, disp: i32) {
+        if self.reg_cache_mask == 0 {
+            return;
+        }
         let start = self.pinned_inv_count;
         for idx in start..4 {
             if let Some(c) = self.reg_cache[idx]
                 && (c - disp).abs() < 8
             {
                 self.reg_cache[idx] = None;
+                self.reg_cache_mask &= !(1u8 << idx);
                 self.reg_cache_dirty &= !(1u8 << idx);
             }
         }
@@ -732,6 +752,7 @@ impl Emitter {
         let Some(idx) = self.pick_cache_slot() else { return };
         self.put(Shape::RegCacheStore, idx, 0, [0; 4], 0, None);
         self.reg_cache[idx] = Some(disp);
+        self.reg_cache_mask |= 1u8 << idx;
         self.reg_cache_dirty &= !(1u8 << idx);
     }
 
@@ -752,6 +773,7 @@ impl Emitter {
         self.pending = None;
         self.put(Shape::RegCacheStore, idx, 0, [0; 4], 0, None);
         self.reg_cache[idx] = Some(disp);
+        self.reg_cache_mask |= 1u8 << idx;
         self.reg_cache_dirty |= 1u8 << idx;
     }
 
@@ -763,6 +785,7 @@ impl Emitter {
         let idx = self.pick_cache_slot()?;
         self.put(Shape::LoadCacheReg, idx, 0, [disp, 0, 0, 0], 0, None);
         self.reg_cache[idx] = Some(disp);
+        self.reg_cache_mask |= 1u8 << idx;
         self.reg_cache_dirty &= !(1u8 << idx);
         Some(idx)
     }
@@ -1041,10 +1064,12 @@ impl Emitter {
                     | Shape::FloatToIntSat
             ) {
                 self.reg_cache[3] = None;
+                self.reg_cache_mask &= !(1u8 << 3);
                 self.reg_cache_dirty &= !(1u8 << 3);
             }
             if let Some(ci) = arg_clobber_cache {
                 self.reg_cache[ci] = None;
+                self.reg_cache_mask &= !(1u8 << ci);
                 self.reg_cache_dirty &= !(1u8 << ci);
             }
             if matches!(shape, Shape::StoreSlot | Shape::StoreSlotImm) {
@@ -1177,31 +1202,35 @@ impl Emitter {
         let baked = stencil::shared_get(self.frameless && !self.rbp_slots, shape, a, b, variant);
         let base = self.code.len();
         self.code.extend_from_slice(baked.bytes());
-        for hole in baked.holes() {
-            let at = base + hole.at as usize;
-            match hole.kind {
-                HoleKind::Disp(k) => {
-                    debug_assert!(!is_home_disp(disps[k as usize]), "home disp leaked into memory hole");
-                    self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes());
+        let holes = baked.holes();
+        if !holes.is_empty() {
+            let dst = &mut self.code[base..];
+            for hole in holes {
+                let at = hole.at as usize;
+                match hole.kind {
+                    HoleKind::Disp(k) => {
+                        debug_assert!(!is_home_disp(disps[k as usize]), "home disp leaked into memory hole");
+                        dst[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes());
+                    }
+                    HoleKind::Disp8(k) => {
+                        debug_assert!(!is_home_disp(disps[k as usize]), "home disp leaked into memory hole");
+                        dst[at] = disps[k as usize] as u8;
+                    }
+                    HoleKind::Imm32 => dst[at..at + 4].copy_from_slice(&(imm as i32).to_le_bytes()),
+                    HoleKind::Imm64 => dst[at..at + 8].copy_from_slice(&imm.to_le_bytes()),
+                    HoleKind::Imm16 => dst[at..at + 2].copy_from_slice(&(imm as u16).to_le_bytes()),
+                    HoleKind::Imm8 => dst[at] = imm as u8,
+                    HoleKind::Reloc(kind, addend, symbol) => self.relocs.push(CodeReloc {
+                        offset: (base + at) as u32,
+                        kind,
+                        target: if symbol == 0 {
+                            target.expect("relocated stencil has a target")
+                        } else {
+                            RelocTarget::Extern(TLS_GET_ADDR)
+                        },
+                        addend: addend + if symbol == 0 { extra } else { 0 },
+                    }),
                 }
-                HoleKind::Disp8(k) => {
-                    debug_assert!(!is_home_disp(disps[k as usize]), "home disp leaked into memory hole");
-                    self.code[at] = disps[k as usize] as u8;
-                }
-                HoleKind::Imm32 => self.code[at..at + 4].copy_from_slice(&(imm as i32).to_le_bytes()),
-                HoleKind::Imm64 => self.code[at..at + 8].copy_from_slice(&imm.to_le_bytes()),
-                HoleKind::Imm16 => self.code[at..at + 2].copy_from_slice(&(imm as u16).to_le_bytes()),
-                HoleKind::Imm8 => self.code[at] = imm as u8,
-                HoleKind::Reloc(kind, addend, symbol) => self.relocs.push(CodeReloc {
-                    offset: at as u32,
-                    kind,
-                    target: if symbol == 0 {
-                        target.expect("relocated stencil has a target")
-                    } else {
-                        RelocTarget::Extern(TLS_GET_ADDR)
-                    },
-                    addend: addend + if symbol == 0 { extra } else { 0 },
-                }),
             }
         }
     }
@@ -1920,6 +1949,7 @@ impl Function<'_> {
                         e.flush_cache_slot(sreg);
                     }
                     e.reg_cache[sreg] = None;
+                    e.reg_cache_mask &= !(1u8 << sreg);
                 } else {
                     e.put(Shape::ArgFromRax, reg, sreg + 1, [0; 4], 0, None);
                 }
@@ -2255,6 +2285,40 @@ impl Function<'_> {
                 {
                     e.put(Shape::LoadRaxFromReg, reg, 0, [first_slot, 0, 0, 0], 0, None);
                 }
+                if w == 3 && e.rax == Some(first_slot) && e.keep == Some(result) && !is_home_disp(result) && e.reg_cache_dirty == 0 {
+                    if let Some(pending) = e.pending.take()
+                        && (pending != first_slot || !e.lone)
+                    {
+                        e.spill(pending);
+                    }
+                    e.flags = None;
+                    e.invalidate_cache_slot(result);
+                    if let Ok(imm8) = i8::try_from(imm) {
+                        let b = imm8 as u8;
+                        match index {
+                            0 => e.code.extend_from_slice(&[0x48, 0x83, 0xc0, b]),
+                            1 => e.code.extend_from_slice(&[0x48, 0x83, 0xe8, b]),
+                            2 => e.code.extend_from_slice(&[0x48, 0x83, 0xe0, b]),
+                            3 => e.code.extend_from_slice(&[0x48, 0x83, 0xc8, b]),
+                            4 => e.code.extend_from_slice(&[0x48, 0x83, 0xf0, b]),
+                            _ => e.code.extend_from_slice(&[0x48, 0x6b, 0xc0, b]),
+                        }
+                    } else {
+                        let b = (imm as i32).to_le_bytes();
+                        match index {
+                            0 => e.code.extend_from_slice(&[0x48, 0x05, b[0], b[1], b[2], b[3]]),
+                            1 => e.code.extend_from_slice(&[0x48, 0x2d, b[0], b[1], b[2], b[3]]),
+                            2 => e.code.extend_from_slice(&[0x48, 0x25, b[0], b[1], b[2], b[3]]),
+                            3 => e.code.extend_from_slice(&[0x48, 0x0d, b[0], b[1], b[2], b[3]]),
+                            4 => e.code.extend_from_slice(&[0x48, 0x35, b[0], b[1], b[2], b[3]]),
+                            _ => e.code.extend_from_slice(&[0x48, 0x69, 0xc0, b[0], b[1], b[2], b[3]]),
+                        }
+                    }
+                    e.rax = Some(result);
+                    e.pending = Some(result);
+                    e.zf_slot = if index < 5 { Some((result, 3)) } else { None };
+                    return Ok(());
+                }
                 let shape = if i8::try_from(imm).is_ok() { Shape::BinImm8 } else { Shape::BinImm };
                 e.put(shape, index, usize::from(w == 3), [first_slot, 0, result, 0], imm, None);
                 if index < 5 && w >= 2 {
@@ -2269,7 +2333,7 @@ impl Function<'_> {
                 {
                     e.put(Shape::LoadRaxFromReg, reg, 0, [first_slot, 0, 0, 0], 0, None);
                 }
-                if e.rax == Some(first_slot) && e.rcx_imm == Some(imm as u64) && (is_home_disp(result) || e.keep == Some(result)) {
+                if e.rax == Some(first_slot) && (is_home_disp(result) || e.keep == Some(result)) && e.reg_cache_dirty == 0 {
                     if let Some(pending) = e.pending.take()
                         && (pending != first_slot || !e.lone)
                     {
@@ -2277,6 +2341,12 @@ impl Function<'_> {
                     }
                     e.flags = None;
                     e.invalidate_cache_slot(result);
+                    if e.rcx_imm != Some(imm as u64) {
+                        let b = (imm as u64).to_le_bytes();
+                        e.code
+                            .extend_from_slice(&[0x48, 0xb9, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                        e.rcx_imm = Some(imm as u64);
+                    }
                     match index {
                         0 => e.code.extend_from_slice(&[0x48, 0x01, 0xc8]),
                         1 => e.code.extend_from_slice(&[0x48, 0x29, 0xc8]),
@@ -2340,6 +2410,25 @@ impl Function<'_> {
                 }
                 if amount == 0 {
                     e.copy(a_slot, result);
+                } else if w == 3 && e.rax == Some(a_slot) && e.keep == Some(result) && !is_home_disp(result) && e.reg_cache_dirty == 0 {
+                    if let Some(pending) = e.pending.take()
+                        && (pending != a_slot || !e.lone)
+                    {
+                        e.spill(pending);
+                    }
+                    e.flags = None;
+                    e.zf_slot = None;
+                    e.invalidate_cache_slot(result);
+                    let modrm = match index {
+                        0 => 0xe0u8,
+                        1 => 0xe8,
+                        2 => 0xf8,
+                        3 => 0xc0,
+                        _ => 0xc8,
+                    };
+                    e.code.extend_from_slice(&[0x48, 0xc1, modrm, amount as u8]);
+                    e.rax = Some(result);
+                    e.pending = Some(result);
                 } else {
                     e.put(Shape::ShiftImm, index, w, [a_slot, 0, result, 0], amount as i64, None);
                 }
@@ -3803,6 +3892,32 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         for (inst_pos_in_block, inst) in block_insts.iter().enumerate() {
             pos += 1;
             let inst_data = body.insts[inst.index()];
+            if let InstData::Iconst { ty, imm } = inst_data
+                && !is_wide(ty)
+            {
+                let res = body.inst_results(*inst)[0];
+                let idx = res.index();
+                e.defs[idx] = Def::Const(signed_bits(ty, imm as u64));
+                e.def_stamps[idx] = serial;
+                e.home[idx] = here;
+                e.born[idx] = pos;
+                e.uses[idx] = 0;
+                e.last[idx] = pos;
+                e.order.push(res);
+                continue;
+            }
+            if let InstData::Fconst { ty, bits } = inst_data {
+                let res = body.inst_results(*inst)[0];
+                let idx = res.index();
+                e.defs[idx] = Def::Const(signed_bits(ty, bits));
+                e.def_stamps[idx] = serial;
+                e.home[idx] = here;
+                e.born[idx] = pos;
+                e.uses[idx] = 0;
+                e.last[idx] = pos;
+                e.order.push(res);
+                continue;
+            }
             match inst_data {
                 InstData::Jump { dest } => {
                     let dst = body.block_call(dest).block.index();
@@ -4012,7 +4127,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     clean_leaf = false;
                 }
             }
-            if let [res] = results
+            if has_slots
+                && let [res] = results
                 && matches!(body.value_type(*res), Type::I64 | Type::Ptr | Type::F64)
                 && matches!(
                     inst_data,
@@ -4037,62 +4153,64 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     e.value_home_write_ok_stamps[res.index()] = serial;
                 }
             }
-            match inst_data {
-                InstData::Store { flags, offset, args } if !flags.volatile => {
-                    let r_addr = if has_alias { body.resolve(args[1]) } else { args[1] };
-                    if e.stack_addr_stamps[r_addr.index()] == serial {
-                        let (slot_idx, base_off) = e.stack_addr_vals[r_addr.index()];
-                        let sp_idx = e.slot_store_pairs.len() as u32;
-                        e.slot_store_pairs.push((slot_idx as u32, pos));
-                        e.slot_store_next.push(e.slot_store_head[slot_idx]);
-                        e.slot_store_head[slot_idx] = sp_idx;
-                        let sb_idx = e.slot_store_blocks.len() as u32;
-                        e.slot_store_blocks.push((slot_idx as u32, pos, block_idx as u32));
-                        e.slot_sblk_next.push(e.slot_sblk_head[slot_idx]);
-                        e.slot_sblk_head[slot_idx] = sb_idx;
-                        let r_val = if has_alias { body.resolve(args[0]) } else { args[0] };
-                        let total_off_opt = i32::try_from(i64::from(base_off) + i64::from(offset)).ok();
-                        if matches!(body.value_type(r_val), Type::I64 | Type::Ptr) && total_off_opt == Some(0) {
-                            e.slot_accesses[slot_idx] += 1;
-                        } else {
-                            e.slot_home_ok[slot_idx] = false;
-                        }
-                        if matches!(body.value_type(r_val), Type::I64 | Type::Ptr | Type::F64)
-                            && let Some(total_off) = total_off_opt
-                            && total_off >= 0
-                            && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
-                            && body.slots[slot_idx].align <= 16
-                        {
-                            e.store_candidates.push((*inst, r_val, slot_idx, total_off, pos, here));
-                        }
-                    }
-                }
-                InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
-                    let r_addr = if has_alias { body.resolve(addr) } else { addr };
-                    if e.stack_addr_stamps[r_addr.index()] == serial {
-                        let (slot_idx, base_off) = e.stack_addr_vals[r_addr.index()];
-                        let lp_idx = e.slot_load_pairs.len() as u32;
-                        e.slot_load_pairs.push((slot_idx as u32, pos));
-                        e.slot_load_next.push(e.slot_load_head[slot_idx]);
-                        e.slot_load_head[slot_idx] = lp_idx;
-                        let total_off_opt = i32::try_from(i64::from(base_off) + i64::from(offset)).ok();
-                        if matches!(ty, Type::I64 | Type::Ptr) && total_off_opt == Some(0) {
-                            e.slot_accesses[slot_idx] += 1;
-                        } else {
-                            e.slot_home_ok[slot_idx] = false;
-                        }
-                        if matches!(ty, Type::I64 | Type::Ptr | Type::F64)
-                            && let Some(total_off) = total_off_opt
-                            && total_off >= 0
-                            && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
-                            && body.slots[slot_idx].align <= 16
-                        {
-                            e.load_candidates
-                                .push((results[0], slot_idx, total_off, pos, block_idx as u32, inst_pos_in_block == 0));
+            if has_slots {
+                match inst_data {
+                    InstData::Store { flags, offset, args } if !flags.volatile => {
+                        let r_addr = if has_alias { body.resolve(args[1]) } else { args[1] };
+                        if e.stack_addr_stamps[r_addr.index()] == serial {
+                            let (slot_idx, base_off) = e.stack_addr_vals[r_addr.index()];
+                            let sp_idx = e.slot_store_pairs.len() as u32;
+                            e.slot_store_pairs.push((slot_idx as u32, pos));
+                            e.slot_store_next.push(e.slot_store_head[slot_idx]);
+                            e.slot_store_head[slot_idx] = sp_idx;
+                            let sb_idx = e.slot_store_blocks.len() as u32;
+                            e.slot_store_blocks.push((slot_idx as u32, pos, block_idx as u32));
+                            e.slot_sblk_next.push(e.slot_sblk_head[slot_idx]);
+                            e.slot_sblk_head[slot_idx] = sb_idx;
+                            let r_val = if has_alias { body.resolve(args[0]) } else { args[0] };
+                            let total_off_opt = i32::try_from(i64::from(base_off) + i64::from(offset)).ok();
+                            if matches!(body.value_type(r_val), Type::I64 | Type::Ptr) && total_off_opt == Some(0) {
+                                e.slot_accesses[slot_idx] += 1;
+                            } else {
+                                e.slot_home_ok[slot_idx] = false;
+                            }
+                            if matches!(body.value_type(r_val), Type::I64 | Type::Ptr | Type::F64)
+                                && let Some(total_off) = total_off_opt
+                                && total_off >= 0
+                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
+                                && body.slots[slot_idx].align <= 16
+                            {
+                                e.store_candidates.push((*inst, r_val, slot_idx, total_off, pos, here));
+                            }
                         }
                     }
+                    InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
+                        let r_addr = if has_alias { body.resolve(addr) } else { addr };
+                        if e.stack_addr_stamps[r_addr.index()] == serial {
+                            let (slot_idx, base_off) = e.stack_addr_vals[r_addr.index()];
+                            let lp_idx = e.slot_load_pairs.len() as u32;
+                            e.slot_load_pairs.push((slot_idx as u32, pos));
+                            e.slot_load_next.push(e.slot_load_head[slot_idx]);
+                            e.slot_load_head[slot_idx] = lp_idx;
+                            let total_off_opt = i32::try_from(i64::from(base_off) + i64::from(offset)).ok();
+                            if matches!(ty, Type::I64 | Type::Ptr) && total_off_opt == Some(0) {
+                                e.slot_accesses[slot_idx] += 1;
+                            } else {
+                                e.slot_home_ok[slot_idx] = false;
+                            }
+                            if matches!(ty, Type::I64 | Type::Ptr | Type::F64)
+                                && let Some(total_off) = total_off_opt
+                                && total_off >= 0
+                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
+                                && body.slots[slot_idx].align <= 16
+                            {
+                                e.load_candidates
+                                    .push((results[0], slot_idx, total_off, pos, block_idx as u32, inst_pos_in_block == 0));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             let def = match inst_data {
                 InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
@@ -4781,6 +4899,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.calls.clear();
     e.pads.clear();
     e.pad_offsets.clear();
+    e.code.reserve(body.insts.len().saturating_mul(16).max(128));
     e.block_offsets.clear();
     e.block_offsets.resize(body.blocks.len(), u32::MAX);
     e.outgoing = 0;
@@ -4788,10 +4907,12 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.pending = None;
     e.keep = None;
     e.reg_cache = [None; 4];
+    e.reg_cache_mask = 0;
     e.reg_cache_dirty = 0;
     e.reg_lru = 0;
     e.pinned_inv_count = 0;
     e.pinned_params = [None; 2];
+    e.pinned_params_mask = 0;
     let frame_hole = (!e.frameless).then(|| {
         e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
         let hole = e.code.len() - 4;
@@ -4815,6 +4936,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 e.put(Shape::RegStore, r, 0, [0, 0, dst, 0], 0, None);
                 if can_pin_params && r < 2 && matches!(body.value_type(*param), Type::I64 | Type::Ptr) {
                     e.pinned_params[r] = Some(dst);
+                    e.pinned_params_mask |= 1u8 << r;
                 }
             }
             Loc::IntPair(r0, r1) => {
@@ -4851,6 +4973,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
             e.put(Shape::RegCacheStore, k, 0, [0; 4], 0, None);
             e.reg_cache[k] = Some(dst);
+            e.reg_cache_mask |= 1u8 << k;
             e.pinned_inv_count = k + 1;
         }
         e.rax = None;
@@ -4874,6 +4997,11 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         let mut index = 0usize;
         while index < insts.len() {
             let inst = &insts[index];
+            let inst_data = body.insts[inst.index()];
+            if matches!(inst_data, InstData::Iconst { ty, .. } if !is_wide(ty)) || matches!(inst_data, InstData::Fconst { .. }) {
+                index += 1;
+                continue;
+            }
             if hoisted_count > 0 && e.hoisted_stamps[inst.index()] == serial {
                 index += 1;
                 continue;

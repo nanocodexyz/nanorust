@@ -808,6 +808,17 @@ pub fn is_relocatable_object(data: &[u8]) -> bool {
     data.len() >= 20 && data[0..4] == ELF_MAGIC && data[4] == ELFCLASS64 && data[5] == ELFDATA2LSB && read_u16(data, 16) == Ok(ET_REL)
 }
 
+pub fn defined_global_symbols(bytes: &[u8]) -> Result<Vec<String>, JitError> {
+    let obj = parse_elf(bytes)?;
+    let mut out = Vec::new();
+    for sym in &obj.symbols {
+        if matches!(sym.bind, STB_GLOBAL | STB_WEAK) && sym.shndx != SHN_UNDEF && !sym.name.is_empty() {
+            out.push(sym.name.to_string());
+        }
+    }
+    Ok(out)
+}
+
 pub fn is_shared_object(data: &[u8]) -> bool {
     data.len() >= 20 && data[0..4] == ELF_MAGIC && data[4] == ELFCLASS64 && data[5] == ELFDATA2LSB && read_u16(data, 16) == Ok(ET_DYN)
 }
@@ -1661,6 +1672,7 @@ pub struct ElfModule {
     _near_tls: Vec<NearAllocation>,
     arena: Arena,
     shared_libs: Vec<SharedLib>,
+    foreign_std_eh: Option<crate::eh::ForeignStdEh>,
     custom_symbols: BTreeMap<String, usize>,
     patch_table: Option<PatchTable>,
     invoke_fn: extern "C" fn(*mut CallFrame),
@@ -1842,9 +1854,14 @@ impl ElfModule {
             return Err(elf_err("no ELF objects provided"));
         }
         let mut shared_libs = Vec::with_capacity(shared_lib_paths.len());
+        let mut foreign_std_eh = None;
         for path in shared_lib_paths {
             let s = path.to_str().ok_or_else(|| elf_err("non-utf8 shared library path"))?;
-            shared_libs.push(SharedLib::open(s).map_err(elf_err)?);
+            let lib = SharedLib::open(s).map_err(elf_err)?;
+            if foreign_std_eh.is_none() {
+                foreign_std_eh = crate::eh::discover_foreign_std_eh(path, &lib);
+            }
+            shared_libs.push(lib);
         }
         let mut scratch_guard = LoadScratchGuard::take();
         let scratch = scratch_guard.get_mut();
@@ -2811,6 +2828,12 @@ impl ElfModule {
                         }
                     }
                     other => {
+                        if crate::strict_mode() {
+                            panic!(
+                                "NANORUST_JIT_STRICT: unsupported x86_64 ELF relocation r_type={other} in object #{obj_idx} section #{target_section} at offset {:#x} (symbol `{}`)",
+                                rela.offset, sym.name
+                            );
+                        }
                         return Err(elf_err(format!("unsupported x86_64 ELF relocation type {other}")));
                     }
                 }
@@ -2960,6 +2983,7 @@ impl ElfModule {
             _near_tls: near_tls,
             arena,
             shared_libs,
+            foreign_std_eh,
             custom_symbols: custom_symbols.clone(),
             patch_table,
             invoke_fn,
@@ -3457,6 +3481,12 @@ impl ElfModule {
                             unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 8) };
                         }
                         other => {
+                            if crate::strict_mode() {
+                                panic!(
+                                    "NANORUST_JIT_STRICT: unsupported patch x86_64 ELF relocation r_type={other} in section #{target_section} at offset {:#x} (symbol `{}`)",
+                                    rela.offset, sym.name
+                                );
+                            }
                             return Err(elf_err(format!("unsupported patch x86_64 ELF relocation type {other}")));
                         }
                     }
@@ -3643,6 +3673,12 @@ impl ElfModule {
                             unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                         }
                         other => {
+                            if crate::strict_mode() {
+                                panic!(
+                                    "NANORUST_JIT_STRICT: unsupported filtered .eh_frame ELF relocation r_type={other} at offset {:#x}",
+                                    new_off
+                                );
+                            }
                             return Err(elf_err(format!("unsupported filtered eh_frame reloc {other}")));
                         }
                     }
@@ -3706,6 +3742,10 @@ impl ElfModule {
         self.eh_frames.iter().map(RegisteredEhFrames::count).sum()
     }
 
+    pub fn foreign_std_eh(&self) -> Option<crate::eh::ForeignStdEh> {
+        self.foreign_std_eh
+    }
+
     pub fn stats(&self) -> ElfStats {
         self.stats
     }
@@ -3717,6 +3757,14 @@ impl ElfModule {
         let func: extern "C" fn() = unsafe { std::mem::transmute(addr) };
         func();
         Ok(())
+    }
+
+    pub fn call_rust_test(&self, name: &str) -> Result<Result<(), String>, JitError> {
+        let addr = self
+            .symbol_addr(name)
+            .ok_or_else(|| JitError::UnresolvedSymbol { name: name.to_string() })?;
+        let func: fn() -> Result<(), String> = unsafe { std::mem::transmute(addr) };
+        Ok(func())
     }
 
     pub fn call_i64(&self, name: &str, args: &[i64]) -> Result<i64, JitError> {

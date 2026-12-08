@@ -313,5 +313,42 @@ pub fn run_benchmarks(total_functions: usize, patch_iters: usize, loop_iters: u6
         "BENCH_ELF_LOAD functions={total_functions} elf_load_exec_us={elf_us:.1} cc_link_exec_us={link_only_us:.1} speedup={elf_speedup:.2}x relocs={} code_bytes={} result={elf_res}",
         elf_stats.relocs_applied, elf_stats.code_bytes,
     );
+
+    let (tpl_module, _) = build_cold_module(1000);
+    nanorust_template::prewarm_hot_stencils();
+    let rounds = 5usize;
+    let mut x86_bytes = 0usize;
+    let t_x86 = Instant::now();
+    for _ in 0..rounds {
+        for idx in 0..tpl_module.funcs.len() {
+            let fid = FuncId::new(idx);
+            let n = nanorust_template::compile_function_borrowed(&tpl_module, fid, |code, _| code.len())
+                .map_err(|e| format!("x86 template bench failed: {e:?}"))?;
+            x86_bytes += n;
+        }
+    }
+    let x86_s = t_x86.elapsed().as_secs_f64().max(1e-9);
+    let x86_mbs = (x86_bytes as f64) / (1024.0 * 1024.0) / x86_s;
+
+    let mut a64_bytes = 0usize;
+    let t_a64 = Instant::now();
+    for _ in 0..rounds {
+        for idx in 0..tpl_module.funcs.len() {
+            let fid = FuncId::new(idx);
+            let n = nanorust_template::a64::compile_function_borrowed(&tpl_module, fid, |code, _| code.len())
+                .map_err(|e| format!("a64 template bench failed: {e:?}"))?;
+            a64_bytes += n;
+        }
+    }
+    let a64_s = t_a64.elapsed().as_secs_f64().max(1e-9);
+    let a64_mbs = (a64_bytes as f64) / (1024.0 * 1024.0) / a64_s;
+    println!(
+        "BENCH_TEMPLATE funcs={} x86_bytes={} x86_mbs={:.1} a64_bytes={} a64_mbs={:.1}",
+        tpl_module.funcs.len() * rounds,
+        x86_bytes,
+        x86_mbs,
+        a64_bytes,
+        a64_mbs,
+    );
     Ok(())
 }

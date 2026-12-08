@@ -1,7 +1,11 @@
-use crate::runtime;
+use crate::mem::{Arena, MappedFile};
+use crate::runtime::{self, SharedLib};
 use std::cell::{Cell, RefCell, UnsafeCell};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Once, OnceLock};
+use std::path::Path;
+use std::sync::{Mutex, Once, OnceLock};
 
 const SIGILL: i32 = 4;
 const SIGBUS: i32 = 7;
@@ -11,6 +15,36 @@ const TRAP_SIGNALS: [i32; 4] = [SIGILL, SIGBUS, SIGFPE, SIGSEGV];
 const SA_NODEFER: i32 = 0x4000_0000;
 const PANIC_MESSAGE_BYTES_MAX: usize = 4096;
 const EH_TERMINATOR_BYTES: usize = 4;
+const RUST_EXCEPTION_CLASS: u64 = 0x5453_5552_005a_4f4d;
+const UA_SEARCH_PHASE: i32 = 1;
+const UA_HANDLER_FRAME: i32 = 4;
+const URC_HANDLER_FOUND: i32 = 6;
+const URC_INSTALL_CONTEXT: i32 = 7;
+const URC_CONTINUE_UNWIND: i32 = 8;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CallOutcome {
+    Ok,
+    ReturnedErr(String),
+    Panicked(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ForeignStdEh {
+    pub fbase: usize,
+    pub panic_cleanup: usize,
+    pub payload_as_str: usize,
+    pub panic_count_decrease: usize,
+    pub dealloc: usize,
+}
+
+#[repr(C)]
+struct DlInfo {
+    dli_fname: *const i8,
+    dli_fbase: *mut c_void,
+    dli_sname: *const i8,
+    dli_saddr: *mut c_void,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -37,6 +71,9 @@ unsafe extern "C" {
     fn __sigsetjmp(env: *mut u8, savemask: i32) -> i32;
     fn siglongjmp(env: *mut u8, val: i32) -> !;
     fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
+    fn _Unwind_SetGR(context: *mut c_void, index: i32, value: usize);
+    fn _Unwind_SetIP(context: *mut c_void, value: usize);
+    fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
 }
 
 struct TrapState {
@@ -55,6 +92,8 @@ thread_local! {
             message: RefCell::new(String::new()),
         }
     };
+    static ACTIVE_FOREIGN_EH: Cell<Option<ForeignStdEh>> = const { Cell::new(None) };
+    static LANDING_PAD_ADDR: Cell<usize> = const { Cell::new(0) };
 }
 
 static INSTALL_SIGNAL_ONCE: Once = Once::new();
@@ -168,6 +207,340 @@ fn payload_message(payload: &(dyn std::any::Any + Send)) -> String {
         s.clone()
     } else {
         "panic with a non-string payload".to_string()
+    }
+}
+
+fn dladdr_fbase(addr: usize) -> Option<usize> {
+    if addr == 0 {
+        return None;
+    }
+    let mut info = DlInfo {
+        dli_fname: std::ptr::null(),
+        dli_fbase: std::ptr::null_mut(),
+        dli_sname: std::ptr::null(),
+        dli_saddr: std::ptr::null_mut(),
+    };
+    let ok = unsafe { dladdr(addr as *const c_void, &mut info) };
+    if ok != 0 && !info.dli_fbase.is_null() {
+        Some(info.dli_fbase as usize)
+    } else {
+        None
+    }
+}
+
+unsafe extern "C" fn jit_foreign_catch_personality(
+    _version: i32,
+    actions: i32,
+    exception_class: u64,
+    exception_object: *mut u8,
+    context: *mut c_void,
+) -> i32 {
+    if exception_class != RUST_EXCEPTION_CLASS || exception_object.is_null() {
+        return URC_CONTINUE_UNWIND;
+    }
+    let Some(feh) = ACTIVE_FOREIGN_EH.with(Cell::get) else {
+        return URC_CONTINUE_UNWIND;
+    };
+    let canary_ptr = unsafe { *(exception_object.add(0x20) as *const usize) };
+    let Some(canary_base) = dladdr_fbase(canary_ptr) else {
+        return URC_CONTINUE_UNWIND;
+    };
+    if canary_base != feh.fbase {
+        return URC_CONTINUE_UNWIND;
+    }
+    if (actions & UA_SEARCH_PHASE) != 0 {
+        return URC_HANDLER_FOUND;
+    }
+    if (actions & UA_HANDLER_FRAME) != 0 {
+        let lp = LANDING_PAD_ADDR.with(Cell::get);
+        if lp != 0 {
+            unsafe {
+                _Unwind_SetGR(context, 0, exception_object as usize);
+                _Unwind_SetIP(context, lp);
+            }
+            return URC_INSTALL_CONTEXT;
+        }
+    }
+    URC_CONTINUE_UNWIND
+}
+
+type TrampolineFn = unsafe extern "C" fn(unsafe extern "C-unwind" fn(*mut c_void), *mut c_void, *mut *mut u8) -> u64;
+
+struct CatchTrampoline {
+    _arena: Arena,
+    _eh_bytes: Box<[u8]>,
+    _eh: RegisteredEhFrames,
+    entry: TrampolineFn,
+    landing_pad: usize,
+}
+
+unsafe impl Send for CatchTrampoline {}
+unsafe impl Sync for CatchTrampoline {}
+
+fn catch_trampoline() -> &'static CatchTrampoline {
+    static TRAMPOLINE: OnceLock<CatchTrampoline> = OnceLock::new();
+    TRAMPOLINE.get_or_init(|| {
+        let mut arena = Arena::reserve(65536).expect("catch trampoline arena");
+        let code: [u8; 45] = [
+            0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0xd3, 0x48, 0x89, 0xf8, 0x48, 0x89, 0xf7, 0xff, 0xd0, 0x31,
+            0xc0, 0x48, 0x83, 0xc4, 0x08, 0x5b, 0x5d, 0xc3, 0x48, 0x89, 0x03, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x65, 0xf8, 0x5b,
+            0x5d, 0xc3, 0x90,
+        ];
+        let code_addr = arena
+            .emit_code(code.len(), 16, |dst, _| {
+                dst.copy_from_slice(&code);
+                Ok::<(), crate::JitError>(())
+            })
+            .expect("emit catch trampoline");
+        let landing_pad = code_addr + 0x1d;
+        let eh_bytes =
+            build_trampoline_eh_frame(code_addr, code.len(), jit_foreign_catch_personality as *const () as usize).into_boxed_slice();
+        let eh_addr = eh_bytes.as_ptr() as usize;
+        let eh = RegisteredEhFrames::register_sections(&[(eh_addr, eh_bytes.len())]);
+        let entry: TrampolineFn = unsafe { std::mem::transmute(code_addr) };
+        CatchTrampoline {
+            _arena: arena,
+            _eh_bytes: eh_bytes,
+            _eh: eh,
+            entry,
+            landing_pad,
+        }
+    })
+}
+
+fn build_trampoline_eh_frame(code_addr: usize, code_len: usize, personality_addr: usize) -> Vec<u8> {
+    let mut cie_body = Vec::new();
+    cie_body.extend_from_slice(&0u32.to_le_bytes());
+    cie_body.push(1);
+    cie_body.extend_from_slice(b"zP ");
+    cie_body.push(1);
+    cie_body.push(0x78);
+    cie_body.push(16);
+    cie_body.push(9);
+    cie_body.push(0x00);
+    cie_body.extend_from_slice(&(personality_addr as u64).to_le_bytes());
+    cie_body.extend_from_slice(&[0x0c, 7, 8, 0x90, 1]);
+    while (cie_body.len() + 4) % 8 != 0 {
+        cie_body.push(0);
+    }
+    let cie_len = cie_body.len() as u32;
+    let fde_offset = 4 + cie_body.len();
+    let cie_pointer = (fde_offset + 4) as u32;
+
+    let mut fde_body = Vec::new();
+    fde_body.extend_from_slice(&cie_pointer.to_le_bytes());
+    fde_body.extend_from_slice(&(code_addr as u64).to_le_bytes());
+    fde_body.extend_from_slice(&(code_len as u64).to_le_bytes());
+    fde_body.push(0);
+    fde_body.extend_from_slice(&[0x41, 0x0e, 16, 0x86, 2]);
+    fde_body.extend_from_slice(&[0x43, 0x0d, 6]);
+    fde_body.extend_from_slice(&[0x41, 0x83, 3]);
+    while (fde_body.len() + 4) % 8 != 0 {
+        fde_body.push(0);
+    }
+    let fde_len = fde_body.len() as u32;
+
+    let mut out = Vec::with_capacity(4 + cie_body.len() + 4 + fde_body.len() + 4);
+    out.extend_from_slice(&cie_len.to_le_bytes());
+    out.extend_from_slice(&cie_body);
+    out.extend_from_slice(&fde_len.to_le_bytes());
+    out.extend_from_slice(&fde_body);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+#[repr(C)]
+struct FatPtr {
+    data: *mut u8,
+    vtable: *const usize,
+}
+
+#[repr(C)]
+struct StrParts {
+    ptr: *const u8,
+    len: usize,
+}
+
+fn decode_foreign_panic(feh: ForeignStdEh, ex_ptr: *mut u8) -> String {
+    let cleanup: unsafe extern "C" fn(*mut u8) -> FatPtr = unsafe { std::mem::transmute(feh.panic_cleanup) };
+    let payload = unsafe { cleanup(ex_ptr) };
+    let msg = if feh.payload_as_str != 0 && !payload.data.is_null() && !payload.vtable.is_null() {
+        let as_str: unsafe extern "C" fn(*const u8, *const usize) -> StrParts = unsafe { std::mem::transmute(feh.payload_as_str) };
+        let parts = unsafe { as_str(payload.data, payload.vtable) };
+        if !parts.ptr.is_null() && parts.len < 65536 {
+            let slice = unsafe { std::slice::from_raw_parts(parts.ptr, parts.len) };
+            String::from_utf8_lossy(slice).into_owned()
+        } else {
+            "panic (foreign libstd payload)".to_string()
+        }
+    } else {
+        "panic (foreign libstd payload)".to_string()
+    };
+    if !payload.data.is_null() && !payload.vtable.is_null() {
+        let drop_fn: Option<unsafe extern "C" fn(*mut u8)> = unsafe { std::mem::transmute(*payload.vtable) };
+        let size = unsafe { *payload.vtable.add(1) };
+        let align = unsafe { *payload.vtable.add(2) };
+        if let Some(drop_in_place) = drop_fn {
+            unsafe { drop_in_place(payload.data) };
+        }
+        if size > 0 && feh.dealloc != 0 {
+            let dealloc: unsafe extern "C" fn(*mut u8, usize, usize) = unsafe { std::mem::transmute(feh.dealloc) };
+            unsafe { dealloc(payload.data, size, align) };
+        }
+    }
+    if feh.panic_count_decrease != 0 {
+        let dec: unsafe extern "C" fn() = unsafe { std::mem::transmute(feh.panic_count_decrease) };
+        unsafe { dec() };
+    }
+    msg
+}
+
+pub fn discover_foreign_std_eh(path: &Path, lib: &SharedLib) -> Option<ForeignStdEh> {
+    let name = path.file_name()?.to_str()?;
+    if !name.contains("libstd") {
+        return None;
+    }
+    let key = path.to_string_lossy().into_owned();
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Option<ForeignStdEh>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let found = scan_libstd_dynsym(path, lib);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, found);
+    }
+    found
+}
+
+fn scan_libstd_dynsym(path: &Path, lib: &SharedLib) -> Option<ForeignStdEh> {
+    let mapped = MappedFile::open(path).ok()?;
+    let bytes = mapped.as_bytes();
+    if bytes.len() < 64 || &bytes[..4] != b"ELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return None;
+    }
+    let shoff = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+    let shentsize = u16::from_le_bytes(bytes[58..60].try_into().ok()?) as usize;
+    let shnum = u16::from_le_bytes(bytes[60..62].try_into().ok()?) as usize;
+    let mut dynsym_off = 0usize;
+    let mut dynsym_size = 0usize;
+    let mut dynsym_entsize = 24usize;
+    let mut dynsym_link = 0usize;
+    let mut sec_ranges: Vec<(usize, usize)> = Vec::with_capacity(shnum);
+    for i in 0..shnum {
+        let base = shoff.checked_add(i.checked_mul(shentsize)?)?;
+        if base + 64 > bytes.len() {
+            return None;
+        }
+        let sh_type = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().ok()?);
+        let sh_offset = u64::from_le_bytes(bytes[base + 24..base + 32].try_into().ok()?) as usize;
+        let sh_size = u64::from_le_bytes(bytes[base + 32..base + 40].try_into().ok()?) as usize;
+        let sh_link = u32::from_le_bytes(bytes[base + 40..base + 44].try_into().ok()?) as usize;
+        let sh_entsize = u64::from_le_bytes(bytes[base + 56..base + 64].try_into().ok()?) as usize;
+        sec_ranges.push((sh_offset, sh_size));
+        if sh_type == 11 {
+            dynsym_off = sh_offset;
+            dynsym_size = sh_size;
+            dynsym_entsize = sh_entsize.max(24);
+            dynsym_link = sh_link;
+        }
+    }
+    if dynsym_size == 0 || dynsym_link >= sec_ranges.len() {
+        return None;
+    }
+    let (dynstr_off, dynstr_size) = sec_ranges[dynsym_link];
+    let dynstr = bytes.get(dynstr_off..dynstr_off.checked_add(dynstr_size)?)?;
+    let sym_count = dynsym_size / dynsym_entsize;
+    let mut sym_cleanup: Option<&str> = None;
+    let mut sym_payload: Option<&str> = None;
+    let mut sym_dec: Option<&str> = None;
+    let mut sym_dealloc: Option<&str> = None;
+    for i in 0..sym_count {
+        let off = dynsym_off + i * dynsym_entsize;
+        if off + 24 > bytes.len() {
+            break;
+        }
+        let st_name = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?) as usize;
+        if st_name == 0 || st_name >= dynstr.len() {
+            continue;
+        }
+        let mut end = st_name;
+        while end < dynstr.len() && dynstr[end] != 0 {
+            end += 1;
+        }
+        let Ok(sym) = std::str::from_utf8(&dynstr[st_name..end]) else {
+            continue;
+        };
+        if sym_cleanup.is_none() && (sym == "__rust_panic_cleanup" || sym.ends_with("___rust_panic_cleanup")) {
+            sym_cleanup = Some(sym);
+        } else if sym_payload.is_none() && sym.contains("panicking") && sym.contains("payload_as_str") {
+            sym_payload = Some(sym);
+        } else if sym_dec.is_none() && sym.contains("panic_count") && sym.contains("8decrease") {
+            sym_dec = Some(sym);
+        } else if sym_dealloc.is_none() && (sym == "__rust_dealloc" || sym.ends_with("___rust_dealloc")) {
+            sym_dealloc = Some(sym);
+        }
+    }
+    let panic_cleanup = lib.dlsym(sym_cleanup?)?;
+    let fbase = dladdr_fbase(panic_cleanup)?;
+    let payload_as_str = sym_payload.and_then(|s| lib.dlsym(s)).unwrap_or(0);
+    let panic_count_decrease = sym_dec.and_then(|s| lib.dlsym(s)).unwrap_or(0);
+    let dealloc = sym_dealloc.and_then(|s| lib.dlsym(s)).unwrap_or(0);
+    Some(ForeignStdEh {
+        fbase,
+        panic_cleanup,
+        payload_as_str,
+        panic_count_decrease,
+        dealloc,
+    })
+}
+
+pub fn catch_jit_call_result_with_eh<F>(foreign_eh: Option<ForeignStdEh>, f: F) -> CallOutcome
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    match catch_jit_call_with_eh(foreign_eh, f) {
+        Ok(Ok(())) => CallOutcome::Ok,
+        Ok(Err(msg)) => CallOutcome::ReturnedErr(msg),
+        Err(msg) => CallOutcome::Panicked(msg),
+    }
+}
+
+pub fn catch_jit_call_with_eh<T, F>(foreign_eh: Option<ForeignStdEh>, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> T,
+{
+    let Some(feh) = foreign_eh else {
+        return catch_jit_call(f);
+    };
+    struct State<F, T> {
+        func: Option<F>,
+        result: Option<T>,
+    }
+    unsafe extern "C-unwind" fn invoke<F: FnOnce() -> T, T>(ptr: *mut c_void) {
+        let state = unsafe { &mut *(ptr as *mut State<F, T>) };
+        if let Some(func) = state.func.take() {
+            state.result = Some(func());
+        }
+    }
+    let tramp = catch_trampoline();
+    let mut state = State {
+        func: Some(f),
+        result: None,
+    };
+    let mut caught_ex: *mut u8 = std::ptr::null_mut();
+    let prev_eh = ACTIVE_FOREIGN_EH.with(|c| c.replace(Some(feh)));
+    let prev_lp = LANDING_PAD_ADDR.with(|c| c.replace(tramp.landing_pad));
+    let res =
+        catch_jit_call(|| unsafe { (tramp.entry)(invoke::<F, T>, (&mut state as *mut State<F, T>).cast::<c_void>(), &mut caught_ex) });
+    ACTIVE_FOREIGN_EH.with(|c| c.set(prev_eh));
+    LANDING_PAD_ADDR.with(|c| c.set(prev_lp));
+    match res {
+        Ok(0) => state.result.ok_or_else(|| "guarded call returned without a value".to_string()),
+        Ok(_) => Err(decode_foreign_panic(feh, caught_ex)),
+        Err(msg) => Err(msg),
     }
 }
 

@@ -1,7 +1,8 @@
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -11,11 +12,12 @@ use nanorust_ir::{DataInit, FuncId, Module, SymbolRef, Type};
 use std::hash::Hasher;
 
 use crate::archive::{self, Archive};
-use crate::eh::catch_jit_call;
+use crate::eh::{CallOutcome, catch_jit_call, catch_jit_call_result_with_eh, catch_jit_call_with_eh};
 use crate::elf::{
     CompactGroup, CompactSym, ELF_MAGIC, ElfModule, LoadUnit, ParsedObject, ParsedRef, ParsedRela, ParsedSection, ParsedSymbol,
     PatchReport, SHN_COMMON, SHN_UNDEF, SHT_NOBITS, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FUNC, parse_elf,
 };
+use crate::index_cache::{self, PersistentDepIndex};
 use crate::table::{StrMap, StrSet, fx_hash_bytes};
 use crate::{Engine, JitError};
 
@@ -37,14 +39,24 @@ const EH_PC_BEGIN_OFFSET: usize = 8;
 pub struct TestCase {
     pub name: String,
     pub should_panic: bool,
+    pub expected_panic: Option<String>,
+    pub ignored: bool,
+    pub ignore_message: Option<String>,
     pub reach: Key,
     pub reached: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestCallAbi {
+    Void,
+    RustTestFn,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TestOutcome {
     pub name: String,
     pub passed: bool,
+    pub ignored: bool,
     pub detail: String,
     pub micros: f64,
 }
@@ -58,16 +70,33 @@ pub fn expects_panic(name: &str) -> bool {
 }
 
 fn judge(case: &TestCase, result: Result<(), String>, started: Instant) -> TestOutcome {
+    let outcome = match result {
+        Ok(()) => CallOutcome::Ok,
+        Err(msg) => CallOutcome::Panicked(msg),
+    };
+    judge_outcome(case, outcome, started)
+}
+
+fn judge_outcome(case: &TestCase, outcome: CallOutcome, started: Instant) -> TestOutcome {
     let micros = started.elapsed().as_secs_f64() * 1e6;
-    let (passed, detail) = match (result, case.should_panic) {
-        (Ok(()), false) => (true, "ok".to_string()),
-        (Ok(()), true) => (false, "expected a panic".to_string()),
-        (Err(message), true) => (true, format!("panicked as expected: {message}")),
-        (Err(message), false) => (false, message),
+    let (passed, detail) = match (outcome, case.should_panic) {
+        (CallOutcome::Ok, false) => (true, "ok".to_string()),
+        (CallOutcome::Ok, true) => (false, "test did not panic as expected".to_string()),
+        (CallOutcome::ReturnedErr(message), false) => (false, format!("Error: {message}")),
+        (CallOutcome::ReturnedErr(message), true) => (false, format!("returned Err without panicking: {message}")),
+        (CallOutcome::Panicked(message), true) => match &case.expected_panic {
+            Some(expected) if !message.contains(expected.as_str()) => (
+                false,
+                format!("panic did not contain expected string '{expected}': got '{message}'"),
+            ),
+            _ => (true, format!("panicked as expected: {message}")),
+        },
+        (CallOutcome::Panicked(message), false) => (false, message),
     };
     TestOutcome {
         name: case.name.clone(),
         passed,
+        ignored: false,
         detail,
         micros,
     }
@@ -443,6 +472,9 @@ impl IrTestSuite {
             tests.push(TestCase {
                 name: func.name.clone(),
                 should_panic: expects_panic(&func.name),
+                expected_panic: None,
+                ignored: false,
+                ignore_message: None,
                 reach: combine(&func.name, keys, leaves),
                 reached: seen.len(),
             });
@@ -1458,11 +1490,14 @@ impl Drop for SuiteScratchGuard {
     }
 }
 
-struct SuiteBuilder<'a, 's> {
+struct SuiteBuilder<'a, 's, 'i> {
     units: Vec<Unit<'a>>,
     unit_labels: Vec<String>,
     archives: Vec<Archive<'a>>,
+    archive_raw: Vec<&'a [u8]>,
     archive_labels: Vec<String>,
+    dep_index: Option<&'i PersistentDepIndex>,
+    pulled_by_index: HashSet<(usize, u32)>,
     shared_libs: Vec<PathBuf>,
     pulled_archive_units: Vec<usize>,
     pulled_count: usize,
@@ -1477,6 +1512,7 @@ struct SuiteBuilder<'a, 's> {
     scratch_targets: Vec<(&'a str, Option<usize>, bool)>,
     tests: Vec<TestCase>,
     test_symbols: Vec<String>,
+    test_abis: Vec<TestCallAbi>,
     reached_nodes: Vec<Node>,
     reached_spans: Vec<(u32, u32)>,
     scratch: &'s mut SuiteBuildScratch,
@@ -1490,6 +1526,7 @@ pub struct ElfTestSuite<'a> {
     own_count: usize,
     tests: Vec<TestCase>,
     test_symbols: Vec<String>,
+    test_abis: Vec<TestCallAbi>,
     reached_nodes: Vec<Node>,
     reached_spans: Vec<(u32, u32)>,
     reached_symbols: OnceCell<Vec<Vec<String>>>,
@@ -1561,91 +1598,237 @@ fn demangle_rust_leaf(sym: &str) -> String {
     sym.to_string()
 }
 
-fn first_text_target(unit: &Unit<'_>, sec: usize, skip_assert: bool) -> Option<usize> {
-    let mut found = None;
-    let _: Result<(), ()> = unit.for_each_section_rela(sec, |rela| {
-        if found.is_some() {
-            return Ok(());
+struct DiscoveredRustcTest {
+    name: String,
+    sym_name: String,
+    node: Node,
+    should_panic: bool,
+    expected_panic: Option<String>,
+    ignored: bool,
+    ignore_message: Option<String>,
+    abi: TestCallAbi,
+}
+
+fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
+    let slice = bytes.get(off..off + 8)?;
+    Some(u64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn resolve_rela_node(units: &[Unit<'_>], defs: &StrMap<'_, Def>, src_u: usize, rela: &ParsedRela) -> Option<(Node, i64)> {
+    let unit = &units[src_u];
+    let sym = unit.sym_at(rela.sym_idx)?;
+    if let Some(local_sec) = unit.symbol_section(rela.sym_idx) {
+        return Some(((src_u as u32, local_sec as u32), sym.value as i64 + rela.addend));
+    }
+    if !sym.name.is_empty()
+        && let Some(def) = defs.get(sym.name)
+    {
+        return Some((def.node, rela.addend));
+    }
+    None
+}
+
+fn read_rodata_str(
+    units: &[Unit<'_>],
+    defs: &StrMap<'_, Def>,
+    src_u: usize,
+    desc_sec: usize,
+    ptr_off: usize,
+    len_off: usize,
+) -> Option<String> {
+    let desc_bytes = units[src_u].section_bytes(desc_sec);
+    let len = read_u64_le(desc_bytes, len_off)? as usize;
+    if len == 0 || len > 4096 {
+        return None;
+    }
+    let mut target: Option<(Node, i64)> = None;
+    let _: Result<(), ()> = units[src_u].for_each_section_rela(desc_sec, |rela| {
+        if target.is_none() && rela.offset == ptr_off {
+            target = resolve_rela_node(units, defs, src_u, &rela);
         }
-        if let Some(target) = unit.symbol_section(rela.sym_idx) {
-            let name = unit.section_name(target);
-            if name.starts_with(".text.") && (!skip_assert || !name.contains("assert_test_result")) {
-                found = Some(target);
+        Ok(())
+    });
+    let ((tu, ts), off) = target?;
+    let start = usize::try_from(off).ok()?;
+    let sec_bytes = units[tu as usize].section_bytes(ts as usize);
+    let slice = sec_bytes.get(start..start.checked_add(len)?)?;
+    std::str::from_utf8(slice).ok().map(str::to_string)
+}
+
+fn decode_test_desc_and_fn(
+    units: &[Unit<'_>],
+    defs: &StrMap<'_, Def>,
+    sec_func_syms: &[Vec<Option<&str>>],
+    desc_node: Node,
+) -> Option<DiscoveredRustcTest> {
+    let u = desc_node.0 as usize;
+    let s = desc_node.1 as usize;
+    let unit = &units[u];
+    let desc_bytes = unit.section_bytes(s);
+    let mut text_reloc_at_88: Option<Node> = None;
+    let mut any_text_reloc: Option<Node> = None;
+    let _: Result<(), ()> = unit.for_each_section_rela(s, |rela| {
+        if let Some((target, _)) = resolve_rela_node(units, defs, u, &rela) {
+            let tname = units[target.0 as usize].section_name(target.1 as usize);
+            if tname.starts_with(".text.") {
+                if rela.offset == 0x88 {
+                    text_reloc_at_88 = Some(target);
+                }
+                if any_text_reloc.is_none() {
+                    any_text_reloc = Some(target);
+                }
             }
         }
         Ok(())
     });
-    found
-}
+    let fn_node = text_reloc_at_88.or(any_text_reloc)?;
+    let fn_sym = sec_func_syms[fn_node.0 as usize][fn_node.1 as usize]?;
 
-fn discover_rustc_tests(unit: &Unit<'_>, unit_idx: usize) -> Vec<(String, String, Node)> {
-    let mut has_test_main_sym = false;
-    for idx in unit.first_global()..unit.sym_count() {
-        if let Some(sym) = unit.sym_at(idx)
-            && (sym.name.contains("test_main_env_args") || sym.name.contains("test_main_static"))
+    let mut name: Option<String> = None;
+    let mut should_panic = false;
+    let mut expected_panic: Option<String> = None;
+    let mut ignored = false;
+    let mut ignore_message: Option<String> = None;
+
+    if desc_bytes.len() >= 0x90 {
+        let name_tag = read_u64_le(desc_bytes, 0x18).unwrap_or(0);
+        if (name_tag == 0x8000_0000_0000_0000 || name_tag == 0)
+            && let Some(decoded) = read_rodata_str(units, defs, u, s, 0x20, 0x28)
+            && !decoded.is_empty()
+            && decoded.bytes().all(|b| b.is_ascii_graphic())
         {
-            has_test_main_sym = true;
-            break;
+            name = Some(decoded);
+        }
+        match read_u64_le(desc_bytes, 0x00) {
+            Some(1) => {
+                should_panic = true;
+            }
+            Some(2) => {
+                should_panic = true;
+                expected_panic = read_rodata_str(units, defs, u, s, 0x08, 0x10);
+            }
+            _ => {}
+        }
+        if desc_bytes[0x78] == 1 {
+            ignored = true;
+            ignore_message = read_rodata_str(units, defs, u, s, 0x48, 0x50);
         }
     }
-    if !has_test_main_sym {
+
+    let abi = if fn_sym.contains("call_once") {
+        TestCallAbi::RustTestFn
+    } else {
+        TestCallAbi::Void
+    };
+    let display = name.unwrap_or_else(|| demangle_rust_leaf(fn_sym));
+    if !should_panic && abi == TestCallAbi::Void && expects_panic(&display) {
+        should_panic = true;
+    }
+
+    Some(DiscoveredRustcTest {
+        name: display,
+        sym_name: fn_sym.to_string(),
+        node: fn_node,
+        should_panic,
+        expected_panic,
+        ignored,
+        ignore_message,
+        abi,
+    })
+}
+
+fn discover_rustc_tests_all(units: &[Unit<'_>], object_count: usize, defs: &StrMap<'_, Def>) -> Vec<DiscoveredRustcTest> {
+    let mut main_nodes: Vec<Node> = Vec::new();
+    for (unit_idx, unit) in units.iter().enumerate().take(object_count) {
+        let mut has_test_main_sym = false;
+        for idx in unit.first_global()..unit.sym_count() {
+            if let Some(sym) = unit.sym_at(idx)
+                && (sym.name.contains("test_main_env_args") || sym.name.contains("test_main_static"))
+            {
+                has_test_main_sym = true;
+                break;
+            }
+        }
+        if !has_test_main_sym {
+            continue;
+        }
+        for &rela_sec_idx in unit.rela_secs() {
+            let target_sec = unit.sections()[rela_sec_idx as usize].info as usize;
+            let mut is_test_main = false;
+            let _: Result<(), ()> = unit.for_each_rela_in_sec(rela_sec_idx as usize, |rela| {
+                if !is_test_main
+                    && unit
+                        .sym_at(rela.sym_idx)
+                        .is_some_and(|sym| sym.name.contains("test_main_env_args") || sym.name.contains("test_main_static"))
+                {
+                    is_test_main = true;
+                }
+                Ok(())
+            });
+            if is_test_main {
+                main_nodes.push((unit_idx as u32, target_sec as u32));
+            }
+        }
+    }
+    if main_nodes.is_empty() {
         return Vec::new();
     }
-    let mut main_secs = Vec::new();
-    for &rela_sec_idx in unit.rela_secs() {
-        let target_sec = unit.sections()[rela_sec_idx as usize].info as usize;
-        let mut is_test_main = false;
-        let _: Result<(), ()> = unit.for_each_rela_in_sec(rela_sec_idx as usize, |rela| {
-            if !is_test_main
-                && unit
-                    .sym_at(rela.sym_idx)
-                    .is_some_and(|sym| sym.name.contains("test_main_env_args") || sym.name.contains("test_main_static"))
+    let mut sec_func_syms: Vec<Vec<Option<&str>>> = Vec::with_capacity(object_count);
+    for unit in units.iter().take(object_count) {
+        let mut table: Vec<Option<&str>> = vec![None; unit.sections().len()];
+        for idx in 0..unit.sym_count() {
+            let Some(sym) = unit.sym_at(idx) else { continue };
+            if sym.kind == STT_FUNC
+                && sym.shndx != SHN_UNDEF
+                && sym.shndx < SHN_LORESERVE
+                && sym.name_off != 0
+                && sym.value == 0
+                && table[sym.shndx as usize].is_none()
             {
-                is_test_main = true;
+                let name = unit.sym_name_of(&sym);
+                if !name.is_empty() {
+                    table[sym.shndx as usize] = Some(name);
+                }
+            }
+        }
+        sec_func_syms.push(table);
+    }
+
+    let mut visited_data: HashSet<Node> = HashSet::new();
+    let mut queue: VecDeque<(Node, u8)> = VecDeque::new();
+    for (u, s) in main_nodes {
+        let _: Result<(), ()> = units[u as usize].for_each_section_rela(s as usize, |rela| {
+            if let Some((target, _)) = resolve_rela_node(units, defs, u as usize, &rela)
+                && (target.0 as usize) < object_count
+            {
+                let name = units[target.0 as usize].section_name(target.1 as usize);
+                if (name.starts_with(".data.rel.ro") || name.starts_with(".rodata")) && visited_data.insert(target) {
+                    queue.push_back((target, 0));
+                }
             }
             Ok(())
         });
-        if is_test_main {
-            main_secs.push(target_sec);
-        }
     }
-    if main_secs.is_empty() {
-        return Vec::new();
-    }
-    let mut sec_func_sym: Vec<Option<&str>> = vec![None; unit.sections().len()];
-    for idx in 0..unit.sym_count() {
-        let Some(sym) = unit.sym_at(idx) else { continue };
-        if sym.kind == STT_FUNC
-            && sym.shndx != SHN_UNDEF
-            && sym.shndx < SHN_LORESERVE
-            && sym.name_off != 0
-            && sym.value == 0
-            && sec_func_sym[sym.shndx as usize].is_none()
-        {
-            let name = unit.sym_name_of(&sym);
-            if !name.is_empty() {
-                sec_func_sym[sym.shndx as usize] = Some(name);
-            }
-        }
-    }
+
     let mut found = Vec::new();
-    for main_sec in main_secs {
-        let _: Result<(), ()> = unit.for_each_section_rela(main_sec, |rela| {
-            let Some(desc_sec) = unit.symbol_section(rela.sym_idx) else {
-                return Ok(());
-            };
-            let desc_name = unit.section_name(desc_sec);
-            if !desc_name.starts_with(".data.rel.ro.") && !desc_name.starts_with(".rodata.") {
-                return Ok(());
-            }
-            let Some(call_once_sec) = first_text_target(unit, desc_sec, false) else {
-                return Ok(());
-            };
-            let closure_sec = first_text_target(unit, call_once_sec, false).unwrap_or(call_once_sec);
-            let target_sec = first_text_target(unit, closure_sec, true).unwrap_or(closure_sec);
-            if let Some(sym_name) = sec_func_sym[target_sec] {
-                let display = demangle_rust_leaf(sym_name);
-                found.push((display, sym_name.to_string(), (unit_idx as u32, target_sec as u32)));
+    while let Some((node, depth)) = queue.pop_front() {
+        if let Some(test) = decode_test_desc_and_fn(units, defs, &sec_func_syms, node) {
+            found.push(test);
+            continue;
+        }
+        if depth >= 2 {
+            continue;
+        }
+        let u = node.0 as usize;
+        let s = node.1 as usize;
+        let _: Result<(), ()> = units[u].for_each_section_rela(s, |rela| {
+            if let Some((target, _)) = resolve_rela_node(units, defs, u, &rela)
+                && (target.0 as usize) < object_count
+            {
+                let name = units[target.0 as usize].section_name(target.1 as usize);
+                if (name.starts_with(".data.rel.ro") || name.starts_with(".rodata")) && visited_data.insert(target) {
+                    queue.push_back((target, depth + 1));
+                }
             }
             Ok(())
         });
@@ -1665,14 +1848,26 @@ impl<'a> ElfTestSuite<'a> {
         archives: &[(&str, &'a [u8])],
         shared_libs: &[PathBuf],
     ) -> Result<ElfTestSuite<'a>, JitError> {
+        Self::build_with_dep_index(objects, archives, None, shared_libs)
+    }
+
+    pub fn build_with_dep_index(
+        objects: &[(&str, &'a [u8])],
+        archives: &[(&str, &'a [u8])],
+        dep_index: Option<&PersistentDepIndex>,
+        shared_libs: &[PathBuf],
+    ) -> Result<ElfTestSuite<'a>, JitError> {
         let mut scratch_guard = SuiteScratchGuard::take();
         let scratch = scratch_guard.get_mut();
         let build_gen = scratch.begin();
         let mut builder = SuiteBuilder {
             units: Vec::with_capacity(objects.len()),
             unit_labels: Vec::with_capacity(objects.len()),
-            archives: Vec::with_capacity(archives.len()),
-            archive_labels: Vec::with_capacity(archives.len()),
+            archives: Vec::with_capacity(if dep_index.is_some() { 0 } else { archives.len() }),
+            archive_raw: archives.iter().map(|&(_, b)| b).collect(),
+            archive_labels: archives.iter().map(|&(l, _)| l.to_string()).collect(),
+            dep_index,
+            pulled_by_index: HashSet::new(),
             shared_libs: shared_libs.to_vec(),
             pulled_archive_units: Vec::new(),
             pulled_count: 0,
@@ -1691,6 +1886,7 @@ impl<'a> ElfTestSuite<'a> {
             scratch_targets: Vec::with_capacity(64),
             tests: Vec::new(),
             test_symbols: Vec::new(),
+            test_abis: Vec::new(),
             reached_nodes: Vec::with_capacity(1024),
             reached_spans: Vec::with_capacity(64),
             scratch,
@@ -1710,33 +1906,34 @@ impl<'a> ElfTestSuite<'a> {
                 builder.push_unit(Unit::new(bytes)?, label.to_string());
             }
         }
-        for &(label, bytes) in archives {
-            let mut parsed = archive::parse_archive_indexed(bytes)?;
-            if !parsed.indexed {
-                let mut syms: Vec<(&'a [u8], usize)> = Vec::new();
-                for (member_idx, member) in parsed.members.iter().enumerate() {
-                    if !member.bytes.starts_with(&ELF_MAGIC) {
-                        continue;
-                    }
-                    let object = parse_elf(member.bytes)?;
-                    for sym in &object.symbols {
-                        if matches!(sym.bind, STB_GLOBAL | STB_WEAK) && sym.shndx != SHN_UNDEF && !sym.name.is_empty() {
-                            syms.push((sym.name.as_bytes(), member_idx));
+        if dep_index.is_none() {
+            for &(_, bytes) in archives {
+                let mut parsed = archive::parse_archive_indexed(bytes)?;
+                if !parsed.indexed {
+                    let mut syms: Vec<(&'a [u8], usize)> = Vec::new();
+                    for (member_idx, member) in parsed.members.iter().enumerate() {
+                        if !member.bytes.starts_with(&ELF_MAGIC) {
+                            continue;
+                        }
+                        let object = parse_elf(member.bytes)?;
+                        for sym in &object.symbols {
+                            if matches!(sym.bind, STB_GLOBAL | STB_WEAK) && sym.shndx != SHN_UNDEF && !sym.name.is_empty() {
+                                syms.push((sym.name.as_bytes(), member_idx));
+                            }
                         }
                     }
+                    for (key, member_idx) in syms {
+                        parsed.insert_symbol(key, member_idx);
+                    }
+                    parsed.indexed = true;
                 }
-                for (key, member_idx) in syms {
-                    parsed.insert_symbol(key, member_idx);
+                let arch_i = builder.archives.len();
+                if builder.scratch.pulled.len() <= arch_i {
+                    builder.scratch.pulled.resize_with(arch_i + 1, Vec::new);
                 }
-                parsed.indexed = true;
+                builder.scratch.pulled[arch_i].resize(parsed.members.len(), None);
+                builder.archives.push(parsed);
             }
-            let arch_i = builder.archives.len();
-            if builder.scratch.pulled.len() <= arch_i {
-                builder.scratch.pulled.resize_with(arch_i + 1, Vec::new);
-            }
-            builder.scratch.pulled[arch_i].resize(parsed.members.len(), None);
-            builder.archives.push(parsed);
-            builder.archive_labels.push(label.to_string());
         }
         let mut init_roots: Vec<Node> = Vec::new();
         for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
@@ -1748,64 +1945,74 @@ impl<'a> ElfTestSuite<'a> {
             }
         }
         builder.init_nodes = init_roots;
-        let mut borrowed_roots: Vec<(&'a str, Node)> = Vec::new();
-        for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
-            let base = builder.scratch.unit_sec_base[unit_idx];
-            for idx in unit.first_global()..unit.sym_count() {
-                let Some(sym) = unit.sym_at(idx) else { continue };
-                if sym.bind == STB_GLOBAL
-                    && sym.kind == STT_FUNC
-                    && is_test_name(sym.name)
-                    && sym.shndx != SHN_UNDEF
-                    && sym.shndx < SHN_LORESERVE
-                    && builder.scratch.discard_gen[base + sym.shndx as usize] != build_gen
-                {
-                    borrowed_roots.push((sym.name, (unit_idx as u32, sym.shndx)));
+
+        let mut rustc_tests: Vec<DiscoveredRustcTest> = discover_rustc_tests_all(&builder.units, objects.len(), &builder.defs)
+            .into_iter()
+            .filter(|t| {
+                let base = builder.scratch.unit_sec_base[t.node.0 as usize];
+                builder.scratch.discard_gen[base + t.node.1 as usize] != build_gen
+            })
+            .collect();
+
+        if !rustc_tests.is_empty() {
+            rustc_tests.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sym_name.cmp(&b.sym_name)));
+            rustc_tests.dedup_by(|a, b| a.name == b.name);
+            builder.tests.reserve(rustc_tests.len());
+            builder.test_symbols.reserve(rustc_tests.len());
+            builder.test_abis.reserve(rustc_tests.len());
+            builder.reached_spans.reserve(rustc_tests.len());
+            for t in rustc_tests {
+                let (reach, span) = builder.reach(&t.name, t.node)?;
+                builder.tests.push(TestCase {
+                    name: t.name,
+                    should_panic: t.should_panic,
+                    expected_panic: t.expected_panic,
+                    ignored: t.ignored,
+                    ignore_message: t.ignore_message,
+                    reach,
+                    reached: span.1 as usize,
+                });
+                builder.test_symbols.push(t.sym_name);
+                builder.test_abis.push(t.abi);
+                builder.reached_spans.push(span);
+            }
+        } else {
+            let mut borrowed_roots: Vec<(&'a str, Node)> = Vec::new();
+            for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
+                let base = builder.scratch.unit_sec_base[unit_idx];
+                for idx in unit.first_global()..unit.sym_count() {
+                    let Some(sym) = unit.sym_at(idx) else { continue };
+                    if sym.bind == STB_GLOBAL
+                        && sym.kind == STT_FUNC
+                        && is_test_name(sym.name)
+                        && sym.shndx != SHN_UNDEF
+                        && sym.shndx < SHN_LORESERVE
+                        && builder.scratch.discard_gen[base + sym.shndx as usize] != build_gen
+                    {
+                        borrowed_roots.push((sym.name, (unit_idx as u32, sym.shndx)));
+                    }
                 }
             }
-        }
-        if !borrowed_roots.is_empty() {
             borrowed_roots.sort_unstable();
             borrowed_roots.dedup_by(|a, b| a.0 == b.0);
             builder.tests.reserve(borrowed_roots.len());
             builder.test_symbols.reserve(borrowed_roots.len());
+            builder.test_abis.reserve(borrowed_roots.len());
             builder.reached_spans.reserve(borrowed_roots.len());
             for (sym_name, root) in borrowed_roots {
                 let (reach, span) = builder.reach(sym_name, root)?;
                 let name = sym_name.to_string();
                 builder.test_symbols.push(name.clone());
+                builder.test_abis.push(TestCallAbi::Void);
                 builder.tests.push(TestCase {
                     should_panic: expects_panic(&name),
+                    expected_panic: None,
+                    ignored: false,
+                    ignore_message: None,
                     name,
                     reach,
                     reached: span.1 as usize,
                 });
-                builder.reached_spans.push(span);
-            }
-        } else {
-            let mut roots: Vec<(String, String, Node)> = Vec::new();
-            for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
-                let base = builder.scratch.unit_sec_base[unit_idx];
-                for (display, sym_name, node) in discover_rustc_tests(unit, unit_idx) {
-                    if builder.scratch.discard_gen[base + node.1 as usize] != build_gen {
-                        roots.push((display, sym_name, node));
-                    }
-                }
-            }
-            roots.sort();
-            roots.dedup_by(|a, b| a.0 == b.0);
-            builder.tests.reserve(roots.len());
-            builder.test_symbols.reserve(roots.len());
-            builder.reached_spans.reserve(roots.len());
-            for (name, sym_name, root) in roots {
-                let (reach, span) = builder.reach(&name, root)?;
-                builder.tests.push(TestCase {
-                    should_panic: expects_panic(&name),
-                    name,
-                    reach,
-                    reached: span.1 as usize,
-                });
-                builder.test_symbols.push(sym_name);
                 builder.reached_spans.push(span);
             }
         }
@@ -1817,6 +2024,7 @@ impl<'a> ElfTestSuite<'a> {
             own_count: builder.own_count,
             tests: builder.tests,
             test_symbols: builder.test_symbols,
+            test_abis: builder.test_abis,
             reached_nodes: builder.reached_nodes,
             reached_spans: builder.reached_spans,
             reached_symbols: OnceCell::new(),
@@ -1959,7 +2167,7 @@ impl<'a> ElfTestSuite<'a> {
     }
 }
 
-impl<'a, 's> SuiteBuilder<'a, 's> {
+impl<'a, 's, 'i> SuiteBuilder<'a, 's, 'i> {
     fn push_unit_storage(&mut self, unit: Unit<'a>, label: String) -> usize {
         let sec_count = unit.sections().len();
         let base = self.total_secs;
@@ -2039,6 +2247,37 @@ impl<'a, 's> SuiteBuilder<'a, 's> {
                 self.defs.insert(sym_name, Def { node, strong });
                 return Ok(Some(node));
             }
+        }
+        if let Some(dep_idx) = self.dep_index {
+            if let Some((archive_idx, member_off)) = dep_idx.lookup(name.as_bytes())
+                && archive_idx < self.archive_raw.len()
+                && self.pulled_by_index.insert((archive_idx, member_off))
+                && let Some(bytes) = index_cache::extract_member(self.archive_raw[archive_idx], member_off)
+            {
+                let label = self.archive_labels[archive_idx].clone();
+                let unit = Unit::new(bytes)?;
+                let has_lazy = unit.has_lazy_index();
+                let unit_idx = self.push_unit_storage(unit, label);
+                self.pulled_count += 1;
+                if has_lazy {
+                    self.register_unit_comdat_only(unit_idx);
+                    self.pulled_archive_units.push(unit_idx);
+                    let base = self.scratch.unit_sec_base[unit_idx];
+                    if let Some((sym_name, shndx, strong)) = self.units[unit_idx].find_global_def(name)
+                        && self.scratch.discard_gen[base + shndx as usize] != build_gen
+                    {
+                        let node = (unit_idx as u32, shndx);
+                        self.defs.insert(sym_name, Def { node, strong });
+                        return Ok(Some(node));
+                    }
+                } else {
+                    self.register_unit_comdat_and_defs(unit_idx);
+                    if let Some(def) = self.defs.get(name) {
+                        return Ok(Some(def.node));
+                    }
+                }
+            }
+            return Ok(None);
         }
         for archive_idx in 0..self.archives.len() {
             let Some(member_idx) = self.archives[archive_idx].lookup(name) else {
@@ -2587,18 +2826,68 @@ impl<'a> ElfTestSuite<'a> {
         })
     }
 
-    pub fn run(&self, module: &ElfModule, idx: usize) -> TestOutcome {
-        let case = &self.tests[idx];
-        let sym_name = &self.test_symbols[idx];
+    fn run_one(module: &ElfModule, case: &TestCase, sym_name: &str, abi: TestCallAbi) -> TestOutcome {
         let started = Instant::now();
-        let result = match module.symbol_addr(sym_name) {
-            Some(addr) => {
-                let entry: extern "C-unwind" fn() = unsafe { std::mem::transmute::<usize, extern "C-unwind" fn()>(addr) };
-                catch_jit_call(entry)
-            }
-            None => Err(format!("test symbol {} was not loaded", sym_name)),
+        let foreign_eh = module.foreign_std_eh();
+        let outcome = match module.symbol_addr(sym_name) {
+            Some(addr) => match abi {
+                TestCallAbi::Void => {
+                    let entry: extern "C-unwind" fn() = unsafe { std::mem::transmute::<usize, extern "C-unwind" fn()>(addr) };
+                    match catch_jit_call_with_eh(foreign_eh, entry) {
+                        Ok(()) => CallOutcome::Ok,
+                        Err(msg) => CallOutcome::Panicked(msg),
+                    }
+                }
+                TestCallAbi::RustTestFn => {
+                    let entry: fn() -> Result<(), String> = unsafe { std::mem::transmute::<usize, fn() -> Result<(), String>>(addr) };
+                    catch_jit_call_result_with_eh(foreign_eh, entry)
+                }
+            },
+            None => CallOutcome::Panicked(format!("test symbol {} was not loaded", sym_name)),
         };
-        judge(case, result, started)
+        judge_outcome(case, outcome, started)
+    }
+
+    pub fn run(&self, module: &ElfModule, idx: usize) -> TestOutcome {
+        Self::run_one(module, &self.tests[idx], &self.test_symbols[idx], self.test_abis[idx])
+    }
+
+    pub fn run_parallel(&self, module: &ElfModule, selected: &[usize], threads: usize) -> Vec<TestOutcome> {
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let worker_count = threads.max(1).min(selected.len());
+        if worker_count <= 1 {
+            return selected.iter().map(|&idx| self.run(module, idx)).collect();
+        }
+        let tests = &self.tests;
+        let test_symbols = &self.test_symbols;
+        let test_abis = &self.test_abis;
+        let cursor = AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<TestOutcome>>> = (0..selected.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let cursor = &cursor;
+                let slots = &slots;
+                scope.spawn(move || {
+                    loop {
+                        let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                        if pos >= selected.len() {
+                            break;
+                        }
+                        let idx = selected[pos];
+                        let outcome = Self::run_one(module, &tests[idx], &test_symbols[idx], test_abis[idx]);
+                        if let Ok(mut guard) = slots[pos].lock() {
+                            *guard = Some(outcome);
+                        }
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().expect("worker slot").expect("outcome populated"))
+            .collect()
     }
 }
 
@@ -2631,7 +2920,17 @@ impl<'a> ElfTestSession<'a> {
         shared_libs: &[PathBuf],
         custom_symbols: &BTreeMap<String, usize>,
     ) -> Result<ElfTestSession<'a>, JitError> {
-        let suite = ElfTestSuite::build_with_options(objects, archives, shared_libs)?;
+        Self::new_with_dep_index(objects, archives, None, shared_libs, custom_symbols)
+    }
+
+    pub fn new_with_dep_index(
+        objects: &[(&str, &'a [u8])],
+        archives: &[(&str, &'a [u8])],
+        dep_index: Option<&PersistentDepIndex>,
+        shared_libs: &[PathBuf],
+        custom_symbols: &BTreeMap<String, usize>,
+    ) -> Result<ElfTestSession<'a>, JitError> {
+        let suite = ElfTestSuite::build_with_dep_index(objects, archives, dep_index, shared_libs)?;
         let total_tests = suite.tests().len();
         let all: Vec<usize> = (0..total_tests).collect();
         let module = suite.load_patchable(&all, custom_symbols)?;

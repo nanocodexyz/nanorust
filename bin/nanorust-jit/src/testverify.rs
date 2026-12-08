@@ -1068,3 +1068,298 @@ fn bench_test_loop_in(toolchain: &RustToolchain, dir: &Path) -> Result<String, S
         rustc_std_line,
     ))
 }
+
+pub fn verify_real_crate_runner_and_index() -> Result<String, String> {
+    let dir = fixture_dir("real-crate-e2e")?;
+    let Some(toolchain) = rust_toolchain(&dir) else {
+        let _ = fs::remove_dir_all(&dir);
+        return Ok("JIT_REAL_CRATE_SKIPPED reason=no_rustc".to_string());
+    };
+    let res = verify_real_crate_runner_in(&toolchain, &dir);
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+fn verify_real_crate_runner_in(toolchain: &RustToolchain, dir: &Path) -> Result<String, String> {
+    let Some(libstd_so) = toolchain.libstd_so.as_ref() else {
+        return Ok("JIT_REAL_CRATE_SKIPPED reason=no_libstd_so".to_string());
+    };
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+
+    let cgu_dir = dir.join("mcgu_objs");
+    fs::create_dir_all(&cgu_dir).map_err(|e| format!("mkdir: {e}"))?;
+    let rs_path = dir.join("crate_tests.rs");
+    let src = r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn test_helper_not_a_test() -> i64 { 42 }
+
+#[test]
+fn alpha_ok() {
+    assert_eq!(test_helper_not_a_test() + 8, 50);
+}
+
+#[test]
+#[should_panic]
+fn beta_panics_cleanly() {
+    panic!("intentional boom");
+}
+
+#[test]
+#[should_panic(expected = "needle")]
+fn gamma_expected_msg() {
+    panic!("found needle inside haystack");
+}
+
+#[test]
+#[ignore = "deferred"]
+fn delta_ignored() {
+    panic!("must not run");
+}
+
+#[test]
+fn epsilon_result_ok() -> Result<(), String> {
+    if test_helper_not_a_test() == 42 {
+        Ok(())
+    } else {
+        Err("bad".to_string())
+    }
+}
+
+mod sub {
+    #[test]
+    fn nested_parallel_a() {
+        let s: u64 = (1..=100).sum();
+        assert_eq!(s, 5050);
+    }
+
+    #[test]
+    fn nested_parallel_b() {
+        let p: u64 = (1..=10).product();
+        assert_eq!(p, 3_628_800);
+    }
+}
+"#;
+    fs::write(&rs_path, src).map_err(|e| format!("write crate_tests.rs: {e}"))?;
+    let out = Command::new(&toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "--test",
+            "-C",
+            "prefer-dynamic",
+            "--emit=obj",
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=4",
+            "--out-dir",
+        ])
+        .arg(&cgu_dir)
+        .arg(&rs_path)
+        .output()
+        .map_err(|e| format!("rustc multi-cgu: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("rustc multi-cgu failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let cache_path = dir.join("mcgu.cache");
+    let idx_path = dir.join("mcgu.idx");
+    let run1 = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&cgu_dir)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--cache"])
+        .arg(&cache_path)
+        .args(["--index-cache"])
+        .arg(&idx_path)
+        .args(["--test-threads", "4"])
+        .output()
+        .map_err(|e| format!("run-tests 1: {e}"))?;
+    if !run1.status.success() {
+        return Err(format!(
+            "run-tests 1 failed:
+stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&run1.stdout),
+            String::from_utf8_lossy(&run1.stderr)
+        ));
+    }
+    let stdout1 = String::from_utf8_lossy(&run1.stdout);
+    expect(stdout1.contains("running 7 tests"), || {
+        format!(
+            "missing running 7 tests:
+{stdout1}"
+        )
+    })?;
+    expect(stdout1.contains("test alpha_ok ... ok"), || {
+        format!(
+            "missing alpha_ok:
+{stdout1}"
+        )
+    })?;
+    expect(stdout1.contains("test beta_panics_cleanly ... ok"), || {
+        format!(
+            "missing beta:
+{stdout1}"
+        )
+    })?;
+    expect(stdout1.contains("test gamma_expected_msg ... ok"), || {
+        format!(
+            "missing gamma:
+{stdout1}"
+        )
+    })?;
+    expect(stdout1.contains("test delta_ignored ... ignored"), || {
+        format!(
+            "missing delta ignored:
+{stdout1}"
+        )
+    })?;
+    expect(stdout1.contains("test epsilon_result_ok ... ok"), || {
+        format!(
+            "missing epsilon:
+{stdout1}"
+        )
+    })?;
+    expect(stdout1.contains("test sub::nested_parallel_a ... ok"), || {
+        format!(
+            "missing nested_a:
+{stdout1}"
+        )
+    })?;
+    expect(
+        stdout1.contains("test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;"),
+        || {
+            format!(
+                "bad cargo summary:
+{stdout1}"
+            )
+        },
+    )?;
+
+    let t_warm = Instant::now();
+    let run2 = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&cgu_dir)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--cache"])
+        .arg(&cache_path)
+        .args(["--index-cache"])
+        .arg(&idx_path)
+        .args(["--json"])
+        .output()
+        .map_err(|e| format!("run-tests warm: {e}"))?;
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1e3;
+    if !run2.status.success() {
+        return Err(format!("run-tests warm failed: {}", String::from_utf8_lossy(&run2.stderr)));
+    }
+    let stdout2 = String::from_utf8_lossy(&run2.stdout);
+    expect(stdout2.contains(r#""selected":0"#) && stdout2.contains(r#""skipped":6"#), || {
+        format!("warm run did not skip cached tests: {stdout2}")
+    })?;
+
+    let core_idx_path = dir.join("libcore.idx");
+    let core_mapped = nanorust_jit::MappedFile::open(&toolchain.libcore).map_err(|e| format!("open libcore: {e}"))?;
+    let dep_src = [nanorust_jit::index_cache::DepSource {
+        path: toolchain.libcore.as_path(),
+        bytes: core_mapped.as_bytes(),
+    }];
+    let t_idx_cold = Instant::now();
+    let idx_cold = nanorust_jit::index_cache::PersistentDepIndex::open_or_build(&core_idx_path, &dep_src)
+        .map_err(|e| format!("dep index cold: {e}"))?;
+    let idx_cold_ms = t_idx_cold.elapsed().as_secs_f64() * 1e3;
+    expect(!idx_cold.stats().cache_hit && idx_cold.stats().indexed_symbols > 100, || {
+        format!("unexpected cold index stats: {:?}", idx_cold.stats())
+    })?;
+
+    let t_idx_warm = Instant::now();
+    let idx_warm = nanorust_jit::index_cache::PersistentDepIndex::open_or_build(&core_idx_path, &dep_src)
+        .map_err(|e| format!("dep index warm: {e}"))?;
+    let idx_warm_ms = t_idx_warm.elapsed().as_secs_f64() * 1e3;
+    expect(
+        idx_warm.stats().cache_hit && idx_warm.stats().indexed_symbols == idx_cold.stats().indexed_symbols,
+        || format!("warm index miss: {:?}", idx_warm.stats()),
+    )?;
+
+    let (fix_obj_path, _) = compile_rust_fixture(toolchain, dir, "worker_fix", &rust_fixture_source(6, 0, false))?;
+    let (fix_edit_path, _) = compile_rust_fixture(toolchain, dir, "worker_fix_edit", &rust_fixture_source(6, 1, false))?;
+    let worker_script = format!(
+        "RUN
+PATCH {} test_case_000
+STATS
+QUIT
+",
+        fix_edit_path.display()
+    );
+    let mut worker_child = Command::new(&exe)
+        .args(["worker"])
+        .arg(&fix_obj_path)
+        .arg(&toolchain.libcore)
+        .args(["--no-sysroot", "--index-cache"])
+        .arg(&core_idx_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn worker: {e}"))?;
+    if let Some(mut stdin) = worker_child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(worker_script.as_bytes())
+            .map_err(|e| format!("write worker stdin: {e}"))?;
+    }
+    let worker_out = worker_child.wait_with_output().map_err(|e| format!("wait worker: {e}"))?;
+    if !worker_out.status.success() {
+        return Err(format!("worker failed: {}", String::from_utf8_lossy(&worker_out.stderr)));
+    }
+    let w_stdout = String::from_utf8_lossy(&worker_out.stdout);
+    expect(
+        w_stdout.contains("WORKER_READY")
+            && w_stdout.contains("index_hit=true")
+            && w_stdout.contains("RUN_OK")
+            && w_stdout.contains("PATCH_OK affected=1")
+            && w_stdout.contains("BYE"),
+        || {
+            format!(
+                "unexpected worker output:
+{w_stdout}"
+            )
+        },
+    )?;
+
+    let mut bad_mod = nanorust_ir::Module::new();
+    let bad_sig = nanorust_ir::Signature::new(&[nanorust_ir::Type::I64], &[nanorust_ir::Type::I64]);
+    let bad_fid = bad_mod.declare_func("bad", bad_sig, nanorust_ir::Linkage::Export, nanorust_ir::Visibility::Default);
+    let mut bad_b = nanorust_ir::FunctionBuilder::new(&bad_mod.funcs[bad_fid.index()].sig);
+    let entry = bad_b.body.entry();
+    let p0 = bad_b.body.block_params(entry)[0];
+    let _slot = bad_b.create_slot(1 << 30, 16);
+    bad_b.ret(&[p0]);
+    bad_mod.funcs[bad_fid.index()].body = Some(bad_b.finish());
+    let bad_ir_path = dir.join("bad_strict.nirb");
+    fs::write(&bad_ir_path, nanorust_ir::encode_module(&bad_mod)).map_err(|e| format!("write bad_strict.nirb: {e}"))?;
+    let strict_out = Command::new(&exe)
+        .env("NANORUST_JIT_STRICT", "1")
+        .args(["run"])
+        .arg(&bad_ir_path)
+        .args(["--fn", "bad", "--arg", "10"])
+        .output()
+        .map_err(|e| format!("run strict: {e}"))?;
+    let strict_stderr = String::from_utf8_lossy(&strict_out.stderr);
+    expect(
+        !strict_out.status.success() && strict_stderr.contains("NANORUST_JIT_STRICT"),
+        || {
+            format!(
+                "strict mode did not panic loudly: status={:?} stderr={strict_stderr}",
+                strict_out.status
+            )
+        },
+    )?;
+
+    Ok(format!(
+        "JIT_REAL_CRATE_OK mcgu_tests=7 warm_cli_ms={warm_ms:.2} dep_idx_syms={} dep_idx_cold_ms={idx_cold_ms:.2} dep_idx_warm_ms={idx_warm_ms:.3} worker=ok strict_mode=ok",
+        idx_warm.stats().indexed_symbols
+    ))
+}

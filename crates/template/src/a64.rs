@@ -2,9 +2,7 @@ use crate::{Unsupported, unsupported};
 use nanorust_aarch64::abi::{Abi, ArgLoc, classify_params, classify_returns};
 use nanorust_aarch64::emit::{DWARF_FP, DWARF_LR};
 use nanorust_aarch64::encode::{Encoder, Label, Sym};
-use nanorust_aarch64::inst::{
-    AddOp, Addr, BitfieldOp, CselOp, Inst, LogicImmOp, LogicOp, MemOp, MovOp, MulOp, Op1, Op2, PairClass, PairMode, PairOp, Shift,
-};
+use nanorust_aarch64::inst::{AddOp, Addr, BitfieldOp, CselOp, Inst, LogicImmOp, MemOp, PairClass, PairMode, PairOp, Shift};
 use nanorust_aarch64::regs::{Cond, Reg, Size};
 use nanorust_aarch64::{CodeReloc, CompiledCode, RelocTarget};
 use nanorust_ir::{
@@ -88,69 +86,20 @@ fn signature_supported(sig: &Signature, locs: &mut Vec<ArgLoc>) -> Result<()> {
     classify_ints(sig, locs, true)
 }
 
-fn supported(module: &Module, body: &Body, locs: &mut Vec<ArgLoc>) -> Result<()> {
-    if body.values.iter().any(|value| int_bits(value.ty).is_none()) {
-        return unsupported("a value outside the integer registers");
-    }
-    for block in &body.layout {
-        for inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
-                InstData::Iconst { .. }
-                | InstData::Icmp { .. }
-                | InstData::Select { .. }
-                | InstData::Load { .. }
-                | InstData::Store { .. }
-                | InstData::StackAddr { .. }
-                | InstData::FuncAddr { .. }
-                | InstData::DataAddr { .. }
-                | InstData::Memcpy { .. }
-                | InstData::Memmove { .. }
-                | InstData::Memset { .. }
-                | InstData::Jump { .. }
-                | InstData::Brif { .. }
-                | InstData::Switch { .. }
-                | InstData::Return { .. }
-                | InstData::Unreachable
-                | InstData::Trap => {}
-                InstData::Unary { op, arg } => {
-                    let bits = bits_of(body.value_type(arg));
-                    let fits = match op {
-                        UnaryOp::Ineg | UnaryOp::Bnot => true,
-                        UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Bitrev => bits >= 32,
-                        UnaryOp::Bswap => bits >= 16,
-                        _ => false,
-                    };
-                    if !fits {
-                        return unsupported("unary operation");
-                    }
-                }
-                InstData::Binary { op, args } => {
-                    let bits = bits_of(body.value_type(args[0]));
-                    let fits = match op {
-                        BinaryOp::Rotl | BinaryOp::Rotr | BinaryOp::Umulhi | BinaryOp::Smulhi => bits >= 32,
-                        _ => !op.is_float(),
-                    };
-                    if !fits {
-                        return unsupported("binary operation");
-                    }
-                }
-                InstData::Cast { op, .. } => {
-                    if !matches!(op, CastOp::Zext | CastOp::Sext | CastOp::Trunc | CastOp::Bitcast) {
-                        return unsupported("float conversion");
-                    }
-                }
-                InstData::Call { callee, .. } => {
-                    let sig = match callee {
-                        Callee::Direct(func) => &module.func(func).sig,
-                        Callee::Indirect(sig) => module.sig(sig),
-                    };
-                    signature_supported(sig, locs)?;
-                }
-                _ => return unsupported("instruction outside the template tier"),
-            }
-        }
-    }
-    Ok(())
+thread_local! {
+    static A64_COMPILER: std::cell::RefCell<Compiler> = std::cell::RefCell::new(Compiler::new());
+}
+
+pub fn compile_function(module: &Module, func: FuncId) -> Result<CompiledCode> {
+    A64_COMPILER.with(|cell| cell.borrow_mut().compile_function(module, func))
+}
+
+pub fn compile_function_borrowed<R>(module: &Module, func: FuncId, f: impl FnOnce(&[u8], &[CodeReloc]) -> R) -> Result<R> {
+    A64_COMPILER.with(|cell| {
+        let mut compiler = cell.borrow_mut();
+        compiler.compile_into(module, func)?;
+        Ok(f(&compiler.encoder.bytes, &compiler.reloc_buf))
+    })
 }
 
 #[derive(Default)]
@@ -162,8 +111,10 @@ pub struct Compiler {
     symbols: Vec<RelocTarget>,
     locs: Vec<ArgLoc>,
     cfi: Vec<(u32, Cfi)>,
+    reloc_buf: Vec<CodeReloc>,
     scratch: u32,
     frame: u32,
+    cached_a: Option<Value>,
 }
 
 impl Compiler {
@@ -171,20 +122,31 @@ impl Compiler {
         Compiler::default()
     }
 
-    pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Result<CompiledCode> {
+    #[inline(always)]
+    fn emit_word(&mut self, word: u32) {
+        self.encoder.bytes.extend_from_slice(&word.to_le_bytes());
+    }
+
+    pub fn compile_into(&mut self, module: &Module, func: FuncId) -> Result<()> {
         let function = module.func(func);
         let Some(body) = &function.body else {
             return unsupported("function without a body");
         };
+        if body.values.iter().any(|value| int_bits(value.ty).is_none()) {
+            return unsupported("a value outside the integer registers");
+        }
         let mut locs = std::mem::take(&mut self.locs);
-        let checked = signature_supported(&function.sig, &mut locs).and_then(|()| supported(module, body, &mut locs));
+        let checked = signature_supported(&function.sig, &mut locs);
         self.locs = locs;
         checked?;
         self.layout(body)?;
         self.encoder.reset();
+        self.encoder.bytes.reserve(body.insts.len().saturating_mul(20) + 64);
         self.symbols.clear();
         self.cfi.clear();
+        self.reloc_buf.clear();
         self.labels.clear();
+        self.cached_a = None;
         for _ in 0..body.blocks.len() {
             let label = self.encoder.label();
             self.labels.push(label);
@@ -200,27 +162,33 @@ impl Compiler {
         self.locs = locs;
         for block in &body.layout {
             self.encoder.bind(self.labels[block.index()]);
+            self.cached_a = None;
             for inst in &body.blocks[block.index()].insts {
                 self.inst(module, body, &function.sig, *inst)?;
             }
         }
         self.encoder.finish().map_err(|_| Unsupported { what: "encoding" })?;
-        let symbols = &self.symbols;
-        let relocs = self
-            .encoder
-            .relocs
-            .iter()
-            .map(|reloc| CodeReloc {
-                offset: reloc.offset,
-                kind: reloc.kind,
-                target: symbols[reloc.symbol.0 as usize],
-                addend: reloc.addend,
-            })
-            .collect();
+        if !self.encoder.relocs.is_empty() {
+            let symbols = &self.symbols;
+            self.reloc_buf.reserve(self.encoder.relocs.len());
+            for reloc in &self.encoder.relocs {
+                self.reloc_buf.push(CodeReloc {
+                    offset: reloc.offset,
+                    kind: reloc.kind,
+                    target: symbols[reloc.symbol.0 as usize],
+                    addend: reloc.addend,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Result<CompiledCode> {
+        self.compile_into(module, func)?;
         Ok(CompiledCode {
-            code: std::mem::take(&mut self.encoder.bytes),
-            relocs,
-            cfi: std::mem::take(&mut self.cfi),
+            code: self.encoder.bytes.clone(),
+            relocs: self.reloc_buf.clone(),
+            cfi: self.cfi.clone(),
             call_sites: Vec::new(),
             personality: None,
         })
@@ -371,51 +339,58 @@ impl Compiler {
         self.put(Inst::Ret { rn: Reg::LR })
     }
 
+    #[inline(always)]
     fn slot_mem(&mut self, op: MemOp, register: Reg, offset: u32) -> Result<()> {
         assert!(offset % 8 == 0 && u64::from(offset) <= FRAME_BYTES_MAX);
-        self.put(Inst::Mem {
-            op,
-            rt: register,
-            addr: Addr::Scaled { base: Reg::SP, offset },
-        })
+        let t = u32::from(register.number());
+        match op {
+            MemOp::LdrX => {
+                self.emit_word(0xf940_03e0 | ((offset >> 3) << 10) | t);
+                Ok(())
+            }
+            MemOp::StrX => {
+                self.emit_word(0xf900_03e0 | ((offset >> 3) << 10) | t);
+                Ok(())
+            }
+            _ => self.put(Inst::Mem {
+                op,
+                rt: register,
+                addr: Addr::Scaled { base: Reg::SP, offset },
+            }),
+        }
     }
 
+    #[inline(always)]
     fn store(&mut self, register: Reg, value: Value) -> Result<()> {
+        if register.number() == A {
+            self.cached_a = Some(value);
+        }
         self.slot_mem(MemOp::StrX, register, self.slots[value.index()])
     }
 
+    #[inline]
     fn mov_imm(&mut self, register: Reg, imm: u64) -> Result<()> {
+        let d = u32::from(register.number());
         if imm == 0 {
-            return self.put(Inst::MovWide {
-                op: MovOp::Movz,
-                size: Size::X,
-                rd: register,
-                imm16: 0,
-                shift: 0,
-            });
+            self.emit_word(0xd280_0000 | d);
+            return Ok(());
         }
-        if !imm < 1 << 16 {
-            return self.put(Inst::MovWide {
-                op: MovOp::Movn,
-                size: Size::X,
-                rd: register,
-                imm16: !imm as u16,
-                shift: 0,
-            });
+        if imm <= 0xffff {
+            self.emit_word(0xd280_0000 | ((imm as u32) << 5) | d);
+            return Ok(());
+        }
+        if !imm < (1 << 16) {
+            self.emit_word(0x9280_0000 | (((!imm) as u32) << 5) | d);
+            return Ok(());
         }
         let mut first = true;
-        for quarter in 0..4u8 {
-            let piece = (imm >> (16 * quarter)) as u16;
+        for quarter in 0..4u32 {
+            let piece = ((imm >> (16 * quarter)) & 0xffff) as u32;
             if piece == 0 {
                 continue;
             }
-            self.put(Inst::MovWide {
-                op: if first { MovOp::Movz } else { MovOp::Movk },
-                size: Size::X,
-                rd: register,
-                imm16: piece,
-                shift: quarter * 16,
-            })?;
+            let base = if first { 0xd280_0000 } else { 0xf280_0000 };
+            self.emit_word(base | (quarter << 21) | (piece << 5) | d);
             first = false;
         }
         Ok(())
@@ -473,8 +448,15 @@ impl Compiler {
         Ok(())
     }
 
+    #[inline]
     fn load(&mut self, module: &Module, body: &Body, register: Reg, value: Value) -> Result<()> {
         let value = body.resolve(value);
+        if register.number() == A {
+            if self.cached_a == Some(value) {
+                return Ok(());
+            }
+            self.cached_a = None;
+        }
         let defined = match body.values[value.index()].def {
             ValueDef::Result(inst, 0) => Some(body.insts[inst.index()]),
             _ => None,
@@ -489,6 +471,10 @@ impl Compiler {
                 let total = i64::from(self.stack_slots[slot.index()]) + i64::from(offset);
                 if total < 0 {
                     return unsupported("negative stack address");
+                }
+                if total <= 4095 {
+                    self.emit_word(0x9100_03e0 | ((total as u32) << 10) | u32::from(register.number()));
+                    return Ok(());
                 }
                 self.add_imm(AddOp::Add, register, Reg::SP, total as u64)
             }
@@ -589,6 +575,7 @@ impl Compiler {
                 self.slot_mem(MemOp::StrX, x(A), self.scratch + 8 * index as u32)?;
             }
             for (index, param) in params.iter().enumerate() {
+                self.cached_a = None;
                 self.slot_mem(MemOp::LdrX, x(A), self.scratch + 8 * index as u32)?;
                 self.store(x(A), *param)?;
             }
@@ -598,6 +585,7 @@ impl Compiler {
                 self.store(x(A), *param)?;
             }
         }
+        self.cached_a = None;
         Ok(())
     }
 
@@ -622,6 +610,10 @@ impl Compiler {
         };
         let skip = usize::from(matches!(callee, Callee::Indirect(_)));
         let mut locs = std::mem::take(&mut self.locs);
+        if let Err(err) = signature_supported(sig, &mut locs) {
+            self.locs = locs;
+            return Err(err);
+        }
         classify_ints(sig, &mut locs, false)?;
         for ((arg, param), loc) in args[skip..].iter().zip(&sig.params).zip(&locs) {
             let ArgLoc::Int(register) = *loc else {
@@ -653,6 +645,7 @@ impl Compiler {
             }
         }
         self.locs = locs;
+        self.cached_a = None;
         Ok(())
     }
 
@@ -660,6 +653,7 @@ impl Compiler {
         for (register, arg) in args.iter().enumerate() {
             self.load(module, body, x(register as u8), *arg)?;
         }
+        self.cached_a = None;
         self.reloc(Inst::Bl { offset: 0 }, RelocKind::A64Call26, RelocTarget::Extern(name), 0)
     }
 
@@ -670,206 +664,106 @@ impl Compiler {
             InstData::Iconst { .. } | InstData::StackAddr { .. } | InstData::FuncAddr { .. } | InstData::DataAddr { .. } => Ok(()),
             InstData::Unary { op, arg } => {
                 let ty = body.value_type(arg);
+                let bits = bits_of(ty);
+                let fits = match op {
+                    UnaryOp::Ineg | UnaryOp::Bnot => true,
+                    UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Bitrev => bits >= 32,
+                    UnaryOp::Bswap => bits >= 16,
+                    _ => false,
+                };
+                if !fits {
+                    return unsupported("unary operation");
+                }
                 let size = size_of(ty);
                 self.load(module, body, x(A), arg)?;
-                let inst = match op {
-                    UnaryOp::Ineg => Inst::AddShifted {
-                        op: AddOp::Sub,
-                        flags: false,
-                        size,
-                        rd: x(A),
-                        rn: Reg::ZR,
-                        rm: x(A),
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                    UnaryOp::Bnot => Inst::Logical {
-                        op: LogicOp::Orn,
-                        size,
-                        rd: x(A),
-                        rn: Reg::ZR,
-                        rm: x(A),
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    },
-                    UnaryOp::Clz => Inst::DataProc1 {
-                        op: Op1::Clz,
-                        size,
-                        rd: x(A),
-                        rn: x(A),
-                    },
-                    UnaryOp::Bitrev => Inst::DataProc1 {
-                        op: Op1::Rbit,
-                        size,
-                        rd: x(A),
-                        rn: x(A),
-                    },
+                self.cached_a = None;
+                let sf = size.sf() << 31;
+                match op {
+                    UnaryOp::Ineg => self.emit_word(0x4b00_03e0 | sf | (u32::from(A) << 16) | u32::from(A)),
+                    UnaryOp::Bnot => self.emit_word(0x2a20_03e0 | sf | (u32::from(A) << 16) | u32::from(A)),
+                    UnaryOp::Clz => self.emit_word(0x5ac0_1000 | sf | (u32::from(A) << 5) | u32::from(A)),
+                    UnaryOp::Bitrev => self.emit_word(0x5ac0_0000 | sf | (u32::from(A) << 5) | u32::from(A)),
                     UnaryOp::Ctz => {
-                        self.put(Inst::DataProc1 {
-                            op: Op1::Rbit,
-                            size,
-                            rd: x(A),
-                            rn: x(A),
-                        })?;
-                        Inst::DataProc1 {
-                            op: Op1::Clz,
-                            size,
-                            rd: x(A),
-                            rn: x(A),
-                        }
+                        self.emit_word(0x5ac0_0000 | sf | (u32::from(A) << 5) | u32::from(A));
+                        self.emit_word(0x5ac0_1000 | sf | (u32::from(A) << 5) | u32::from(A));
                     }
-                    UnaryOp::Bswap => Inst::DataProc1 {
-                        op: match bits_of(ty) {
-                            16 => Op1::Rev16,
-                            32 => Op1::Rev,
-                            _ => Op1::Rev,
-                        },
-                        size,
-                        rd: x(A),
-                        rn: x(A),
-                    },
-                    _ => unreachable!("checked unary operation"),
-                };
-                self.put(inst)?;
+                    UnaryOp::Bswap => {
+                        let opc = match bits {
+                            16 => 1u32,
+                            32 => 2,
+                            _ => 3,
+                        };
+                        self.emit_word(0x5ac0_0000 | sf | (opc << 10) | (u32::from(A) << 5) | u32::from(A));
+                    }
+                    _ => return unsupported("unary operation"),
+                }
                 self.store(x(A), result.expect("unary result"))
             }
             InstData::Binary { op, args } => {
                 let ty = body.value_type(args[0]);
                 let bits = bits_of(ty);
+                let fits = match op {
+                    BinaryOp::Rotl | BinaryOp::Rotr | BinaryOp::Umulhi | BinaryOp::Smulhi => bits >= 32,
+                    _ => !op.is_float(),
+                };
+                if !fits {
+                    return unsupported("binary operation");
+                }
                 let size = size_of(ty);
+                let sf = size.sf() << 31;
                 self.load(module, body, x(A), args[0])?;
                 self.load(module, body, x(B), args[1])?;
-                let three = |op2: Op2| Inst::DataProc2 {
-                    op: op2,
-                    size,
-                    rd: x(A),
-                    rn: x(A),
-                    rm: x(B),
-                };
+                self.cached_a = None;
+                let ab = (u32::from(B) << 16) | (u32::from(A) << 5) | u32::from(A);
                 match op {
-                    BinaryOp::Iadd | BinaryOp::Isub => self.put(Inst::AddShifted {
-                        op: if op == BinaryOp::Iadd { AddOp::Add } else { AddOp::Sub },
-                        flags: false,
-                        size,
-                        rd: x(A),
-                        rn: x(A),
-                        rm: x(B),
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    })?,
-                    BinaryOp::Imul => self.put(Inst::MulAdd {
-                        op: MulOp::Madd,
-                        size,
-                        rd: x(A),
-                        rn: x(A),
-                        rm: x(B),
-                        ra: Reg::ZR,
-                    })?,
-                    BinaryOp::Umulhi | BinaryOp::Smulhi if bits == 64 => self.put(Inst::MulAdd {
-                        op: if op == BinaryOp::Umulhi { MulOp::Umulh } else { MulOp::Smulh },
-                        size: Size::X,
-                        rd: x(A),
-                        rn: x(A),
-                        rm: x(B),
-                        ra: Reg::ZR,
-                    })?,
-                    BinaryOp::Umulhi | BinaryOp::Smulhi => {
-                        self.put(Inst::MulAdd {
-                            op: if op == BinaryOp::Umulhi { MulOp::Umaddl } else { MulOp::Smaddl },
-                            size: Size::X,
-                            rd: x(A),
-                            rn: x(A),
-                            rm: x(B),
-                            ra: Reg::ZR,
-                        })?;
-                        self.put(Inst::Bitfield {
-                            op: BitfieldOp::Ubfm,
-                            size: Size::X,
-                            rd: x(A),
-                            rn: x(A),
-                            immr: 32,
-                            imms: 63,
-                        })?
+                    BinaryOp::Iadd => self.emit_word(0x0b00_0000 | sf | ab),
+                    BinaryOp::Isub => self.emit_word(0x4b00_0000 | sf | ab),
+                    BinaryOp::Imul => self.emit_word(0x1b00_7c00 | sf | ab),
+                    BinaryOp::Band => self.emit_word(0x0a00_0000 | sf | ab),
+                    BinaryOp::Bor => self.emit_word(0x2a00_0000 | sf | ab),
+                    BinaryOp::Bxor => self.emit_word(0x4a00_0000 | sf | ab),
+                    BinaryOp::Umulhi | BinaryOp::Smulhi if bits == 64 => {
+                        let op31 = if op == BinaryOp::Umulhi { 6u32 } else { 2u32 };
+                        self.emit_word(0x9b00_7c00 | (op31 << 21) | ab);
                     }
-                    BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => self.put(Inst::Logical {
-                        op: match op {
-                            BinaryOp::Band => LogicOp::And,
-                            BinaryOp::Bor => LogicOp::Orr,
-                            _ => LogicOp::Eor,
-                        },
-                        size,
-                        rd: x(A),
-                        rn: x(A),
-                        rm: x(B),
-                        shift: Shift::Lsl,
-                        amount: 0,
-                    })?,
+                    BinaryOp::Umulhi | BinaryOp::Smulhi => {
+                        let op31 = if op == BinaryOp::Umulhi { 5u32 } else { 1u32 };
+                        self.emit_word(0x9b00_7c00 | (op31 << 21) | ab);
+                        self.emit_word(0xd360_fc00 | (u32::from(A) << 5) | u32::from(A));
+                    }
                     BinaryOp::Udiv | BinaryOp::Urem | BinaryOp::Sdiv | BinaryOp::Srem => {
                         let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
                         self.extend(x(A), ty, signed)?;
                         self.extend(x(B), ty, signed)?;
-                        let size = if bits == 64 || (signed && bits < 32) { Size::X } else { size };
-                        self.put(Inst::DataProc2 {
-                            op: if signed { Op2::Sdiv } else { Op2::Udiv },
-                            size,
-                            rd: x(C),
-                            rn: x(A),
-                            rm: x(B),
-                        })?;
+                        let div_sf = if bits == 64 || (signed && bits < 32) { 1u32 << 31 } else { sf };
+                        let div_op = if signed { 3u32 } else { 2u32 };
+                        self.emit_word(0x1ac0_0000 | div_sf | (u32::from(B) << 16) | (div_op << 10) | (u32::from(A) << 5) | u32::from(C));
                         if matches!(op, BinaryOp::Udiv | BinaryOp::Sdiv) {
-                            self.put(Inst::AddShifted {
-                                op: AddOp::Add,
-                                flags: false,
-                                size: Size::X,
-                                rd: x(A),
-                                rn: Reg::ZR,
-                                rm: x(C),
-                                shift: Shift::Lsl,
-                                amount: 0,
-                            })?;
+                            self.emit_word(0x8b00_03e0 | (u32::from(C) << 16) | u32::from(A));
                         } else {
-                            self.put(Inst::MulAdd {
-                                op: MulOp::Msub,
-                                size,
-                                rd: x(A),
-                                rn: x(C),
-                                rm: x(B),
-                                ra: x(A),
-                            })?;
+                            self.emit_word(
+                                0x1b00_8000 | div_sf | (u32::from(B) << 16) | (u32::from(A) << 10) | (u32::from(C) << 5) | u32::from(A),
+                            );
                         }
                     }
                     BinaryOp::Ishl => {
                         self.mask_amount(x(B), bits)?;
-                        self.put(three(Op2::Lslv))?;
+                        self.emit_word(0x1ac0_2000 | sf | ab);
                     }
                     BinaryOp::Ushr | BinaryOp::Sshr => {
                         let signed = op == BinaryOp::Sshr;
                         self.extend(x(A), ty, signed)?;
                         self.mask_amount(x(B), bits)?;
-                        let size = if bits < 32 { Size::X } else { size };
-                        self.put(Inst::DataProc2 {
-                            op: if signed { Op2::Asrv } else { Op2::Lsrv },
-                            size,
-                            rd: x(A),
-                            rn: x(A),
-                            rm: x(B),
-                        })?;
+                        let sh_sf = if bits < 32 { 1u32 << 31 } else { sf };
+                        let sh_op = if signed { 10u32 } else { 9u32 };
+                        self.emit_word(0x1ac0_0000 | sh_sf | (sh_op << 10) | ab);
                     }
-                    BinaryOp::Rotr => self.put(three(Op2::Rorv))?,
+                    BinaryOp::Rotr => self.emit_word(0x1ac0_2c00 | sf | ab),
                     BinaryOp::Rotl => {
-                        self.put(Inst::AddShifted {
-                            op: AddOp::Sub,
-                            flags: false,
-                            size,
-                            rd: x(B),
-                            rn: Reg::ZR,
-                            rm: x(B),
-                            shift: Shift::Lsl,
-                            amount: 0,
-                        })?;
-                        self.put(three(Op2::Rorv))?;
+                        self.emit_word(0x4b00_03e0 | sf | (u32::from(B) << 16) | u32::from(B));
+                        self.emit_word(0x1ac0_2c00 | sf | ab);
                     }
-                    _ => unreachable!("checked binary operation"),
+                    _ => return unsupported("binary operation"),
                 }
                 self.store(x(A), result.expect("binary result"))
             }
@@ -877,6 +771,7 @@ impl Compiler {
                 let ty = body.value_type(args[0]);
                 self.load(module, body, x(A), args[0])?;
                 self.load(module, body, x(B), args[1])?;
+                self.cached_a = None;
                 let signed = signed_cond(cond);
                 let size = if bits_of(ty) < 32 { Size::X } else { size_of(ty) };
                 if bits_of(ty) < 32 {
@@ -898,6 +793,7 @@ impl Compiler {
                 self.load(module, body, x(C), args[0])?;
                 self.load(module, body, x(A), args[1])?;
                 self.load(module, body, x(B), args[2])?;
+                self.cached_a = None;
                 self.test_bool(x(C))?;
                 self.put(Inst::CondSel {
                     op: CselOp::Csel,
@@ -910,8 +806,12 @@ impl Compiler {
                 self.store(x(A), result.expect("select result"))
             }
             InstData::Cast { op, arg, .. } => {
+                if !matches!(op, CastOp::Zext | CastOp::Sext | CastOp::Trunc | CastOp::Bitcast) {
+                    return unsupported("float conversion");
+                }
                 let from = body.value_type(arg);
                 self.load(module, body, x(A), arg)?;
+                self.cached_a = None;
                 match op {
                     CastOp::Zext => self.extend(x(A), from, false)?,
                     CastOp::Sext => self.extend(x(A), from, true)?,
@@ -921,6 +821,7 @@ impl Compiler {
             }
             InstData::Load { ty, offset, addr, .. } => {
                 self.load(module, body, x(A), addr)?;
+                self.cached_a = None;
                 let (op, bytes) = match bits_of(ty) {
                     8 => (MemOp::Ldrb, 1),
                     16 => (MemOp::Ldrh, 2),
@@ -967,6 +868,7 @@ impl Compiler {
                 let data = &body.jump_tables[table.index()];
                 for (value, dest) in &data.cases {
                     self.load(module, body, x(A), arg)?;
+                    self.cached_a = None;
                     self.extend(x(A), ty, false)?;
                     let bits = bits_of(ty);
                     let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
@@ -991,7 +893,7 @@ impl Compiler {
                 self.epilogue()
             }
             InstData::Unreachable | InstData::Trap => self.put(Inst::Brk { imm: 1 }),
-            _ => unreachable!("checked instruction"),
+            _ => unsupported("instruction outside the template tier"),
         }
     }
 }

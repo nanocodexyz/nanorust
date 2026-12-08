@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod eh;
 pub mod elf;
+pub mod index_cache;
 mod mem;
 mod runtime;
 pub(crate) mod table;
@@ -19,7 +20,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use trampoline::{
     CallFrame, ENTRY_STUB_BYTES, LAZY_STUB_BYTES, PLT_STUB_BYTES, TIER_GATE_STUB_BYTES, cached_invoke_trampoline,
@@ -38,6 +39,26 @@ const FLOAT_ARG_REGS: usize = 8;
 const RETURNS_MAX: usize = 2;
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+static STRICT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_strict_mode(enabled: bool) {
+    STRICT_OVERRIDE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+pub fn strict_mode() -> bool {
+    match STRICT_OVERRIDE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            static ENV_STRICT: OnceLock<bool> = OnceLock::new();
+            *ENV_STRICT.get_or_init(|| {
+                std::env::var("NANORUST_JIT_STRICT")
+                    .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+                    .unwrap_or(false)
+            })
+        }
+    }
+}
 
 thread_local! {
     static LAST_JIT_ERROR: RefCell<Option<JitError>> = const { RefCell::new(None) };
@@ -450,7 +471,7 @@ fn compile_and_install(
     let (code_addr, tier) = match mode {
         CompileMode::Lazy | CompileMode::Patch => {
             let mut direct_addr: Option<Result<usize, JitError>> = None;
-            let hit = {
+            let tpl_res = {
                 let EngineState {
                     module,
                     arena,
@@ -472,9 +493,8 @@ fn compile_and_install(
                         scratch_relocs.extend_from_slice(relocs);
                     }
                 })
-                .is_ok()
             };
-            if hit {
+            if tpl_res.is_ok() {
                 state.template_hits += 1;
                 if let Some(addr_res) = direct_addr {
                     (addr_res?, Tier::Template)
@@ -487,6 +507,17 @@ fn compile_and_install(
                     (addr_res?, Tier::Template)
                 }
             } else {
+                if let Err(unsupported) = tpl_res
+                    && strict_mode()
+                {
+                    panic!(
+                        "NANORUST_JIT_STRICT: template tier rejected function `{}` (func_id={}, insts={}): {}",
+                        state.module.funcs[index].name,
+                        index,
+                        state.module.funcs[index].body.as_ref().map_or(0, |b| b.insts.len()),
+                        unsupported.what,
+                    );
+                }
                 let code = state
                     .x86
                     .get_or_insert_with(X86Compiler::new)

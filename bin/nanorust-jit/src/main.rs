@@ -3,6 +3,7 @@ mod cases;
 mod testcmd;
 mod testverify;
 mod verify_ext;
+mod worker;
 
 use cases::{GeneratedCase, generate_op_coverage_cases, generate_random_module};
 use nanorust_interp::{BasicHost, Interp};
@@ -363,6 +364,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     println!("{}", testverify::verify_elf_tests()?);
     println!("{}", testverify::verify_rust_unwind()?);
     println!("{}", testverify::verify_elf_real_world()?);
+    println!("{}", testverify::verify_real_crate_runner_and_index()?);
     Ok(())
 }
 
@@ -403,7 +405,9 @@ fn main() -> ExitCode {
         Some("bench") => cmd_bench(&args[1..]),
         Some("test-bench") => testverify::bench_test_loop().map(|out| println!("{out}")),
         Some("test") => testcmd::cmd_test(&args[1..]),
-        _ => Err("usage: nanorust-jit <run|run-ir|run-elf|test|test-bench|verify|bench> ...".to_string()),
+        Some("run-tests") => testcmd::cmd_run_tests(&args[1..]),
+        Some("worker") => worker::cmd_worker(&args[1..]),
+        _ => Err("usage: nanorust-jit <run|run-ir|run-elf|test|run-tests|worker|test-bench|verify|bench> ...".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
