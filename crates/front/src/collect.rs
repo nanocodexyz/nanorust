@@ -276,13 +276,22 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
         let Some(body) = src.children(fn_node).into_iter().find(|&c| src.kind(c) == N::Block) else {
             return;
         };
-        let mut stack = vec![body];
+        let mut stack = Vec::with_capacity(64);
+        stack.push(body);
         let mut out = Vec::new();
         while let Some(cur) = stack.pop() {
             for child in src.children(cur) {
                 let ck = src.kind(child);
                 match ck {
-                    N::ItemStruct | N::ItemEnum | N::ItemUnion | N::ItemImpl | N::ItemFn | N::ItemStatic | N::ItemConst => {
+                    N::ItemStruct
+                    | N::ItemEnum
+                    | N::ItemUnion
+                    | N::ItemImpl
+                    | N::ItemFn
+                    | N::ItemStatic
+                    | N::ItemConst
+                    | N::ItemType
+                    | N::ItemExternBlock => {
                         if cfg_off(&src, items.cfg.as_deref(), child) {
                             continue;
                         }
@@ -292,15 +301,23 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                             N::ItemFn => Some(T::KwFn),
                             N::ItemStatic => Some(T::KwStatic),
                             N::ItemConst => Some(T::KwConst),
+                            N::ItemType => Some(T::KwType),
                             _ => None,
                         };
-                        let name = kw.and_then(|k| src.keyword_ident(child, k)).map(|tok| src.ident(tok).to_string());
+                        let name = if ck == N::ItemUnion {
+                            (src.lo(child)..src.hi(child))
+                                .find(|&t| src.tok(t) == T::Ident && src.text(t) == "union")
+                                .and_then(|t| (t + 1..src.hi(child)).find(|&u| src.tok(u).is_ident_like()))
+                                .map(|tok| src.ident(tok).to_string())
+                        } else {
+                            kw.and_then(|k| src.keyword_ident(child, k)).map(|tok| src.ident(tok).to_string())
+                        };
                         out.push((child, ck, name));
                     }
-                    N::Block | N::StmtItem | N::ExprBlock | N::ExprIf | N::ExprMatch | N::ExprLoop | N::ExprWhile | N::ExprFor => {
+                    N::ItemTrait | N::ItemMod | N::ItemUse | N::ItemMacroRules | N::ItemMacro => {}
+                    _ => {
                         stack.push(child);
                     }
-                    _ => {}
                 }
             }
         }
@@ -330,6 +347,7 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                         && !src.has_token(node, T::OpenBrace, 64);
                     if tuple_like || unit {
                         world.def_ctor_fn[def as usize] = tuple_like;
+                        scope.push((name, def, false));
                     }
                 }
                 if kind == N::ItemEnum {
@@ -432,6 +450,46 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                 scope.push((sym, def, false));
                 collected_defs.push(def);
                 items.pending.push((def, file));
+            }
+            N::ItemType => {
+                let Some(name_str) = name_opt else { continue };
+                let sym = world.syms.intern(&name_str);
+                let def = world.add_def(DefKind::TyAlias, sym, module, node);
+                items.def_file.insert(def, file);
+                items.body_item_defs.insert(node, def);
+                scope.push((sym, def, true));
+                collected_defs.push(def);
+                items.pending.push((def, file));
+            }
+            N::ItemExternBlock => {
+                let members: Vec<(u32, N, Option<String>, Option<String>)> = {
+                    let src = items.files[file as usize].src();
+                    src.children(node)
+                        .into_iter()
+                        .filter(|child| matches!(src.kind(*child), N::ItemFn | N::ItemStatic))
+                        .filter(|child| !cfg_off(&src, items.cfg.as_deref(), *child))
+                        .map(|child| {
+                            let ck = src.kind(child);
+                            let kw = if ck == N::ItemFn { T::KwFn } else { T::KwStatic };
+                            let cname = src.keyword_ident(child, kw).map(|token| src.ident(token).to_string());
+                            let link_name = cname.as_deref().and_then(|n| link_symbol_name(&src, child, n));
+                            (child, ck, cname, link_name)
+                        })
+                        .collect()
+                };
+                for (child, ck, cname, link_name) in members {
+                    let Some(cname) = cname else { continue };
+                    let sym = world.syms.intern(&cname);
+                    let dk = if ck == N::ItemFn { DefKind::Fn } else { DefKind::Static };
+                    let def = world.add_def(dk, sym, module, child);
+                    items.def_file.insert(def, file);
+                    items.body_item_defs.insert(child, def);
+                    world.foreign_defs.insert(def);
+                    world.extern_symbols.insert(def, link_name.unwrap_or(cname));
+                    scope.push((sym, def, false));
+                    collected_defs.push(def);
+                    items.pending.push((def, file));
+                }
             }
             _ => {}
         }
@@ -1285,6 +1343,30 @@ impl TyCx<'_> {
                         if segs.len() == 2 {
                             let assoc_name = seg_name(&src, segs[1]);
                             let assoc_sym = world.syms.intern(assoc_name);
+                            let mut resolved_impl_ty: Option<Ty> = None;
+                            let mut ambiguous = false;
+                            for (&imp, &imp_self) in &world.impl_self {
+                                if imp_self == self.self_ty
+                                    && let Some(&assoc_def) = world.impl_items.get(&(imp, assoc_sym))
+                                    && world.kind(assoc_def) == DefKind::AssocTy
+                                {
+                                    let t = world.def_ty[assoc_def as usize];
+                                    if !t.is_none() && t != Tys::ERROR {
+                                        if let Some(prev) = resolved_impl_ty {
+                                            if prev != t {
+                                                ambiguous = true;
+                                            }
+                                        } else {
+                                            resolved_impl_ty = Some(t);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(t) = resolved_impl_ty
+                                && !ambiguous
+                            {
+                                return Ok(t);
+                            }
                             if let Some(&assoc_def) = world
                                 .trait_items
                                 .iter()
@@ -1516,6 +1598,11 @@ impl TyCx<'_> {
     }
 }
 
+fn collect_strict() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var_os("NANORUST_FRONT_STRICT").is_some_and(|v| v == "1" || v == "true"))
+}
+
 pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
     let mut pending = std::mem::take(&mut items.pending);
     pending.sort();
@@ -1650,17 +1737,26 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
             try_eval_const_def(world, items, def, file);
         }
     }
-    for pass in 0..2 {
+    for pass in 0..3 {
         for (def, file) in &pending {
             let kind = world.kind(*def);
             if kind == DefKind::TyAlias {
                 continue;
             }
-            let impl_pass = kind == DefKind::Impl;
-            if (pass == 0) != impl_pass {
+            let want = match pass {
+                0 => kind == DefKind::Impl,
+                1 => kind == DefKind::AssocTy,
+                _ => !matches!(kind, DefKind::Impl | DefKind::AssocTy),
+            };
+            if !want {
                 continue;
             }
             if let Err(error) = lower_signature(world, items, *def, *file) {
+                if collect_strict() {
+                    let path = items.files.get(*file as usize).map(|f| f.path.as_str()).unwrap_or("<unknown>");
+                    let item = world.name(*def);
+                    panic!("NANORUST_FRONT_STRICT collect failure in {path} item {item}: {error:?}");
+                }
                 items.signature_errors.push((*def, error));
                 world.def_ty[*def as usize] = if matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
                     Tys::ERROR
@@ -2493,6 +2589,62 @@ pub fn eval_const_with_self(
                     }
                 }
             }
+            if segs.len() >= 2 && seg_name(&src, segs[segs.len() - 2]) == "Duration" {
+                let method = seg_name(&src, segs[segs.len() - 1]);
+                let secs_nanos = match (method, children.len()) {
+                    ("from_secs", 2) => {
+                        let ConstVal::Int(s) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
+                            return None;
+                        };
+                        Some((s as u64, 0u32))
+                    }
+                    ("from_millis", 2) => {
+                        let ConstVal::Int(ms) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
+                            return None;
+                        };
+                        Some(((ms / 1000) as u64, ((ms % 1000) * 1_000_000) as u32))
+                    }
+                    ("from_micros", 2) => {
+                        let ConstVal::Int(us) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
+                            return None;
+                        };
+                        Some(((us / 1_000_000) as u64, ((us % 1_000_000) * 1_000) as u32))
+                    }
+                    ("from_nanos", 2) => {
+                        let ConstVal::Int(ns) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
+                            return None;
+                        };
+                        Some(((ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32))
+                    }
+                    ("from_mins", 2) => {
+                        let ConstVal::Int(m) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
+                            return None;
+                        };
+                        Some(((m * 60) as u64, 0u32))
+                    }
+                    ("from_hours", 2) => {
+                        let ConstVal::Int(h) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
+                            return None;
+                        };
+                        Some(((h * 3600) as u64, 0u32))
+                    }
+                    ("new", 3) => {
+                        let ConstVal::Int(s) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
+                            return None;
+                        };
+                        let ConstVal::Int(ns) = eval_const_with_self(world, items, file, module, self_ty, children[2], depth + 1)? else {
+                            return None;
+                        };
+                        Some((s.wrapping_add(ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32))
+                    }
+                    _ => None,
+                };
+                if let Some((secs, nanos)) = secs_nanos
+                    && let Some(val) = const_duration_val(world, secs, nanos)
+                {
+                    return Some(val);
+                }
+            }
             if segs.len() >= 2 && children.len() == 2 {
                 let method = seg_name(&src, segs[segs.len() - 1]);
                 let owner = seg_name(&src, segs[segs.len() - 2]);
@@ -2618,6 +2770,38 @@ pub fn eval_const_with_self(
         }
         _ => None,
     }
+}
+
+fn wrap_const_int_for_ty(world: &mut World, ty: Ty, value: u128, depth: u8) -> Option<ConstVal> {
+    if depth > 8 {
+        return None;
+    }
+    let k = world.tys.kind(ty);
+    if k.is_int() {
+        return Some(ConstVal::Int(value));
+    }
+    if k == K::Adt {
+        let def = world.tys.a(ty);
+        world.load_adt(def);
+        if world.kind(def) == DefKind::Struct && world.def_fields[def as usize].len() == 1 {
+            let inner_ty = world.def_fields[def as usize][0].ty;
+            let inner = wrap_const_int_for_ty(world, inner_ty, value, depth + 1)?;
+            return Some(ConstVal::Struct(def, vec![inner]));
+        }
+    }
+    None
+}
+
+fn const_duration_val(world: &mut World, secs: u64, nanos: u32) -> Option<ConstVal> {
+    let dur_def = world.path_def("core::time::Duration")?;
+    world.load_adt(dur_def);
+    let fields = world.def_fields[dur_def as usize].clone();
+    if fields.len() != 2 {
+        return None;
+    }
+    let f0 = wrap_const_int_for_ty(world, fields[0].ty, u128::from(secs), 0)?;
+    let f1 = wrap_const_int_for_ty(world, fields[1].ty, u128::from(nanos), 0)?;
+    Some(ConstVal::Struct(dur_def, vec![f0, f1]))
 }
 
 fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty: Ty, src: &Src, path: u32, types_ns: bool) -> Option<u32> {
@@ -3536,12 +3720,21 @@ fn lower_param_ty(
     extra_proj: &mut Vec<(Ty, u32, u32, Ty)>,
 ) -> R<Ty> {
     match src.kind(node) {
+        N::TyParen => {
+            let Some(&inner) = src.children(node).first() else {
+                return cx.lower_ty(world, node);
+            };
+            lower_param_ty(world, cx, src, def, inner, extra_bounds, extra_proj)
+        }
         N::TyImplTrait => {
             let index = world.def_params[def as usize];
             world.def_params[def as usize] = index + 1;
             let param_ty = world.tys.param(index);
             for child in src.children(node) {
                 if src.kind(child) != N::TraitBound {
+                    continue;
+                }
+                if src.tok(src.lo(child)) == T::Question {
                     continue;
                 }
                 let Some(path) = src.children(child).into_iter().find(|c| src.kind(*c) == N::Path) else {
@@ -3560,9 +3753,14 @@ fn lower_param_ty(
             let Some(&inner_node) = children.last() else {
                 return cx.lower_ty(world, node);
             };
-            if src.kind(inner_node) == N::TyImplTrait {
+            let mut probe = inner_node;
+            while src.kind(probe) == N::TyParen {
+                let Some(&next) = src.children(probe).first() else { break };
+                probe = next;
+            }
+            if src.kind(probe) == N::TyImplTrait {
                 let mutable = (src.lo(node)..src.lo(inner_node)).any(|t| src.tok(t) == T::KwMut);
-                let inner = lower_param_ty(world, cx, src, def, inner_node, extra_bounds, extra_proj)?;
+                let inner = lower_param_ty(world, cx, src, def, probe, extra_bounds, extra_proj)?;
                 return Ok(world.tys.reference(inner, mutable));
             }
             cx.lower_ty(world, node)

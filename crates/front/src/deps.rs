@@ -17,6 +17,11 @@ type DefProjection = (u128, String, Vec<Ty>, Ty);
 
 pub(crate) type ScopeTraitMethods = Rc<FastMap<u32, Vec<(u32, u32)>>>;
 
+fn deps_strict() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var_os("NANORUST_FRONT_STRICT").is_some_and(|v| v == "1" || v == "true"))
+}
+
 #[derive(Default)]
 pub struct Ext {
     pub recs: Vec<Record<'static>>,
@@ -1094,24 +1099,27 @@ impl World {
     }
 
     pub fn dyn_principal_trait(&mut self, dyn_id: u32) -> Option<(u32, Vec<Ty>)> {
-        let preds = self.ext.dyn_preds.get(dyn_id as usize)?.clone();
-        let auto_hashes: Vec<u128> = ["send", "sync", "unpin", "freeze", "sized"]
-            .iter()
-            .filter_map(|k| self.ext.lang.get(*k).copied())
-            .collect();
-        for (pkind, pdef_hash, pargs, _) in preds {
-            if pkind != 0 {
+        let auto_hashes = [
+            self.ext.lang.get("send").copied(),
+            self.ext.lang.get("sync").copied(),
+            self.ext.lang.get("unpin").copied(),
+            self.ext.lang.get("freeze").copied(),
+            self.ext.lang.get("sized").copied(),
+        ];
+        let mut found: Option<(u128, Vec<Ty>)> = None;
+        for (pkind, pdef_hash, pargs, _) in self.ext.dyn_preds.get(dyn_id as usize)? {
+            if *pkind != 0 || auto_hashes.contains(&Some(*pdef_hash)) {
                 continue;
             }
-            if auto_hashes.contains(&pdef_hash) {
-                continue;
-            }
-            if let Some(def) = self.def_for_hash(pdef_hash) {
-                return Some((def, pargs));
-            }
-            if (pdef_hash as usize) < self.def_kind.len() && self.def_kind[pdef_hash as usize] == DefKind::Trait {
-                return Some((pdef_hash as u32, pargs));
-            }
+            found = Some((*pdef_hash, pargs.clone()));
+            break;
+        }
+        let (pdef_hash, pargs) = found?;
+        if let Some(def) = self.def_for_hash(pdef_hash) {
+            return Some((def, pargs));
+        }
+        if (pdef_hash as usize) < self.def_kind.len() && self.def_kind[pdef_hash as usize] == DefKind::Trait {
+            return Some((pdef_hash as u32, pargs));
         }
         None
     }
@@ -1189,6 +1197,69 @@ impl World {
             }
         }
         methods
+    }
+
+    pub fn supertraits(&mut self, trait_def: u32, args: &[Ty]) -> Vec<(u32, Vec<Ty>)> {
+        let mut out: Vec<(u32, Vec<Ty>)> = Vec::new();
+        let mut queue: Vec<(u32, Vec<Ty>)> = vec![(trait_def, args.to_vec())];
+        let mut head = 0usize;
+        while head < queue.len() && out.len() < 32 {
+            let (cur, cur_args) = queue[head].clone();
+            head += 1;
+            if let Some(local_bounds) = self.bounds.get(&cur).cloned() {
+                for (bty, super_def, bargs) in local_bounds {
+                    if bty == self.tys.param(0) && super_def != cur {
+                        let mut sargs = Vec::with_capacity(bargs.len() + 1);
+                        sargs.push(cur_args.first().copied().unwrap_or(Ty::NONE));
+                        for a in bargs {
+                            sargs.push(self.tys.subst(a, &cur_args));
+                        }
+                        if !out.iter().any(|(d, _)| *d == super_def) {
+                            out.push((super_def, sargs.clone()));
+                            queue.push((super_def, sargs));
+                        }
+                    }
+                }
+            }
+            let Some(&(rec_id, row)) = self.ext.def_src.get(&cur) else {
+                continue;
+            };
+            let rec = self.ext.recs[rec_id as usize];
+            let generics = rec.def_generics(row);
+            if generics == NONE {
+                continue;
+            }
+            let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+            let self_param = self.tys.param(0);
+            for item in preds {
+                let (_, pid) = untag(item);
+                let pid = pid as usize;
+                if rec.u8(S::PredKind, pid) != schema::Pred::Trait as u8 {
+                    continue;
+                }
+                let pdef_row = rec.u32(S::PredDef, pid);
+                if pdef_row == NONE {
+                    continue;
+                }
+                let pdef_hash = rec.def_hash(pdef_row);
+                let Some(super_def) = self.def_for_hash(pdef_hash) else {
+                    continue;
+                };
+                if super_def == cur || out.iter().any(|(d, _)| *d == super_def) {
+                    continue;
+                }
+                let Some(pargs) = self.rec_args(rec_id, rec.u32(S::PredList, pid)) else {
+                    continue;
+                };
+                if pargs.first().copied() != Some(self_param) {
+                    continue;
+                }
+                let sargs: Vec<Ty> = pargs.iter().map(|&a| self.tys.subst(a, &cur_args)).collect();
+                out.push((super_def, sargs.clone()));
+                queue.push((super_def, sargs));
+            }
+        }
+        out
     }
 
     pub fn ext_fn_bound(&mut self, def: u32, param_ty: Ty) -> Option<(crate::world::ClosureKind, Vec<Ty>, Ty)> {
@@ -1335,12 +1406,35 @@ impl World {
             K::F32 => tag(5, 1),
             K::F64 => tag(5, 2),
             K::Str => tag(6, 0),
-            K::Array => tag(7, 0),
+            K::Array | K::ArrayConst => tag(7, 0),
             K::Slice => tag(9, 0),
             K::Ptr => tag(10, 0),
             K::PtrMut => tag(10, 1),
             K::Ref => tag(11, 0),
             K::RefMut => tag(11, 1),
+            K::FnPtr => tag(12, self.tys.args_of(ty).len() as u128),
+            K::Dyn => {
+                let dyn_id = self.tys.a(ty) as usize;
+                let auto_hashes = [
+                    self.ext.lang.get("send").copied(),
+                    self.ext.lang.get("sync").copied(),
+                    self.ext.lang.get("unpin").copied(),
+                    self.ext.lang.get("freeze").copied(),
+                    self.ext.lang.get("sized").copied(),
+                ];
+                let principal = self.ext.dyn_preds.get(dyn_id).and_then(|preds| {
+                    preds
+                        .iter()
+                        .find(|(pkind, pdef_hash, _, _)| *pkind == 0 && !auto_hashes.contains(&Some(*pdef_hash)))
+                        .map(|(_, h, _, _)| *h)
+                });
+                match principal {
+                    Some(h) => tag(14, h as u64 as u128),
+                    None => tag(15, 0),
+                }
+            }
+            K::Never => tag(16, 0),
+            K::Tuple => tag(17, self.tys.args_of(ty).len() as u128),
             _ => return None,
         })
     }
@@ -1449,7 +1543,7 @@ impl World {
         rc
     }
 
-    fn trait_candidates_keyed(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>, blanket: bool) -> Rc<[TraitCandidate]> {
+    pub(crate) fn trait_candidates_keyed(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>, blanket: bool) -> Rc<[TraitCandidate]> {
         self.sync_ext_caches();
         let simple_key = if blanket {
             if trait_filter.is_none() {
@@ -2469,44 +2563,51 @@ impl World {
         if found.is_empty() && !self.ext.recs.is_empty() {
             let trait_hash = *self.def_hash.get(&trait_def)?;
             let mut ext_found: Vec<(u32, Vec<Ty>, Vec<Ty>, bool)> = Vec::new();
-            let candidates = self.trait_candidates(self_ty, &name, Some(trait_hash));
-            for candidate in candidates.iter() {
-                let mut binds = Vec::new();
-                if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {
-                    continue;
+            let mut binds = Vec::with_capacity(8);
+            for blanket in [false, true] {
+                if blanket && !ext_found.is_empty() {
+                    break;
                 }
-                if candidate.trait_args.len() != trait_args.len()
-                    || !candidate
-                        .trait_args
-                        .iter()
-                        .zip(trait_args)
-                        .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
-                {
-                    continue;
-                }
-                let (rec_id, row) = candidate.impl_rec;
-                let impl_row = self.ext.recs[rec_id as usize].u32(S::ImplDef, row as usize);
-                if candidate.from_trait {
+                let candidates = self.trait_candidates_keyed(self_ty, &name, Some(trait_hash), blanket);
+                for candidate in candidates.iter() {
+                    binds.clear();
+                    if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {
+                        continue;
+                    }
+                    if candidate.trait_args.len() != trait_args.len()
+                        || !candidate
+                            .trait_args
+                            .iter()
+                            .zip(trait_args)
+                            .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+                    {
+                        continue;
+                    }
+                    let (rec_id, row) = candidate.impl_rec;
+                    let impl_row = self.ext.recs[rec_id as usize].u32(S::ImplDef, row as usize);
+                    if candidate.from_trait {
+                        if !self.fill_impl_binds(rec_id, impl_row, candidate.impl_def, &mut binds)
+                            || self.impl_disqualified_sized(rec_id, impl_row, &binds)
+                        {
+                            continue;
+                        }
+                        ext_found.push((method, args.to_vec(), candidate.trait_args.clone(), true));
+                        continue;
+                    }
+                    let count = self.def_params[candidate.impl_def as usize] as usize;
+                    if binds.len() > count {
+                        continue;
+                    }
                     if !self.fill_impl_binds(rec_id, impl_row, candidate.impl_def, &mut binds)
                         || self.impl_disqualified_sized(rec_id, impl_row, &binds)
                     {
                         continue;
                     }
-                    ext_found.push((method, args.to_vec(), candidate.trait_args.clone(), true));
-                    continue;
+                    let mut all = Vec::with_capacity(binds.len() + own.len());
+                    all.extend_from_slice(&binds);
+                    all.extend_from_slice(own);
+                    ext_found.push((candidate.method, all, candidate.trait_args.clone(), false));
                 }
-                let count = self.def_params[candidate.impl_def as usize] as usize;
-                if binds.len() > count {
-                    continue;
-                }
-                if !self.fill_impl_binds(rec_id, impl_row, candidate.impl_def, &mut binds)
-                    || self.impl_disqualified_sized(rec_id, impl_row, &binds)
-                {
-                    continue;
-                }
-                let mut all = binds;
-                all.extend_from_slice(own);
-                ext_found.push((candidate.method, all, candidate.trait_args.clone(), false));
             }
             let mut dedup: Vec<(u32, Vec<Ty>, Vec<Ty>, bool)> = Vec::new();
             for item in ext_found {
@@ -2525,11 +2626,11 @@ impl World {
                             return false;
                         }
                         let i_matches_j = dedup[i].2.len() == dedup[j].2.len() && {
-                            let mut b = Vec::new();
+                            let mut b = Vec::with_capacity(8);
                             dedup[i].2.iter().zip(&dedup[j].2).all(|(p, c)| self.match_ty(*p, *c, &mut b))
                         };
                         let j_matches_i = dedup[j].2.len() == dedup[i].2.len() && {
-                            let mut b = Vec::new();
+                            let mut b = Vec::with_capacity(8);
                             dedup[j].2.iter().zip(&dedup[i].2).all(|(p, c)| self.match_ty(*p, *c, &mut b))
                         };
                         i_matches_j && !j_matches_i
@@ -2553,6 +2654,14 @@ impl World {
             }
         }
         if found.len() != 1 {
+            if deps_strict() {
+                panic!(
+                    "NANORUST_FRONT_STRICT deps resolve_trait_call failed: trait={} method={} candidates={}",
+                    self.name(trait_def),
+                    name,
+                    found.len()
+                );
+            }
             return None;
         }
         found.pop()
