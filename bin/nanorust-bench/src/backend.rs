@@ -59,6 +59,14 @@ impl Counter {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     fn open() -> Counter {
         use std::os::fd::FromRawFd;
+
+        const PERF_ATTR_WORDS: usize = 16;
+        const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+        const PERF_EXCLUDE_KERNEL: u64 = 1 << 5;
+        const PERF_EXCLUDE_HV: u64 = 1 << 6;
+        const PERF_EVENT_OPEN_SYSCALL: i64 = 298;
+        const PERF_FLAG_FD_CLOEXEC: u64 = 8;
+
         let mut attr = [0u64; PERF_ATTR_WORDS];
         attr[0] = (PERF_ATTR_WORDS as u64 * 8) << 32;
         attr[1] = PERF_COUNT_HW_INSTRUCTIONS;
@@ -99,13 +107,6 @@ impl Counter {
         }
     }
 }
-
-pub const PERF_ATTR_WORDS: usize = 16;
-pub const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
-pub const PERF_EXCLUDE_KERNEL: u64 = 1 << 5;
-pub const PERF_EXCLUDE_HV: u64 = 1 << 6;
-pub const PERF_EVENT_OPEN_SYSCALL: i64 = 298;
-pub const PERF_FLAG_FD_CLOEXEC: u64 = 8;
 
 #[derive(Clone, Copy, Default)]
 struct Round {

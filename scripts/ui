@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def require_tool(*names):
+    for name in names:
+        path = shutil.which(name)
+        if path:
+            return str(Path(path).absolute())
+    sys.exit(f"scripts/ui: put {' or '.join(names)} on PATH")
+
+
+def main():
+    lit = require_tool("lit", "llvm-lit")
+    filecheck = require_tool("FileCheck")
+    objdump = require_tool("llvm-objdump")
+    rustup = require_tool("rustup")
+    cargo = require_tool("cargo")
+    rustc = subprocess.check_output([rustup, "which", "rustc"], cwd=ROOT, text=True).strip()
+
+    command = [
+        cargo, "build", "--release", "--locked", "--message-format=json-render-diagnostics",
+        "-p", "nanorust-ir-cli", "-p", "rustc_codegen_nanorust",
+    ]
+    messages = subprocess.check_output(command, cwd=ROOT, text=True)
+    artifacts = {}
+    for line in messages.splitlines():
+        message = json.loads(line)
+        if message["reason"] != "compiler-artifact":
+            continue
+        target = message["target"]["name"]
+        if target == "nanorust-ir" and message["executable"]:
+            artifacts["ir"] = message["executable"]
+        if target == "rustc_codegen_nanorust":
+            for path in message["filenames"]:
+                if Path(path).suffix in (".so", ".dylib", ".dll"):
+                    artifacts["backend"] = path
+    if artifacts.keys() != {"ir", "backend"}:
+        sys.exit("scripts/ui: Cargo did not report the nanorust-ir executable and rustc backend")
+
+    with TemporaryDirectory(prefix="nanorust-ui-") as temp:
+        params = dict(artifacts, rustc=rustc, filecheck=filecheck, objdump=objdump, exec_root=temp)
+        options = [f"-D{name}={value}" for name, value in params.items()]
+        return subprocess.call([lit, "-sv", *options, *sys.argv[1:], str(ROOT / "tests/ui")])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

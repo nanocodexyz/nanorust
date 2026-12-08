@@ -1,0 +1,8 @@
+; RUN: not %nanorust-ir opt "%s" 2>&1 | %FileCheck "%s"
+
+; CHECK: invalid input IR: f0 {{inst[0-9]+}}: TypeMismatch {{.*}}expected: I64, found: I32
+func f0 "wrong_return_type" export default c () -> (i64) {
+block0:
+    v0 = iconst.i32 1
+    return v0
+}

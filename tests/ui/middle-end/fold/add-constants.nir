@@ -1,0 +1,14 @@
+; RUN: %nanorust-ir opt --pass fold "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "answer"
+; CHECK-NOT: iadd
+; CHECK: [[ANSWER:v[0-9]+]] = iconst.i64 42
+; CHECK-NEXT: return [[ANSWER]]
+func f0 "answer" export default c () -> (i64) {
+block0:
+    v0 = iconst.i64 40
+    v1 = iconst.i64 2
+    v2 = iadd.i64 v0, v1
+    return v2
+}

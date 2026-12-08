@@ -13,16 +13,21 @@ Compile every Rust repository of github.com/nanocodexyz, and the crates they dep
 - Output is a pure function of input: the same IR and target give the same object bytes on every run, thread count and machine. No HashMap iteration, addresses, clocks or environment reach emitted bytes.
 - Every crate except the plugin, the driver and the binaries under `bin/` reads no clock, randomness, environment, network or disk.
 - A construct the backend cannot compile yet is a typed `Unsupported` naming it, never a miscompile. The driver then builds that crate with LLVM and says so in one line.
-- No code comments, doc comments or unit tests. The simulator is the test suite.
+- No code comments, doc comments or unit tests. Use the simulator and lit UI tests.
 
 ## Simulator
 
 - `bin/nanorust-sim` is deterministic: every run is a seed, and a failure replays with `--seed N`. It generates IR modules and whole Rust programs from the seed and checks that every way of running them agrees: the IR interpreter, our machine code, rustc with LLVM (debug and release) and Forge (github.com/0xtlt/forge) when installed.
 - A new invariant comes with a `Canary` (a planted bug placed where the code it guards lives, switched on by `--canary NAME`) that `--canaries` shows the simulator catches.
 
+## UI tests
+
+- Run `scripts/ui` to build the test tools and run lit. Filter by directory with `scripts/ui --filter 'middle-end/'`.
+- Put tests under `tests/ui/frontend/`, `tests/ui/middle-end/` or `tests/ui/codegen/` according to the layer they check. Keep FileCheck patterns focused on the behavior under test. See [tests/ui/README.md](tests/ui/README.md).
+
 ## Checks
 
-- `scripts/check` is the gate: fmt, clippy with warnings denied, a release build, a sim sweep and every canary.
+- `scripts/check` runs fmt, clippy with warnings denied, a release build, the lit UI suite, a sim sweep and every canary.
 - Back performance claims with `bin/nanorust-bench` numbers measured on the current head, and put them in the commit message.
 
 ## Git and swarms

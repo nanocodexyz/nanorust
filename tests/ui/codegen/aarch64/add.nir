@@ -1,0 +1,16 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s" --check-prefixes=ELF,CODE
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s" --check-prefixes=MACHO,CODE
+
+; ELF: file format elf64-littleaarch64
+; ELF-LABEL: <add_words>:
+; MACHO: file format mach-o arm64
+; MACHO-LABEL: <_add_words>:
+; CODE: add x0, x0, x1
+; CODE: ret
+func f0 "add_words" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iadd.i64 v0, v1
+    return v2
+}

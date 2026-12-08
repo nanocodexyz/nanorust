@@ -1,0 +1,63 @@
+use nanorust_backend::{OptLevel, Target};
+use nanorust_ir::{Module, parse_module, print_module, verify_module};
+use nanorust_opt::Pass;
+use std::error::Error;
+use std::fs;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: nanorust-ir opt [--pass PASS] INPUT.nir\n       nanorust-ir codegen TARGET INPUT.nir OUTPUT.o";
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("nanorust-ir: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+    match args {
+        [command, input] if command == "opt" => optimize(input, None),
+        [command, flag, pass, input] if command == "opt" && flag == "--pass" => {
+            let pass = Pass::from_name(pass).ok_or_else(|| format!("unknown optimization pass: {pass}"))?;
+            optimize(input, Some(pass))
+        }
+        [command, target, input, output] if command == "codegen" => codegen(target, input, output),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn read_module(input: &str) -> Result<Module, Box<dyn Error>> {
+    let text = fs::read_to_string(input).map_err(|error| format!("{input}: {error}"))?;
+    Ok(parse_module(&text).map_err(|error| format!("{input}: {error}"))?)
+}
+
+fn optimize(input: &str, pass: Option<Pass>) -> Result<(), Box<dyn Error>> {
+    let mut module = read_module(input)?;
+    verify_module(&module).map_err(|error| format!("invalid input IR: {error}"))?;
+    if let Some(pass) = pass {
+        nanorust_opt::run_pass(&mut module, pass);
+    } else {
+        nanorust_opt::optimize(&mut module);
+    }
+    verify_module(&module).map_err(|error| format!("invalid optimized IR: {error}"))?;
+    print!("{}", print_module(&module));
+    Ok(())
+}
+
+fn codegen(target: &str, input: &str, output: &str) -> Result<(), Box<dyn Error>> {
+    let target = match target {
+        "x86_64-unknown-linux-gnu" => Target::X86_64Linux,
+        "aarch64-unknown-linux-gnu" => Target::Aarch64Linux,
+        "aarch64-apple-darwin" => Target::Aarch64Darwin,
+        _ => return Err(format!("unsupported target: {target}").into()),
+    };
+    let module = read_module(input)?;
+    nanorust_backend::set_full_tier(true);
+    let object = nanorust_backend::compile_module(&module, target, OptLevel::None)?;
+    fs::write(output, object).map_err(|error| format!("{output}: {error}"))?;
+    Ok(())
+}

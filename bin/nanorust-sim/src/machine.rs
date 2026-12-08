@@ -969,6 +969,10 @@ pub fn check_pinned_stencils(seed: u64, work: &Path, stats: &mut Stats) -> Resul
     if !seed.is_multiple_of(PINNED_SEED_STRIDE) {
         return Ok(());
     }
+    if !pinned_stencils_available() {
+        stats.skipped.insert("pinned stencils: no x86-64 execution available".to_string());
+        return Ok(());
+    }
     let shapes = pinned_shapes();
     let mut state = seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1;
     let mut next = || {
@@ -1064,10 +1068,12 @@ pub fn check_pinned_stencils(seed: u64, work: &Path, stats: &mut Stats) -> Resul
     let dir = work.join(format!("pinned-{seed}"));
     std::fs::create_dir_all(&dir).map_err(|error| violation(Check::Encodings, "Harness", seed, format!("mkdir: {error}")))?;
     let mut source = String::from("#include <stdint.h>\n#include <stdio.h>\n__asm__(\".text\\n\"\n");
+    let symbol_prefix = if cfg!(target_os = "macos") { "_" } else { "" };
     for (name, code, _, _, _, _) in &cases {
+        let symbol = format!("{symbol_prefix}{name}");
         let bytes: Vec<String> = code.iter().map(|byte| format!("{byte}")).collect();
         source.push_str(&format!(
-            "\".p2align 4\\n.globl {name}\\n{name}:\\n.byte {}\\n\"\n",
+            "\".p2align 4\\n.globl {symbol}\\n{symbol}:\\n.byte {}\\n\"\n",
             bytes.join(",")
         ));
     }
@@ -1099,6 +1105,9 @@ fn run_pinned(seed: u64, dir: &Path, source: &str, cases: &[PinnedCase], stats: 
         .map_err(|error| violation(Check::Encodings, "Harness", seed, format!("write: {error}")))?;
     let mut link = Command::new("cc");
     link.current_dir(dir).args(["-O0", "-o", "pinned", "pinned.c"]);
+    if cfg!(target_os = "macos") {
+        link.args(["-arch", "x86_64"]);
+    }
     let linked = run_command(&mut link, Duration::from_secs(TOOL_TIMEOUT_SECONDS))
         .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
     if linked.status != "exit 0" {
@@ -1147,4 +1156,22 @@ fn run_pinned(seed: u64, dir: &Path, source: &str, cases: &[PinnedCase], stats: 
         stats.encoded += 1;
     }
     Ok(())
+}
+
+fn pinned_stencils_available() -> bool {
+    if cfg!(target_arch = "x86_64") {
+        return true;
+    }
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("/usr/bin/arch")
+            .args(["-x86_64", "/usr/bin/true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
 }

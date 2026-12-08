@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 cargo fmt --all --check
 cargo clippy --release --workspace --all-targets -- -D warnings
 cargo build --release --workspace
+scripts/ui
 if [ -x bin/nanorust-sim/sweep.sh ]; then
   bin/nanorust-sim/sweep.sh "${SWEEP_SEEDS:-200}"
 fi
