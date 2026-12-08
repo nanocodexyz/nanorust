@@ -1,7 +1,7 @@
 use crate::encode::Encoder;
 use crate::inst::{
-    ALU_OPS, AluOp, BIT_COUNT_OPS, DoubleShiftOp, ExtendFrom, FLOAT_PREDICATES, Inst, LOGIC_OPS, Label, Mem, SHIFT_OPS, SSE_OPS, Scale,
-    Symbol, SymbolAccess, UNARY_OPS,
+    ALU_OPS, AluOp, BIT_COUNT_OPS, BitImmOp, DoubleShiftOp, ExtendFrom, FLOAT_PREDICATES, Inst, LOGIC_OPS, Label, Mem, SHIFT_OPS, SSE_OPS,
+    Scale, Symbol, SymbolAccess, UNARY_OPS,
 };
 use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
 
@@ -178,7 +178,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             dst: gpr(rng),
             src: gpr(rng),
         },
-        7 => match rng.below(3) {
+        7 => match rng.below(4) {
             0 => Inst::TestRI {
                 width,
                 dst: gpr(rng),
@@ -189,10 +189,25 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 dst: mem(rng),
                 imm: imm(rng, width),
             },
-            _ => {
+            2 => {
                 let w = if rng.below(2) == 0 { Width::W64 } else { Width::W32 };
                 let bit = rng.below(if w == Width::W64 { 64 } else { 32 }) as u8;
                 Inst::BtRI {
+                    width: w,
+                    dst: gpr(rng),
+                    bit,
+                }
+            }
+            _ => {
+                let w = if rng.below(2) == 0 { Width::W64 } else { Width::W32 };
+                let bit = rng.below(if w == Width::W64 { 64 } else { 32 }) as u8;
+                let op = match rng.below(3) {
+                    0 => BitImmOp::Bts,
+                    1 => BitImmOp::Btr,
+                    _ => BitImmOp::Btc,
+                };
+                Inst::BitRI {
+                    op,
                     width: w,
                     dst: gpr(rng),
                     bit,

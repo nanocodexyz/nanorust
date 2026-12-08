@@ -53,6 +53,13 @@ impl Mem {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum BitImmOp {
+    Bts,
+    Btr,
+    Btc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum AluOp {
     Add,
     Or,
@@ -215,6 +222,12 @@ pub enum Inst {
         imm: i32,
     },
     BtRI {
+        width: Width,
+        dst: Gpr,
+        bit: u8,
+    },
+    BitRI {
+        op: BitImmOp,
         width: Width,
         dst: Gpr,
         bit: u8,

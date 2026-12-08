@@ -1,4 +1,4 @@
-use crate::inst::{AluOp, BitCountOp, DoubleShiftOp, ExtendFrom, Inst, LogicOp, Mem, ShiftOp, SseOp, UnaryOp};
+use crate::inst::{AluOp, BitCountOp, BitImmOp, DoubleShiftOp, ExtendFrom, Inst, LogicOp, Mem, ShiftOp, SseOp, UnaryOp};
 use crate::regs::{Gpr, Precision, Width};
 use std::fmt::{self, Write};
 
@@ -158,6 +158,14 @@ impl fmt::Display for Inst {
             Inst::TestRI { width, dst, imm } => write!(f, "test {}, {}", gpr(dst, width), imm_text(width, imm as i64)),
             Inst::TestMI { width, dst, imm } => write!(f, "test {}, {}", mem(&dst, width), imm_text(width, imm as i64)),
             Inst::BtRI { width, dst, bit } => write!(f, "bt {}, {}", gpr(dst, width), bit),
+            Inst::BitRI { op, width, dst, bit } => {
+                let name = match op {
+                    BitImmOp::Bts => "bts",
+                    BitImmOp::Btr => "btr",
+                    BitImmOp::Btc => "btc",
+                };
+                write!(f, "{} {}, {}", name, gpr(dst, width), bit)
+            }
             Inst::MovRR { width, dst, src } => write!(f, "mov {}, {}", gpr(dst, width), gpr(src, width)),
             Inst::MovRI { width, dst, imm } => match width {
                 Width::W64 if (0..=u32::MAX as i64).contains(&imm) => write!(f, "mov {}, {}", gpr(dst, Width::W32), imm),

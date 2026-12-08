@@ -1,4 +1,6 @@
-use crate::inst::{AluOp, BitCountOp, DoubleShiftOp, ExtendFrom, Inst, Label, LogicOp, Mem, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp};
+use crate::inst::{
+    AluOp, BitCountOp, BitImmOp, DoubleShiftOp, ExtendFrom, Inst, Label, LogicOp, Mem, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
+};
 use crate::regs::{Cond, Gpr, Precision, Width};
 
 pub const LABEL_UNBOUND: u32 = u32::MAX;
@@ -66,6 +68,7 @@ struct Branch {
 struct AlignPoint {
     at: u32,
     align_bytes: u32,
+    max_pad: u32,
     fill: u8,
     pad_bytes: u32,
 }
@@ -219,14 +222,18 @@ impl Encoder {
     }
 
     pub fn pad_to(&mut self, align_bytes: u32) {
-        self.align_point(align_bytes, FILL_TRAP);
+        self.align_point(align_bytes, u32::MAX, FILL_TRAP);
     }
 
     pub fn align_code(&mut self, align_bytes: u32) {
-        self.align_point(align_bytes, FILL_NOP);
+        self.align_point(align_bytes, u32::MAX, FILL_NOP);
     }
 
-    fn align_point(&mut self, align_bytes: u32, fill: u8) {
+    pub fn align_code_max(&mut self, align_bytes: u32, max_pad: u32) {
+        self.align_point(align_bytes, max_pad, FILL_NOP);
+    }
+
+    fn align_point(&mut self, align_bytes: u32, max_pad: u32, fill: u8) {
         assert!(!self.finished);
         assert!(align_bytes.is_power_of_two());
         if align_bytes <= 1 {
@@ -237,11 +244,13 @@ impl Encoder {
             && last.at == at
         {
             last.align_bytes = last.align_bytes.max(align_bytes);
+            last.max_pad = last.max_pad.max(max_pad);
             return;
         }
         self.aligns.push(AlignPoint {
             at,
             align_bytes,
+            max_pad,
             fill,
             pad_bytes: 0,
         });
@@ -461,6 +470,7 @@ impl Encoder {
             Inst::TestRI { width, dst, imm } => self.test_ri(width, dst, imm),
             Inst::TestMI { width, dst, imm } => self.test_mi(width, &dst, imm),
             Inst::BtRI { width, dst, bit } => self.bt_ri(width, dst, bit),
+            Inst::BitRI { op, width, dst, bit } => self.bit_ri(op, width, dst, bit),
             Inst::MovRR { width, dst, src } => {
                 let force = width == Width::W8 && (dst.needs_rex_as_byte() || src.needs_rex_as_byte());
                 let opcode = byte_opcode(width, 0x89);
@@ -1076,6 +1086,17 @@ impl Encoder {
         self.put(bit & if width == Width::W64 { 63 } else { 31 });
     }
 
+    fn bit_ri(&mut self, op: BitImmOp, width: Width, dst: Gpr, bit: u8) {
+        assert!(matches!(width, Width::W32 | Width::W64));
+        let ext = match op {
+            BitImmOp::Bts => 5,
+            BitImmOp::Btr => 6,
+            BitImmOp::Btc => 7,
+        };
+        self.op_rr(&[], width == Width::W64, &[0x0f, 0xba], ext, dst.number(), false);
+        self.put(bit & if width == Width::W64 { 63 } else { 31 });
+    }
+
     fn mov_ri(&mut self, width: Width, dst: Gpr, imm: i64) {
         match width {
             Width::W8 | Width::W16 | Width::W32 => {
@@ -1144,7 +1165,8 @@ impl Encoder {
                 branch_cursor += 1;
             }
             let at = align.at - self.removed_before[branch_cursor] + added;
-            let pad_bytes = at.next_multiple_of(align.align_bytes) - at;
+            let raw_pad = at.next_multiple_of(align.align_bytes) - at;
+            let pad_bytes = if raw_pad <= align.max_pad { raw_pad } else { 0 };
             self.aligns[index].pad_bytes = pad_bytes;
             added += pad_bytes;
             self.added_through.push(added);

@@ -405,11 +405,11 @@ pub struct LowerScratch {
     vals: Vec<Option<Vals>>,
     use_counts: Vec<u32>,
     incoming: Vec<u32>,
-    block_ids: Vec<u32>,
+    pub(crate) block_ids: Vec<u32>,
     forwarded: Vec<bool>,
     pub block_positions: Vec<u32>,
     pending_edges: Vec<(u32, u32, nanorust_ir::BlockCall)>,
-    regs: Vec<VReg>,
+    pub(crate) regs: Vec<VReg>,
     pub(crate) allow_tail_calls: bool,
     pub(crate) arg_locs: Vec<ArgLoc>,
     pub(crate) call_moves: Vec<(Reg, VReg, RegClass)>,
@@ -483,6 +483,7 @@ pub struct Lower<'a> {
     pub outgoing_bytes: u32,
     pub outgoing_align: u32,
     pub has_landing_pads: bool,
+    pub stack_addr_escapes: bool,
     pub features: u64,
     inst_index: usize,
     current_block: u32,
@@ -538,6 +539,7 @@ impl<'a> Lower<'a> {
             outgoing_bytes: 0,
             outgoing_align: 16,
             has_landing_pads: false,
+            stack_addr_escapes: false,
             features: function.target_features,
             inst_index: 0,
             current_block: BLOCK_NONE,
@@ -620,6 +622,18 @@ impl<'a> Lower<'a> {
         for &(addr, _) in &addresses {
             let resolved = body.resolve(addr);
             lower.s.address_uses[resolved.index()] += 1;
+        }
+        if !body.slots.is_empty() {
+            for (idx, data) in body.insts.iter().enumerate() {
+                if matches!(data, InstData::StackAddr { .. }) {
+                    let val = body.inst_results(Inst(idx as u32))[0];
+                    let resolved = body.resolve(val);
+                    if lower.s.use_counts[resolved.index()] != lower.s.address_uses[resolved.index()] {
+                        lower.stack_addr_escapes = true;
+                        break;
+                    }
+                }
+            }
         }
         let mut any_overflow = false;
         for &(addr, offset) in &addresses {
@@ -1626,7 +1640,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn uses_machine_params(&self, block: Block) -> bool {
+    pub(crate) fn uses_machine_params(&self, block: Block) -> bool {
         self.s.incoming[block.index()] > 1 && !self.body.blocks[block.index()].params.is_empty()
     }
 
@@ -2362,6 +2376,11 @@ impl<'a> Lower<'a> {
         };
         let ty = self.value_type(args[0]);
         if !ty.is_int() || ty == Type::I128 || (self.imm32_of(args[0]).is_some() && self.imm32_of(args[1]).is_some()) {
+            return false;
+        }
+        if matches!(ty, Type::I64 | Type::Ptr)
+            && (self.const_of(args[0]) == Some(1u128 << 63) || self.const_of(args[1]) == Some(1u128 << 63))
+        {
             return false;
         }
         if self.folded_load_of(args[0]).is_some() || self.folded_load_of(args[1]).is_some() {

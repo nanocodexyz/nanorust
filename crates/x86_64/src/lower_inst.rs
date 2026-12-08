@@ -272,11 +272,48 @@ impl Lower<'_> {
         if ty == Type::I128 {
             return self.emit_icmp_wide(cond, args);
         }
-        let (cond, args) = if self.imm32_of(args[1]).is_none() && self.imm32_of(args[0]).is_some() {
+        let (cond, args) = if self.const_of(args[1]).is_none() && self.const_of(args[0]).is_some() {
             (swap_int_cond(cond), [args[1], args[0]])
         } else {
             (cond, args)
         };
+        if let Some(raw) = self.const_of(args[1]) {
+            let bits = ty.bits();
+            let mask = ty.mask();
+            let c = raw & mask;
+            let sign_bit = 1u128 << (bits - 1);
+            let smax = sign_bit - 1;
+            let zero_cond = match cond {
+                IntCC::Ugt if c == smax => Some(Cond::S),
+                IntCC::Uge if c == sign_bit => Some(Cond::S),
+                IntCC::Sle if c == mask => Some(Cond::S),
+                IntCC::Ule if c == smax => Some(Cond::Ns),
+                IntCC::Ult if c == sign_bit => Some(Cond::Ns),
+                IntCC::Sgt if c == mask => Some(Cond::Ns),
+                IntCC::Ult if c == 1 => Some(Cond::E),
+                IntCC::Ule if c == 0 => Some(Cond::E),
+                IntCC::Uge if c == 1 => Some(Cond::Ne),
+                IntCC::Ugt if c == 0 => Some(Cond::Ne),
+                IntCC::Slt if c == 1 => Some(Cond::Le),
+                IntCC::Sge if c == 1 => Some(Cond::G),
+                _ => None,
+            };
+            if let Some(cc) = zero_cond {
+                let width = int_width(ty);
+                if let Some((offset, addr)) = self.folded_load_of(args[0]) {
+                    let src = self.amode(addr, offset)?;
+                    self.push(MInst::CmpMemImm { width, dst: src, imm: 0 });
+                    return Ok(cc);
+                }
+                let left = self.get_one(args[0])?;
+                self.push(MInst::Test {
+                    width,
+                    left: virt(left),
+                    right: virt(left),
+                });
+                return Ok(cc);
+            }
+        }
         let width = int_width(ty);
         let folded_left = self.folded_load_of(args[0]).is_some();
         if folded_left || self.folded_load_of(args[1]).is_some() {
@@ -400,25 +437,7 @@ impl Lower<'_> {
         Ok(int_cond(cond))
     }
 
-    fn lower_brif(&mut self, cond: Value, then_dest: nanorust_ir::BlockCall, else_dest: nanorust_ir::BlockCall) -> Lowered<()> {
-        let taken = self.block_target(then_dest, false)?;
-        let not_taken = self.block_target(else_dest, false)?;
-        let deferred = std::mem::take(&mut self.s.deferred_sunk);
-        if let Some((value, flag)) = self.pending_flag.take() {
-            assert!(value == self.body.resolve(cond), "a deferred flag feeds the next branch");
-            for &inst in &deferred {
-                self.lower_sunk_add(inst)?;
-            }
-            self.s.deferred_sunk = deferred;
-            self.s.deferred_sunk.clear();
-            self.push(MInst::Jcc {
-                cond: flag,
-                taken,
-                not_taken,
-            });
-            self.end();
-            return Ok(());
-        }
+    fn emit_brif_flag(&mut self, cond: Value) -> Lowered<Cond> {
         let fused = match self.defining(cond) {
             Some(InstData::Icmp { cond: code, args }) if self.use_count(cond) == 1 && self.fused_here(cond) => Some((*code, *args)),
             _ => None,
@@ -520,6 +539,148 @@ impl Lower<'_> {
                 }
             }
         };
+        Ok(flag)
+    }
+
+    fn try_lower_brif_select(
+        &mut self,
+        cond: Value,
+        then_dest: nanorust_ir::BlockCall,
+        else_dest: nanorust_ir::BlockCall,
+    ) -> Lowered<bool> {
+        let tc = self.body.block_call(then_dest);
+        let ec = self.body.block_call(else_dest);
+        if tc.block != ec.block {
+            return Ok(false);
+        }
+        let target = tc.block;
+        let target_id = self.s.block_ids[target.index()];
+        if !self.uses_machine_params(target) {
+            self.s.func.edge(target_id, &[]);
+            self.push(MInst::Jmp { target: target_id });
+            self.end();
+            return Ok(true);
+        }
+        let params = self.body.block_params(target);
+        let t_args = self.body.list(tc.args);
+        let e_args = self.body.list(ec.args);
+        if t_args.len() != e_args.len() || t_args.len() != params.len() {
+            return Ok(false);
+        }
+        let mut diffs = [(0usize, Type::I64, Value(0), Value(0)); 2];
+        let mut diff_count = 0usize;
+        for i in 0..t_args.len() {
+            let ta = self.body.resolve(t_args[i]);
+            let ea = self.body.resolve(e_args[i]);
+            if ta == ea {
+                continue;
+            }
+            let ty = self.value_type(params[i]);
+            if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr) || diff_count >= 2 {
+                return Ok(false);
+            }
+            diffs[diff_count] = (i, ty, ta, ea);
+            diff_count += 1;
+        }
+        if diff_count == 0 {
+            let target_id = self.block_target(then_dest, true)?;
+            self.push(MInst::Jmp { target: target_id });
+            self.end();
+            return Ok(true);
+        }
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Setcc(bool),
+            Cmov(VReg, VReg, Width),
+        }
+        let mut modes = [Mode::Setcc(false); 2];
+        for k in 0..diff_count {
+            let (_, ty, ta, ea) = diffs[k];
+            let tc_val = self.const_of(ta).map(|v| v & ty.mask());
+            let ec_val = self.const_of(ea).map(|v| v & ty.mask());
+            modes[k] = match (tc_val, ec_val) {
+                (Some(1), Some(0)) => Mode::Setcc(false),
+                (Some(0), Some(1)) => Mode::Setcc(true),
+                _ => {
+                    let t_reg = self.get_one(ta)?;
+                    let e_reg = self.get_one(ea)?;
+                    let cw = if matches!(ty, Type::I64 | Type::Ptr) {
+                        Width::W64
+                    } else {
+                        Width::W32
+                    };
+                    Mode::Cmov(t_reg, e_reg, cw)
+                }
+            };
+        }
+        let flag = self.emit_brif_flag(cond)?;
+        let mut outs = [VReg(0); 2];
+        for k in 0..diff_count {
+            let out = self.int();
+            match modes[k] {
+                Mode::Setcc(inv) => {
+                    let cc = if inv { flag.invert() } else { flag };
+                    self.push(MInst::Setcc { cond: cc, dst: virt(out) });
+                    self.push(MInst::Extend {
+                        signed: false,
+                        from: Width::W8,
+                        to: Width::W32,
+                        dst: virt(out),
+                        src: virt(out),
+                    });
+                }
+                Mode::Cmov(t_reg, e_reg, cw) => {
+                    self.copy(RegClass::Int, out, e_reg);
+                    self.push(MInst::Cmov {
+                        cond: flag,
+                        width: cw,
+                        dst: virt(out),
+                        src: virt(t_reg),
+                    });
+                }
+            }
+            outs[k] = out;
+        }
+        let mut arg_regs = std::mem::take(&mut self.s.regs);
+        arg_regs.clear();
+        for (i, &ta) in t_args.iter().enumerate() {
+            if let Some(k) = (0..diff_count).find(|&k| diffs[k].0 == i) {
+                arg_regs.push(outs[k]);
+            } else {
+                let vals = self.get(ta)?;
+                vals.push_into(&mut arg_regs);
+            }
+        }
+        self.s.func.edge(target_id, &arg_regs);
+        self.s.regs = arg_regs;
+        self.push(MInst::Jmp { target: target_id });
+        self.end();
+        Ok(true)
+    }
+
+    fn lower_brif(&mut self, cond: Value, then_dest: nanorust_ir::BlockCall, else_dest: nanorust_ir::BlockCall) -> Lowered<()> {
+        if self.pending_flag.is_none() && self.s.deferred_sunk.is_empty() && self.try_lower_brif_select(cond, then_dest, else_dest)? {
+            return Ok(());
+        }
+        let taken = self.block_target(then_dest, false)?;
+        let not_taken = self.block_target(else_dest, false)?;
+        let deferred = std::mem::take(&mut self.s.deferred_sunk);
+        if let Some((value, flag)) = self.pending_flag.take() {
+            assert!(value == self.body.resolve(cond), "a deferred flag feeds the next branch");
+            for &inst in &deferred {
+                self.lower_sunk_add(inst)?;
+            }
+            self.s.deferred_sunk = deferred;
+            self.s.deferred_sunk.clear();
+            self.push(MInst::Jcc {
+                cond: flag,
+                taken,
+                not_taken,
+            });
+            self.end();
+            return Ok(());
+        }
+        let flag = self.emit_brif_flag(cond)?;
         for &inst in &deferred {
             self.lower_sunk_add(inst)?;
         }
@@ -997,7 +1158,7 @@ impl Lower<'_> {
         assert!(args.len() == arg_locs.len());
         let mut moves = std::mem::take(&mut self.s.call_moves);
         moves.clear();
-        let mut direct: [(Gpr, DirectArg); 6] = [(Gpr::Rdi, DirectArg::Imm(0)); 6];
+        let mut direct: [(Gpr, DirectArg); 10] = [(Gpr::Rdi, DirectArg::Imm(0)); 10];
         let mut direct_len = 0usize;
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(arg_locs.iter()).enumerate() {
@@ -1203,9 +1364,10 @@ impl Lower<'_> {
         args: &[Value],
         ret_args: &[Value],
     ) -> Lowered<bool> {
-        if !self.body.slots.is_empty()
+        if self.stack_addr_escapes
             || self.sig.variadic.is_some()
             || self.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret)
+            || self.sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. }))
         {
             return Ok(false);
         }
@@ -1245,7 +1407,7 @@ impl Lower<'_> {
         assert!(args.len() == arg_locs.len());
         let mut moves = std::mem::take(&mut self.s.call_moves);
         moves.clear();
-        let mut direct: [(Gpr, DirectArg); 6] = [(Gpr::Rdi, DirectArg::Imm(0)); 6];
+        let mut direct: [(Gpr, DirectArg); 10] = [(Gpr::Rdi, DirectArg::Imm(0)); 10];
         let mut direct_len = 0usize;
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(arg_locs.iter()).enumerate() {

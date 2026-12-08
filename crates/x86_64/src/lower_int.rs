@@ -1,5 +1,4 @@
-use crate::inst::Scale;
-use crate::inst::{AluOp, DoubleShiftOp, ShiftOp, UnaryOp as XUnary};
+use crate::inst::{AluOp, BitImmOp, DoubleShiftOp, Scale, ShiftOp, UnaryOp as XUnary};
 use crate::lower::{Lower, Lowered, Vals, int_width, op_width, unsupported};
 use crate::minst::{Amode, MInst, gpr_reg};
 use crate::regs::{Cond, Gpr, Width};
@@ -9,6 +8,16 @@ use nanorust_sim_core::{Canary, armed};
 
 fn virt(reg: VReg) -> Reg {
     Reg::Virtual(reg)
+}
+
+fn bit_imm_for(op: BinaryOp, imm: u64) -> Option<(BitImmOp, u8)> {
+    match op {
+        BinaryOp::Iadd | BinaryOp::Isub if imm == (1u64 << 63) => Some((BitImmOp::Btc, 63)),
+        BinaryOp::Bxor if imm.is_power_of_two() && imm.trailing_zeros() >= 31 => Some((BitImmOp::Btc, imm.trailing_zeros() as u8)),
+        BinaryOp::Bor if imm.is_power_of_two() && imm.trailing_zeros() >= 31 => Some((BitImmOp::Bts, imm.trailing_zeros() as u8)),
+        BinaryOp::Band if (!imm).is_power_of_two() && (!imm).trailing_zeros() >= 31 => Some((BitImmOp::Btr, (!imm).trailing_zeros() as u8)),
+        _ => None,
+    }
 }
 
 fn alu_of(op: BinaryOp) -> Option<AluOp> {
@@ -52,6 +61,55 @@ impl Lower<'_> {
                 },
             );
             return Ok(());
+        }
+        if op_width(ty) == Width::W64
+            && matches!(
+                op,
+                BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bxor | BinaryOp::Bor | BinaryOp::Band
+            )
+        {
+            let comm = matches!(op, BinaryOp::Iadd | BinaryOp::Bxor | BinaryOp::Bor | BinaryOp::Band);
+            let matched = self
+                .const_of(args[1])
+                .and_then(|c| bit_imm_for(op, c as u64).map(|(bop, bit)| (args[0], bop, bit, false)))
+                .or_else(|| {
+                    if comm {
+                        self.const_of(args[0])
+                            .and_then(|c| bit_imm_for(op, c as u64).map(|(bop, bit)| (args[1], bop, bit, false)))
+                    } else if op == BinaryOp::Isub && self.const_of(args[0]) == Some(1u128 << 63) {
+                        Some((args[1], BitImmOp::Btc, 63, true))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((other, bop, bit, negate)) = matched {
+                if let Some((offset, addr)) = self.folded_load_of(other) {
+                    let src = self.amode(addr, offset)?;
+                    self.push(MInst::Load {
+                        width: Width::W64,
+                        extend: crate::minst::Extend::None,
+                        dst: virt(dst),
+                        src,
+                    });
+                } else {
+                    let src = self.get_one(other)?;
+                    self.copy(RegClass::Int, dst, src);
+                }
+                if negate {
+                    self.push(MInst::Unary {
+                        op: XUnary::Neg,
+                        width: Width::W64,
+                        dst: virt(dst),
+                    });
+                }
+                self.push(MInst::BitImm {
+                    op: bop,
+                    width: Width::W64,
+                    dst: virt(dst),
+                    bit,
+                });
+                return Ok(());
+            }
         }
         if let Some(alu) = alu_of(op) {
             let commutative = alu != AluOp::Sub;

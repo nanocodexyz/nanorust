@@ -1,4 +1,6 @@
-use crate::inst::{AluOp, BitCountOp, DoubleShiftOp, FloatPredicate, Label, LogicOp, Scale, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp};
+use crate::inst::{
+    AluOp, BitCountOp, BitImmOp, DoubleShiftOp, FloatPredicate, Label, LogicOp, Scale, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
+};
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegClass};
 
@@ -126,6 +128,12 @@ pub enum MInst {
     BtImm {
         width: Width,
         left: Reg,
+        bit: u8,
+    },
+    BitImm {
+        op: BitImmOp,
+        width: Width,
+        dst: Reg,
         bit: u8,
     },
     Copy {
@@ -461,6 +469,7 @@ impl MInst {
                 f(right, Use);
             }
             MInst::TestImm { left, .. } | MInst::BtImm { left, .. } => f(left, Use),
+            MInst::BitImm { dst, .. } => f(dst, Mod),
             MInst::TestMemImm { dst, .. } => dst.visit(f),
             MInst::Copy { dst, src, .. } => {
                 f(src, Use);
