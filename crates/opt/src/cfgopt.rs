@@ -824,35 +824,73 @@ fn substitute(body: &Body, block: Block, args: &[Value], incoming: &[Value]) -> 
         .collect()
 }
 
-fn values_used_elsewhere(body: &Body, blocks: &[Block]) -> Vec<bool> {
-    let mut owner = vec![u32::MAX; body.values.len()];
-    let mut has_any = false;
-    for block in blocks {
-        for param in &body.blocks[block.index()].params {
-            owner[param.index()] = block.0;
-            has_any = true;
+struct UsedElsewhereScratch {
+    owner: Vec<u32>,
+    stamp: Vec<u32>,
+    epoch: u32,
+}
+
+impl UsedElsewhereScratch {
+    const fn new() -> Self {
+        Self {
+            owner: Vec::new(),
+            stamp: Vec::new(),
+            epoch: 0,
         }
-        for inst in &body.blocks[block.index()].insts {
-            for result in body.inst_results(*inst) {
-                owner[result.index()] = block.0;
+    }
+}
+
+thread_local! {
+    static USED_SCRATCH: std::cell::RefCell<UsedElsewhereScratch> = const { std::cell::RefCell::new(UsedElsewhereScratch::new()) };
+}
+
+fn values_used_elsewhere(body: &Body, blocks: &[Block]) -> Vec<bool> {
+    let mut used = vec![false; body.blocks.len()];
+    USED_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let n = body.values.len();
+        if sc.owner.len() < n {
+            sc.owner.resize(n, 0);
+            sc.stamp.resize(n, 0);
+        }
+        sc.epoch = sc.epoch.wrapping_add(1);
+        if sc.epoch == 0 {
+            sc.stamp.fill(0);
+            sc.epoch = 1;
+        }
+        let epoch = sc.epoch;
+        let mut has_any = false;
+        for block in blocks {
+            for param in &body.blocks[block.index()].params {
+                sc.owner[param.index()] = block.0;
+                sc.stamp[param.index()] = epoch;
                 has_any = true;
             }
-        }
-    }
-    let mut used = vec![false; body.blocks.len()];
-    if !has_any {
-        return used;
-    }
-    for block in &body.layout {
-        for inst in &body.blocks[block.index()].insts {
-            body.for_each_arg(*inst, |value| {
-                let home = owner[value.index()];
-                if home != u32::MAX && home != block.0 {
-                    used[home as usize] = true;
+            for inst in &body.blocks[block.index()].insts {
+                for result in body.inst_results(*inst) {
+                    sc.owner[result.index()] = block.0;
+                    sc.stamp[result.index()] = epoch;
+                    has_any = true;
                 }
-            });
+            }
         }
-    }
+        if !has_any {
+            return;
+        }
+        for block in &body.layout {
+            for inst in &body.blocks[block.index()].insts {
+                body.for_each_arg(*inst, |value| {
+                    let idx = value.index();
+                    if sc.stamp[idx] == epoch {
+                        let home = sc.owner[idx];
+                        if home != block.0 {
+                            used[home as usize] = true;
+                        }
+                    }
+                });
+            }
+        }
+    });
     used
 }
 

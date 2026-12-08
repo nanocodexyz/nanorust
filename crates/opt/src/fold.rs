@@ -377,29 +377,56 @@ struct Folder<'a> {
     changed: bool,
 }
 
+thread_local! {
+    static FOLD_SCRATCH: std::cell::RefCell<(Vec<Inst>, Vec<nanorust_ir::Block>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 pub fn run(module: &Module, body: &mut Body) -> bool {
-    let cfg = crate::cfg::borrow_cfg(body);
     let mut folder = Folder {
         module,
         repl: Repl::new(body),
         changed: false,
     };
-    let mut scratch: Vec<Inst> = Vec::new();
-    for block in cfg.rpo.clone() {
-        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
-        scratch.clear();
-        scratch.extend_from_slice(&out);
-        out.clear();
-        for inst in scratch.iter().copied() {
-            folder.repl.rewrite_inst(body, inst);
-            match folder.simplify(body, inst, &mut out) {
-                Action::Keep => out.push(inst),
-                Action::Remove => folder.changed = true,
+    FOLD_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (scratch, rpo) = &mut *guard;
+        if body.layout.len() == 1 {
+            let block = body.layout[0];
+            let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+            scratch.clear();
+            scratch.extend_from_slice(&out);
+            out.clear();
+            for inst in scratch.iter().copied() {
+                folder.repl.rewrite_inst(body, inst);
+                match folder.simplify(body, inst, &mut out) {
+                    Action::Keep => out.push(inst),
+                    Action::Remove => folder.changed = true,
+                }
             }
+            body.blocks[block.index()].insts = out;
+            return;
         }
-        body.blocks[block.index()].insts = out;
-    }
-    folder.repl.apply(body);
+        {
+            let cfg = crate::cfg::borrow_cfg(body);
+            rpo.clear();
+            rpo.extend_from_slice(&cfg.rpo);
+        }
+        for &block in rpo.iter() {
+            let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+            scratch.clear();
+            scratch.extend_from_slice(&out);
+            out.clear();
+            for inst in scratch.iter().copied() {
+                folder.repl.rewrite_inst(body, inst);
+                match folder.simplify(body, inst, &mut out) {
+                    Action::Keep => out.push(inst),
+                    Action::Remove => folder.changed = true,
+                }
+            }
+            body.blocks[block.index()].insts = out;
+        }
+        folder.repl.apply(body);
+    });
     folder.changed
 }
 

@@ -17,6 +17,7 @@ impl Repl {
         }
     }
 
+    #[inline(always)]
     pub fn get(&self, mut value: Value) -> Value {
         let mut steps: usize = 0;
         while value.index() < self.map.len() && self.map[value.index()] != value {

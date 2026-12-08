@@ -183,22 +183,62 @@ impl Memory {
 }
 
 const MIXED: u32 = u32::MAX - 1;
+const NONE: u32 = u32::MAX - 2;
+const UNSET: u32 = u32::MAX;
+
+#[inline]
+fn join_owner(dst: u32, src: u32) -> u32 {
+    if src == UNSET {
+        dst
+    } else if dst == UNSET || dst == src {
+        src
+    } else {
+        MIXED
+    }
+}
+
+#[inline]
+fn add_sub_owner(a: u32, b: u32, is_add: bool) -> u32 {
+    match (a, b) {
+        (NONE, NONE) => NONE,
+        (x, NONE) if x < NONE => x,
+        (NONE, x) if is_add && x < NONE => x,
+        (UNSET, NONE) | (UNSET, UNSET) => UNSET,
+        (NONE, UNSET) if is_add => UNSET,
+        _ => MIXED,
+    }
+}
+
+fn init_owner_lattice(body: &Body, cfg: &Cfg) -> Vec<u32> {
+    let mut owner = vec![NONE; body.values.len()];
+    let entry = body.entry();
+    for &block in &cfg.rpo {
+        if block == entry {
+            continue;
+        }
+        for &param in &body.blocks[block.index()].params {
+            owner[param.index()] = UNSET;
+        }
+    }
+    owner
+}
 
 fn slot_owners(body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
     if body.slots.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let mut owner = vec![NO_OWNER; body.values.len()];
+    let mut owner = init_owner_lattice(body, cfg);
     let mut escaped = vec![false; body.slots.len()];
-    for _ in 0..4 {
-        let mut param_changed = false;
+    let mut converged = false;
+    for _ in 0..16 {
+        let mut need_rerun = false;
         for &block in &cfg.rpo {
+            let block_ord = cfg.order[block.index()];
             for &inst in &body.blocks[block.index()].insts {
                 let data = body.insts[inst.index()];
                 match data {
                     InstData::StackAddr { slot, .. } => {
-                        let r = body.inst_results(inst)[0].index();
-                        owner[r] = slot.0;
+                        owner[body.inst_results(inst)[0].index()] = slot.0;
                     }
                     InstData::Binary {
                         op: BinaryOp::Iadd | BinaryOp::Isub,
@@ -207,17 +247,12 @@ fn slot_owners(body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
                         let a = owner[args[0].index()];
                         let b = owner[args[1].index()];
                         let r = body.inst_results(inst)[0].index();
-                        let next = match (a, b, data) {
-                            (NO_OWNER, NO_OWNER, _) => NO_OWNER,
-                            (s, NO_OWNER, _) if s < MIXED => s,
-                            (NO_OWNER, s, InstData::Binary { op: BinaryOp::Iadd, .. }) if s < MIXED => s,
-                            _ => MIXED,
-                        };
+                        let next = add_sub_owner(a, b, matches!(data, InstData::Binary { op: BinaryOp::Iadd, .. }));
                         if next == MIXED {
-                            if a < MIXED {
+                            if a < NONE {
                                 escaped[a as usize] = true;
                             }
-                            if b < MIXED {
+                            if b < NONE {
                                 escaped[b as usize] = true;
                             }
                         }
@@ -228,26 +263,18 @@ fn slot_owners(body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
                         to: Type::Ptr,
                         arg,
                     } if body.value_type(arg) == Type::Ptr => {
-                        let next = owner[arg.index()];
-                        let r = body.inst_results(inst)[0].index();
-                        owner[r] = next;
+                        owner[body.inst_results(inst)[0].index()] = owner[arg.index()];
                     }
                     InstData::Select { args } => {
                         let a = owner[args[1].index()];
                         let b = owner[args[2].index()];
                         let r = body.inst_results(inst)[0].index();
-                        let next = if a == b {
-                            a
-                        } else if a == NO_OWNER && b == NO_OWNER {
-                            NO_OWNER
-                        } else {
-                            MIXED
-                        };
+                        let next = join_owner(a, b);
                         if next == MIXED {
-                            if a < MIXED {
+                            if a < NONE {
                                 escaped[a as usize] = true;
                             }
-                            if b < MIXED {
+                            if b < NONE {
                                 escaped[b as usize] = true;
                             }
                         }
@@ -259,52 +286,45 @@ fn slot_owners(body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
                     crate::cfg::for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
                         let params = &body.blocks[target.index()].params;
+                        if params.is_empty() {
+                            return;
+                        }
+                        let is_back = cfg.order[target.index()] <= block_ord;
                         for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
                             let src = owner[arg.index()];
-                            if src == NO_OWNER {
-                                continue;
-                            }
                             let dst = owner[param.index()];
-                            let next = if dst == NO_OWNER || dst == src { src } else { MIXED };
+                            let next = join_owner(dst, src);
                             if next == MIXED {
-                                if src < MIXED {
+                                if src < NONE {
                                     escaped[src as usize] = true;
                                 }
-                                if dst < MIXED {
+                                if dst < NONE {
                                     escaped[dst as usize] = true;
                                 }
                             }
                             if owner[param.index()] != next {
                                 owner[param.index()] = next;
-                                param_changed = true;
+                                if is_back {
+                                    need_rerun = true;
+                                }
                             }
                         }
                     });
                 }
             }
         }
-        if !param_changed {
+        if !need_rerun {
+            converged = true;
             break;
         }
     }
-    for &block in &cfg.rpo {
-        if let Some(term) = body.terminator(block) {
-            crate::cfg::for_each_successor(body, term, |call| {
-                let target = body.block_call(call).block;
-                let params = &body.blocks[target.index()].params;
-                for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
-                    let dst = owner[param.index()];
-                    let src = owner[arg.index()];
-                    if dst < MIXED && src != dst {
-                        escaped[dst as usize] = true;
-                        owner[param.index()] = MIXED;
-                    }
-                }
-            });
-        }
+    if !converged {
+        escaped.fill(true);
+        owner.fill(NO_OWNER);
+        return (owner, escaped);
     }
     for slot in owner.iter_mut() {
-        if *slot == MIXED {
+        if *slot >= NONE {
             *slot = NO_OWNER;
         }
     }
@@ -316,22 +336,30 @@ fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> (Vec<u
     let params = &body.blocks[entry.index()].params;
     let mut entry_noalias = vec![false; params.len()];
     let mut has_any = false;
-    for (index, _) in params.iter().enumerate() {
-        if noalias.get(index).copied().flatten().is_some() {
-            entry_noalias[index] = true;
-            has_any = true;
+    let mut has_ptr = false;
+    for (index, param) in params.iter().enumerate() {
+        if body.value_type(*param) == Type::Ptr {
+            has_ptr = true;
+            if noalias.get(index).copied().flatten().is_some() {
+                entry_noalias[index] = true;
+                has_any = true;
+            }
         }
     }
-    let mut entry_param = vec![NO_OWNER; body.values.len()];
+    if !has_ptr || (!has_any && body.slots.is_empty()) {
+        return (vec![NO_OWNER; body.values.len()], entry_noalias);
+    }
+    let mut entry_param = init_owner_lattice(body, cfg);
     for (index, param) in params.iter().enumerate() {
-        entry_param[param.index()] = index as u32;
+        if body.value_type(*param) == Type::Ptr {
+            entry_param[param.index()] = index as u32;
+        }
     }
-    if !has_any && (body.slots.is_empty() || params.is_empty()) {
-        return (entry_param, entry_noalias);
-    }
-    for _ in 0..4 {
-        let mut param_changed = false;
+    let mut converged = false;
+    for _ in 0..16 {
+        let mut need_rerun = false;
         for &block in &cfg.rpo {
+            let block_ord = cfg.order[block.index()];
             for &inst in &body.blocks[block.index()].insts {
                 let data = body.insts[inst.index()];
                 match data {
@@ -339,25 +367,27 @@ fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> (Vec<u
                         op: BinaryOp::Iadd | BinaryOp::Isub,
                         args,
                     } => {
+                        let r = body.inst_results(inst)[0].index();
+                        if body.value_type(body.inst_results(inst)[0]) != Type::Ptr {
+                            continue;
+                        }
                         let a = entry_param[args[0].index()];
                         let b = entry_param[args[1].index()];
-                        let r = body.inst_results(inst)[0].index();
-                        let next = match (a, b, data) {
-                            (NO_OWNER, NO_OWNER, _) => NO_OWNER,
-                            (p, NO_OWNER, _) if p < MIXED => p,
-                            (NO_OWNER, p, InstData::Binary { op: BinaryOp::Iadd, .. }) if p < MIXED => p,
-                            _ => MIXED,
-                        };
-                        entry_param[r] = next;
+                        entry_param[r] = add_sub_owner(a, b, matches!(data, InstData::Binary { op: BinaryOp::Iadd, .. }));
                     }
                     InstData::Cast {
                         op: CastOp::Bitcast,
                         to: Type::Ptr,
                         arg,
                     } if body.value_type(arg) == Type::Ptr => {
-                        let next = entry_param[arg.index()];
+                        entry_param[body.inst_results(inst)[0].index()] = entry_param[arg.index()];
+                    }
+                    InstData::Select { args } => {
                         let r = body.inst_results(inst)[0].index();
-                        entry_param[r] = next;
+                        if body.value_type(body.inst_results(inst)[0]) != Type::Ptr {
+                            continue;
+                        }
+                        entry_param[r] = join_owner(entry_param[args[1].index()], entry_param[args[2].index()]);
                     }
                     _ => {}
                 }
@@ -365,43 +395,39 @@ fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> (Vec<u
                     crate::cfg::for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
                         let target_params = &body.blocks[target.index()].params;
+                        if target_params.is_empty() {
+                            return;
+                        }
+                        let is_back = cfg.order[target.index()] <= block_ord;
                         for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
-                            let src = entry_param[arg.index()];
-                            if src == NO_OWNER {
+                            if body.value_type(param) != Type::Ptr {
                                 continue;
                             }
+                            let src = entry_param[arg.index()];
                             let dst = entry_param[param.index()];
-                            let next = if dst == NO_OWNER || dst == src { src } else { MIXED };
+                            let next = join_owner(dst, src);
                             if entry_param[param.index()] != next {
                                 entry_param[param.index()] = next;
-                                param_changed = true;
+                                if is_back {
+                                    need_rerun = true;
+                                }
                             }
                         }
                     });
                 }
             }
         }
-        if !param_changed {
+        if !need_rerun {
+            converged = true;
             break;
         }
     }
-    for &block in &cfg.rpo {
-        if let Some(term) = body.terminator(block) {
-            crate::cfg::for_each_successor(body, term, |call| {
-                let target = body.block_call(call).block;
-                let target_params = &body.blocks[target.index()].params;
-                for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
-                    let dst = entry_param[param.index()];
-                    let src = entry_param[arg.index()];
-                    if dst < MIXED && src != dst {
-                        entry_param[param.index()] = MIXED;
-                    }
-                }
-            });
-        }
+    if !converged {
+        entry_param.fill(NO_OWNER);
+        return (entry_param, entry_noalias);
     }
     for slot in entry_param.iter_mut() {
-        if *slot == MIXED {
+        if *slot >= NONE {
             *slot = NO_OWNER;
         }
     }
@@ -583,16 +609,18 @@ fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reache
         return Vec::new();
     }
     let planted = armed(Canary::OptNoAlias);
-    let mut owner = vec![NO_OWNER; body.values.len()];
+    let mut owner = init_owner_lattice(body, cfg);
     for (index, param) in params.iter().enumerate() {
-        if noalias.get(index).copied().flatten().is_some() {
+        if body.value_type(*param) == Type::Ptr && noalias.get(index).copied().flatten().is_some() {
             owner[param.index()] = index as u32;
         }
     }
     let mut captured = vec![false; params.len()];
-    for _ in 0..4 {
-        let mut param_changed = false;
+    let mut converged = false;
+    for _ in 0..16 {
+        let mut need_rerun = false;
         for &block in &cfg.rpo {
+            let block_ord = cfg.order[block.index()];
             for &inst in &body.blocks[block.index()].insts {
                 let data = body.insts[inst.index()];
                 match data {
@@ -601,81 +629,68 @@ fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reache
                         args,
                     } => {
                         let (a, b) = (owner[args[0].index()], owner[args[1].index()]);
-                        let r = body.inst_results(inst)[0].index();
-                        let next = match (a, b, data) {
-                            (NO_OWNER, NO_OWNER, _) => NO_OWNER,
-                            (x, NO_OWNER, _) if x < MIXED => x,
-                            (NO_OWNER, x, InstData::Binary { op: BinaryOp::Iadd, .. }) if x < MIXED => x,
-                            _ => MIXED,
-                        };
-                        owner[r] = next;
+                        owner[body.inst_results(inst)[0].index()] =
+                            add_sub_owner(a, b, matches!(data, InstData::Binary { op: BinaryOp::Iadd, .. }));
                     }
                     InstData::Cast {
                         op: CastOp::Bitcast,
                         to: Type::Ptr,
                         arg,
                     } if body.value_type(arg) == Type::Ptr => {
-                        let next = owner[arg.index()];
-                        let r = body.inst_results(inst)[0].index();
-                        owner[r] = next;
+                        owner[body.inst_results(inst)[0].index()] = owner[arg.index()];
                     }
                     InstData::Select { args } => {
-                        let (a, b) = (owner[args[1].index()], owner[args[2].index()]);
-                        let next = if a == b {
-                            a
-                        } else if a == NO_OWNER && b == NO_OWNER {
-                            NO_OWNER
-                        } else {
-                            MIXED
-                        };
-                        let r = body.inst_results(inst)[0].index();
-                        owner[r] = next;
+                        owner[body.inst_results(inst)[0].index()] = join_owner(owner[args[1].index()], owner[args[2].index()]);
                     }
                     _ => {}
                 }
-                if matches!(data, InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }) {
+                if data.is_terminator() {
                     crate::cfg::for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
                         let target_params = &body.blocks[target.index()].params;
+                        if target_params.is_empty() {
+                            return;
+                        }
+                        let is_back = cfg.order[target.index()] <= block_ord;
                         for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
                             let src = owner[arg.index()];
-                            if src == NO_OWNER {
-                                continue;
-                            }
                             let dst = owner[param.index()];
-                            let next = if dst == NO_OWNER || dst == src { src } else { MIXED };
+                            let next = join_owner(dst, src);
+                            if next == MIXED {
+                                if src < NONE {
+                                    captured[src as usize] = true;
+                                }
+                                if dst < NONE {
+                                    captured[dst as usize] = true;
+                                }
+                            }
                             if owner[param.index()] != next {
                                 owner[param.index()] = next;
-                                param_changed = true;
+                                if is_back {
+                                    need_rerun = true;
+                                }
                             }
                         }
                     });
                 }
             }
         }
-        if !param_changed {
+        if !need_rerun {
+            converged = true;
             break;
         }
     }
-    for &block in &cfg.rpo {
-        if let Some(term) = body.terminator(block) {
-            crate::cfg::for_each_successor(body, term, |call| {
-                let target = body.block_call(call).block;
-                let target_params = &body.blocks[target.index()].params;
-                for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
-                    let dst = owner[param.index()];
-                    let src = owner[arg.index()];
-                    if dst < MIXED && src != dst {
-                        captured[dst as usize] = true;
-                        owner[param.index()] = MIXED;
-                    }
-                }
-            });
+    if !converged {
+        return Vec::new();
+    }
+    for slot in owner.iter_mut() {
+        if *slot >= NONE {
+            *slot = NO_OWNER;
         }
     }
     let capture = |owner: &[u32], value: Value, captured: &mut [bool]| {
         let index = owner[value.index()];
-        if index < MIXED {
+        if index < NONE {
             captured[index as usize] = true;
         }
     };

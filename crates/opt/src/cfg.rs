@@ -34,6 +34,7 @@ pub fn for_each_successor_block(body: &Body, block: Block, mut f: impl FnMut(Blo
 
 struct CfgBuildScratch {
     succ_start: Vec<u32>,
+    succ_end: Vec<u32>,
     succ_list: Vec<Block>,
     seen_succ: Vec<u32>,
     seen_gen: u32,
@@ -48,6 +49,7 @@ impl CfgBuildScratch {
     fn new() -> Self {
         Self {
             succ_start: Vec::new(),
+            succ_end: Vec::new(),
             succ_list: Vec::new(),
             seen_succ: Vec::new(),
             seen_gen: 0,
@@ -138,23 +140,48 @@ impl Cfg {
     pub fn rebuild(&mut self, body: &Body) {
         let count = body.blocks.len();
         let entry = body.entry();
+        if body.layout.len() == 1 {
+            let mut has_succ = false;
+            for_each_successor_block(body, entry, |_| has_succ = true);
+            if !has_succ {
+                self.rpo.clear();
+                self.rpo.push(entry);
+                self.order.clear();
+                self.order.resize(count, NONE);
+                self.order[entry.index()] = 0;
+                self.edges_in.clear();
+                self.edges_in.resize(count, 0);
+                self.pred_start.clear();
+                self.pred_start.resize(count + 1, 0);
+                self.pred_list.clear();
+                self.idom.clear();
+                self.idom.resize(count, NONE);
+                self.idom[entry.index()] = entry.0;
+                self.child_start.clear();
+                self.child_start.resize(count + 1, 0);
+                self.child_list.clear();
+                return;
+            }
+        }
         CFG_BUILD.with(|cell| {
             let mut sc = cell.borrow_mut();
             sc.succ_start.clear();
-            sc.succ_start.resize(count + 1, 0);
+            sc.succ_start.resize(count, 0);
+            sc.succ_end.clear();
+            sc.succ_end.resize(count, 0);
             sc.succ_list.clear();
             if sc.seen_succ.len() < count {
                 sc.seen_succ.resize(count, 0);
             }
-            for block in 0..count {
-                sc.succ_start[block] = sc.succ_list.len() as u32;
+            for &b in &body.layout {
+                let bi = b.index();
+                sc.succ_start[bi] = sc.succ_list.len() as u32;
                 sc.seen_gen = sc.seen_gen.wrapping_add(1);
                 if sc.seen_gen == 0 {
                     sc.seen_succ.fill(0);
                     sc.seen_gen = 1;
                 }
                 let stamp = sc.seen_gen;
-                let b = Block::new(block);
                 for_each_successor_block(body, b, |succ| {
                     let s = succ.index();
                     if sc.seen_succ[s] != stamp {
@@ -162,8 +189,8 @@ impl Cfg {
                         sc.succ_list.push(succ);
                     }
                 });
+                sc.succ_end[bi] = sc.succ_list.len() as u32;
             }
-            sc.succ_start[count] = sc.succ_list.len() as u32;
             if sc.visited.len() < count {
                 sc.visited.resize(count, 0);
             }
@@ -179,7 +206,7 @@ impl Cfg {
             sc.visited[entry.index()] = vgen;
             while let Some((block, next)) = sc.stack.pop() {
                 let s = sc.succ_start[block.index()] as usize;
-                let e = sc.succ_start[block.index() + 1] as usize;
+                let e = sc.succ_end[block.index()] as usize;
                 let len = e - s;
                 if (next as usize) < len {
                     sc.stack.push((block, next + 1));
@@ -204,7 +231,7 @@ impl Cfg {
             sc.counts.resize(count + 1, 0);
             for &block in &self.rpo {
                 let s = sc.succ_start[block.index()] as usize;
-                let e = sc.succ_start[block.index() + 1] as usize;
+                let e = sc.succ_end[block.index()] as usize;
                 for idx in s..e {
                     let succ = sc.succ_list[idx];
                     sc.counts[succ.index()] += 1;
@@ -226,7 +253,7 @@ impl Cfg {
             self.pred_list.resize(self.pred_start[count] as usize, Block(0));
             for &block in &self.rpo {
                 let s = sc.succ_start[block.index()] as usize;
-                let e = sc.succ_start[block.index() + 1] as usize;
+                let e = sc.succ_end[block.index()] as usize;
                 for idx in s..e {
                     let succ = sc.succ_list[idx];
                     let pos = sc.fill[succ.index()] as usize;

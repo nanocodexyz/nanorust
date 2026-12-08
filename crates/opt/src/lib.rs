@@ -238,63 +238,115 @@ fn early(
     if inline::is_stub(body) {
         return;
     }
+    let mut any_changed = false;
     if branchy(body) {
         cfgopt::mark_cold(module, body);
-        step(module, body, Pass::Cfg, observer, noalias);
+        any_changed |= step(module, body, Pass::Cfg, observer, noalias);
     }
-    cfgopt::tco(module, func, body);
-    step(module, body, Pass::Fold, observer, noalias);
+    let mut dirty = cfgopt::tco(module, func, body);
+    dirty |= step(module, body, Pass::Fold, observer, noalias);
     let sret = sret_param_of(module, func, body);
     if sroa::elide_sret_copies(module, body, sret) {
+        dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
     if step(module, body, Pass::Sroa, observer, noalias) {
+        dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
     if step(module, body, Pass::Gvn, observer, noalias) {
+        dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    dse::run(module, body, noalias);
-    step(module, body, Pass::Dce, observer, noalias);
+    dirty |= dse::run(module, body, noalias);
+    let dce1 = step(module, body, Pass::Dce, observer, noalias);
+    dirty |= dce1;
     if inline::simplify_invokes(body, resume, nounwind) {
+        dirty = true;
         step(module, body, Pass::Dce, observer, noalias);
     }
-    if branchy(body) {
+    if dirty && branchy(body) {
         cfgopt::mark_cold(module, body);
         step(module, body, Pass::Cfg, observer, noalias);
     }
-    cfgopt::repair_invoke_normal_edges(body);
-    step(module, body, Pass::Compact, observer, noalias);
+    if any_changed || dirty {
+        cfgopt::repair_invoke_normal_edges(body);
+        step(module, body, Pass::Compact, observer, noalias);
+    }
+}
+
+struct CycleScratch {
+    state: Vec<u8>,
+    stack: Vec<(nanorust_ir::Block, u32)>,
+    succ_start: Vec<u32>,
+    succ_end: Vec<u32>,
+    succs: Vec<nanorust_ir::Block>,
+}
+
+impl CycleScratch {
+    const fn new() -> Self {
+        Self {
+            state: Vec::new(),
+            stack: Vec::new(),
+            succ_start: Vec::new(),
+            succ_end: Vec::new(),
+            succs: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static CYCLE_SCRATCH: std::cell::RefCell<CycleScratch> = const { std::cell::RefCell::new(CycleScratch::new()) };
 }
 
 fn has_cycle(body: &Body) -> bool {
     if body.layout.len() <= 1 {
         return false;
     }
-    let mut state = vec![0u8; body.blocks.len()];
-    let mut stack: Vec<(nanorust_ir::Block, usize)> = Vec::with_capacity(body.layout.len());
-    let entry = body.entry();
-    state[entry.index()] = 1;
-    stack.push((entry, 0));
-    while let Some((block, next)) = stack.last_mut() {
-        let succs = body.successor_blocks(*block);
-        if *next < succs.len() {
-            let succ = succs[*next];
-            *next += 1;
-            match state[succ.index()] {
-                0 => {
-                    state[succ.index()] = 1;
-                    stack.push((succ, 0));
-                }
-                1 => return true,
-                _ => {}
-            }
-        } else {
-            state[block.index()] = 2;
-            stack.pop();
+    CYCLE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let n = body.blocks.len();
+        sc.state.clear();
+        sc.state.resize(n, 0);
+        sc.succ_start.clear();
+        sc.succ_start.resize(n, 0);
+        sc.succ_end.clear();
+        sc.succ_end.resize(n, 0);
+        sc.succs.clear();
+        for &b in &body.layout {
+            let bi = b.index();
+            sc.succ_start[bi] = sc.succs.len() as u32;
+            cfg::for_each_successor_block(body, b, |succ| sc.succs.push(succ));
+            sc.succ_end[bi] = sc.succs.len() as u32;
         }
-    }
-    false
+        sc.stack.clear();
+        let entry = body.entry();
+        sc.state[entry.index()] = 1;
+        sc.stack.push((entry, 0));
+        while let Some(&(block, next)) = sc.stack.last() {
+            let s = sc.succ_start[block.index()] as usize;
+            let e = sc.succ_end[block.index()] as usize;
+            let idx = next as usize;
+            if s + idx < e {
+                let succ = sc.succs[s + idx];
+                if let Some(top) = sc.stack.last_mut() {
+                    top.1 = next + 1;
+                }
+                match sc.state[succ.index()] {
+                    0 => {
+                        sc.state[succ.index()] = 1;
+                        sc.stack.push((succ, 0));
+                    }
+                    1 => return true,
+                    _ => {}
+                }
+            } else {
+                sc.state[block.index()] = 2;
+                sc.stack.pop();
+            }
+        }
+        false
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
