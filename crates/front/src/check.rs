@@ -166,6 +166,8 @@ pub struct Cx<'a> {
     local_consts: Vec<(u32, u32)>,
     local_uses: Vec<(u32, u32, bool)>,
     local_globs: Vec<u32>,
+    local_types: Vec<(u32, Ty)>,
+    deferred_cmps: Vec<(u32, &'static str, &'static str, &'static str, Ty, Ty)>,
 }
 
 pub fn parse_int(text: &str) -> Option<u128> {
@@ -215,6 +217,8 @@ pub struct CheckScratch {
     local_consts: Vec<(u32, u32)>,
     local_uses: Vec<(u32, u32, bool)>,
     local_globs: Vec<u32>,
+    local_types: Vec<(u32, Ty)>,
+    deferred_cmps: Vec<(u32, &'static str, &'static str, &'static str, Ty, Ty)>,
 }
 
 impl<'a> Cx<'a> {
@@ -233,6 +237,8 @@ impl<'a> Cx<'a> {
         scratch.local_consts.clear();
         scratch.local_uses.clear();
         scratch.local_globs.clear();
+        scratch.local_types.clear();
+        scratch.deferred_cmps.clear();
         let file = items.def_file[&def];
         let node = world.def_node[def as usize];
         let src = items.files[file as usize].src();
@@ -285,6 +291,8 @@ impl<'a> Cx<'a> {
             local_consts: scratch.local_consts,
             local_uses: scratch.local_uses,
             local_globs: scratch.local_globs,
+            local_types: scratch.local_types,
+            deferred_cmps: scratch.deferred_cmps,
         }
     }
 
@@ -302,6 +310,8 @@ impl<'a> Cx<'a> {
                 local_consts: self.local_consts,
                 local_uses: self.local_uses,
                 local_globs: self.local_globs,
+                local_types: self.local_types,
+                deferred_cmps: self.deferred_cmps,
             },
         )
     }
@@ -617,6 +627,12 @@ impl<'a> Cx<'a> {
     }
 
     fn finish(&mut self) -> R<()> {
+        let deferred = std::mem::take(&mut self.deferred_cmps);
+        for (expr, lang, path, method, l, r) in deferred {
+            let lz = self.zonk(l);
+            let rz = self.zonk(r);
+            self.overloaded_cmp_now(expr, lang, path, method, lz, rz)?;
+        }
         let closure_end = self.world.closures.len();
         for ci in self.closure_start..closure_end {
             let node = self.world.closures[ci].node;
@@ -856,6 +872,21 @@ impl<'a> Cx<'a> {
                 self.adj_mut(node).coerce = Coerce::Unsize;
                 return Ok(());
             }
+            if ie == K::Dyn
+                && ia == K::Dyn
+                && let (Some((ta, args_a)), Some((te, args_e))) = (
+                    self.world.dyn_principal_trait(self.world.tys.a(inner_a)),
+                    self.world.dyn_principal_trait(self.world.tys.a(inner_e)),
+                )
+                && ta == te
+                && args_a.len() == args_e.len()
+                && args_a.iter().zip(args_e.iter()).all(|(&a, &e)| self.unify(a, e))
+            {
+                if ka == K::RefMut && ke == K::Ref {
+                    self.adj_mut(node).coerce = Coerce::MutToConst;
+                }
+                return Ok(());
+            }
             if ie == K::Dyn && !matches!(ia, K::Dyn | K::Slice | K::Str | K::Var | K::IntVar | K::FloatVar) {
                 let target_ref = self.world.tys.reference(inner_e, ke == K::RefMut);
                 self.adj_mut(node).coerce = Coerce::UnsizeDyn(target_ref);
@@ -988,6 +1019,7 @@ impl<'a> Cx<'a> {
         let const_scope = self.local_consts.len();
         let use_scope = self.local_uses.len();
         let glob_scope = self.local_globs.len();
+        let type_scope = self.local_types.len();
         let outer_diverges = self.diverges;
         self.diverges = false;
         let stmts = self.src.children(block);
@@ -1025,7 +1057,21 @@ impl<'a> Cx<'a> {
                 N::StmtItem => {
                     let item = self.src.children(*stmt)[0];
                     match self.src.kind(item) {
-                        N::ItemType => {}
+                        N::ItemType => {
+                            if let Some(ty_node) = self
+                                .src
+                                .children(item)
+                                .into_iter()
+                                .find(|&c| self.src.kind(c).category() == Category::Ty)
+                                && let Some(name_tok) = (self.src.lo(item)..self.src.lo(ty_node)).find(|&t| {
+                                    self.src.tok(t).is_ident_like() && self.src.tok(t) != T::KwType && self.src.tok(t) != T::KwPub
+                                })
+                            {
+                                let sym = self.sym(self.src.ident(name_tok));
+                                let aliased = self.lower_body_ty(ty_node)?;
+                                self.local_types.push((sym, aliased));
+                            }
+                        }
                         N::ItemUse => {
                             self.collect_local_use_item(item);
                         }
@@ -1059,6 +1105,20 @@ impl<'a> Cx<'a> {
                             self.t.body_consts.insert(item, (cty, val));
                             self.local_consts.push((sym, item));
                         }
+                        N::ItemStruct | N::ItemEnum | N::ItemUnion => {
+                            if let Some(def) = (0..self.world.def_node.len() as u32).find(|&d| {
+                                self.world.def_node[d as usize] == item && self.items.def_file.get(&d).copied() == Some(self.t.file)
+                            }) {
+                                let sym = self.world.def_name[def as usize];
+                                self.local_uses.push((sym, def, true));
+                                if self.world.kind(def) == DefKind::Struct
+                                    && (self.world.def_ctor_fn[def as usize] || self.world.def_fields[def as usize].is_empty())
+                                {
+                                    self.local_uses.push((sym, def, false));
+                                }
+                            }
+                        }
+                        N::ItemImpl => {}
                         _ => return unsupported("item inside a body", *stmt),
                     }
                 }
@@ -1077,6 +1137,7 @@ impl<'a> Cx<'a> {
         self.local_consts.truncate(const_scope);
         self.local_uses.truncate(use_scope);
         self.local_globs.truncate(glob_scope);
+        self.local_types.truncate(type_scope);
         self.diverges |= outer_diverges;
         self.set_ty(block, ty);
         Ok(ty)
@@ -1142,7 +1203,7 @@ impl<'a> Cx<'a> {
         if self.src.kind(node) == N::TyInfer {
             return Ok(self.fresh(K::Var));
         }
-        let has_local_imports = !self.local_uses.is_empty() || !self.local_globs.is_empty();
+        let has_local_imports = !self.local_uses.is_empty() || !self.local_globs.is_empty() || !self.local_types.is_empty();
         if !contains_infer(&self.src, node) && !has_local_imports {
             return self.tycx.lower_ty(self.world, node);
         }
@@ -1164,6 +1225,15 @@ impl<'a> Cx<'a> {
                 let inner = self.lower_body_ty(self.src.children(node)[0])?;
                 Ok(self.world.tys.slice(inner))
             }
+            N::TyArray => {
+                let children = self.src.children(node);
+                let inner = self.lower_body_ty(children[0])?;
+                let len = children[1];
+                let Some(value) = crate::collect::eval_const_usize(self.world, self.items, self.t.file, self.tycx.module, len, 0) else {
+                    return unsupported("array length that is not a literal", node);
+                };
+                Ok(self.world.tys.array(inner, value))
+            }
             N::TyTuple => {
                 let mut elems = Vec::new();
                 for child in self.src.children(node) {
@@ -1179,6 +1249,9 @@ impl<'a> Cx<'a> {
                     if segs.len() == 1 {
                         let name_text = seg_name(&self.src, segs[0]);
                         let sym = self.sym(name_text);
+                        if let Some(&(_, aliased)) = self.local_types.iter().rev().find(|&&(s, _)| s == sym) {
+                            return Ok(aliased);
+                        }
                         if let Some(def) = self.lookup_local_use(sym, true) {
                             return match self.world.kind(def) {
                                 DefKind::Struct | DefKind::Enum | DefKind::Union => Ok(self.world.tys.adt(def, &[])),
@@ -1214,7 +1287,7 @@ impl<'a> Cx<'a> {
                         return unsupported("partially inferred type", node);
                     }
                 }
-                let fresh = self.fresh_args(def)?;
+                let mut fresh = self.fresh_args(def)?;
                 let kinds = self.world.param_kinds(def);
                 let mut type_indices = Vec::new();
                 for (idx, &param_ty) in fresh.iter().enumerate() {
@@ -1230,8 +1303,15 @@ impl<'a> Cx<'a> {
                 if lowered.len() > type_indices.len() {
                     return unsupported("partially inferred type", node);
                 }
-                for (idx, ty) in type_indices.into_iter().zip(lowered) {
+                let supplied = lowered.len();
+                for (idx, ty) in type_indices.iter().copied().zip(lowered) {
                     let _ = self.unify(fresh[idx], ty);
+                }
+                for &idx in type_indices.iter().skip(supplied) {
+                    if let Some(default) = self.world.param_default(def, idx) {
+                        let resolved = self.world.tys.subst(default, &fresh[..idx]);
+                        fresh[idx] = resolved;
+                    }
                 }
                 Ok(self.world.tys.adt(def, &fresh))
             }
@@ -1762,7 +1842,25 @@ impl<'a> Cx<'a> {
         let module_res = if prefix.len() == 1 && prefix_text == "Self" {
             None
         } else {
-            crate::collect::resolve_module_path(self.world, self.items, self.tycx.module, &self.src, prefix, 0)
+            let mut local_mod = None;
+            if let Some(sym) = self.world.syms.get(prefix_text)
+                && let Some(mut cur) = self.lookup_local_use(sym, true)
+            {
+                let mut ok = true;
+                for &seg in &prefix[1..] {
+                    let s = self.sym(seg_name(&self.src, seg));
+                    if let Some(next) = crate::collect::member(self.world, self.items, cur, s, true, 0) {
+                        cur = next;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    local_mod = Some(PathRes::Def(cur));
+                }
+            }
+            local_mod.or_else(|| crate::collect::resolve_module_path(self.world, self.items, self.tycx.module, &self.src, prefix, 0))
         };
         let name_text = seg_name(&self.src, *last);
         let name = self.sym(name_text);
@@ -2319,7 +2417,7 @@ impl<'a> Cx<'a> {
                 }
                 let raw_iter_ty = self.check_expr(iter, Expect::None)?;
                 let shallow_iter = self.shallow(raw_iter_ty);
-                let deferred_range_item = if self.world.tys.kind(shallow_iter) == K::Adt {
+                let deferred_iter = if self.world.tys.kind(shallow_iter) == K::Adt {
                     let adt = self.world.tys.a(shallow_iter);
                     let is_range = self.world.lang_def("Range") == Some(adt)
                         || self.world.lang_def("RangeInclusive") == Some(adt)
@@ -2327,15 +2425,21 @@ impl<'a> Cx<'a> {
                         || self.world.path_def("core::ops::range::RangeInclusive") == Some(adt);
                     if is_range && self.world.tys.args_of(shallow_iter).len() == 1 {
                         let arg0 = self.shallow(self.world.tys.arg(shallow_iter, 0));
-                        if self.world.tys.kind(arg0).is_infer() { Some(arg0) } else { None }
+                        if self.world.tys.kind(arg0).is_infer() {
+                            Some((arg0, false))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
+                } else if self.world.tys.kind(shallow_iter) == K::Array {
+                    Some((self.world.tys.inner(shallow_iter), true))
                 } else {
                     None
                 };
-                let (iter_ty, item, builtin_for) = if let Some(elem) = deferred_range_item {
-                    (shallow_iter, elem, false)
+                let (iter_ty, item, builtin_for) = if let Some((elem, builtin)) = deferred_iter {
+                    (shallow_iter, elem, builtin)
                 } else {
                     let iter_ty = self.zonk(raw_iter_ty);
                     if self.has_unresolved(iter_ty) {
@@ -2350,6 +2454,33 @@ impl<'a> Cx<'a> {
                         let elem = self.world.tys.inner(pointee);
                         let mutable = self.world.tys.kind(iter_ty) == K::RefMut;
                         (self.world.tys.reference(elem, mutable), true)
+                    } else if self.world.tys.kind(iter_ty) == K::Param {
+                        let item_sym = self.world.syms.intern("Item");
+                        let mut found = None;
+                        let mut cursor = self.t.def;
+                        while cursor != NONE {
+                            if let Some(list) = self.world.proj_bounds.get(&cursor) {
+                                for &(bty, _, asym, rhs) in list {
+                                    if bty == iter_ty && asym == item_sym {
+                                        found = Some(rhs);
+                                        break;
+                                    }
+                                }
+                            }
+                            if found.is_some() {
+                                break;
+                            }
+                            let next = self.world.def_parent[cursor as usize];
+                            if next == cursor {
+                                break;
+                            }
+                            cursor = next;
+                        }
+                        if let Some(item) = found {
+                            (item, false)
+                        } else {
+                            return unsupported("for loop iterator types", expr);
+                        }
                     } else {
                         let Some((_, item)) = self.world.for_types(iter_ty) else {
                             return unsupported("for loop iterator types", expr);
@@ -2519,6 +2650,15 @@ impl<'a> Cx<'a> {
                                 return unsupported("overloaded index on an uninferred or generic type", expr);
                             } else if let Some(out) = self.world.index_output(base_ty, index_ty) {
                                 out
+                            } else if let Some((target, overloaded)) = self.world.deref_target(base_ty)
+                                && derefs < 7
+                            {
+                                if overloaded {
+                                    self.adj_mut(children[0]).overloaded |= 1 << derefs;
+                                }
+                                derefs += 1;
+                                current = target;
+                                continue;
                             } else {
                                 return unsupported("overloaded index without a unique Index impl", expr);
                             };
@@ -3511,7 +3651,13 @@ impl<'a> Cx<'a> {
                     return unsupported("core::fmt::Arguments", expr);
                 };
                 self.set_res(expr, Res::Mac(10));
-                let fargs = self.fresh_args(def)?;
+                let mut fargs = self.fresh_args(def)?;
+                for idx in 1..fargs.len() {
+                    if let Some(default) = self.world.param_default(def, idx) {
+                        let resolved = self.world.tys.subst(default, &fargs[..idx]);
+                        fargs[idx] = resolved;
+                    }
+                }
                 Ok(self.world.tys.adt(def, &fargs))
             }
             "__nr_write" => {
@@ -3535,6 +3681,17 @@ impl<'a> Cx<'a> {
                 let err_ty = self.world.tys.adt(err_def, &[]);
                 Ok(self.world.tys.adt(result_def, &[Tys::UNIT, err_ty]))
             }
+            "__nr_tls" => {
+                if args.len() != 1 {
+                    return unsupported("__nr_tls arity", expr);
+                }
+                let ret_ty = self.check_callable(args[0], &[], Expect::None)?;
+                let Some(lk_def) = self.world.path_def("std::thread::LocalKey") else {
+                    return unsupported("std::thread::LocalKey", expr);
+                };
+                self.set_res(expr, Res::Mac(12));
+                Ok(self.world.tys.adt(lk_def, &[ret_ty]))
+            }
             "__nr_vec_elem" => {
                 if args.len() != 2 {
                     return unsupported("vec repeat args", expr);
@@ -3542,7 +3699,13 @@ impl<'a> Cx<'a> {
                 let Some(vec_def) = self.world.prelude_def("Vec", true) else {
                     return unsupported("Vec prelude type", expr);
                 };
-                let vec_args = self.fresh_args(vec_def)?;
+                let mut vec_args = self.fresh_args(vec_def)?;
+                for idx in 1..vec_args.len() {
+                    if let Some(default) = self.world.param_default(vec_def, idx) {
+                        let resolved = self.world.tys.subst(default, &vec_args[..idx]);
+                        vec_args[idx] = resolved;
+                    }
+                }
                 let elem_var = vec_args[0];
                 let e = expect.ty();
                 if !e.is_none() {
@@ -3665,7 +3828,17 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn overloaded_cmp(&mut self, expr: u32, lang_key: &str, trait_path: &str, name: &str, l: Ty, r: Ty) -> R<Ty> {
+    fn overloaded_cmp(&mut self, expr: u32, lang_key: &'static str, trait_path: &'static str, name: &'static str, l: Ty, r: Ty) -> R<Ty> {
+        let lz = self.zonk(l);
+        let rz = self.zonk(r);
+        if self.has_unresolved(lz) || self.has_unresolved(rz) {
+            self.deferred_cmps.push((expr, lang_key, trait_path, name, l, r));
+            return Ok(Tys::BOOL);
+        }
+        self.overloaded_cmp_now(expr, lang_key, trait_path, name, lz, rz)
+    }
+
+    fn overloaded_cmp_now(&mut self, expr: u32, lang_key: &str, trait_path: &str, name: &str, l: Ty, r: Ty) -> R<Ty> {
         let Some(trait_hash) = self
             .world
             .ext
@@ -3741,7 +3914,7 @@ impl<'a> Cx<'a> {
             let ul = strip_ref(self.world, ls);
             let ur = strip_ref(self.world, r);
             let (kl, kr) = (self.world.tys.kind(ul), self.world.tys.kind(ur));
-            if (kl == K::Slice && kr == K::Array) || (kl == K::Array && kr == K::Slice) {
+            if (kl == K::Slice && kr == K::Array) || (kl == K::Array && kr == K::Slice) || (kl == K::Slice && kr == K::Slice) {
                 let el = self.world.tys.inner(ul);
                 let er = self.world.tys.inner(ur);
                 let ek = self.world.tys.kind(el);
@@ -4921,7 +5094,13 @@ impl<'a> Cx<'a> {
                 let Some(vec_def) = self.world.prelude_def("Vec", true) else {
                     return Ok(None);
                 };
-                let vec_args = self.fresh_args(vec_def)?;
+                let mut vec_args = self.fresh_args(vec_def)?;
+                for idx in 1..vec_args.len() {
+                    if let Some(default) = self.world.param_default(vec_def, idx) {
+                        let resolved = self.world.tys.subst(default, &vec_args[..idx]);
+                        vec_args[idx] = resolved;
+                    }
+                }
                 if !self.unify(vec_args[0], item) {
                     return self.mismatch(expr, vec_args[0], item);
                 }
@@ -5130,6 +5309,8 @@ impl<'a> Cx<'a> {
                                 }
                                 return false;
                             }
+                        } else if segs.len() >= 2 {
+                            return true;
                         }
                     }
                 }

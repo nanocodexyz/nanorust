@@ -48,7 +48,7 @@ pub struct Ext {
     cache_recs_len: usize,
     cache_local_impls: usize,
     impls_by_self_built: bool,
-    impls_by_self_pool: Vec<(u16, u32)>,
+    impls_by_self_pool: Rc<[(u16, u32)]>,
     impls_by_self_ranges: FastMap<u128, (u32, u32)>,
     trait_item_cache: FastMap<(u32, u32), Option<(u32, bool)>>,
     trait_cand_cache: FastMap<TraitCandKey, Rc<[TraitCandidate]>>,
@@ -128,6 +128,7 @@ pub const PRELUDE_VALUES: &[(&str, &str)] = &[
     ("None", "core::option::Option::None"),
     ("Ok", "core::result::Result::Ok"),
     ("Err", "core::result::Result::Err"),
+    ("drop", "core::mem::drop"),
 ];
 
 fn map_kind(kind: u8) -> Option<DefKind> {
@@ -411,7 +412,7 @@ impl World {
         if self.ext.cache_recs_len != recs_len {
             self.ext.cache_recs_len = recs_len;
             self.ext.impls_by_self_built = false;
-            self.ext.impls_by_self_pool.clear();
+            self.ext.impls_by_self_pool = Rc::from([]);
             self.ext.impls_by_self_ranges.clear();
             self.ext.trait_item_cache.clear();
             self.ext.trait_cand_cache.clear();
@@ -459,19 +460,14 @@ impl World {
         }
     }
 
-    pub(crate) fn ensure_layout_index(&mut self) {
-        let len = self.ext.layout_recs.len();
-        if self.ext.layout_index_recs_len == len && (len == 0 || !self.ext.layout_by_key_sorted.is_empty()) {
-            return;
-        }
-        self.ext.layout_miss.clear();
+    pub(crate) fn build_layout_index_data(recs: &[Record<'static>], layout_recs: &[u16]) -> Vec<(u64, u16, u32)> {
         let mut total = 0usize;
-        for &rec_id in &self.ext.layout_recs {
-            total += self.ext.recs[rec_id as usize].rows(S::LayTy);
+        for &rec_id in layout_recs {
+            total += recs[rec_id as usize].rows(S::LayTy);
         }
         let mut sorted = Vec::with_capacity(total);
-        for &rec_id in &self.ext.layout_recs {
-            let rec = self.ext.recs[rec_id as usize];
+        for &rec_id in layout_recs {
+            let rec = recs[rec_id as usize];
             let n = rec.rows(S::LayTy);
             for row in 0..n {
                 let ty_id = rec.u32(S::LayTy, row);
@@ -484,8 +480,22 @@ impl World {
             }
         }
         sorted.sort_unstable_by_key(|e| e.0);
+        sorted
+    }
+
+    pub(crate) fn install_layout_index(&mut self, sorted: Vec<(u64, u16, u32)>, len: usize) {
+        self.ext.layout_miss.clear();
         self.ext.layout_by_key_sorted = sorted;
         self.ext.layout_index_recs_len = len;
+    }
+
+    pub(crate) fn ensure_layout_index(&mut self) {
+        let len = self.ext.layout_recs.len();
+        if self.ext.layout_index_recs_len == len && (len == 0 || !self.ext.layout_by_key_sorted.is_empty()) {
+            return;
+        }
+        let sorted = Self::build_layout_index_data(&self.ext.recs, &self.ext.layout_recs);
+        self.install_layout_index(sorted, len);
     }
 
     pub(crate) fn ty_fp(&self, ty: Ty) -> Option<u64> {
@@ -564,22 +574,21 @@ impl World {
         })
     }
 
-    fn ensure_mono_index(&mut self) {
-        let len = self.ext.mono_recs.len();
-        if self.ext.mono_index_recs_len == len && (len == 0 || !self.ext.mono_by_def_sorted.is_empty()) {
-            return;
-        }
-        self.ext.mono_miss.clear();
-        let local = self.ext.local_rec;
-        let mut order: Vec<u16> = self.ext.mono_recs.clone();
-        order.sort_by_key(|rec_id| Some(*rec_id) != local && !self.ext.local_shards.contains(rec_id));
+    pub(crate) fn build_mono_index_data(
+        recs: &[Record<'static>],
+        mono_recs: &[u16],
+        local: Option<u16>,
+        local_shards: &FastSet<u16>,
+    ) -> Vec<(u64, u16, u32)> {
+        let mut order: Vec<u16> = mono_recs.to_vec();
+        order.sort_by_key(|rec_id| Some(*rec_id) != local && !local_shards.contains(rec_id));
         let mut total = 0usize;
         for &rec_id in &order {
-            total += self.ext.recs[rec_id as usize].rows(S::MonoDef);
+            total += recs[rec_id as usize].rows(S::MonoDef);
         }
         let mut sorted = Vec::with_capacity(total);
         for &rec_id in &order {
-            let rec = self.ext.recs[rec_id as usize];
+            let rec = recs[rec_id as usize];
             let n = rec.rows(S::MonoDef);
             for row in 0..n {
                 let kind = rec.u8(S::MonoKind, row);
@@ -600,18 +609,29 @@ impl World {
             }
         }
         sorted.sort_by_key(|e| e.0);
+        sorted
+    }
+
+    pub(crate) fn install_mono_index(&mut self, sorted: Vec<(u64, u16, u32)>, len: usize) {
+        self.ext.mono_miss.clear();
         self.ext.mono_by_def_sorted = sorted;
         self.ext.mono_index_recs_len = len;
     }
 
-    fn ensure_impls_by_self_index(&mut self) {
-        self.sync_ext_caches();
-        if self.ext.impls_by_self_built {
+    fn ensure_mono_index(&mut self) {
+        let len = self.ext.mono_recs.len();
+        if self.ext.mono_index_recs_len == len && (len == 0 || !self.ext.mono_by_def_sorted.is_empty()) {
             return;
         }
+        let sorted = Self::build_mono_index_data(&self.ext.recs, &self.ext.mono_recs, self.ext.local_rec, &self.ext.local_shards);
+        self.install_mono_index(sorted, len);
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn build_impls_by_self_data(recs: &[Record<'static>]) -> (Vec<(u16, u32)>, FastMap<u128, (u32, u32)>) {
         let mut ranges: FastMap<u128, (u32, u32)> = FastMap::default();
         let mut total = 0usize;
-        for rec in &self.ext.recs {
+        for rec in recs {
             let n = rec.rows(S::ImplDef);
             for row in 0..n {
                 if rec.u32(S::ImplTrait, row) == NONE {
@@ -635,7 +655,7 @@ impl World {
             *range = (cursor, cursor);
             cursor += count;
         }
-        for (id, rec) in self.ext.recs.iter().enumerate() {
+        for (id, rec) in recs.iter().enumerate() {
             let n = rec.rows(S::ImplDef);
             for row in 0..n {
                 if rec.u32(S::ImplTrait, row) == NONE {
@@ -654,17 +674,33 @@ impl World {
                 }
             }
         }
-        self.ext.impls_by_self_pool = pool;
+        (pool, ranges)
+    }
+
+    pub(crate) fn install_impls_by_self_index(&mut self, pool: Vec<(u16, u32)>, ranges: FastMap<u128, (u32, u32)>) {
+        self.sync_ext_caches();
+        self.ext.impls_by_self_pool = Rc::from(pool);
         self.ext.impls_by_self_ranges = ranges;
         self.ext.impls_by_self_built = true;
     }
 
-    pub fn trait_impl_rows_by_self(&mut self, simple: u128) -> Vec<(u16, u32)> {
+    fn ensure_impls_by_self_index(&mut self) {
+        self.sync_ext_caches();
+        if self.ext.impls_by_self_built {
+            return;
+        }
+        let (pool, ranges) = Self::build_impls_by_self_data(&self.ext.recs);
+        self.ext.impls_by_self_pool = Rc::from(pool);
+        self.ext.impls_by_self_ranges = ranges;
+        self.ext.impls_by_self_built = true;
+    }
+
+    pub fn trait_impl_rows_by_self_slice(&mut self, simple: u128) -> (Rc<[(u16, u32)]>, usize, usize) {
         self.ensure_impls_by_self_index();
         if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
-            self.ext.impls_by_self_pool[start as usize..end as usize].to_vec()
+            (Rc::clone(&self.ext.impls_by_self_pool), start as usize, end as usize)
         } else {
-            Vec::new()
+            (Rc::from([]), 0, 0)
         }
     }
 
@@ -1373,13 +1409,14 @@ impl World {
         }
         let mut out = Vec::new();
         let blanket_rc;
-        let self_vec;
+        let self_pool;
         let impls: &[(u16, u32)] = if blanket {
             blanket_rc = self.blanket_rows(trait_filter.unwrap());
             &blanket_rc
         } else {
-            self_vec = self.trait_impl_rows_by_self(simple_key);
-            &self_vec
+            let (pool, s, e) = self.trait_impl_rows_by_self_slice(simple_key);
+            self_pool = pool;
+            &self_pool[s..e]
         };
         for &(rec_id, row) in impls {
             let rec = self.ext.recs[rec_id as usize];
@@ -1749,13 +1786,14 @@ impl World {
         let mut found = None;
         for blanket in [false, true] {
             let blanket_rc;
-            let self_vec;
+            let self_pool;
             let rows: &[(u16, u32)] = if blanket {
                 blanket_rc = self.blanket_rows(trait_hash);
                 &blanket_rc
             } else if let Some(key) = self.simple_key(ty) {
-                self_vec = self.trait_impl_rows_by_self(key);
-                &self_vec
+                let (pool, s, e) = self.trait_impl_rows_by_self_slice(key);
+                self_pool = pool;
+                &self_pool[s..e]
             } else {
                 &[]
             };

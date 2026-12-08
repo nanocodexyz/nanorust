@@ -20,11 +20,18 @@ pub struct Program {
     pub lower_ns: u64,
 }
 
+pub struct WorkspaceDep {
+    pub name: String,
+    pub root: SourceFile,
+    pub files: HashMap<std::path::PathBuf, SourceFile>,
+}
+
 pub struct ColdConfig {
     pub crate_name: String,
     pub cfg: Option<Vec<(String, Option<String>)>>,
     pub overflow_checks: bool,
     pub panic_symbols: HashMap<String, (String, Signature)>,
+    pub workspace_deps: Vec<WorkspaceDep>,
 }
 
 impl Default for ColdConfig {
@@ -34,6 +41,7 @@ impl Default for ColdConfig {
             cfg: None,
             overflow_checks: true,
             panic_symbols: HashMap::new(),
+            workspace_deps: Vec::new(),
         }
     }
 }
@@ -293,36 +301,99 @@ pub fn build_crate_with_deps_timed(
     let t1 = std::time::Instant::now();
     let mut items = Items {
         cfg: config.cfg,
+        skip_keys: true,
         ..Items::default()
     };
-    let root_node = root.file.ast.root();
-    items.push_file(root, String::new());
-    collect(&mut world, &mut items, 0, root_node, 0, load)?;
-    timings.collect_ns = t1.elapsed().as_nanos() as u64;
-    let t2 = std::time::Instant::now();
-    lower_signatures(&mut world, &mut items)?;
-    timings.signatures_ns = t2.elapsed().as_nanos() as u64;
-    let signature_errors = items.signature_errors.len();
-
-    let t3 = std::time::Instant::now();
+    let recs_snap = world.ext.recs.clone();
+    let has_ext = !recs_snap.is_empty();
+    let mut local_bodies_end = 0usize;
+    let mut local_defs_end = 0u32;
     let mut checked_map: BTreeMap<u32, Typeck> = BTreeMap::new();
     let mut refused = Vec::new();
-    let bodies = items.bodies.len();
+    let mut bodies = 0usize;
     let mut check_scratch = CheckScratch::default();
-    for def in items.bodies.clone() {
-        let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
-        let res = cx.check_fn();
-        let (t, s) = cx.into_parts();
-        check_scratch = s;
-        match res {
-            Ok(()) => {
-                checked_map.insert(def, t);
-            }
-            Err(error) => refused.push((world.path(def), error)),
+    let mut signature_errors = 0usize;
+    let mut collect_err: Option<Error> = None;
+    let mut sig_err: Option<Error> = None;
+    std::thread::scope(|scope| {
+        let h_impls = has_ext.then(|| {
+            let recs_ref = &recs_snap;
+            scope.spawn(move || World::build_impls_by_self_data(recs_ref))
+        });
+        let root_node = root.file.ast.root();
+        items.push_file(root, String::new());
+        if let Err(e) = collect(&mut world, &mut items, 0, root_node, 0, load) {
+            collect_err = Some(e);
+            return;
         }
+        local_bodies_end = items.bodies.len();
+        local_defs_end = world.def_kind.len() as u32;
+        for mut dep in config.workspace_deps {
+            let dep_name = world.syms.intern(&dep.name);
+            let dep_root = world.add_def(DefKind::Crate, dep_name, crate::world::NONE, crate::world::NONE);
+            world.workspace_crates.insert(dep_name, dep_root);
+            let dep_root_node = dep.root.file.ast.root();
+            let dep_file_idx = items.files.len() as u32;
+            items.push_file(dep.root, String::new());
+            let mut dep_load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+                let parent_path = std::path::Path::new(parent);
+                let dir = parent_path.parent()?;
+                let stem = parent_path.file_stem()?.to_str()?;
+                let candidates = if matches!(stem, "lib" | "main" | "mod") {
+                    [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+                } else {
+                    [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+                };
+                for candidate in candidates {
+                    if let Some(sf) = dep.files.remove(&candidate) {
+                        return Some(sf);
+                    }
+                }
+                None
+            };
+            if let Err(e) = collect(&mut world, &mut items, dep_file_idx, dep_root_node, dep_root, &mut dep_load) {
+                collect_err = Some(e);
+                return;
+            }
+        }
+        timings.collect_ns = t1.elapsed().as_nanos() as u64;
+        if let Some(h) = h_impls
+            && let Ok((pool, ranges)) = h.join()
+        {
+            world.install_impls_by_self_index(pool, ranges);
+        }
+        let t2 = std::time::Instant::now();
+        if let Err(e) = lower_signatures(&mut world, &mut items) {
+            sig_err = Some(e);
+            return;
+        }
+        timings.signatures_ns = t2.elapsed().as_nanos() as u64;
+        signature_errors = items.signature_errors.iter().filter(|(d, _)| *d < local_defs_end).count();
+        let t3 = std::time::Instant::now();
+        let local_bodies: Vec<u32> = items.bodies[..local_bodies_end].to_vec();
+        bodies = local_bodies.len();
+        for def in local_bodies {
+            let taken = std::mem::take(&mut check_scratch);
+            let mut cx = Cx::new_with_scratch(&mut world, &items, def, taken);
+            let res = cx.check_fn();
+            let (t, s) = cx.into_parts();
+            check_scratch = s;
+            match res {
+                Ok(()) => {
+                    checked_map.insert(def, t);
+                }
+                Err(error) => refused.push((world.path(def), error)),
+            }
+        }
+        timings.check_ns = t3.elapsed().as_nanos() as u64;
+    });
+    if let Some(e) = collect_err {
+        return Err(e);
+    }
+    if let Some(e) = sig_err {
+        return Err(e);
     }
     let checked = checked_map.len();
-    timings.check_ns = t3.elapsed().as_nanos() as u64;
 
     let t4 = std::time::Instant::now();
     let mut module = Module::new();
@@ -436,6 +507,15 @@ pub fn build_crate_with_deps_timed(
             continue;
         }
         *count += 1;
+        if !checked_map.contains_key(&def) && def >= local_defs_end && items.def_file.contains_key(&def) {
+            let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
+            let res = cx.check_fn();
+            let (t, s) = cx.into_parts();
+            check_scratch = s;
+            if res.is_ok() {
+                checked_map.insert(def, t);
+            }
+        }
         let Some(t) = checked_map.get(&def) else {
             continue;
         };

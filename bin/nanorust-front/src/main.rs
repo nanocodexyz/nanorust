@@ -1,7 +1,7 @@
 mod patch;
 
 use nanorust_front::macros::MacroEnv;
-use nanorust_front::program::{ColdConfig, build, build_crate_with_deps_timed, expand_file_with_library, parse_file};
+use nanorust_front::program::{ColdConfig, WorkspaceDep, build, build_crate_with_deps_timed, expand_file_with_library, parse_file};
 use nanorust_front::{Error, collect::SourceFile};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
 use nanorust_syntax::{Edition, File};
@@ -515,8 +515,9 @@ fn load_cold_deps(paths: &[std::path::PathBuf], skip_crate: &str) -> Vec<&'stati
     let mut seen_crates: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for p in files {
-        let Ok(bytes) = std::fs::read(&p) else { continue };
-        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        let Some(leaked) = nanorust_front::import::map_file(&p) else {
+            continue;
+        };
         let Ok(rec) = nanorust_export::Record::parse(leaked) else {
             continue;
         };
@@ -558,6 +559,97 @@ fn discover_sysroot_export() -> Option<std::path::PathBuf> {
         .collect();
     dirs.sort();
     dirs.pop()
+}
+
+fn parse_manifest_dep_paths(manifest_dir: &std::path::Path) -> (Option<String>, Vec<std::path::PathBuf>) {
+    let manifest = manifest_dir.join("Cargo.toml");
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
+        return (None, Vec::new());
+    };
+    let mut section = String::new();
+    let mut pkg_name: Option<String> = None;
+    let mut lib_name: Option<String> = None;
+    let mut dep_dirs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed.to_string();
+            continue;
+        }
+        if section == "[package]" {
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == "name"
+            {
+                pkg_name = Some(v.trim().trim_matches('"').replace('-', "_"));
+            }
+        } else if section == "[lib]" {
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == "name"
+            {
+                lib_name = Some(v.trim().trim_matches('"').to_string());
+            }
+        } else if section == "[dependencies]"
+            && let Some((_, rhs)) = trimmed.split_once('=')
+            && let Some(idx) = rhs.find("path")
+        {
+            let rest = &rhs[idx + 4..];
+            if let Some((_, after_eq)) = rest.split_once('=') {
+                let trimmed_val = after_eq.trim();
+                if let Some(q1) = trimmed_val.find('"')
+                    && let Some(q2) = trimmed_val[q1 + 1..].find('"')
+                {
+                    let rel = &trimmed_val[q1 + 1..q1 + 1 + q2];
+                    let joined = manifest_dir.join(rel);
+                    if let Ok(canon) = std::fs::canonicalize(&joined) {
+                        dep_dirs.push(canon);
+                    }
+                }
+            }
+        }
+    }
+    (lib_name.or(pkg_name), dep_dirs)
+}
+
+fn discover_workspace_deps(root_path: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut cur = root_path.parent();
+    let mut manifest_dir = None;
+    while let Some(dir) = cur {
+        if dir.join("Cargo.toml").is_file() {
+            manifest_dir = std::fs::canonicalize(dir).ok();
+            break;
+        }
+        cur = dir.parent();
+    }
+    let Some(start_dir) = manifest_dir else {
+        return Vec::new();
+    };
+    let mut visited: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    let mut order: Vec<(String, std::path::PathBuf)> = Vec::new();
+    visited.insert(start_dir.clone());
+    fn visit(
+        dir: &std::path::Path,
+        visited: &mut std::collections::HashSet<std::path::PathBuf>,
+        order: &mut Vec<(String, std::path::PathBuf)>,
+        include_self: bool,
+    ) {
+        let (name, deps) = parse_manifest_dep_paths(dir);
+        for dep in deps {
+            if visited.insert(dep.clone()) {
+                visit(&dep, visited, order, true);
+            }
+        }
+        if include_self && let Some(crate_name) = name {
+            let lib_rs = dir.join("src").join("lib.rs");
+            if lib_rs.is_file() {
+                order.push((crate_name, lib_rs));
+            }
+        }
+    }
+    visit(&start_dir, &mut visited, &mut order, false);
+    order
 }
 
 fn discover_cargo_env(root_path: &std::path::Path) -> BTreeMap<String, String> {
@@ -724,14 +816,167 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
             }
         }
     }
+    struct RawWsDep {
+        name: String,
+        root_path: std::path::PathBuf,
+        root_src: String,
+        files: Vec<(std::path::PathBuf, String)>,
+        lib: nanorust_syntax::expand::Library,
+    }
+    let ws_specs = discover_workspace_deps(&root_path);
+    let mut ws_raw: Vec<RawWsDep> = Vec::with_capacity(ws_specs.len());
+    let mut exported_macros: Vec<(String, String, String)> = Vec::new();
+    for (dep_name, dep_root) in ws_specs {
+        let Ok(dep_root_src) = std::fs::read_to_string(&dep_root) else {
+            continue;
+        };
+        let mut dep_files = Vec::new();
+        let mut dep_lib = nanorust_syntax::expand::Library::default();
+        for (ecrate, emod, etext) in &exported_macros {
+            dep_lib.add_crate_source_edition(ecrate, emod, etext, edition);
+        }
+        if let Some(dep_dir) = dep_root.parent() {
+            let mut stack = vec![dep_dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                paths.sort();
+                for p in paths {
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && let Ok(text) = std::fs::read_to_string(&p)
+                    {
+                        if text.contains("macro_rules!") {
+                            let rel = p.strip_prefix(dep_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                            let module = nanorust_syntax::expand::module_of(rel);
+                            dep_lib.add_crate_source_edition("crate", &module, &text, edition);
+                            macro_lib.add_crate_source_edition(&dep_name, &module, &text, edition);
+                            exported_macros.push((dep_name.clone(), module, text.clone()));
+                        }
+                        if p != dep_root {
+                            dep_files.push((p, text));
+                        }
+                    }
+                }
+            }
+        }
+        ws_raw.push(RawWsDep {
+            name: dep_name,
+            root_path: dep_root,
+            root_src: dep_root_src,
+            files: dep_files,
+            lib: dep_lib,
+        });
+    }
     let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
     let root = expand_file_with_library(&root_str, &source, edition, true, Some(&cfg), &menv, lib_ref);
     let compile_start = Instant::now();
+    let mut ws_flat: Vec<(usize, bool, std::path::PathBuf, String)> = Vec::new();
+    for (idx, dep) in ws_raw.iter().enumerate() {
+        ws_flat.push((idx, true, dep.root_path.clone(), dep.root_src.clone()));
+        for (p, text) in &dep.files {
+            ws_flat.push((idx, false, p.clone(), text.clone()));
+        }
+    }
+    let mut ws_roots: Vec<Option<SourceFile>> = (0..ws_raw.len()).map(|_| None).collect();
+    let mut ws_maps: Vec<std::collections::HashMap<std::path::PathBuf, SourceFile>> =
+        (0..ws_raw.len()).map(|_| std::collections::HashMap::new()).collect();
+    if !ws_flat.is_empty() {
+        let workers = if ws_flat.len() < 4 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(ws_flat.len())
+                .min(4)
+        };
+        let dep_libs: Vec<&nanorust_syntax::expand::Library> = ws_raw.iter().map(|d| &d.lib).collect();
+        if workers <= 1 {
+            for (idx, is_root, p, text) in ws_flat {
+                let path_str = p.to_string_lossy().into_owned();
+                let dl = (!dep_libs[idx].is_empty()).then_some(dep_libs[idx]);
+                let sf = if dl.is_none()
+                    && !text.contains("include!")
+                    && !text.contains("macro_rules!")
+                    && let Ok(parsed) = parse_file(&path_str, text.clone())
+                {
+                    parsed
+                } else {
+                    expand_file_with_library(&path_str, &text, edition, true, Some(&cfg), &menv, dl)
+                };
+                if is_root {
+                    ws_roots[idx] = Some(sf);
+                } else {
+                    ws_maps[idx].insert(p, sf);
+                }
+            }
+        } else {
+            let chunk_size = ws_flat.len().div_ceil(workers);
+            let mut results: Vec<Vec<(usize, bool, std::path::PathBuf, SourceFile)>> = Vec::new();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in ws_flat.chunks(chunk_size) {
+                    let cfg_ref = &cfg;
+                    let env_ref = &env_vars;
+                    let libs_ref = &dep_libs;
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        let mod_read = |p: &str| std::fs::read(p).ok();
+                        let mod_env = MacroEnv {
+                            env: Some(env_ref),
+                            read_file: Some(&mod_read),
+                        };
+                        for (idx, is_root, p, text) in chunk {
+                            let path_str = p.to_string_lossy().into_owned();
+                            let dl = (!libs_ref[*idx].is_empty()).then_some(libs_ref[*idx]);
+                            let sf = if dl.is_none()
+                                && !text.contains("include!")
+                                && !text.contains("macro_rules!")
+                                && let Ok(parsed) = parse_file(&path_str, text.clone())
+                            {
+                                parsed
+                            } else {
+                                expand_file_with_library(&path_str, text, edition, true, Some(cfg_ref), &mod_env, dl)
+                            };
+                            out.push((*idx, *is_root, p.clone(), sf));
+                        }
+                        out
+                    }));
+                }
+                for h in handles {
+                    if let Ok(batch) = h.join() {
+                        results.push(batch);
+                    }
+                }
+            });
+            for batch in results {
+                for (idx, is_root, p, sf) in batch {
+                    if is_root {
+                        ws_roots[idx] = Some(sf);
+                    } else {
+                        ws_maps[idx].insert(p, sf);
+                    }
+                }
+            }
+        }
+    }
+    let mut workspace_deps: Vec<WorkspaceDep> = Vec::with_capacity(ws_raw.len());
+    for (dep, (dep_root_opt, dep_map)) in ws_raw.into_iter().zip(ws_roots.into_iter().zip(ws_maps)) {
+        if let Some(dep_root_sf) = dep_root_opt {
+            workspace_deps.push(WorkspaceDep {
+                name: dep.name,
+                root: dep_root_sf,
+                files: dep_map,
+            });
+        }
+    }
     let mut preloaded: std::collections::HashMap<std::path::PathBuf, SourceFile> =
         std::collections::HashMap::with_capacity(raw_sources.len());
     if !raw_sources.is_empty() {
         let total_bytes: usize = raw_sources.iter().map(|(_, t)| t.len()).sum();
-        let workers = if raw_sources.len() < 4 || total_bytes < 512 * 1024 {
+        let workers = if raw_sources.len() < 4 || total_bytes < 64 * 1024 {
             1
         } else {
             std::thread::available_parallelism()
@@ -825,6 +1070,7 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         cfg: Some(cfg),
         overflow_checks: true,
         panic_symbols: std::collections::HashMap::new(),
+        workspace_deps,
     };
     match build_crate_with_deps_timed(root, &mut load, deps, config) {
         Ok((built, timings)) => {

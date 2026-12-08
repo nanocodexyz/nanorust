@@ -299,6 +299,85 @@ fn slice_text<'a>(source: &'a str, file: &File, start: usize, end: usize) -> &'a
     source[s..e].trim()
 }
 
+fn expand_thread_local(source: &str, file: &File, lo: usize, hi: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut i = lo;
+    let kinds = &file.tokens.kind;
+    let starts = &file.tokens.start;
+    let ends = &file.tokens.end;
+    let mut count = 0usize;
+    while i < hi {
+        while i < hi && kinds[i] == T::Pound {
+            i += 1;
+            if i < hi && kinds[i] == T::OpenBracket {
+                let c = matching_close(kinds, i, hi)?;
+                i = c + 1;
+            }
+        }
+        if i >= hi {
+            break;
+        }
+        if kinds[i] == T::KwPub {
+            i += 1;
+            if i < hi && kinds[i] == T::OpenParen {
+                let c = matching_close(kinds, i, hi)?;
+                i = c + 1;
+            }
+        }
+        if i >= hi || kinds[i] != T::KwStatic {
+            return None;
+        }
+        i += 1;
+        if i >= hi || !kinds[i].is_ident_like() {
+            return None;
+        }
+        let name = &source[starts[i] as usize..ends[i] as usize];
+        i += 1;
+        if i >= hi || kinds[i] != T::Colon {
+            return None;
+        }
+        i += 1;
+        let ty_lo = i;
+        let mut depth = 0i32;
+        while i < hi && !(depth == 0 && kinds[i] == T::Eq) {
+            if kinds[i].is_open() {
+                depth += 1;
+            } else if kinds[i].is_close() {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        if i >= hi || kinds[i] != T::Eq || i <= ty_lo {
+            return None;
+        }
+        let ty_str = &source[starts[ty_lo] as usize..ends[i - 1] as usize];
+        i += 1;
+        if i < hi && kinds[i] == T::KwConst && i + 1 < hi && kinds[i + 1] == T::OpenBrace {
+            i += 1;
+        }
+        let init_lo = i;
+        let mut depth = 0i32;
+        while i < hi && !(depth == 0 && kinds[i] == T::Semi) {
+            if kinds[i].is_open() {
+                depth += 1;
+            } else if kinds[i].is_close() {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        if i <= init_lo {
+            return None;
+        }
+        let init_str = &source[starts[init_lo] as usize..ends[i - 1] as usize];
+        if i < hi && kinds[i] == T::Semi {
+            i += 1;
+        }
+        out.push_str(&format!("let {name} = __nr_tls(|| -> {ty_str} {{ {init_str} }});"));
+        count += 1;
+    }
+    if count > 0 { Some(out) } else { None }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_one(
     name: &str,
@@ -309,7 +388,7 @@ fn expand_one(
     inner_start: usize,
     inner_end: usize,
     span_start: usize,
-    _is_stmt: bool,
+    is_stmt: bool,
     path: &str,
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
@@ -332,6 +411,7 @@ fn expand_one(
             }
             Some(format!("(match ({expr}) {{ {pat} => true, _ => false }})"))
         }
+        "thread_local" if is_stmt => expand_thread_local(source, file, tok_start, tok_end),
         "vec" => {
             if tok_start == tok_end {
                 return Some("Vec::new()".to_string());

@@ -281,6 +281,7 @@ pub struct World {
     pub closures: Vec<ClosureInfo>,
     pub extern_symbols: FastMap<u32, String>,
     pub foreign_defs: FastSet<u32>,
+    pub workspace_crates: FastMap<u32, u32>,
 }
 
 impl World {
@@ -313,6 +314,16 @@ impl World {
 
     pub fn kind(&self, def: u32) -> DefKind {
         self.def_kind[def as usize]
+    }
+
+    pub fn crate_root_of(&self, mut def: u32) -> u32 {
+        while def != NONE {
+            if self.def_kind[def as usize] == DefKind::Crate {
+                return def;
+            }
+            def = self.def_parent[def as usize];
+        }
+        0
     }
 
     pub fn name(&self, def: u32) -> &str {
