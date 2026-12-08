@@ -174,8 +174,8 @@ fn push_arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, out: &
             out.push(param(Type::Ptr, attrs));
             Ok(())
         }
-        PassMode::IndirectUnsized { .. } => {
-            out.push(AbiParam::new(Type::Ptr));
+        PassMode::IndirectUnsized { attrs, .. } => {
+            out.push(param(Type::Ptr, attrs));
             out.push(AbiParam::new(Type::Ptr));
             Ok(())
         }

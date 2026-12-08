@@ -489,13 +489,78 @@ fn balance_cold_partition<'tcx>(tcx: TyCtxt<'tcx>, partitions: MonoItemPartition
     }
 }
 
+fn dedup_incremental_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>>) -> bool {
+    let keeps_internal = std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_KEEPS_INTERNAL);
+    if keeps_internal
+        || units.len() < 2
+        || tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+        || std::env::var("NANORUST_DEDUP_INLINED").as_deref() == Ok("0")
+    {
+        return false;
+    }
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by(|&a, &b| units[a].name().as_str().cmp(units[b].name().as_str()));
+    let mut item_units: rustc_data_structures::fx::FxHashMap<MonoItem<'tcx>, Vec<usize>> = rustc_data_structures::fx::FxHashMap::default();
+    for &idx in &order {
+        for (&item, data) in units[idx].items() {
+            if data.linkage == Linkage::Internal && data.inlined && matches!(item, MonoItem::Fn(_)) {
+                item_units.entry(item).or_default().push(idx);
+            }
+        }
+    }
+    let mut to_remove: Vec<Vec<MonoItem<'tcx>>> = vec![Vec::new(); units.len()];
+    let mut to_promote: Vec<Vec<MonoItem<'tcx>>> = vec![Vec::new(); units.len()];
+    for (item, holders) in item_units {
+        if holders.len() < 2 {
+            continue;
+        }
+        let owner = holders[0];
+        to_promote[owner].push(item);
+        for &cand in holders.iter().skip(1) {
+            to_remove[cand].push(item);
+        }
+    }
+    let mut changed = false;
+    for idx in 0..units.len() {
+        if !to_remove[idx].is_empty() || !to_promote[idx].is_empty() {
+            let items = units[idx].items_mut();
+            for item in &to_remove[idx] {
+                items.swap_remove(item);
+            }
+            for item in &to_promote[idx] {
+                if let Some(data) = items.get_mut(item) {
+                    data.linkage = Linkage::LinkOnceODR;
+                    data.visibility = Visibility::Hidden;
+                    data.inlined = false;
+                }
+            }
+            units[idx].compute_size_estimate();
+            changed = true;
+        }
+    }
+    if changed {
+        units.retain(|cgu| cgu.is_primary() || !cgu.items().is_empty());
+    }
+    changed
+}
+
 fn split_partition<'tcx>(tcx: TyCtxt<'tcx>, key: ()) -> MonoItemPartitions<'tcx> {
     let rustc_partition = RUSTC_PARTITION.get().expect("rustc's partitioning saved by provide");
     let partitions = rustc_partition(tcx, key);
     let Some(mode) = Mode::of(tcx) else {
         return balance_cold_partition(tcx, partitions);
     };
-    if partitions.codegen_units.iter().all(|cgu| roots(cgu) < mode.roots_min()) {
+    let needs_split = partitions.codegen_units.iter().any(|cgu| roots(cgu) >= mode.roots_min());
+    if !needs_split {
+        if tcx.sess.opts.optimize == rustc_session::config::OptLevel::No && partitions.codegen_units.len() >= 2 {
+            let mut units: Vec<CodegenUnit<'tcx>> = partitions.codegen_units.iter().map(|cgu| copy(tcx, cgu)).collect();
+            if dedup_incremental_inlined(tcx, &mut units) {
+                return MonoItemPartitions {
+                    codegen_units: tcx.arena.alloc_from_iter(units),
+                    ..partitions
+                };
+            }
+        }
         return partitions;
     }
     let primary_before = partitions.codegen_units.iter().filter(|cgu| cgu.is_primary()).count();
@@ -508,6 +573,7 @@ fn split_partition<'tcx>(tcx: TyCtxt<'tcx>, key: ()) -> MonoItemPartitions<'tcx>
             units.extend(split(tcx, cgu, mode, mode.bucket_count(count)));
         }
     }
+    dedup_incremental_inlined(tcx, &mut units);
     units.sort_by(|left, right| left.name().as_str().cmp(right.name().as_str()));
     assert!(units.windows(2).all(|pair| pair[0].name() != pair[1].name()));
     assert_eq!(units.iter().filter(|cgu| cgu.is_primary()).count(), primary_before);

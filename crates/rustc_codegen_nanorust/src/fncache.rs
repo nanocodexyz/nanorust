@@ -426,6 +426,41 @@ impl DirStore {
     }
 }
 
+impl DirStore {
+    pub(crate) fn is_null(&self) -> bool {
+        self.null
+    }
+
+    pub(crate) fn has_disk_entries(&self) -> bool {
+        !self.null && self.disk_present.iter().any(|b| b.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn put_batch(&self, entries: &[(Key, Vec<u8>)]) {
+        if self.null || entries.is_empty() {
+            return;
+        }
+        let clock = self.stats_enabled.then(Instant::now);
+        let mut pending = Vec::with_capacity(entries.len());
+        for (key, bytes) in entries {
+            if let Some(entry) = self.record_compiled(*key, bytes) {
+                pending.push(entry);
+            }
+        }
+        if !pending.is_empty() {
+            if let Some(writer) = &self.writer {
+                writer.enqueue_batch(pending);
+            } else {
+                for (bucket, key, bytes) in pending {
+                    append_bucket(&self.root, &self.disk_present, bucket, &[(key, bytes)]);
+                }
+            }
+        }
+        if let Some(clock) = clock {
+            self.put_nanos.fetch_add(clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 impl RecordStore for DirStore {
     fn get(&self, key: Key, out: &mut Vec<u8>) -> bool {
         out.clear();

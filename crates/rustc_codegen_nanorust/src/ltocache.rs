@@ -69,16 +69,23 @@ pub fn fat_lto(
     parts: Vec<NanoModule>,
     exported_symbols_for_lto: &[String],
     each_linked_rlib_for_lto: &[PathBuf],
+    allow_merged_sections: bool,
 ) -> Result<Output, String> {
-    let open = if enabled() { crate::fncache::open() } else { None };
+    let open = if enabled() && allow_merged_sections {
+        crate::fncache::open()
+    } else {
+        None
+    };
     let Some((store, salt)) = open else {
-        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).map(|m| Output::Module(Box::new(m)));
+        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto, allow_merged_sections)
+            .map(|m| Output::Module(Box::new(m)));
     };
     let Some(first) = parts.first() else {
         return Err("nanorust: -C lto without modules".to_string());
     };
     if first.dump.is_some() || first.lower_only || !first.codegen {
-        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).map(|m| Output::Module(Box::new(m)));
+        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto, allow_merged_sections)
+            .map(|m| Output::Module(Box::new(m)));
     }
     let (target, opt) = (first.target, first.opt);
     let threads = lto_threads();
@@ -180,7 +187,7 @@ pub fn fat_lto(
             local_crate_suffix: None,
             threads,
             optimized: true,
-            merged_sections: true,
+            merged_sections: false,
             shared_compiled: None,
             shared_funcs: Vec::new(),
         })));

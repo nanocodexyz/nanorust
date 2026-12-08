@@ -1112,6 +1112,7 @@ pub(crate) fn merge_for_lto(
     parts: Vec<NanoModule>,
     exported_symbols_for_lto: &[String],
     each_linked_rlib_for_lto: &[PathBuf],
+    allow_merged_sections: bool,
 ) -> Result<NanoModule, String> {
     let Some(first) = parts.first() else {
         return Err("nanorust: -C lto without modules".to_string());
@@ -1200,6 +1201,16 @@ pub(crate) fn merge_for_lto(
             nanorust_backend::optimize_module_unchecked(&mut own, opt, thin_threads, &mut || {});
         }
         crate::fncache::restore_pinned_locals(&mut own, &pinned_locals);
+        if preopt_hits.is_empty() && preopt_pending.is_empty() && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
+            let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
+            let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
+            let roots: Vec<String> = precompiled
+                .iter()
+                .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
+                .map(|(name, _)| name.clone())
+                .collect();
+            nanorust_ir::internalize_and_prune(&mut own, &keep, &roots);
+        }
         timing(&format!("optimize own modules ({} functions)", own.funcs.len()), opt_start);
         component("optimize", opt_start, own_insts * BOUND_NS_PER_INST_OPTIMIZE / thin_threads as u64);
         let cg_threads = thin_threads.max(preopt_threads);
@@ -1252,7 +1263,8 @@ pub(crate) fn merge_for_lto(
         component("lto-link", start, instructions(&linked) * BOUND_NS_PER_INST_LINK);
     }
     let foreign = upstream.without_ir.iter().any(|path| !crate::lto::in_sysroot(path));
-    if merged_upstream && !foreign && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
+    let pruned = merged_upstream && !foreign && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0");
+    if pruned {
         let start = std::time::Instant::now();
         let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
         let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
@@ -1289,7 +1301,7 @@ pub(crate) fn merge_for_lto(
         local_crate_suffix: None,
         threads,
         optimized: true,
-        merged_sections: true,
+        merged_sections: pruned && allow_merged_sections,
         shared_compiled: None,
         shared_funcs: Vec::new(),
     })
@@ -1454,7 +1466,11 @@ impl WriteBackendMethods for Driver {
         let first_name = named.first().map(|(n, _)| n.clone());
         let parts: Vec<NanoModule> = named.into_iter().map(|(_, m)| m).collect();
         let name = format!("{}.lto", first_name.unwrap_or_else(|| "lto".to_string()));
-        let emitted = match crate::ltocache::fat_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto) {
+        let allow_merged_sections = !cgcx
+            .crate_types
+            .iter()
+            .any(|kind| matches!(kind, rustc_structures::CrateType::StaticLib | rustc_structures::CrateType::Rlib));
+        let emitted = match crate::ltocache::fat_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto, allow_merged_sections) {
             Ok(crate::ltocache::Output::Object(bytes)) => write_compiled(cgcx, bytes, ModuleKind::Regular, name),
             Ok(crate::ltocache::Output::Module(module)) => emit_module(cgcx, *module, ModuleKind::Regular, name),
             Err(error) => Err(error),
@@ -1463,7 +1479,7 @@ impl WriteBackendMethods for Driver {
     }
 
     fn run_thin_lto(
-        _cgcx: &CodegenContext,
+        cgcx: &CodegenContext,
         _prof: &SelfProfilerRef,
         _incr_comp_session: Option<&BorrowedIncrCompSession>,
         dcx: rustc_errors::DiagCtxtHandle<'_>,
@@ -1490,7 +1506,12 @@ impl WriteBackendMethods for Driver {
         named.sort_by(|a, b| a.0.cmp(&b.0));
         let first_name = named.first().map(|(n, _)| n.clone());
         let parts: Vec<NanoModule> = named.into_iter().map(|(_, m)| m).collect();
-        let merged = merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).unwrap_or_else(|error| dcx.fatal(error));
+        let allow_merged_sections = !cgcx
+            .crate_types
+            .iter()
+            .any(|kind| matches!(kind, rustc_structures::CrateType::StaticLib | rustc_structures::CrateType::Rlib));
+        let merged = merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto, allow_merged_sections)
+            .unwrap_or_else(|error| dcx.fatal(error));
         let name =
             std::ffi::CString::new(format!("{}.lto", first_name.unwrap_or_else(|| "thin".to_string()))).expect("module names have no NUL");
         let shared = Arc::new(ThinShared {
