@@ -588,7 +588,7 @@ fn compile_one_crate(
         workspace_deps,
     };
     match build_crate_with_deps_timed(root, &mut load, shared_deps.to_vec(), config) {
-        Ok((built, _)) => {
+        Ok((mut built, _)) => {
             let strict_diag = if strict && (built.signature_errors > 0 || !built.refused.is_empty()) {
                 Some(crate::format_strict_cold_diag(&target.name, &built))
             } else {
@@ -633,7 +633,7 @@ fn compile_one_crate(
                     }
                 }
                 if emit_nrx {
-                    let record = nrx::emit_nrx(&target.name, &built);
+                    let record = nrx::emit_nrx(&target.name, &mut built);
                     nrx_bytes = record.len();
                     let out_path = dir.join(format!("{}.nrx", target.name));
                     std::fs::write(&out_path, &record).expect("write nrx");

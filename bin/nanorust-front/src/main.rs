@@ -1,4 +1,5 @@
 mod bench;
+mod graph;
 mod nrx;
 mod patch;
 mod rlib;
@@ -67,7 +68,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(command) = args.get(1) else {
         eprintln!(
-            "usage: nanorust-front dump FILE | check FILE [--strict] [-v] | run FILE ENTRY | ir FILE | compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [--emit-rlib OUT.rlib] [--emit-nrx OUT.nrx] [--strict] [-v] | compile-workspace [DIR...] [--jobs N] [--emit-dir DIR] [--emit-obj] [--emit-rlib] [--emit-nrx] [--strict] [-v] | parse-bench [PATH...] [--jobs N] [--rounds R] [--edition auto|2021|2024] [--strict]"
+            "usage: nanorust-front dump FILE | check FILE [--strict] [-v] | run FILE ENTRY | ir FILE | compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [--emit-rlib OUT.rlib] [--emit-nrx OUT.nrx] [--strict] [-v] | compile-workspace [DIR...] [--jobs N] [--emit-dir DIR] [--emit-obj] [--emit-rlib] [--emit-nrx] [--strict] [-v] | compile-graph [WORKSPACE_DIR|Cargo.toml] [--strict] [--jobs N] [--emit-dir DIR] [--emit-obj] [--deps DIR|NRX]... [-p NAME]... [--plan] [-v] | parse-bench [PATH...] [--jobs N] [--rounds R] [--edition auto|2021|2024] [--strict]"
         );
         return ExitCode::from(2);
     };
@@ -499,6 +500,7 @@ fn main() -> ExitCode {
         }
         "compile-crate" => cmd_compile_crate(&args[2..]),
         "compile-workspace" => bench::cmd_compile_workspace(&args[2..]),
+        "compile-graph" => graph::run_compile_graph(&args[2..]),
         "parse-bench" => bench::cmd_parse_bench(&args[2..]),
         _ => ExitCode::from(2),
     }
@@ -1209,7 +1211,7 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         workspace_deps,
     };
     match build_crate_with_deps_timed(root, &mut load, deps, config) {
-        Ok((built, timings)) => {
+        Ok((mut built, timings)) => {
             let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
             if strict {
                 enforce_strict_cold(&crate_label, &built);
@@ -1244,7 +1246,7 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 }
             }
             if let Some(nrx_path) = emit_nrx {
-                let nrx_bytes = nrx::emit_nrx(&crate_label, &built);
+                let nrx_bytes = nrx::emit_nrx(&crate_label, &mut built);
                 std::fs::write(&nrx_path, &nrx_bytes).expect("write nrx");
                 obj_info.push_str(&format!(" nrx={} bytes", nrx_bytes.len()));
             }
