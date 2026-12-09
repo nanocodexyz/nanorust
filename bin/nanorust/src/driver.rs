@@ -487,6 +487,9 @@ pub fn cargo_command_with(
         eprintln!("nanorust: warning: RUSTC_WRAPPER={wrapper} replaced by nanorust");
     }
     let mut config = Config::from_env();
+    if !no_store {
+        crate::daemon::ensure(&config.home);
+    }
     if let Some(crates) = llvm_crates {
         config.llvm_crates = crates.to_vec();
     }

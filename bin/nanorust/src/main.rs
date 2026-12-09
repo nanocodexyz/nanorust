@@ -1,5 +1,6 @@
 mod buildscript;
 mod config;
+mod daemon;
 mod direct;
 mod doctor;
 mod driver;
@@ -53,6 +54,11 @@ environment:
   NANORUST_REMOTE        http://host:port of a 'nanorust store serve' (a comma list shards the cache): read on a local miss,
                          written after each compile (NANORUST_REMOTE_PUSH=0 to only read)
   NANORUST_REMOTE_TOKEN  bearer token the server requires, when it was started with one
+  NANORUST_NODE_TIER=0   reach NANORUST_REMOTE directly instead of through the per-node cache daemon
+  NANORUST_NODE_DIR      per-node daemon directory (default ~/.nanorust/node), shared by every NANORUST_HOME
+  NANORUST_NODE_IDLE_SECONDS
+                         seconds the node daemon idles before it exits (default 600)
+  NANORUST_NODE_MAX_SIZE size the node daemon keeps its store under (default 20G)
   NANORUST_TOOLCHAIN     rustup toolchain (default: the one setup recorded)
   NANORUST_HOST_OPT=0    leave crates that build scripts and proc macros link unoptimized
   NANORUST_HOST_UNITS=llvm
@@ -154,6 +160,7 @@ fn run(args: &[String]) -> i32 {
         }
         Some("__run-build-script") if args.len() >= 3 => buildscript::run(&args[1], &args[2], &args[3..]),
         Some("__push") => mirror::run_push(&args[1..]),
+        Some("__node-serve") => daemon::run_daemon(&args[1..]),
         Some("__native-cc") => native::run_cc(&args[1..]),
         Some("__native-ar") => native::run_ar(&args[1..]),
         Some("__record-script") if args.len() >= 3 => buildscript::run_deferred(&args[1], &args[2], &args[3..]),

@@ -114,7 +114,7 @@ pub fn run(args: &[String]) -> i32 {
 
 fn push_all(store: &Store) -> i32 {
     let config = Config::from_env();
-    let Some(mirror) = crate::mirror::from_env(&config.home) else {
+    let Some(mirror) = crate::mirror::direct_from_env(&config.home) else {
         eprintln!(
             "nanorust store push: set NANORUST_REMOTE=http://host:port[,http://host2:port] (or it was unreachable in the last minute)"
         );

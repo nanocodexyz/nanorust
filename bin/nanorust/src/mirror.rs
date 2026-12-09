@@ -47,7 +47,20 @@ pub fn remote_url(home: &std::path::Path) -> Option<String> {
 pub fn from_env(home: &std::path::Path) -> Option<Mirror> {
     let url = remote_url(home)?;
     let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
-    let mirror = match Mirror::new(&url, token, Some(home.join("remote-down"))) {
+    if let Some(node) = crate::daemon::client(&url, token.as_deref()) {
+        return Some(node);
+    }
+    direct(&url, token, home)
+}
+
+pub fn direct_from_env(home: &std::path::Path) -> Option<Mirror> {
+    let url = remote_url(home)?;
+    let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
+    direct(&url, token, home)
+}
+
+fn direct(url: &str, token: Option<String>, home: &std::path::Path) -> Option<Mirror> {
+    let mirror = match Mirror::new(url, token, Some(home.join("remote-down"))) {
         Ok(mirror) => mirror,
         Err(error) => {
             eprintln!("nanorust: warning: NANORUST_REMOTE ignored: {error}");
@@ -104,6 +117,19 @@ impl Mirror {
         Ok(Mirror { shards, urls, down_marker })
     }
 
+    pub fn with_remote(url: String, remote: Remote) -> Mirror {
+        Mirror {
+            shards: vec![Shard {
+                url: url.clone(),
+                remote,
+                batch: AtomicBool::new(true),
+                meet: AtomicBool::new(true),
+            }],
+            urls: vec![url],
+            down_marker: None,
+        }
+    }
+
     pub fn connects(&self) -> u64 {
         self.shards.iter().map(|shard| shard.remote.connects.load(Ordering::Relaxed)).sum()
     }
@@ -112,7 +138,7 @@ impl Mirror {
         &self.shards[shard::owner(key, &self.urls)]
     }
 
-    fn recently_down(&self) -> bool {
+    pub fn recently_down(&self) -> bool {
         let Some(marker) = &self.down_marker else { return false };
         fs::metadata(marker)
             .and_then(|metadata| metadata.modified())

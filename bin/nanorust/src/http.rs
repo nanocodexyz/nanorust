@@ -1,5 +1,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -9,6 +11,75 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(60);
 pub const REUSE_IDLE_MAX: Duration = Duration::from_secs(4);
 pub const RESPONSE_BYTES_MAX: u64 = 1 << 31;
+pub const UNIX_PREFIX: &str = "unix:";
+pub const UNIX_PATH_BYTES_MAX: usize = 104;
+
+pub enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Stream {
+    pub fn set_timeouts(&self, read: Duration, write: Duration) -> io::Result<()> {
+        match self {
+            Stream::Tcp(stream) => {
+                stream.set_read_timeout(Some(read))?;
+                stream.set_write_timeout(Some(write))?;
+                stream.set_nodelay(true)
+            }
+            Stream::Unix(stream) => {
+                stream.set_read_timeout(Some(read))?;
+                stream.set_write_timeout(Some(write))
+            }
+        }
+    }
+
+    pub fn try_clone(&self) -> io::Result<Stream> {
+        match self {
+            Stream::Tcp(stream) => stream.try_clone().map(Stream::Tcp),
+            Stream::Unix(stream) => stream.try_clone().map(Stream::Unix),
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(stream) => stream.read(buffer),
+            Stream::Unix(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(stream) => stream.write(buffer),
+            Stream::Unix(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Tcp(stream) => stream.flush(),
+            Stream::Unix(stream) => stream.flush(),
+        }
+    }
+}
+
+pub enum Listener {
+    Tcp(TcpListener),
+    Unix(UnixListener),
+}
+
+impl Listener {
+    pub fn accept(&self) -> io::Result<Stream> {
+        match self {
+            Listener::Tcp(listener) => listener.accept().map(|(stream, _)| Stream::Tcp(stream)),
+            Listener::Unix(listener) => listener.accept().map(|(stream, _)| Stream::Unix(stream)),
+        }
+    }
+}
 
 pub struct Response {
     pub status: u16,
@@ -16,13 +87,14 @@ pub struct Response {
 }
 
 struct Connection {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Stream>,
     idle_since: Instant,
 }
 
 pub struct Remote {
     pub host: String,
     pub port: u16,
+    pub socket: Option<PathBuf>,
     pub token: Option<String>,
     connection: Mutex<Option<Connection>>,
     pub requests: AtomicU64,
@@ -31,6 +103,22 @@ pub struct Remote {
 
 impl Remote {
     pub fn parse(url: &str, token: Option<String>) -> Result<Remote, String> {
+        if let Some(path) = url.strip_prefix(UNIX_PREFIX) {
+            if !path.starts_with('/') || path.len() > UNIX_PATH_BYTES_MAX {
+                return Err(format!(
+                    "{url}: a unix remote is unix:/absolute/path of at most {UNIX_PATH_BYTES_MAX} bytes"
+                ));
+            }
+            return Ok(Remote {
+                host: "localhost".to_string(),
+                port: 0,
+                socket: Some(PathBuf::from(path)),
+                token,
+                connection: Mutex::new(None),
+                requests: AtomicU64::new(0),
+                connects: AtomicU64::new(0),
+            });
+        }
         let rest = url
             .strip_prefix("http://")
             .ok_or_else(|| format!("{url}: only http:// remotes are supported"))?;
@@ -48,6 +136,7 @@ impl Remote {
         Ok(Remote {
             host: host.to_string(),
             port,
+            socket: None,
             token,
             connection: Mutex::new(None),
             requests: AtomicU64::new(0),
@@ -55,14 +144,19 @@ impl Remote {
         })
     }
 
-    fn connect(&self) -> io::Result<TcpStream> {
+    fn connect(&self) -> io::Result<Stream> {
+        if let Some(path) = &self.socket {
+            let stream = Stream::Unix(UnixStream::connect(path)?);
+            stream.set_timeouts(IO_TIMEOUT, IO_TIMEOUT)?;
+            self.connects.fetch_add(1, Ordering::Relaxed);
+            return Ok(stream);
+        }
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
         for address in (self.host.as_str(), self.port).to_socket_addrs()? {
             match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
                 Ok(stream) => {
-                    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-                    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-                    stream.set_nodelay(true)?;
+                    let stream = Stream::Tcp(stream);
+                    stream.set_timeouts(IO_TIMEOUT, IO_TIMEOUT)?;
                     self.connects.fetch_add(1, Ordering::Relaxed);
                     return Ok(stream);
                 }
@@ -100,7 +194,24 @@ impl Remote {
         Ok(response)
     }
 
-    fn exchange(&self, reader: &mut BufReader<TcpStream>, method: &str, path: &str, body: &[u8]) -> io::Result<(Response, bool)> {
+    pub fn probe(&self, path: &str, timeout: Duration) -> io::Result<Response> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let mut slot = self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stream = self.connect()?;
+        stream.set_timeouts(timeout, timeout)?;
+        let mut reader = BufReader::new(stream);
+        let (response, keep) = self.exchange(&mut reader, "GET", path, &[])?;
+        reader.get_ref().set_timeouts(IO_TIMEOUT, IO_TIMEOUT)?;
+        if keep {
+            *slot = Some(Connection {
+                reader,
+                idle_since: Instant::now(),
+            });
+        }
+        Ok(response)
+    }
+
+    fn exchange(&self, reader: &mut BufReader<Stream>, method: &str, path: &str, body: &[u8]) -> io::Result<(Response, bool)> {
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Length: {}\r\n",
             self.host,
@@ -203,7 +314,7 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-pub fn read_request(reader: &mut BufReader<TcpStream>, body_max: u64) -> io::Result<Request> {
+pub fn read_request(reader: &mut impl BufRead, body_max: u64) -> io::Result<Request> {
     let mut total = 0usize;
     let first = read_line(reader, &mut total)?;
     let mut parts = first.split(' ');
@@ -241,7 +352,7 @@ pub fn read_request(reader: &mut BufReader<TcpStream>, body_max: u64) -> io::Res
     })
 }
 
-pub fn respond(stream: &mut TcpStream, status: u16, body: &[u8], keep: bool) -> io::Result<()> {
+pub fn respond(stream: &mut impl Write, status: u16, body: &[u8], keep: bool) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -263,6 +374,9 @@ pub fn respond(stream: &mut TcpStream, status: u16, body: &[u8], keep: bool) -> 
     stream.flush()
 }
 
-pub fn bind(address: &str) -> io::Result<TcpListener> {
-    TcpListener::bind(address)
+pub fn bind(address: &str) -> io::Result<Listener> {
+    match address.strip_prefix(UNIX_PREFIX) {
+        Some(path) => UnixListener::bind(path).map(Listener::Unix),
+        None => TcpListener::bind(address).map(Listener::Tcp),
+    }
 }

@@ -12,6 +12,7 @@ mod link_gc;
 mod machine;
 mod meetsim;
 mod mirror;
+mod nodesim;
 mod programs;
 mod relocsim;
 mod rust;
@@ -444,6 +445,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 hostsim::check(seed, &mut stats)?;
                 journalsim::check(seed, &mut stats)?;
                 relocsim::check(seed, &mut stats)?;
+                nodesim::check(seed, &mut stats)?;
             }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
             Check::Incremental => incr::check(seed, settings, &mut stats)?,

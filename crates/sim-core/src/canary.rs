@@ -170,6 +170,11 @@ pub enum Canary {
     MeetReleasesBeforeUpload,
     MeetWaitsUnbounded,
     MeetSerializesMisses,
+    NodeStartsUnlocked,
+    NodeRestartsNever,
+    NodeIgnoresStamp,
+    NodeNoFallback,
+    NodeExitDropsForwards,
 }
 
 impl Check {
@@ -365,6 +370,11 @@ impl Canary {
         Canary::MeetReleasesBeforeUpload,
         Canary::MeetWaitsUnbounded,
         Canary::MeetSerializesMisses,
+        Canary::NodeStartsUnlocked,
+        Canary::NodeRestartsNever,
+        Canary::NodeIgnoresStamp,
+        Canary::NodeNoFallback,
+        Canary::NodeExitDropsForwards,
     ];
 
     pub fn name(self) -> &'static str {
@@ -519,6 +529,11 @@ impl Canary {
             Canary::MeetReleasesBeforeUpload => "meet-releases-before-upload",
             Canary::MeetWaitsUnbounded => "meet-waits-unbounded",
             Canary::MeetSerializesMisses => "meet-serializes-misses",
+            Canary::NodeStartsUnlocked => "node-starts-unlocked",
+            Canary::NodeRestartsNever => "node-restarts-never",
+            Canary::NodeIgnoresStamp => "node-ignores-stamp",
+            Canary::NodeNoFallback => "node-no-fallback",
+            Canary::NodeExitDropsForwards => "node-exit-drops-forwards",
         }
     }
 
@@ -659,7 +674,12 @@ impl Canary {
             | Canary::RemoteShardIgnoresKey
             | Canary::RemoteShardByPosition
             | Canary::TierSkipsCoalescing
-            | Canary::TierStoresUnchecked
+            | Canary::TierStoresUnchecked => Check::StoreKeys,
+            Canary::NodeStartsUnlocked
+            | Canary::NodeRestartsNever
+            | Canary::NodeIgnoresStamp
+            | Canary::NodeNoFallback
+            | Canary::NodeExitDropsForwards
             | Canary::MeetTwoLiveHolders
             | Canary::MeetLeaseNeverExpires
             | Canary::MeetRecompilesUploaded

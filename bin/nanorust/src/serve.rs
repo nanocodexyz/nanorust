@@ -10,7 +10,7 @@ use nanorust::tier::{Flights, Freshness, Step};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::BufReader;
-use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +29,21 @@ pub const SERVE_LISTEN_DEFAULT: &str = "127.0.0.1:7878";
 pub const FORWARD_QUEUE_MAX: usize = 4096;
 pub const FLIGHT_WAIT_MAX: Duration = http::IO_TIMEOUT;
 pub const UPSTREAM_IDLE_MAX: usize = 64;
+pub const WATCH_INTERVAL: Duration = Duration::from_millis(500);
+
+pub struct Idle {
+    pub bound_ms: u64,
+    pub current: Box<dyn Fn() -> bool + Send>,
+    pub retire: Box<dyn Fn() + Send>,
+}
+
+#[derive(Default)]
+pub struct Hooks {
+    pub listener: Option<http::Listener>,
+    pub identity: Option<String>,
+    pub upstream_down: Option<PathBuf>,
+    pub idle: Option<Idle>,
+}
 
 const COUNTERS: [&str; 25] = [
     "requests",
@@ -64,6 +79,8 @@ struct Stats {
     open: AtomicUsize,
     peak: AtomicUsize,
     busy: AtomicUsize,
+    last_ms: AtomicU64,
+    identity: Option<String>,
 }
 
 impl Stats {
@@ -82,6 +99,9 @@ impl Stats {
         out.push_str(&format!("connections_peak {}\n", self.peak.load(Ordering::Relaxed)));
         out.push_str(&format!("busy {}\n", self.busy.load(Ordering::Relaxed)));
         out.push_str("batch 1\n");
+        if let Some(identity) = &self.identity {
+            out.push_str(&format!("{}{identity}\n", nanorust::node::NODE_STATS_LINE));
+        }
         out
     }
 }
@@ -102,6 +122,7 @@ struct Tier {
     pending: Mutex<BTreeMap<Digest, usize>>,
     drained: Condvar,
     idle: Mutex<Vec<Mirror>>,
+    down: Option<PathBuf>,
 }
 
 struct Server {
@@ -141,8 +162,12 @@ impl Server {
         let pooled = tier.idle.lock().expect("idle").pop();
         let mirror = match pooled {
             Some(mirror) => mirror,
-            None => Mirror::new(&tier.urls, tier.token.clone(), None)?,
+            None => Mirror::new(&tier.urls, tier.token.clone(), tier.down.clone())?,
         };
+        if mirror.recently_down() {
+            tier.idle.lock().expect("idle").push(mirror);
+            return Err("upstream recently down".to_string());
+        }
         let before = mirror.connects();
         let out = work(&mirror);
         self.stats.add("upstream_connects", mirror.connects() - before);
@@ -316,7 +341,7 @@ impl Server {
                 }
             };
             if upstream.is_none() {
-                upstream = Mirror::new(&tier.urls, tier.token.clone(), None).ok();
+                upstream = Mirror::new(&tier.urls, tier.token.clone(), tier.down.clone()).ok();
             }
             let pushed = match &upstream {
                 Some(mirror) => mirror.push_objects(&self.store, &next.family, &next.objects, None),
@@ -338,6 +363,43 @@ impl Server {
             }
             drop(pending);
             tier.drained.notify_all();
+        }
+    }
+
+    fn pending(&self) -> usize {
+        self.tier
+            .as_ref()
+            .map_or(0, |tier| tier.pending.lock().expect("pending").values().sum())
+    }
+
+    fn watch(self: Arc<Server>, idle: Idle) {
+        let mut retired_ms: Option<u64> = None;
+        loop {
+            std::thread::sleep(WATCH_INTERVAL);
+            let activity = nanorust::node::Activity {
+                now_ms: now_ms(),
+                last_ms: self.stats.last_ms.load(Ordering::SeqCst),
+                retired_ms,
+                open: self.stats.open.load(Ordering::SeqCst),
+                pending: self.pending(),
+                current: retired_ms.is_none() && (idle.current)(),
+                bound_ms: idle.bound_ms,
+            };
+            match nanorust::node::watch(&activity) {
+                nanorust::node::Watch::Stay => {}
+                nanorust::node::Watch::Retire => {
+                    (idle.retire)();
+                    say!(
+                        "nanorust node: idle {} ms, retiring",
+                        activity.now_ms.saturating_sub(activity.last_ms)
+                    );
+                    retired_ms = Some(activity.now_ms);
+                }
+                nanorust::node::Watch::Exit => {
+                    say!("nanorust node: exiting");
+                    std::process::exit(0);
+                }
+            }
         }
     }
 
@@ -534,10 +596,8 @@ impl Server {
         }
     }
 
-    fn connection(&self, stream: TcpStream) -> std::io::Result<()> {
-        stream.set_read_timeout(Some(SERVE_IDLE_TIMEOUT))?;
-        stream.set_write_timeout(Some(http::IO_TIMEOUT))?;
-        stream.set_nodelay(true)?;
+    fn connection(&self, stream: http::Stream) -> std::io::Result<()> {
+        stream.set_timeouts(SERVE_IDLE_TIMEOUT, http::IO_TIMEOUT)?;
         let mut writer = stream.try_clone()?;
         let mut reader = BufReader::new(stream);
         let body_max = remote::OBJECT_BYTES_MAX.max(batch::FRAME_BYTES_MAX);
@@ -550,10 +610,12 @@ impl Server {
                 Err(_) => return Ok(()),
             };
             self.stats.add("requests", 1);
+            self.stats.last_ms.store(now_ms(), Ordering::SeqCst);
             self.stats.add("bytes_in", request.body.len() as u64);
             self.stats.busy.fetch_add(1, Ordering::SeqCst);
             let answer = self.handle(&request);
             self.stats.busy.fetch_sub(1, Ordering::SeqCst);
+            self.stats.last_ms.store(now_ms(), Ordering::SeqCst);
             self.stats.add("bytes_out", answer.body.len() as u64);
             let body = if request.method == "HEAD" { &[][..] } else { &answer.body[..] };
             http::respond(&mut writer, answer.status, body, !request.close)?;
@@ -565,6 +627,10 @@ impl Server {
 }
 
 pub fn serve(store: Store, args: &[String]) -> i32 {
+    serve_with(store, args, Hooks::default())
+}
+
+pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
     let listen = flag(args, "--listen").unwrap_or(SERVE_LISTEN_DEFAULT);
     let read_only = args.iter().any(|arg| arg == "--read-only");
     let limit = match flag(args, "--max-size") {
@@ -608,15 +674,19 @@ pub fn serve(store: Store, args: &[String]) -> i32 {
                 pending: Mutex::new(BTreeMap::new()),
                 drained: Condvar::new(),
                 idle: Mutex::new(Vec::new()),
+                down: hooks.upstream_down.clone(),
             })
         }
     };
-    let listener = match http::bind(listen) {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("nanorust store serve: cannot listen on {listen}: {error}");
-            return 1;
-        }
+    let listener = match hooks.listener {
+        Some(listener) => listener,
+        None => match http::bind(listen) {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("nanorust store serve: cannot listen on {listen}: {error}");
+                return 1;
+            }
+        },
     };
     say!(
         "nanorust store serve: {} on http://{listen}{}{}{}",
@@ -629,7 +699,11 @@ pub fn serve(store: Store, args: &[String]) -> i32 {
         store: Arc::new(store),
         read_only,
         token,
-        stats: Stats::default(),
+        stats: Stats {
+            last_ms: AtomicU64::new(now_ms()),
+            identity: hooks.identity,
+            ..Stats::default()
+        },
         tier,
         leases: Mutex::new(meet::Table::default()),
         clock: Instant::now(),
@@ -647,8 +721,12 @@ pub fn serve(store: Store, args: &[String]) -> i32 {
         let forwarder = server.clone();
         std::thread::spawn(move || forwarder.forwarder());
     }
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
+    if let Some(idle) = hooks.idle {
+        let watcher = server.clone();
+        std::thread::spawn(move || watcher.watch(idle));
+    }
+    loop {
+        let Ok(mut stream) = listener.accept() else { continue };
         server.stats.add("connections_total", 1);
         if server.stats.open.load(Ordering::SeqCst) >= SERVE_CONNECTIONS_MAX {
             server.stats.add("connections_refused", 1);
@@ -663,5 +741,4 @@ pub fn serve(store: Store, args: &[String]) -> i32 {
             server.stats.open.fetch_sub(1, Ordering::SeqCst);
         });
     }
-    0
 }

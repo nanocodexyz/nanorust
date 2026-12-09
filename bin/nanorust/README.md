@@ -168,6 +168,23 @@ lost leases and forwarded claims. Several `serve` processes may share one store
 directory: every write is a temporary file renamed into place; give `--max-size` to one of them. `nanorust doctor` probes each server and
 says whether it answers batches.
 
+Every build reaches a remote through a node tier it starts itself. Before cargo runs, the driver probes
+`~/.nanorust/node/<set>/sock` (one directory per remote list and token, for every `NANORUST_HOME` of the
+user) with `GET /v1/stats` and a 200 ms timeout. A daemon that answers with this driver's executable
+stamp (device, inode, size and mtime of the binary) is used. Otherwise the driver takes `lock` (an flock,
+waited for at most 1.5 s), probes again, and starts `nanorust __node-serve` in its own session: a
+`store serve --upstream <list>` on that unix socket with its own `store/` (gc'd to
+`NANORUST_NODE_MAX_SIZE`, default 20G). It waits at most 1 s for it to answer; a daemon that does not
+start is killed, logged to `log` and not retried for 60 s (`failed`), and builds go to the remote
+directly. Each wrapper probes the socket once and sends its requests there, so a machine holds one pool
+of keep-alive connections to the remote, shares one copy of each fetched object across its builds and
+forwards uploads in the background. A wedged daemon (probe times out), a dead one (refused) or one from
+another driver binary is replaced: the new daemon binds `sock.<pid>` and renames it over `sock`. A
+daemon exits after `NANORUST_NODE_IDLE_SECONDS` (default 600) without requests, or 5 s once its socket
+was replaced or its binary changed, but never while a client is connected or a forward is queued.
+`NANORUST_NODE_TIER=0` turns it off; `NANORUST_NODE_DIR` moves it. `nanorust store push` always goes to
+the remote directly.
+
 The remote comes from `NANORUST_REMOTE`, else the first line of `$NANORUST_HOME/remote`, else of
 `~/.nanorust/remote` (`off` or an empty value turns it off), so one file points every build on a
 machine at a server whatever its `NANORUST_HOME`. `scripts/store-server` builds the driver, (re)starts
@@ -198,11 +215,12 @@ each trial to the crates whose backend changed.
 
 Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST_BACKEND`, `NANORUST_LLVM_CRATES`,
 `NANORUST_TOOLCHAIN`, `NANORUST_HOST_OPT=0` (host crates unoptimized), `NANORUST_DEBUG=1` (one line per crate),
-`NANORUST_QUIET=1` (no summary), `NANORUST_SINGLE_FLIGHT=0` (no local or remote leases).
+`NANORUST_QUIET=1` (no summary), `NANORUST_SINGLE_FLIGHT=0` (no local or remote leases), `NANORUST_NODE_TIER=0`,
+`NANORUST_NODE_DIR`, `NANORUST_NODE_IDLE_SECONDS`, `NANORUST_NODE_MAX_SIZE` (see Remote store).
 
 ## For the simulator
 
-The lib (`nanorust::{sha256, invocation, roots, relocate, depinfo, key, layout, policy, flight}`) is pure: no clock,
+The lib (`nanorust::{sha256, invocation, roots, relocate, depinfo, key, layout, policy, flight, meet, node}`) is pure: no clock,
 environment or disk. Build-log lines are `<hit|coalesced|miss|uncacheable|unstored|failed> <crate> <backend> <ms> <detail>`.
 `nanorust::flight` is the lease state machine; `nanorust-sim --check keys` runs it for up to 24 builds of
 3 keys with crashes, hangs, nested builds and wall-clock jumps of up to 2 hours, and checks that a key has

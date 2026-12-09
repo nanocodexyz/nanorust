@@ -10,6 +10,7 @@ pub mod json;
 pub mod key;
 pub mod layout;
 pub mod meet;
+pub mod node;
 pub mod policy;
 pub mod relocate;
 pub mod remote;
