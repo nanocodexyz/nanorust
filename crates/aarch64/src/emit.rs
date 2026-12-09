@@ -17,6 +17,8 @@ pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 24;
 pub const SPILL_AREA_MAX_BYTES: u32 = 32760;
 pub const EMIT_SCRATCH: u8 = 16;
+const STACK_PROBE_PAGE_BYTES: u64 = 4096;
+const STACK_PROBE_TARGET: u8 = 17;
 pub const WIDE_SCRATCH: u8 = 15;
 pub const INT_PAIRS: [(u8, u8); 5] = [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)];
 pub const FLOAT_PAIRS: [(u8, u8); 4] = [(8, 9), (10, 11), (12, 13), (14, 15)];
@@ -1232,6 +1234,70 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    fn sub_sp_probed(&mut self, bytes: u64) -> Result<(), EncodeError> {
+        if bytes < STACK_PROBE_PAGE_BYTES {
+            return self.add_sp(Hw::SP, Hw::SP, bytes, true);
+        }
+        let pages = bytes / STACK_PROBE_PAGE_BYTES;
+        let rem = bytes % STACK_PROBE_PAGE_BYTES;
+        if pages == 1 {
+            self.put(Inst::AddImm {
+                op: AddOp::Sub,
+                flags: false,
+                size: Size::X,
+                rd: Hw::SP,
+                rn: Hw::SP,
+                imm12: 1,
+                shift12: true,
+            })?;
+            self.put(Inst::Mem {
+                op: MemOp::LdrX,
+                rt: Hw::ZR,
+                addr: Addr::Scaled { base: Hw::SP, offset: 0 },
+            })?;
+        } else {
+            let target = Hw::x(STACK_PROBE_TARGET);
+            self.add_sp(target, Hw::SP, pages * STACK_PROBE_PAGE_BYTES, true)?;
+            self.put(Inst::AddImm {
+                op: AddOp::Sub,
+                flags: false,
+                size: Size::X,
+                rd: Hw::SP,
+                rn: Hw::SP,
+                imm12: 1,
+                shift12: true,
+            })?;
+            self.put(Inst::Mem {
+                op: MemOp::LdrX,
+                rt: Hw::ZR,
+                addr: Addr::Scaled { base: Hw::SP, offset: 0 },
+            })?;
+            self.put(Inst::AddExtended {
+                op: AddOp::Sub,
+                flags: true,
+                size: Size::X,
+                rd: Hw::ZR,
+                rn: Hw::SP,
+                rm: target,
+                extend: Extend::Uxtx,
+                amount: 0,
+            })?;
+            self.put(Inst::BCond {
+                cond: Cond::Ne,
+                offset: -12,
+            })?;
+        }
+        if rem > 0 {
+            self.add_sp(Hw::SP, Hw::SP, rem, true)?;
+            self.put(Inst::Mem {
+                op: MemOp::LdrX,
+                rt: Hw::ZR,
+                addr: Addr::Scaled { base: Hw::SP, offset: 0 },
+            })?;
+        }
+        Ok(())
+    }
+
     fn add_sp(&mut self, rd: Hw, base: Hw, offset: u64, subtract: bool) -> Result<(), EncodeError> {
         let op = if subtract { AddOp::Sub } else { AddOp::Add };
         if offset < 4096 {
@@ -1567,7 +1633,7 @@ impl Emitter<'_> {
                     });
                 }
                 if frame.body_bytes > 0 {
-                    self.add_sp(Hw::SP, Hw::SP, u64::from(frame.body_bytes), true)?;
+                    self.sub_sp_probed(u64::from(frame.body_bytes))?;
                     self.mark(Cfi::DefCfaOffset(i64::from(total)));
                 }
             }
@@ -1731,7 +1797,7 @@ impl Emitter<'_> {
             depth += 1;
         }
         if self.frame.body_bytes > 0 {
-            self.add_sp(Hw::SP, Hw::SP, u64::from(self.frame.body_bytes), true)?;
+            self.sub_sp_probed(u64::from(self.frame.body_bytes))?;
         }
         if self.frame.realign_bytes > 0 {
             let scratch = Hw::x(EMIT_SCRATCH);

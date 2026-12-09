@@ -1,0 +1,22 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s" --check-prefixes=ELF,CODE
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s" --check-prefixes=MACHO,CODE
+
+; ELF: file format elf64-littleaarch64
+; ELF-LABEL: <large_frame>:
+; MACHO: file format mach-o arm64
+; MACHO-LABEL: <_large_frame>:
+; CODE: sub x17, sp, #0x100, lsl #12
+; CODE: sub sp, sp, #0x1, lsl #12
+; CODE: ldr xzr, [sp]
+; CODE: cmp sp, x17
+; CODE: b.ne
+func f0 "large_frame" export default c (i64) -> (i64) {
+    ss0 = slot 1048576 align 16
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    store v0, [v1 + 0] align 8
+    v2 = load.i64 [v1 + 0] align 8
+    return v2
+}
