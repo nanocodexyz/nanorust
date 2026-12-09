@@ -259,7 +259,7 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
+    let cwd = std::env::current_dir().ok().map(|p| crate::worktree::canonical_path(&p))?;
     let home = nanorust_home();
     let mut hasher = Sha256::new();
     hasher.field("cwd", cwd.as_os_str().as_encoded_bytes());
@@ -687,12 +687,29 @@ fn walk(directory: &Path, into: &mut BTreeSet<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve(relative: &str, package: &Path) -> String {
+fn rewrite_alias_prefix(path: &str, alias_rewrite: Option<(&str, &str)>) -> String {
+    if let Some((alias, ws)) = alias_rewrite
+        && let Some(tail) = path.strip_prefix(alias)
+        && (tail.is_empty() || tail.starts_with('/'))
+    {
+        return format!("{ws}{tail}");
+    }
+    path.to_string()
+}
+
+fn resolve(relative: &str, package: &Path, manifest_root: Option<&Path>, alias_rewrite: Option<(&str, &str)>) -> String {
     if relative.starts_with('/') {
-        return clean_path_buf(Path::new(relative)).to_string_lossy().into_owned();
+        let rewritten = rewrite_alias_prefix(relative, alias_rewrite);
+        return clean_path_buf(Path::new(&rewritten)).to_string_lossy().into_owned();
     }
     for base in package.ancestors() {
         let candidate = clean_path_buf(&base.join(relative));
+        if candidate.exists() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    if let Some(root) = manifest_root {
+        let candidate = clean_path_buf(&root.join(relative));
         if candidate.exists() {
             return candidate.to_string_lossy().into_owned();
         }
@@ -726,7 +743,15 @@ pub fn record(
         entry.1 |= *custom_build;
     }
     let config = Config::from_env();
-    let cargo_home = PathBuf::from(crate::wrapper::cargo_home());
+    let cargo_home = crate::worktree::canonical_path(Path::new(&crate::wrapper::cargo_home()));
+    let manifest_root_ref = plan.worktree().map(|(_, manifest, _)| manifest.as_path());
+    let alias_pair: Option<(String, String)> = plan.worktree().and_then(|(ws, _, _)| {
+        let root = config.store.as_ref()?;
+        let store = crate::store::Store::open_existing(root).ok()?;
+        let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
+        Some((store.ws_alias_path(&ws_plain), ws_plain))
+    });
+    let alias_rewrite = alias_pair.as_ref().map(|(a, w)| (a.as_str(), w.as_str()));
     let mut paths: BTreeSet<String> = BTreeSet::new();
     let mut packages: BTreeSet<PathBuf> = BTreeSet::new();
     for manifest in units.manifests.values() {
@@ -748,7 +773,7 @@ pub fn record(
         paths.insert(dep_info.clone());
         let base = Path::new(manifest).parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
         for file in parsed.files {
-            let resolved = resolve(&file, &base);
+            let resolved = resolve(&file, &base, manifest_root_ref, alias_rewrite);
             if *custom_build {
                 script_excluded_files.insert(nanorust_syntax::crate_table::normalize(&resolved));
             }

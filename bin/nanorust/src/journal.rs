@@ -345,7 +345,9 @@ pub const TREE_BUNDLE_MAGIC: &[u8; 4] = b"NRW2";
 pub const DEP_BUNDLE_MAGIC: &[u8; 4] = b"NRB1";
 const TREE_BUNDLE_HEADER: usize = 32;
 const DEP_BUNDLE_HEADER: usize = 16;
+#[cfg(target_os = "linux")]
 const MMAP_MIN_BYTES: u64 = 16 * 1024;
+#[cfg(target_os = "linux")]
 const MMAP_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
@@ -405,9 +407,9 @@ impl std::ops::Deref for MappedBytes {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for MappedBytes {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
         if let MappedBytes::Mmap { ptr, len } = self {
             unsafe {
                 let _ = munmap(ptr.cast::<std::ffi::c_void>(), *len);

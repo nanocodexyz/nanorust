@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -54,6 +55,91 @@ const SPARSE_PUNCH_MIN_FILE_BYTES: u64 = 1024 * 1024;
 const SPARSE_PUNCH_BLOCK_BYTES: usize = 64 * 1024;
 
 #[cfg(target_os = "linux")]
+const AT_FDCWD: i32 = -100;
+#[cfg(target_os = "linux")]
+const O_RDONLY: i32 = 0;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_DIRECTORY: i32 = 0o40000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const O_DIRECTORY: i32 = 0o200000;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(target_os = "linux")]
+const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+#[cfg(target_os = "linux")]
+pub const EEXIST: i32 = 17;
+#[cfg(target_os = "linux")]
+const S_IFMT: u16 = 0o170000;
+#[cfg(target_os = "linux")]
+const S_IFREG: u16 = 0o100000;
+#[cfg(target_os = "linux")]
+const S_IFDIR: u16 = 0o040000;
+#[cfg(target_os = "linux")]
+const PARENT_FD_CAP: usize = 64;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StatxTimestamp {
+    tv_sec: i64,
+    tv_nsec: u32,
+    reserved: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Statx {
+    stx_mask: u32,
+    stx_blksize: u32,
+    stx_attributes: u64,
+    stx_nlink: u32,
+    stx_uid: u32,
+    stx_gid: u32,
+    stx_mode: u16,
+    spare0: [u16; 1],
+    stx_ino: u64,
+    stx_size: u64,
+    stx_blocks: u64,
+    stx_attributes_mask: u64,
+    stx_atime: StatxTimestamp,
+    stx_btime: StatxTimestamp,
+    stx_ctime: StatxTimestamp,
+    stx_mtime: StatxTimestamp,
+    stx_rdev_major: u32,
+    stx_rdev_minor: u32,
+    stx_dev_major: u32,
+    stx_dev_minor: u32,
+    stx_mnt_id: u64,
+    stx_dio_mem_align: u32,
+    stx_dio_offset_align: u32,
+    spare3: [u64; 12],
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(std::mem::size_of::<Statx>() == 256);
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub struct StatxLite {
+    pub mode: u16,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+#[cfg(target_os = "linux")]
+impl StatxLite {
+    pub fn is_file(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFREG
+    }
+
+    pub fn is_dir(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFDIR
+    }
+}
+
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn mmap(addr: *mut std::ffi::c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
     fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
@@ -63,6 +149,164 @@ unsafe extern "C" {
     fn pwrite(fd: i32, buf: *const std::ffi::c_void, count: usize, offset: i64) -> isize;
     fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+    fn faccessat(dirfd: i32, pathname: *const std::ffi::c_char, mode: i32, flags: i32) -> i32;
+    fn linkat(olddirfd: i32, oldpath: *const std::ffi::c_char, newdirfd: i32, newpath: *const std::ffi::c_char, flags: i32) -> i32;
+    fn unlinkat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32) -> i32;
+    fn fchmodat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32, flags: i32) -> i32;
+    fn statx(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, mask: u32, statxbuf: *mut Statx) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+pub fn write_blob_rel_cstr(digest: &Digest, out: &mut [u8; 68]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out[0] = HEX[usize::from(digest.0[0] >> 4)];
+    out[1] = HEX[usize::from(digest.0[0] & 0x0f)];
+    out[2] = b'/';
+    let mut idx = 0usize;
+    while idx < 32 {
+        let b = digest.0[idx];
+        out[3 + idx * 2] = HEX[usize::from(b >> 4)];
+        out[4 + idx * 2] = HEX[usize::from(b & 0x0f)];
+        idx += 1;
+    }
+    out[67] = 0;
+}
+
+#[cfg(target_os = "linux")]
+pub struct DirFd(i32);
+
+#[cfg(target_os = "linux")]
+impl DirFd {
+    pub fn open(path: &Path) -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.contains(&0) {
+            return None;
+        }
+        let mut cbuf = Vec::with_capacity(bytes.len() + 1);
+        cbuf.extend_from_slice(bytes);
+        cbuf.push(0);
+        let fd = unsafe {
+            openat(
+                AT_FDCWD,
+                cbuf.as_ptr().cast::<std::ffi::c_char>(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+            )
+        };
+        (fd >= 0).then_some(Self(fd))
+    }
+
+    pub fn prep_cstr(rel: &[u8], cbuf: &mut Vec<u8>) -> bool {
+        if rel.is_empty() || rel.contains(&0) {
+            return false;
+        }
+        cbuf.clear();
+        cbuf.extend_from_slice(rel);
+        cbuf.push(0);
+        true
+    }
+
+    pub fn open_subdir(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<Self> {
+        if !Self::prep_cstr(rel, cbuf) {
+            return None;
+        }
+        let fd = unsafe { openat(self.0, cbuf.as_ptr().cast::<std::ffi::c_char>(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        (fd >= 0).then_some(Self(fd))
+    }
+
+    pub fn open_file(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<fs::File> {
+        use std::os::unix::io::FromRawFd;
+        if !Self::prep_cstr(rel, cbuf) {
+            return None;
+        }
+        let fd = unsafe { openat(self.0, cbuf.as_ptr().cast::<std::ffi::c_char>(), O_RDONLY | O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        Some(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    pub fn exists(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> bool {
+        if !Self::prep_cstr(rel, cbuf) {
+            return false;
+        }
+        unsafe { faccessat(self.0, cbuf.as_ptr().cast::<std::ffi::c_char>(), 0, 0) == 0 }
+    }
+
+    pub fn stat_cstr(&self, cstr: &[u8]) -> Option<StatxLite> {
+        let mut stx = std::mem::MaybeUninit::<Statx>::zeroed();
+        let rc = unsafe {
+            statx(
+                self.0,
+                cstr.as_ptr().cast::<std::ffi::c_char>(),
+                0,
+                STATX_BASIC_STATS,
+                stx.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let stx = unsafe { stx.assume_init() };
+        Some(StatxLite {
+            mode: stx.stx_mode,
+            ino: stx.stx_ino,
+            size: stx.stx_size,
+            mtime_ns: stx
+                .stx_mtime
+                .tv_sec
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(i64::from(stx.stx_mtime.tv_nsec)),
+            ctime_ns: stx
+                .stx_ctime
+                .tv_sec
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(i64::from(stx.stx_ctime.tv_nsec)),
+        })
+    }
+
+    pub fn stat(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<StatxLite> {
+        if !Self::prep_cstr(rel, cbuf) {
+            return None;
+        }
+        self.stat_cstr(cbuf)
+    }
+
+    pub fn link_from_cstr(&self, src_dir: &DirFd, src_cstr: &[u8], dst_cstr: &[u8]) -> Result<(), i32> {
+        let rc = unsafe {
+            linkat(
+                src_dir.0,
+                src_cstr.as_ptr().cast::<std::ffi::c_char>(),
+                self.0,
+                dst_cstr.as_ptr().cast::<std::ffi::c_char>(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        }
+    }
+
+    pub fn unlink_cstr(&self, cstr: &[u8]) -> bool {
+        unsafe { unlinkat(self.0, cstr.as_ptr().cast::<std::ffi::c_char>(), 0) == 0 }
+    }
+
+    pub fn chmod_cstr(&self, cstr: &[u8], mode: u32) -> bool {
+        unsafe { fchmodat(self.0, cstr.as_ptr().cast::<std::ffi::c_char>(), mode, 0) == 0 }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DirFd {
+    fn drop(&mut self) {
+        unsafe {
+            close(self.0);
+        }
+    }
 }
 
 pub fn bmh_table(needle: &[u8]) -> [usize; 256] {
@@ -1062,6 +1306,7 @@ impl MmapStatTable {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn tag_u64(bytes: &[u8]) -> u64 {
     let sum = nanorust::sha256::digest(bytes);
     u64::from_le_bytes(sum.0[0..8].try_into().expect("8"))
@@ -1387,6 +1632,17 @@ impl Store {
             && let Some((1, digest)) = table.get(dev, ino, size, mtime, 0)
         {
             return Ok(digest);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let record = self.layout.stat(dev, ino);
+            let stamp = format!("{size} {mtime}");
+            if let Ok(text) = fs::read_to_string(&record)
+                && let Some(hex) = text.trim().strip_prefix(&stamp).and_then(|rest| rest.strip_prefix(' '))
+                && let Some(digest) = Digest::from_hex(hex)
+            {
+                return Ok(digest);
+            }
         }
         let file = fs::File::open(path).map_err(io_at(path))?;
         let (digest, bytes) = hash_reader(file).map_err(io_at(path))?;
@@ -2234,21 +2490,78 @@ impl Store {
                 return None;
             }
         }
-        let threads = crate::noop::parallelism().clamp(1, 32).min(count.div_ceil(8).max(1));
+        #[cfg(target_os = "linux")]
+        let blobs_fd = DirFd::open(&self.layout.root.join("blobs"));
+        #[cfg(target_os = "linux")]
+        let target_fd = DirFd::open(target_dir);
+        #[cfg(target_os = "linux")]
+        let parent_fds: Vec<(&[u8], DirFd)> = if let Some(tfd) = target_fd.as_ref() {
+            let mut open_cbuf = Vec::with_capacity(128);
+            let mut list = Vec::with_capacity(parents.len().min(PARENT_FD_CAP));
+            for &rel_parent in parents.iter().take(PARENT_FD_CAP) {
+                if let Some(pfd) = tfd.open_subdir(rel_parent, &mut open_cbuf) {
+                    list.push((rel_parent, pfd));
+                }
+            }
+            list
+        } else {
+            Vec::new()
+        };
+        const BATCH: usize = 16;
+        let threads = crate::noop::parallelism().clamp(1, 32).min(count.div_ceil(BATCH).max(1));
         let next = AtomicUsize::new(0);
         let hydrated = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..threads {
                 let (view, next, hydrated) = (&view, &next, &hydrated);
+                #[cfg(target_os = "linux")]
+                let (blobs_fd_ref, target_fd_ref, parent_fds_ref) = (blobs_fd.as_ref(), target_fd.as_ref(), &parent_fds);
                 scope.spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    let mut cbuf: Vec<u8> = Vec::with_capacity(128);
+                    #[cfg(target_os = "linux")]
+                    let mut blob_rel = [0u8; 68];
+                    let mut local_hydrated = 0usize;
                     loop {
-                        let start = next.fetch_add(8, Ordering::Relaxed);
+                        let start = next.fetch_add(BATCH, Ordering::Relaxed);
                         if start >= count {
-                            return;
+                            break;
                         }
-                        let end = (start + 8).min(count);
+                        let end = (start + BATCH).min(count);
                         for index in start..end {
                             let digest = view.digest(index);
+                            let executable = view.executable(index);
+                            #[cfg(target_os = "linux")]
+                            if let (Some(bfd), Some(tfd)) = (blobs_fd_ref, target_fd_ref) {
+                                write_blob_rel_cstr(&digest, &mut blob_rel);
+                                let Some(st) = bfd.stat_cstr(&blob_rel) else {
+                                    continue;
+                                };
+                                if !st.is_file() || st.size != view.size(index) {
+                                    continue;
+                                }
+                                if executable && (st.mode & 0o111) == 0 {
+                                    let _ = bfd.chmod_cstr(&blob_rel, 0o555);
+                                }
+                                let rel = view.path(index);
+                                let (dst_dir, dst_rel) = match rel.iter().rposition(|&b| b == b'/') {
+                                    Some(pos) => match parent_fds_ref.binary_search_by_key(&&rel[..pos], |entry| entry.0) {
+                                        Ok(pidx) => (&parent_fds_ref[pidx].1, &rel[pos + 1..]),
+                                        Err(_) => (tfd, rel),
+                                    },
+                                    None => (tfd, rel),
+                                };
+                                if DirFd::prep_cstr(dst_rel, &mut cbuf) {
+                                    match dst_dir.link_from_cstr(bfd, &blob_rel, &cbuf) {
+                                        Ok(()) => {
+                                            local_hydrated += 1;
+                                            continue;
+                                        }
+                                        Err(EEXIST) => continue,
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
                             let blob = self.layout.blob(&digest);
                             let Ok(blob_meta) = fs::metadata(&blob) else {
                                 continue;
@@ -2256,7 +2569,6 @@ impl Store {
                             if !blob_meta.is_file() || blob_meta.len() != view.size(index) {
                                 continue;
                             }
-                            let executable = view.executable(index);
                             if executable && blob_meta.permissions().mode() & 0o111 == 0 {
                                 let _ = fs::set_permissions(&blob, fs::Permissions::from_mode(0o555));
                             }
@@ -2265,13 +2577,16 @@ impl Store {
                                 continue;
                             }
                             if fs::hard_link(&blob, &dst).is_ok() {
-                                hydrated.fetch_add(1, Ordering::Relaxed);
+                                local_hydrated += 1;
                             } else if copy_file_fast(&blob, &dst).is_ok() {
                                 let mode = if executable { 0o755 } else { 0o644 };
                                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
-                                hydrated.fetch_add(1, Ordering::Relaxed);
+                                local_hydrated += 1;
                             }
                         }
+                    }
+                    if local_hydrated > 0 {
+                        hydrated.fetch_add(local_hydrated, Ordering::Relaxed);
                     }
                 });
             }

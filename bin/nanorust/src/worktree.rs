@@ -1,4 +1,6 @@
 use crate::noop::{ListingScratch, Plan, listing_with_scratch, stamp, stamp_from_file_meta};
+#[cfg(target_os = "linux")]
+use crate::store::{DirFd, EEXIST, write_blob_rel_cstr};
 use crate::store::{HASH_STACK_BYTES, Store, copy_file_fast, temporary_name, write_atomic};
 use nanorust::journal::{
     self, DepBundleRow, KIND_ABSENT, KIND_DIRECTORY, KIND_EXECUTABLE, KIND_EXTERNAL, KIND_FILE, KIND_OUTPUT, MappedBytes, Row, Stamp,
@@ -36,73 +38,35 @@ const EMPTY_DIGEST: Digest = Digest([
     0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
 ]);
 const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
+const PLAIN_BATCH_ITEMS: usize = 16;
+const MEMBER_GLOB_BUDGET: usize = 4096;
+#[cfg(target_os = "linux")]
+const PARENT_FD_CAP: usize = 64;
 
-#[cfg(target_os = "linux")]
-const O_RDONLY: i32 = 0;
-#[cfg(target_os = "linux")]
-const O_DIRECTORY: i32 = 0o200000;
-#[cfg(target_os = "linux")]
-const O_CLOEXEC: i32 = 0o2000000;
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn openat(dirfd: i32, pathname: *const i8, flags: i32, ...) -> i32;
-    fn faccessat(dirfd: i32, pathname: *const i8, mode: i32, flags: i32) -> i32;
-    fn close(fd: i32) -> i32;
-}
-
-#[cfg(target_os = "linux")]
-struct DirFd(i32);
-
-#[cfg(target_os = "linux")]
-impl DirFd {
-    fn open(path: &Path) -> Option<DirFd> {
-        use std::os::unix::ffi::OsStrExt;
-        let bytes = path.as_os_str().as_bytes();
-        let mut cbuf = Vec::with_capacity(bytes.len() + 1);
-        cbuf.extend_from_slice(bytes);
-        cbuf.push(0);
-        let fd = unsafe { openat(-100, cbuf.as_ptr().cast::<i8>(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
-        (fd >= 0).then_some(DirFd(fd))
+pub fn canonical_path(path: &Path) -> PathBuf {
+    let cleaned = clean_path_buf(path);
+    if let Ok(canon) = fs::canonicalize(&cleaned) {
+        return canon;
     }
-
-    fn open_file(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<fs::File> {
-        use std::os::fd::FromRawFd;
-        if rel.is_empty() || rel.contains(&0) {
-            return None;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
         }
-        cbuf.clear();
-        cbuf.extend_from_slice(rel);
-        cbuf.push(0);
-        let fd = unsafe { openat(self.0, cbuf.as_ptr().cast::<i8>(), O_RDONLY | O_CLOEXEC) };
-        if fd < 0 {
-            return None;
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return canon;
         }
-        Some(unsafe { fs::File::from_raw_fd(fd) })
+        cur = parent;
     }
-
-    fn exists(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> bool {
-        if rel.is_empty() || rel.contains(&0) {
-            return false;
-        }
-        cbuf.clear();
-        cbuf.extend_from_slice(rel);
-        cbuf.push(0);
-        unsafe { faccessat(self.0, cbuf.as_ptr().cast::<i8>(), 0, 0) == 0 }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for DirFd {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = close(self.0);
-        }
-    }
+    cleaned
 }
 
 pub fn target_root(manifest_root: &Path) -> PathBuf {
-    match std::env::var_os("CARGO_TARGET_DIR") {
+    let raw = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(directory) if !directory.is_empty() => {
             let path = PathBuf::from(directory);
             if path.is_absolute() {
@@ -112,11 +76,22 @@ pub fn target_root(manifest_root: &Path) -> PathBuf {
             }
         }
         _ => manifest_root.join("target"),
-    }
+    };
+    canonical_path(&raw)
+}
+
+fn manifest_has_workspace_section(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        trimmed == "[workspace]" || trimmed.starts_with("[workspace.")
+    })
 }
 
 pub fn manifest_root(cwd: &Path) -> Option<PathBuf> {
-    if let Some(found) = cwd.ancestors().find(|directory| directory.join("Cargo.lock").is_file()) {
+    if let Some(found) = cwd
+        .ancestors()
+        .find(|directory| directory.join("Cargo.lock").is_file() && directory.join("Cargo.toml").is_file())
+    {
         return Some(found.to_path_buf());
     }
     let mut deepest = None;
@@ -126,7 +101,7 @@ pub fn manifest_root(cwd: &Path) -> Option<PathBuf> {
             continue;
         }
         deepest.get_or_insert_with(|| directory.to_path_buf());
-        if fs::read_to_string(&manifest).is_ok_and(|text| text.lines().any(|line| line.trim() == "[workspace]")) {
+        if fs::read_to_string(&manifest).is_ok_and(|text| manifest_has_workspace_section(&text)) {
             return Some(directory.to_path_buf());
         }
     }
@@ -149,7 +124,10 @@ fn clean_path_buf(path: &Path) -> PathBuf {
 
 fn safe_scope(candidate: &Path, cargo_home: &str) -> bool {
     let plain = nanorust::roots::plain(&candidate.to_string_lossy());
-    if plain == "/" || plain == "/tmp" || plain == "/var" || plain == "/var/tmp" || plain == "/home" || plain == "/Users" {
+    if matches!(
+        plain.as_str(),
+        "/" | "/tmp" | "/var" | "/var/tmp" | "/private/tmp" | "/private/var" | "/private/var/tmp" | "/home" | "/Users"
+    ) {
         return false;
     }
     if let Ok(home) = std::env::var("HOME")
@@ -160,33 +138,163 @@ fn safe_scope(candidate: &Path, cargo_home: &str) -> bool {
     cargo_home.is_empty() || (plain != cargo_home && !nanorust::derive::under(cargo_home, &plain))
 }
 
-fn text_has_sibling_dep(text: &str, pkg_dir: &Path, manifest_dir: &Path, parent: &Path) -> bool {
-    for line in text.lines() {
-        let trimmed = line.split('#').next().unwrap_or("");
-        for quote in ['"', '\''] {
-            let mut rest = trimmed;
-            while let Some(at) = rest.find("path") {
-                rest = &rest[at + 4..];
-                let after = rest.trim_start();
-                let Some(after) = after.strip_prefix('=') else { continue };
-                let after = after.trim_start();
-                let Some(after) = after.strip_prefix(quote) else { continue };
-                let Some(end) = after.find(quote) else { continue };
-                let rel = &after[..end];
-                if !rel.starts_with("..") {
-                    continue;
-                }
-                let resolved = clean_path_buf(&pkg_dir.join(rel));
-                if resolved.starts_with(parent) && !resolved.starts_with(manifest_dir) && resolved.exists() {
+fn rel_escapes_depth(rel: &str, depth: usize) -> bool {
+    let mut level = depth as isize;
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                level -= 1;
+                if level < 0 {
                     return true;
                 }
+            }
+            _ => level += 1,
+        }
+    }
+    false
+}
+
+fn text_has_sibling_dep(text: &str, pkg_dir: &Path, manifest_dir: &Path, parent: &Path, depth: usize) -> bool {
+    if !text.as_bytes().windows(2).any(|w| w == b"..") {
+        return false;
+    }
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("");
+        if !trimmed.as_bytes().windows(2).any(|w| w == b"..") {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut offset = 0usize;
+        while let Some(at) = trimmed[offset..].find("path") {
+            let start = offset + at;
+            offset = start + 4;
+            if start > 0 {
+                let prev = bytes[start - 1];
+                if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+                    continue;
+                }
+            }
+            let after = trimmed[offset..].trim_start();
+            let Some(after) = after.strip_prefix('=') else { continue };
+            let after = after.trim_start();
+            let Some(quote) = after.chars().next().filter(|&c| c == '"' || c == '\'') else {
+                continue;
+            };
+            let after = &after[1..];
+            let Some(end) = after.find(quote) else { continue };
+            let rel = &after[..end];
+            if !rel.starts_with("..") || !rel_escapes_depth(rel, depth) {
+                continue;
+            }
+            let resolved = clean_path_buf(&pkg_dir.join(rel));
+            if resolved.starts_with(parent) && !resolved.starts_with(manifest_dir) && resolved.exists() {
+                return true;
             }
         }
     }
     false
 }
 
-fn workspace_member_dirs(manifest_dir: &Path, text: &str) -> Vec<PathBuf> {
+fn glob_segment_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let p = pattern.as_bytes();
+    let s = name.as_bytes();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_p, mut star_s) = (None, 0usize);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_s = si;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_s += 1;
+            si = star_s;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_member_glob(manifest_dir: &Path, cur_rel: &Path, segments: &[&str], out: &mut Vec<PathBuf>, budget: &mut usize) {
+    if *budget == 0 {
+        return;
+    }
+    let Some((&seg, rest)) = segments.split_first() else {
+        *budget = budget.saturating_sub(1);
+        out.push(cur_rel.to_path_buf());
+        return;
+    };
+    if seg.is_empty() || seg == "." {
+        expand_member_glob(manifest_dir, cur_rel, rest, out, budget);
+        return;
+    }
+    let dir = if cur_rel.as_os_str().is_empty() {
+        manifest_dir.to_path_buf()
+    } else {
+        manifest_dir.join(cur_rel)
+    };
+    if seg == "**" {
+        expand_member_glob(manifest_dir, cur_rel, rest, out, budget);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.filter_map(Result::ok) {
+                if *budget == 0 {
+                    return;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|n| n == "target" || n.starts_with('.')) {
+                    continue;
+                }
+                let next_rel = cur_rel.join(name);
+                expand_member_glob(manifest_dir, &next_rel, segments, out, budget);
+            }
+        }
+        return;
+    }
+    if !seg.contains('*') && !seg.contains('?') {
+        let next_rel = cur_rel.join(seg);
+        expand_member_glob(manifest_dir, &next_rel, rest, out, budget);
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.filter_map(Result::ok) {
+            if *budget == 0 {
+                return;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if let Some(name_str) = name.to_str()
+                && glob_segment_matches(seg, name_str)
+            {
+                let next_rel = cur_rel.join(name);
+                expand_member_glob(manifest_dir, &next_rel, rest, out, budget);
+            }
+        }
+    }
+}
+
+fn workspace_member_rel_dirs(manifest_dir: &Path, text: &str) -> Vec<PathBuf> {
     let mut members: Vec<String> = Vec::new();
     let mut in_workspace = false;
     let mut in_members = false;
@@ -231,25 +339,24 @@ fn workspace_member_dirs(manifest_dir: &Path, text: &str) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
+    let mut budget = MEMBER_GLOB_BUDGET;
     for pat in members {
-        if let Some(prefix) = pat.strip_suffix("/*") {
-            let dir = manifest_dir.join(prefix);
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.filter_map(Result::ok) {
-                    let path = entry.path();
-                    if path.is_dir() && path.join("Cargo.toml").is_file() {
-                        out.push(path);
-                    }
-                }
-            }
-        } else if !pat.contains('*') {
-            let path = manifest_dir.join(&pat);
-            if path.is_dir() && path.join("Cargo.toml").is_file() {
-                out.push(path);
-            }
-        }
+        let segments: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        expand_member_glob(manifest_dir, Path::new(""), &segments, &mut out, &mut budget);
     }
     out
+}
+
+fn check_member_manifest_bytes(bytes: &[u8], rel: &Path, manifest_dir: &Path, parent: &Path) -> bool {
+    if !bytes.windows(2).any(|w| w == b"..") {
+        return false;
+    }
+    let Ok(member_text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let depth = rel.components().count();
+    let pkg_dir = manifest_dir.join(rel);
+    text_has_sibling_dep(member_text, &pkg_dir, manifest_dir, parent, depth)
 }
 
 fn has_sibling_path_dep(manifest_dir: &Path, cargo_home: &str, manifest_bytes: Option<&[u8]>) -> bool {
@@ -273,17 +380,108 @@ fn has_sibling_path_dep(manifest_dir: &Path, cargo_home: &str, manifest_bytes: O
             &owned
         }
     };
-    if text_has_sibling_dep(text, manifest_dir, manifest_dir, parent) {
+    if text_has_sibling_dep(text, manifest_dir, manifest_dir, parent, 0) {
         return true;
     }
-    if text.contains("[workspace]") {
-        for member in workspace_member_dirs(manifest_dir, text) {
-            if let Ok(member_text) = fs::read_to_string(member.join("Cargo.toml"))
-                && text_has_sibling_dep(&member_text, &member, manifest_dir, parent)
-            {
-                return true;
-            }
+    if manifest_has_workspace_section(text) {
+        let members = workspace_member_rel_dirs(manifest_dir, text);
+        if members.is_empty() {
+            return false;
         }
+        #[cfg(target_os = "linux")]
+        let manifest_fd = DirFd::open(manifest_dir);
+        if members.len() <= 16 {
+            let mut buf: Vec<u8> = Vec::with_capacity(4096);
+            #[cfg(target_os = "linux")]
+            let mut cbuf: Vec<u8> = Vec::with_capacity(128);
+            for rel in &members {
+                buf.clear();
+                let read_ok = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::unix::ffi::OsStrExt;
+                        let mut rel_manifest = Vec::with_capacity(rel.as_os_str().len() + 12);
+                        rel_manifest.extend_from_slice(rel.as_os_str().as_bytes());
+                        rel_manifest.extend_from_slice(b"/Cargo.toml");
+                        if let Some(mut file) = manifest_fd.as_ref().and_then(|fd| fd.open_file(&rel_manifest, &mut cbuf)) {
+                            file.read_to_end(&mut buf).is_ok()
+                        } else {
+                            fs::File::open(manifest_dir.join(rel).join("Cargo.toml"))
+                                .and_then(|mut f| f.read_to_end(&mut buf))
+                                .is_ok()
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        fs::File::open(manifest_dir.join(rel).join("Cargo.toml"))
+                            .and_then(|mut f| f.read_to_end(&mut buf))
+                            .is_ok()
+                    }
+                };
+                if read_ok && check_member_manifest_bytes(&buf, rel, manifest_dir, parent) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let found = AtomicBool::new(false);
+        let next = AtomicUsize::new(0);
+        let workers = crate::noop::parallelism().clamp(1, 16).min(members.len().div_ceil(8));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let (members, found, next) = (&members, &found, &next);
+                #[cfg(target_os = "linux")]
+                let mfd = manifest_fd.as_ref();
+                scope.spawn(move || {
+                    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+                    #[cfg(target_os = "linux")]
+                    let mut cbuf: Vec<u8> = Vec::with_capacity(128);
+                    #[cfg(target_os = "linux")]
+                    let mut rel_manifest: Vec<u8> = Vec::with_capacity(128);
+                    loop {
+                        if found.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let start = next.fetch_add(8, Ordering::Relaxed);
+                        if start >= members.len() {
+                            return;
+                        }
+                        let end = (start + 8).min(members.len());
+                        for rel in &members[start..end] {
+                            if found.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            buf.clear();
+                            let read_ok = {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    use std::os::unix::ffi::OsStrExt;
+                                    rel_manifest.clear();
+                                    rel_manifest.extend_from_slice(rel.as_os_str().as_bytes());
+                                    rel_manifest.extend_from_slice(b"/Cargo.toml");
+                                    if let Some(mut file) = mfd.and_then(|fd| fd.open_file(&rel_manifest, &mut cbuf)) {
+                                        file.read_to_end(&mut buf).is_ok()
+                                    } else {
+                                        false
+                                    }
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    fs::File::open(manifest_dir.join(rel).join("Cargo.toml"))
+                                        .and_then(|mut f| f.read_to_end(&mut buf))
+                                        .is_ok()
+                                }
+                            };
+                            if read_ok && check_member_manifest_bytes(&buf, rel, manifest_dir, parent) {
+                                found.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        return found.load(Ordering::Relaxed);
     }
     false
 }
@@ -913,7 +1111,7 @@ fn validate_and_stamp(
     store: &Store,
     buffer: &mut Vec<u8>,
     scratch: &mut PathBuf,
-    cbuf: &mut Vec<u8>,
+    #[cfg(target_os = "linux")] cbuf: &mut Vec<u8>,
     dir_scratch: &mut ListingScratch,
     fresh_ws: Option<&AtomicBool>,
 ) -> Option<Stamp> {
@@ -922,22 +1120,73 @@ fn validate_and_stamp(
     match view.kind(index) {
         KIND_FILE => {
             #[cfg(target_os = "linux")]
-            if let Some(dir) = ws_fd
-                && fresh_ws.is_some_and(|flag| flag.load(Ordering::Relaxed))
-            {
-                let file = dir.open_file(view.path(index), cbuf)?;
-                return validate_opened_file(file, view.stamp(index), view.digest(index), buffer, fresh_ws);
+            if let Some(dir) = ws_fd {
+                let rel = view.path(index);
+                let recorded = view.stamp(index);
+                if fresh_ws.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    let file = dir.open_file(rel, cbuf)?;
+                    return validate_opened_file(file, recorded, view.digest(index), buffer, fresh_ws);
+                }
+                if let Some(st) = dir.stat(rel, cbuf) {
+                    if !st.is_file() {
+                        return None;
+                    }
+                    let current = Stamp {
+                        size: st.size,
+                        mtime: st.mtime_ns,
+                        ctime: st.ctime_ns,
+                        inode: st.ino,
+                    };
+                    if recorded.unchanged(current) {
+                        return Some(current);
+                    }
+                    if recorded != Stamp::ABSENT && current.size != recorded.size {
+                        return None;
+                    }
+                    if let Some(flag) = fresh_ws
+                        && recorded != Stamp::ABSENT
+                        && current.inode != recorded.inode
+                    {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    let file = dir.open_file(rel, cbuf)?;
+                    return validate_opened_file(file, recorded, view.digest(index), buffer, fresh_ws);
+                }
             }
             push_rel_path(scratch, ws, view.path(index));
             validate_file_stream(scratch, view.stamp(index), view.digest(index), buffer, fresh_ws)
         }
         KIND_DIRECTORY => {
+            let recorded = view.stamp(index);
+            #[cfg(target_os = "linux")]
+            if let Some(dir) = ws_fd
+                && let Some(st) = dir.stat(view.path(index), cbuf)
+            {
+                if !st.is_dir() {
+                    return None;
+                }
+                if recorded != Stamp::ABSENT
+                    && recorded.mtime != 0
+                    && st.ino == recorded.inode
+                    && st.mtime_ns == recorded.mtime
+                    && st.ctime_ns == recorded.ctime
+                {
+                    return Some(recorded);
+                }
+                push_rel_path(scratch, ws, view.path(index));
+                let digest = listing_with_scratch(scratch, dir_scratch);
+                return (digest == view.digest(index)).then_some(Stamp {
+                    size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
+                    mtime: st.mtime_ns,
+                    ctime: st.ctime_ns,
+                    inode: st.ino,
+                });
+            }
             push_rel_path(scratch, ws, view.path(index));
             let metadata = fs::metadata(&*scratch).ok()?;
             if !metadata.is_dir() {
                 return None;
             }
-            let recorded = view.stamp(index);
             let cur_mtime = metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec();
             let cur_ctime = metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec();
             if recorded != Stamp::ABSENT
@@ -998,6 +1247,7 @@ fn candidate_allows_stale(
     };
     let mut buffer = Vec::new();
     let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + stale_path.len() + 8);
+    #[cfg(target_os = "linux")]
     let mut cbuf = Vec::new();
     let mut dir_scratch = ListingScratch::default();
     validate_and_stamp(
@@ -1009,6 +1259,7 @@ fn candidate_allows_stale(
         store,
         &mut buffer,
         &mut scratch,
+        #[cfg(target_os = "linux")]
         &mut cbuf,
         &mut dir_scratch,
         None,
@@ -1148,6 +1399,7 @@ fn restore_from_view(
             }
             let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + rel_bytes.len() + 8);
             let mut buffer = Vec::new();
+            #[cfg(target_os = "linux")]
             let mut cbuf = Vec::new();
             let mut dir_scratch = ListingScratch::default();
             if validate_and_stamp(
@@ -1159,6 +1411,7 @@ fn restore_from_view(
                 store,
                 &mut buffer,
                 &mut scratch,
+                #[cfg(target_os = "linux")]
                 &mut cbuf,
                 &mut dir_scratch,
                 None,
@@ -1300,6 +1553,7 @@ fn restore_from_view(
     if defer_staging && !relocated_outputs.is_empty() {
         let mut buffer = Vec::new();
         let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
+        #[cfg(target_os = "linux")]
         let mut cbuf = Vec::new();
         let mut dir_scratch = ListingScratch::default();
         let probe_fresh = AtomicBool::new(false);
@@ -1313,6 +1567,7 @@ fn restore_from_view(
                 store,
                 &mut buffer,
                 &mut scratch,
+                #[cfg(target_os = "linux")]
                 &mut cbuf,
                 &mut dir_scratch,
                 Some(&probe_fresh),
@@ -1409,6 +1664,7 @@ fn restore_from_view(
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
                 let mut buffer: Vec<u8> = Vec::new();
                 let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
+                #[cfg(target_os = "linux")]
                 let mut cbuf: Vec<u8> = Vec::new();
                 let mut dir_scratch = ListingScratch::default();
                 let mut hashed = 0u64;
@@ -1434,6 +1690,7 @@ fn restore_from_view(
                             store,
                             &mut buffer,
                             &mut scratch,
+                            #[cfg(target_os = "linux")]
                             &mut cbuf,
                             &mut dir_scratch,
                             Some(fresh_ws),
@@ -1532,7 +1789,65 @@ fn restore_from_view(
                 dir_ok = !dir_failed.load(Ordering::Relaxed);
             }
             if dir_ok && !plain_outputs.is_empty() {
-                let materialize_one = |index: usize, digest: Digest, executable: bool| -> Option<(usize, Stamp)> {
+                #[cfg(target_os = "linux")]
+                let blobs_fd = DirFd::open(&store.layout.root.join("blobs"));
+                #[cfg(target_os = "linux")]
+                let target_fd = DirFd::open(&target);
+                #[cfg(target_os = "linux")]
+                let parent_fds: Vec<(&[u8], DirFd)> = if let Some(tfd) = target_fd.as_ref() {
+                    let mut open_cbuf = Vec::with_capacity(128);
+                    let mut list = Vec::with_capacity(unique_rel_parents.len().min(PARENT_FD_CAP));
+                    for &rel_parent in unique_rel_parents.iter().take(PARENT_FD_CAP) {
+                        if let Some(pfd) = tfd.open_subdir(rel_parent, &mut open_cbuf) {
+                            list.push((rel_parent, pfd));
+                        }
+                    }
+                    list
+                } else {
+                    Vec::new()
+                };
+                let materialize_one = |index: usize,
+                                       digest: Digest,
+                                       executable: bool,
+                                       #[cfg(target_os = "linux")] cbuf: &mut Vec<u8>,
+                                       #[cfg(target_os = "linux")] blob_rel: &mut [u8; 68]|
+                 -> Option<(usize, Stamp)> {
+                    #[cfg(target_os = "linux")]
+                    if let (Some(bfd), Some(tfd)) = (blobs_fd.as_ref(), target_fd.as_ref()) {
+                        let rel = view.path(index);
+                        let (dst_dir, dst_rel) = match rel.iter().rposition(|&b| b == b'/') {
+                            Some(pos) => match parent_fds.binary_search_by_key(&&rel[..pos], |entry| entry.0) {
+                                Ok(pidx) => (&parent_fds[pidx].1, &rel[pos + 1..]),
+                                Err(_) => (tfd, rel),
+                            },
+                            None => (tfd, rel),
+                        };
+                        if DirFd::prep_cstr(dst_rel, cbuf) {
+                            write_blob_rel_cstr(&digest, blob_rel);
+                            let linked = match dst_dir.link_from_cstr(bfd, blob_rel, cbuf) {
+                                Ok(()) => true,
+                                Err(EEXIST) => {
+                                    let _ = dst_dir.unlink_cstr(cbuf);
+                                    dst_dir.link_from_cstr(bfd, blob_rel, cbuf).is_ok()
+                                }
+                                Err(_) => false,
+                            };
+                            if linked && let Some(st) = dst_dir.stat_cstr(cbuf) {
+                                if executable && (st.mode & 0o111) == 0 {
+                                    let _ = dst_dir.chmod_cstr(cbuf, 0o555);
+                                }
+                                return Some((
+                                    index,
+                                    Stamp {
+                                        size: st.size,
+                                        mtime: st.mtime_ns,
+                                        ctime: journal::CTIME_ANY,
+                                        inode: st.ino,
+                                    },
+                                ));
+                            }
+                        }
+                    }
                     let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
                     let blob = store.layout.blob(&digest);
                     let mut current = match fs::hard_link(&blob, &path) {
@@ -1572,8 +1887,20 @@ fn restore_from_view(
                 };
                 if plain_outputs.len() <= 4 {
                     let mut local = Vec::with_capacity(plain_outputs.len());
+                    #[cfg(target_os = "linux")]
+                    let mut cbuf = Vec::with_capacity(128);
+                    #[cfg(target_os = "linux")]
+                    let mut blob_rel = [0u8; 68];
                     for &(index, digest, executable) in &plain_outputs {
-                        match materialize_one(index, digest, executable) {
+                        match materialize_one(
+                            index,
+                            digest,
+                            executable,
+                            #[cfg(target_os = "linux")]
+                            &mut cbuf,
+                            #[cfg(target_os = "linux")]
+                            &mut blob_rel,
+                        ) {
                             Some(item) => local.push(item),
                             None => {
                                 mat_failed.store(true, Ordering::Relaxed);
@@ -1583,35 +1910,56 @@ fn restore_from_view(
                     }
                     plain_parts.push(local);
                 } else {
-                    let plain_threads = threads.min(16).min(plain_outputs.len());
-                    let mut plain_handles = Vec::with_capacity(plain_threads);
-                    for _ in 0..plain_threads {
-                        let (plain_outputs, plain_next, mat_failed) = (&plain_outputs, &plain_next, &mat_failed);
-                        plain_handles.push(scope.spawn(move || {
-                            let mut local = Vec::new();
-                            loop {
-                                if mat_failed.load(Ordering::Relaxed) {
-                                    return local;
-                                }
-                                let pos = plain_next.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(index, digest, executable)) = plain_outputs.get(pos) else {
-                                    return local;
-                                };
-                                match materialize_one(index, digest, executable) {
-                                    Some(item) => local.push(item),
-                                    None => {
-                                        mat_failed.store(true, Ordering::Relaxed);
+                    let plain_threads = threads.min(32).min(plain_outputs.len().div_ceil(PLAIN_BATCH_ITEMS).max(1));
+                    std::thread::scope(|plain_scope| {
+                        let mut plain_handles = Vec::with_capacity(plain_threads);
+                        for _ in 0..plain_threads {
+                            let (plain_outputs, plain_next, mat_failed, materialize_one) =
+                                (&plain_outputs, &plain_next, &mat_failed, &materialize_one);
+                            plain_handles.push(plain_scope.spawn(move || {
+                                let mut local = Vec::new();
+                                #[cfg(target_os = "linux")]
+                                let mut cbuf = Vec::with_capacity(128);
+                                #[cfg(target_os = "linux")]
+                                let mut blob_rel = [0u8; 68];
+                                loop {
+                                    if mat_failed.load(Ordering::Relaxed) {
                                         return local;
                                     }
+                                    let start = plain_next.fetch_add(PLAIN_BATCH_ITEMS, Ordering::Relaxed);
+                                    if start >= plain_outputs.len() {
+                                        return local;
+                                    }
+                                    let end = (start + PLAIN_BATCH_ITEMS).min(plain_outputs.len());
+                                    for &(index, digest, executable) in &plain_outputs[start..end] {
+                                        if mat_failed.load(Ordering::Relaxed) {
+                                            return local;
+                                        }
+                                        match materialize_one(
+                                            index,
+                                            digest,
+                                            executable,
+                                            #[cfg(target_os = "linux")]
+                                            &mut cbuf,
+                                            #[cfg(target_os = "linux")]
+                                            &mut blob_rel,
+                                        ) {
+                                            Some(item) => local.push(item),
+                                            None => {
+                                                mat_failed.store(true, Ordering::Relaxed);
+                                                return local;
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                        }));
-                    }
-                    for h in plain_handles {
-                        if let Ok(part) = h.join() {
-                            plain_parts.push(part);
+                            }));
                         }
-                    }
+                        for h in plain_handles {
+                            if let Ok(part) = h.join() {
+                                plain_parts.push(part);
+                            }
+                        }
+                    });
                 }
             }
         }
