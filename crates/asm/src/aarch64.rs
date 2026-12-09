@@ -362,6 +362,9 @@ fn parse_arg(raw: &str) -> Result<Arg, AsmError> {
         let original = raw.trim().trim_start_matches('#');
         return Ok(Arg::Lo12(original[":lo12:".len()..].trim().to_string()));
     }
+    if text.strip_prefix('#').unwrap_or(text).trim() == "0.0" {
+        return Ok(Arg::Imm(0));
+    }
     if text.starts_with('#') {
         return Ok(Arg::Imm(immediate(text)?));
     }
@@ -982,6 +985,7 @@ fn three_same(mnemonic: &str) -> Option<Same> {
         "add" => (0, 0b10000, None),
         "sub" => (1, 0b10000, None),
         "mul" => (0, 0b10011, None),
+        "pmul" => (1, 0b10011, Some(0)),
         "mla" => (0, 0b10010, None),
         "mls" => (1, 0b10010, None),
         "and" => (0, 0b00011, Some(0)),
@@ -1087,6 +1091,7 @@ fn two_misc(mnemonic: &str) -> Option<(u32, u32, MiscSize)> {
         "clz" => (1, 0b00100, MiscSize::Any),
         "cnt" => (0, 0b00101, MiscSize::Fixed(0)),
         "not" | "mvn" => (1, 0b00101, MiscSize::Fixed(0)),
+        "rbit" => (1, 0b00101, MiscSize::Fixed(1)),
         "abs" => (0, 0b01011, MiscSize::Any),
         "neg" => (1, 0b01011, MiscSize::Any),
         "xtn" | "xtn2" => (0, 0b10010, MiscSize::Narrow),
@@ -1260,7 +1265,7 @@ fn vector(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
             Arg::Vec { num: m, arr: arr_m },
         ] = args
     {
-        if arr != arr_n || arr != arr_m || arr.bits > 64 {
+        if arr != arr_n || arr != arr_m || arr.bits > 64 || (mnemonic == "pmul" && arr.bits != 8) {
             return Err(err());
         }
         let size = same.size.unwrap_or(arr.size());
@@ -1276,6 +1281,9 @@ fn vector(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
     if let Some((u, opcode, size_rule)) = two_misc(mnemonic)
         && let [Arg::Vec { num: d, arr: da }, Arg::Vec { num: n, arr: na }] = args
     {
+        if mnemonic == "rbit" && (na.bits != 8 || da != na) {
+            return Err(err());
+        }
         let (q, size) = match size_rule {
             MiscSize::Any => (na.q(), na.size()),
             MiscSize::Fixed(size) => (na.q(), size),
@@ -1411,6 +1419,113 @@ fn vector(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
         ) if (0..64).contains(rotate) => {
             asm.word(0xce80_0000 | reg(m) << 16 | (*rotate as u32) << 10 | reg(n) << 5 | reg(d));
         }
+        ("aese" | "aesd" | "aesmc" | "aesimc", [Arg::Vec { num: d, arr: da }, Arg::Vec { num: n, arr: na }])
+            if *da == Arr { lanes: 16, bits: 8 } && da == na =>
+        {
+            let op = match mnemonic {
+                "aese" => 0x4800,
+                "aesd" => 0x5800,
+                "aesmc" => 0x6800,
+                _ => 0x7800,
+            };
+            asm.word(0x4e28_0000 | op | reg(n) << 5 | reg(d));
+        }
+        (
+            "sha1c" | "sha1p" | "sha1m",
+            [
+                Arg::Fp { num: d, bytes: 16 },
+                Arg::Fp { num: n, bytes: 4 },
+                Arg::Vec { num: m, arr },
+            ],
+        ) if *arr == Arr { lanes: 4, bits: 32 } => {
+            let op = match mnemonic {
+                "sha1c" => 0x0000,
+                "sha1p" => 0x1000,
+                _ => 0x2000,
+            };
+            asm.word(0x5e00_0000 | op | reg(m) << 16 | reg(n) << 5 | reg(d));
+        }
+        (
+            "sha1su0",
+            [
+                Arg::Vec { num: d, arr: da },
+                Arg::Vec { num: n, arr: na },
+                Arg::Vec { num: m, arr: ma },
+            ],
+        ) if *da == Arr { lanes: 4, bits: 32 } && da == na && da == ma => {
+            asm.word(0x5e00_3000 | reg(m) << 16 | reg(n) << 5 | reg(d));
+        }
+        ("sha1su1", [Arg::Vec { num: d, arr: da }, Arg::Vec { num: n, arr: na }]) if *da == Arr { lanes: 4, bits: 32 } && da == na => {
+            asm.word(0x5e28_1800 | reg(n) << 5 | reg(d));
+        }
+        (
+            "sha256h" | "sha256h2",
+            [
+                Arg::Fp { num: d, bytes: 16 },
+                Arg::Fp { num: n, bytes: 16 },
+                Arg::Vec { num: m, arr },
+            ],
+        ) if *arr == Arr { lanes: 4, bits: 32 } => {
+            let op = if mnemonic == "sha256h" { 0x4000 } else { 0x5000 };
+            asm.word(0x5e00_0000 | op | reg(m) << 16 | reg(n) << 5 | reg(d));
+        }
+        ("sha256su0", [Arg::Vec { num: d, arr: da }, Arg::Vec { num: n, arr: na }]) if *da == Arr { lanes: 4, bits: 32 } && da == na => {
+            asm.word(0x5e28_2800 | reg(n) << 5 | reg(d));
+        }
+        (
+            "sha256su1",
+            [
+                Arg::Vec { num: d, arr: da },
+                Arg::Vec { num: n, arr: na },
+                Arg::Vec { num: m, arr: ma },
+            ],
+        ) if *da == Arr { lanes: 4, bits: 32 } && da == na && da == ma => {
+            asm.word(0x5e00_6000 | reg(m) << 16 | reg(n) << 5 | reg(d));
+        }
+        (
+            "sha512h" | "sha512h2",
+            [
+                Arg::Fp { num: d, bytes: 16 },
+                Arg::Fp { num: n, bytes: 16 },
+                Arg::Vec { num: m, arr },
+            ],
+        ) if *arr == Arr { lanes: 2, bits: 64 } => {
+            let op = if mnemonic == "sha512h" { 0x8000 } else { 0x8400 };
+            asm.word(0xce60_0000 | op | reg(m) << 16 | reg(n) << 5 | reg(d));
+        }
+        ("sha512su0", [Arg::Vec { num: d, arr: da }, Arg::Vec { num: n, arr: na }]) if *da == Arr { lanes: 2, bits: 64 } && da == na => {
+            asm.word(0xcec0_8000 | reg(n) << 5 | reg(d));
+        }
+        (
+            "sha512su1",
+            [
+                Arg::Vec { num: d, arr: da },
+                Arg::Vec { num: n, arr: na },
+                Arg::Vec { num: m, arr: ma },
+            ],
+        ) if *da == Arr { lanes: 2, bits: 64 } && da == na && da == ma => {
+            asm.word(0xce60_8800 | reg(m) << 16 | reg(n) << 5 | reg(d));
+        }
+        ("fcvtl" | "fcvtl2", [Arg::Vec { num: d, arr: da }, Arg::Vec { num: n, arr: na }]) => {
+            let (q, sz) = match (mnemonic, *da, *na) {
+                ("fcvtl", Arr { lanes: 4, bits: 32 }, Arr { lanes: 4, bits: 16 }) => (0u32, 0u32),
+                ("fcvtl2", Arr { lanes: 4, bits: 32 }, Arr { lanes: 8, bits: 16 }) => (1, 0),
+                ("fcvtl", Arr { lanes: 2, bits: 64 }, Arr { lanes: 2, bits: 32 }) => (0, 1),
+                ("fcvtl2", Arr { lanes: 2, bits: 64 }, Arr { lanes: 4, bits: 32 }) => (1, 1),
+                _ => return Err(err()),
+            };
+            asm.word(q << 30 | 0x0e21_7800 | sz << 22 | reg(n) << 5 | reg(d));
+        }
+        ("fcvtn" | "fcvtn2", [Arg::Vec { num: d, arr: da }, Arg::Vec { num: n, arr: na }]) => {
+            let (q, sz) = match (mnemonic, *da, *na) {
+                ("fcvtn", Arr { lanes: 4, bits: 16 }, Arr { lanes: 4, bits: 32 }) => (0u32, 0u32),
+                ("fcvtn2", Arr { lanes: 8, bits: 16 }, Arr { lanes: 4, bits: 32 }) => (1, 0),
+                ("fcvtn", Arr { lanes: 2, bits: 32 }, Arr { lanes: 2, bits: 64 }) => (0, 1),
+                ("fcvtn2", Arr { lanes: 4, bits: 32 }, Arr { lanes: 2, bits: 64 }) => (1, 1),
+                _ => return Err(err()),
+            };
+            asm.word(q << 30 | 0x0e21_6800 | sz << 22 | reg(n) << 5 | reg(d));
+        }
         (
             "ld1" | "ld2" | "ld3" | "ld4" | "st1" | "st2" | "st3" | "st4",
             [
@@ -1501,8 +1616,13 @@ fn vector(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
     Ok(true)
 }
 
-fn fp_type(bytes: u8) -> u32 {
-    if bytes == 8 { 1 } else { 0 }
+fn fp_type(bytes: u8) -> Option<u32> {
+    match bytes {
+        2 => Some(3),
+        4 => Some(0),
+        8 => Some(1),
+        _ => None,
+    }
 }
 
 fn fp_two_source(mnemonic: &str) -> Option<u32> {
@@ -1539,12 +1659,73 @@ fn fp_one_source(mnemonic: &str) -> Option<u32> {
 fn scalar_fp(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<bool, AsmError> {
     let reg = |num: &u8| u32::from(*num);
     match (mnemonic, args) {
+        ("fmov", [Arg::Gpr { num: d, wide: false }, Arg::Fp { num: n, bytes: 2 }]) => asm.word(0x1ee6_0000 | reg(n) << 5 | reg(d)),
+        ("fmov", [Arg::Fp { num: d, bytes: 2 }, Arg::Gpr { num: n, wide: false }]) => asm.word(0x1ee7_0000 | reg(n) << 5 | reg(d)),
+        ("fmov", [Arg::Gpr { num: d, wide: true }, Arg::Fp { num: n, bytes: 2 }]) => asm.word(0x9ee6_0000 | reg(n) << 5 | reg(d)),
+        ("fmov", [Arg::Fp { num: d, bytes: 2 }, Arg::Gpr { num: n, wide: true }]) => asm.word(0x9ee7_0000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Gpr { num: d, wide: false }, Arg::Fp { num: n, bytes: 4 }]) => asm.word(0x1e26_0000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Fp { num: d, bytes: 4 }, Arg::Gpr { num: n, wide: false }]) => asm.word(0x1e27_0000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Gpr { num: d, wide: true }, Arg::Fp { num: n, bytes: 8 }]) => asm.word(0x9e66_0000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Fp { num: d, bytes: 8 }, Arg::Gpr { num: n, wide: true }]) => asm.word(0x9e67_0000 | reg(n) << 5 | reg(d)),
+        ("fmov", [Arg::Fp { num: d, bytes: 2 }, Arg::Fp { num: n, bytes: 2 }]) => asm.word(0x1ee0_4000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Fp { num: d, bytes: 8 }, Arg::Fp { num: n, bytes: 8 }]) => asm.word(0x1e60_4000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Fp { num: d, bytes: 4 }, Arg::Fp { num: n, bytes: 4 }]) => asm.word(0x1e20_4000 | reg(n) << 5 | reg(d)),
+        ("fcvt", [Arg::Fp { num: d, bytes: bd }, Arg::Fp { num: n, bytes: bn }]) if bd != bn => {
+            let Some(dst) = fp_type(*bd) else {
+                return Err(unsupported(line));
+            };
+            let Some(src) = fp_type(*bn) else {
+                return Err(unsupported(line));
+            };
+            asm.word(0x1e22_4000 | src << 22 | dst << 15 | reg(n) << 5 | reg(d));
+        }
+        ("fcmp" | "fcmpe", [Arg::Fp { num: n, bytes }, Arg::Fp { num: m, bytes: bm }]) if bytes == bm && fp_type(*bytes).is_some() => {
+            let ftype = fp_type(*bytes).expect("checked above");
+            let e = u32::from(mnemonic == "fcmpe");
+            asm.word(0x1e20_2000 | ftype << 22 | reg(m) << 16 | reg(n) << 5 | e << 4);
+        }
+        ("fcmp" | "fcmpe", [Arg::Fp { num: n, bytes }, Arg::Imm(0)]) if fp_type(*bytes).is_some() => {
+            let ftype = fp_type(*bytes).expect("checked above");
+            let e = u32::from(mnemonic == "fcmpe");
+            asm.word(0x1e20_2008 | ftype << 22 | reg(n) << 5 | e << 4);
+        }
+        (
+            "fcsel",
+            [
+                Arg::Fp { num: d, bytes },
+                Arg::Fp { num: n, bytes: bn },
+                Arg::Fp { num: m, bytes: bm },
+                cond,
+            ],
+        ) if bytes == bn && bytes == bm && fp_type(*bytes).is_some() => {
+            let ftype = fp_type(*bytes).expect("checked above");
+            let cond = cond_arg(cond, line)?;
+            asm.word(0x1e20_0c00 | ftype << 22 | reg(m) << 16 | cond << 12 | reg(n) << 5 | reg(d));
+        }
+        ("scvtf" | "ucvtf", [Arg::Fp { num: d, bytes }, Arg::Gpr { num: n, wide }]) if fp_type(*bytes).is_some() => {
+            let ftype = fp_type(*bytes).expect("checked above");
+            let opcode = if mnemonic == "scvtf" { 2u32 } else { 3u32 };
+            asm.word(u32::from(*wide) << 31 | 0x1e20_0000 | ftype << 22 | opcode << 16 | reg(n) << 5 | reg(d));
+        }
+        (
+            "fcvtzs" | "fcvtzu" | "fcvtns" | "fcvtnu" | "fcvtps" | "fcvtpu" | "fcvtms" | "fcvtmu" | "fcvtas" | "fcvtau",
+            [Arg::Gpr { num: d, wide }, Arg::Fp { num: n, bytes }],
+        ) if fp_type(*bytes).is_some() => {
+            let ftype = fp_type(*bytes).expect("checked above");
+            let (rmode, opcode) = match mnemonic {
+                "fcvtns" => (0u32, 0u32),
+                "fcvtnu" => (0, 1),
+                "fcvtps" => (1, 0),
+                "fcvtpu" => (1, 1),
+                "fcvtms" => (2, 0),
+                "fcvtmu" => (2, 1),
+                "fcvtzs" => (3, 0),
+                "fcvtzu" => (3, 1),
+                "fcvtas" => (0, 4),
+                _ => (0, 5),
+            };
+            asm.word(u32::from(*wide) << 31 | 0x1e20_0000 | ftype << 22 | rmode << 19 | opcode << 16 | reg(n) << 5 | reg(d));
+        }
         (
             _,
             [
@@ -1552,15 +1733,17 @@ fn scalar_fp(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<
                 Arg::Fp { num: n, bytes: bn },
                 Arg::Fp { num: m, bytes: bm },
             ],
-        ) if matches!(bytes, 4 | 8) && bytes == bn && bytes == bm && fp_two_source(mnemonic).is_some() => {
+        ) if bytes == bn && bytes == bm && fp_type(*bytes).is_some() && fp_two_source(mnemonic).is_some() => {
+            let ftype = fp_type(*bytes).expect("checked above");
             let opcode = fp_two_source(mnemonic).expect("checked above");
-            asm.word(0x1e20_0800 | fp_type(*bytes) << 22 | reg(m) << 16 | opcode << 12 | reg(n) << 5 | reg(d));
+            asm.word(0x1e20_0800 | ftype << 22 | reg(m) << 16 | opcode << 12 | reg(n) << 5 | reg(d));
         }
         (_, [Arg::Fp { num: d, bytes }, Arg::Fp { num: n, bytes: bn }])
-            if matches!(bytes, 4 | 8) && bytes == bn && fp_one_source(mnemonic).is_some() =>
+            if bytes == bn && fp_type(*bytes).is_some() && fp_one_source(mnemonic).is_some() =>
         {
+            let ftype = fp_type(*bytes).expect("checked above");
             let opcode = fp_one_source(mnemonic).expect("checked above");
-            asm.word(0x1e20_4000 | fp_type(*bytes) << 22 | opcode << 15 | reg(n) << 5 | reg(d));
+            asm.word(0x1e20_4000 | ftype << 22 | opcode << 15 | reg(n) << 5 | reg(d));
         }
         (
             "fmadd" | "fmsub" | "fnmadd" | "fnmsub",
@@ -1570,14 +1753,18 @@ fn scalar_fp(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<
                 Arg::Fp { num: m, bytes: bm },
                 Arg::Fp { num: a, bytes: ba },
             ],
-        ) if matches!(bytes, 4 | 8) && bytes == bn && bytes == bm && bytes == ba => {
+        ) if bytes == bn && bytes == bm && bytes == ba && fp_type(*bytes).is_some() => {
+            let ftype = fp_type(*bytes).expect("checked above");
             let (o1, o0) = match mnemonic {
                 "fmadd" => (0, 0),
                 "fmsub" => (0, 1),
                 "fnmadd" => (1, 0),
                 _ => (1, 1),
             };
-            asm.word(0x1f00_0000 | fp_type(*bytes) << 22 | o1 << 21 | reg(m) << 16 | o0 << 15 | reg(a) << 10 | reg(n) << 5 | reg(d));
+            asm.word(0x1f00_0000 | ftype << 22 | o1 << 21 | reg(m) << 16 | o0 << 15 | reg(a) << 10 | reg(n) << 5 | reg(d));
+        }
+        ("sha1h", [Arg::Fp { num: d, bytes: 4 }, Arg::Fp { num: n, bytes: 4 }]) => {
+            asm.word(0x5e28_0800 | reg(n) << 5 | reg(d));
         }
         ("movi", [Arg::Fp { num: d, bytes: 8 }, Arg::Imm(value)]) => {
             let (_, _, abcdefgh) = modified_immediate(Arr { lanes: 1, bits: 64 }, *value, None, false).ok_or_else(|| unsupported(line))?;
@@ -1588,22 +1775,239 @@ fn scalar_fp(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<
     Ok(true)
 }
 
+fn parse_numbered_sysreg(name: &str) -> Option<(u32, u32, u32, u32, u32)> {
+    let mut parts = name.split('_');
+    let op0 = parts.next()?.strip_prefix('s')?.parse::<u32>().ok()?;
+    let op1 = parts.next()?.parse::<u32>().ok()?;
+    let crn = parts.next()?.strip_prefix('c')?.parse::<u32>().ok()?;
+    let crm = parts.next()?.strip_prefix('c')?.parse::<u32>().ok()?;
+    let op2 = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || !(2..=3).contains(&op0) || op1 > 7 || crn > 15 || crm > 15 || op2 > 7 {
+        return None;
+    }
+    Some((op0, op1, crn, crm, op2))
+}
+
+fn plain_base(arg: &Arg) -> Option<u32> {
+    match arg {
+        Arg::Mem {
+            base,
+            offset: 0,
+            pre: false,
+            index: None,
+            lo12: None,
+        } => Some(u32::from(*base)),
+        _ => None,
+    }
+}
+
+fn atomic_size_suffix(suffix: &str, wide: bool) -> Option<u32> {
+    match suffix {
+        "b" if !wide => Some(0),
+        "h" if !wide => Some(1),
+        "" => Some(if wide { 3 } else { 2 }),
+        _ => None,
+    }
+}
+
+fn atomic_order_width(rest: &str, allow_acq: bool, wide: bool) -> Option<(u32, u32, u32)> {
+    let (order, width) = if let Some(prefix) = rest.strip_suffix('b') {
+        (prefix, "b")
+    } else if let Some(prefix) = rest.strip_suffix('h') {
+        (prefix, "h")
+    } else {
+        (rest, "")
+    };
+    let size = atomic_size_suffix(width, wide)?;
+    let (acq, rel) = match order {
+        "" => (0u32, 0u32),
+        "a" if allow_acq => (1, 0),
+        "l" => (0, 1),
+        "al" if allow_acq => (1, 1),
+        _ => return None,
+    };
+    Some((size, acq, rel))
+}
+
+fn atomic(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<bool, AsmError> {
+    let err = || unsupported(line);
+    if let Some((base_word, suffix)) = mnemonic
+        .strip_prefix("ldar")
+        .map(|s| (0x08df_fc00u32, s))
+        .or_else(|| mnemonic.strip_prefix("stlr").map(|s| (0x089f_fc00, s)))
+        .or_else(|| mnemonic.strip_prefix("ldxr").map(|s| (0x085f_7c00, s)))
+        .or_else(|| mnemonic.strip_prefix("ldaxr").map(|s| (0x085f_fc00, s)))
+        .or_else(|| mnemonic.strip_prefix("ldapr").map(|s| (0x38bf_c000, s)))
+        && matches!(suffix, "" | "b" | "h")
+    {
+        let [rt, mem] = args else {
+            return Err(err());
+        };
+        let (t, wide) = gpr(rt).ok_or_else(err)?;
+        let size = atomic_size_suffix(suffix, wide).ok_or_else(err)?;
+        let base = plain_base(mem).ok_or_else(err)?;
+        asm.word(base_word | size << 30 | base << 5 | t);
+        return Ok(true);
+    }
+    if let Some((rel, suffix)) = mnemonic
+        .strip_prefix("stlxr")
+        .map(|s| (1u32, s))
+        .or_else(|| mnemonic.strip_prefix("stxr").map(|s| (0u32, s)))
+        && matches!(suffix, "" | "b" | "h")
+    {
+        let [ws, rt, mem] = args else {
+            return Err(err());
+        };
+        let (s, wide_s) = gpr(ws).ok_or_else(err)?;
+        let (t, wide) = gpr(rt).ok_or_else(err)?;
+        if wide_s {
+            return Err(err());
+        }
+        let size = atomic_size_suffix(suffix, wide).ok_or_else(err)?;
+        let base = plain_base(mem).ok_or_else(err)?;
+        if s != 31 && (s == t || s == base) {
+            return Err(err());
+        }
+        asm.word(0x0800_7c00 | size << 30 | s << 16 | rel << 15 | base << 5 | t);
+        return Ok(true);
+    }
+    match (mnemonic, args) {
+        ("ldxp" | "ldaxp", [rt, rt2, mem]) => {
+            let (t, wide) = gpr(rt).ok_or_else(err)?;
+            let (t2, wide2) = gpr(rt2).ok_or_else(err)?;
+            if wide != wide2 || t == t2 {
+                return Err(err());
+            }
+            let base = plain_base(mem).ok_or_else(err)?;
+            let acq = u32::from(mnemonic == "ldaxp");
+            asm.word(0x887f_0000 | u32::from(wide) << 30 | acq << 15 | t2 << 10 | base << 5 | t);
+            return Ok(true);
+        }
+        ("stxp" | "stlxp", [ws, rt, rt2, mem]) => {
+            let (s, wide_s) = gpr(ws).ok_or_else(err)?;
+            let (t, wide) = gpr(rt).ok_or_else(err)?;
+            let (t2, wide2) = gpr(rt2).ok_or_else(err)?;
+            let base = plain_base(mem).ok_or_else(err)?;
+            if wide_s || wide != wide2 || (s != 31 && (s == t || s == t2 || s == base)) {
+                return Err(err());
+            }
+            let rel = u32::from(mnemonic == "stlxp");
+            asm.word(0x8820_0000 | u32::from(wide) << 30 | s << 16 | rel << 15 | t2 << 10 | base << 5 | t);
+            return Ok(true);
+        }
+        _ => {}
+    }
+    if let Some(rest) = mnemonic.strip_prefix("cas")
+        && matches!(rest, "" | "a" | "l" | "al" | "b" | "ab" | "lb" | "alb" | "h" | "ah" | "lh" | "alh")
+    {
+        let [rs, rt, mem] = args else {
+            return Err(err());
+        };
+        let (s, wide_s) = gpr(rs).ok_or_else(err)?;
+        let (t, wide_t) = gpr(rt).ok_or_else(err)?;
+        if wide_s != wide_t {
+            return Err(err());
+        }
+        let (size, acq, rel) = atomic_order_width(rest, true, wide_s).ok_or_else(err)?;
+        let base = plain_base(mem).ok_or_else(err)?;
+        asm.word(0x08a0_7c00 | size << 30 | acq << 22 | s << 16 | rel << 15 | base << 5 | t);
+        return Ok(true);
+    }
+    let lse_prefixes: [(&str, u32, bool); 17] = [
+        ("swp", 8, false),
+        ("ldadd", 0, false),
+        ("ldclr", 1, false),
+        ("ldeor", 2, false),
+        ("ldset", 3, false),
+        ("ldsmax", 4, false),
+        ("ldsmin", 5, false),
+        ("ldumax", 6, false),
+        ("ldumin", 7, false),
+        ("stadd", 0, true),
+        ("stclr", 1, true),
+        ("steor", 2, true),
+        ("stset", 3, true),
+        ("stsmax", 4, true),
+        ("stsmin", 5, true),
+        ("stumax", 6, true),
+        ("stumin", 7, true),
+    ];
+    for (prefix, opc, is_store) in lse_prefixes {
+        let Some(rest) = mnemonic.strip_prefix(prefix) else {
+            continue;
+        };
+        let valid_rest = if is_store {
+            matches!(rest, "" | "l" | "b" | "lb" | "h" | "lh")
+        } else {
+            matches!(rest, "" | "a" | "l" | "al" | "b" | "ab" | "lb" | "alb" | "h" | "ah" | "lh" | "alh")
+        };
+        if !valid_rest {
+            continue;
+        }
+        if is_store {
+            let [rs, mem] = args else {
+                return Err(err());
+            };
+            let (s, wide) = gpr(rs).ok_or_else(err)?;
+            let (size, acq, rel) = atomic_order_width(rest, false, wide).ok_or_else(err)?;
+            let base = plain_base(mem).ok_or_else(err)?;
+            asm.word(0x3820_0000 | size << 30 | acq << 23 | rel << 22 | s << 16 | opc << 12 | base << 5 | 31);
+        } else {
+            let [rs, rt, mem] = args else {
+                return Err(err());
+            };
+            let (s, wide_s) = gpr(rs).ok_or_else(err)?;
+            let (t, wide_t) = gpr(rt).ok_or_else(err)?;
+            if wide_s != wide_t {
+                return Err(err());
+            }
+            let (size, acq, rel) = atomic_order_width(rest, true, wide_s).ok_or_else(err)?;
+            let base = plain_base(mem).ok_or_else(err)?;
+            asm.word(0x3820_0000 | size << 30 | acq << 23 | rel << 22 | s << 16 | opc << 12 | base << 5 | t);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn system(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<bool, AsmError> {
     let err = || unsupported(line);
     let sysreg = |name: &str| -> Option<u32> {
-        let (op0, op1, crn, crm, op2) = match name.to_ascii_lowercase().as_str() {
+        let lower = name.to_ascii_lowercase();
+        let (op0, op1, crn, crm, op2) = match lower.as_str() {
             "nzcv" => (3u32, 3u32, 4u32, 2u32, 0u32),
+            "daif" => (3, 3, 4, 2, 1),
+            "dit" => (3, 3, 4, 2, 5),
+            "ssbs" => (3, 3, 4, 2, 6),
+            "tco" => (3, 3, 4, 2, 7),
             "fpcr" => (3, 3, 4, 4, 0),
             "fpsr" => (3, 3, 4, 4, 1),
-            "dit" => (3, 3, 4, 2, 5),
+            "ctr_el0" => (3, 3, 0, 0, 1),
+            "dczid_el0" => (3, 3, 0, 0, 7),
+            "rndr" => (3, 3, 2, 4, 0),
+            "rndrrs" => (3, 3, 2, 4, 1),
+            "pmcr_el0" => (3, 3, 9, 12, 0),
+            "pmcntenset_el0" => (3, 3, 9, 12, 1),
+            "pmccntr_el0" => (3, 3, 9, 13, 0),
+            "pmuserenr_el0" => (3, 3, 9, 14, 0),
             "tpidr_el0" => (3, 3, 13, 0, 2),
-            "cntvct_el0" => (3, 3, 14, 0, 2),
+            "tpidrro_el0" => (3, 3, 13, 0, 3),
             "cntfrq_el0" => (3, 3, 14, 0, 0),
+            "cntpct_el0" => (3, 3, 14, 0, 1),
+            "cntvct_el0" => (3, 3, 14, 0, 2),
+            "cntpctss_el0" => (3, 3, 14, 0, 5),
+            "cntvctss_el0" => (3, 3, 14, 0, 6),
             "midr_el1" => (3, 0, 0, 0, 0),
+            "id_aa64pfr0_el1" => (3, 0, 0, 4, 0),
+            "id_aa64pfr1_el1" => (3, 0, 0, 4, 1),
+            "id_aa64zfr0_el1" => (3, 0, 0, 4, 4),
             "id_aa64isar0_el1" => (3, 0, 0, 6, 0),
             "id_aa64isar1_el1" => (3, 0, 0, 6, 1),
-            "id_aa64pfr0_el1" => (3, 0, 0, 4, 0),
-            _ => return None,
+            "id_aa64isar2_el1" => (3, 0, 0, 6, 2),
+            "id_aa64mmfr0_el1" => (3, 0, 0, 7, 0),
+            "id_aa64mmfr1_el1" => (3, 0, 0, 7, 1),
+            "id_aa64mmfr2_el1" => (3, 0, 0, 7, 2),
+            _ => parse_numbered_sysreg(&lower)?,
         };
         Some((op0 - 2) << 19 | op1 << 16 | crn << 12 | crm << 8 | op2 << 5)
     };
@@ -1625,6 +2029,23 @@ fn system(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
             }
             asm.word(0xd500_401f | op1 << 16 | (*value as u32) << 8 | op2 << 5);
         }
+        ("dc", [Arg::Word(op), Arg::Gpr { num, wide: true }]) => {
+            let (op1, crn, crm, op2) = match op.to_ascii_lowercase().as_str() {
+                "zva" => (3u32, 7u32, 4u32, 1u32),
+                "cvac" => (3, 7, 10, 1),
+                "cvau" => (3, 7, 11, 1),
+                "civac" => (3, 7, 14, 1),
+                _ => return Err(err()),
+            };
+            asm.word(0xd508_0000 | op1 << 16 | crn << 12 | crm << 8 | op2 << 5 | u32::from(*num));
+        }
+        ("ic", [Arg::Word(op), Arg::Gpr { num, wide: true }]) => {
+            let (op1, crn, crm, op2) = match op.to_ascii_lowercase().as_str() {
+                "ivau" => (3u32, 7u32, 5u32, 1u32),
+                _ => return Err(err()),
+            };
+            asm.word(0xd508_0000 | op1 << 16 | crn << 12 | crm << 8 | op2 << 5 | u32::from(*num));
+        }
         (
             "prfm",
             [
@@ -1639,10 +2060,10 @@ fn system(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
             ],
         ) => {
             let lower = name.to_ascii_lowercase();
-            let kind = match &lower[..3] {
-                "pld" => 0,
-                "pli" => 1,
-                "pst" => 2,
+            let kind = match lower.get(..3) {
+                Some("pld") => 0,
+                Some("pli") => 1,
+                Some("pst") => 2,
                 _ => return Err(err()),
             };
             let target = match lower.get(3..5) {
@@ -1661,20 +2082,56 @@ fn system(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
             }
             asm.word(0xf980_0000 | ((offset / 8) as u32) << 10 | u32::from(*base) << 5 | kind << 3 | target << 1 | policy);
         }
-        ("dmb" | "dsb", [Arg::Word(option)]) => {
-            let crm = match option.to_ascii_lowercase().as_str() {
-                "sy" => 0xf,
-                "ish" => 0xb,
-                "ishld" => 0x9,
-                "ishst" => 0xa,
-                "ld" => 0xd,
-                "st" => 0xe,
+        ("dmb" | "dsb", [arg]) => {
+            let crm = match arg {
+                Arg::Word(option) => match option.to_ascii_lowercase().as_str() {
+                    "oshld" => 0x1,
+                    "oshst" => 0x2,
+                    "osh" => 0x3,
+                    "nshld" => 0x5,
+                    "nshst" => 0x6,
+                    "nsh" => 0x7,
+                    "ishld" => 0x9,
+                    "ishst" => 0xa,
+                    "ish" => 0xb,
+                    "ld" => 0xd,
+                    "st" => 0xe,
+                    "sy" => 0xf,
+                    _ => return Err(err()),
+                },
+                Arg::Imm(value) if (0..16).contains(value) => *value as u32,
                 _ => return Err(err()),
             };
             let base = if mnemonic == "dmb" { 0xd503_30bf } else { 0xd503_309f };
             asm.word(base | crm << 8);
         }
         ("isb", []) => asm.word(0xd503_3fdf),
+        ("isb", [Arg::Word(option)]) if option.eq_ignore_ascii_case("sy") => asm.word(0xd503_3fdf),
+        ("isb", [Arg::Imm(value)]) if (0..16).contains(value) => asm.word(0xd503_30df | (*value as u32) << 8),
+        ("clrex", []) => asm.word(0xd503_3f5f),
+        ("clrex", [Arg::Imm(value)]) if (0..16).contains(value) => asm.word(0xd503_305f | (*value as u32) << 8),
+        ("sb", []) => asm.word(0xd503_30ff),
+        ("wfe", []) => asm.word(0xd503_205f),
+        ("wfi", []) => asm.word(0xd503_207f),
+        ("sev", []) => asm.word(0xd503_209f),
+        ("sevl", []) => asm.word(0xd503_20bf),
+        ("dgh", []) => asm.word(0xd503_20df),
+        ("xpaclri", []) => asm.word(0xd503_20ff),
+        ("esb", []) => asm.word(0xd503_221f),
+        ("csdb", []) => asm.word(0xd503_229f),
+        ("psb", [Arg::Word(w)]) if w.eq_ignore_ascii_case("csync") => asm.word(0xd503_223f),
+        ("tsb", [Arg::Word(w)]) if w.eq_ignore_ascii_case("csync") => asm.word(0xd503_225f),
+        ("bti", []) => asm.word(0xd503_241f),
+        ("bti", [Arg::Word(target)]) => {
+            let bits = match target.to_ascii_lowercase().as_str() {
+                "c" => 1u32,
+                "j" => 2,
+                "jc" => 3,
+                _ => return Err(err()),
+            };
+            asm.word(0xd503_241f | bits << 6);
+        }
+        ("hint", [Arg::Imm(value)]) if (0..128).contains(value) => asm.word(0xd503_201f | (*value as u32) << 5),
         ("svc", [Arg::Imm(value)]) => asm.word(0xd400_0001 | ((*value as u32) & 0xffff) << 5),
         ("brk", [Arg::Imm(value)]) => asm.word(0xd420_0000 | ((*value as u32) & 0xffff) << 5),
         ("udf", [Arg::Imm(value)]) => asm.word((*value as u32) & 0xffff),
@@ -1919,15 +2376,37 @@ fn integer(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<()
             };
             asm.word(u32::from(wide) << 31 | op << 30 | 0x3a40_0000 | operand | cond << 12 | n << 5 | *nzcv as u32);
         }
-        ("clz" | "cls" | "rbit" | "rev" | "rev16" | "rev32", [rd, rn]) => {
+        ("crc32b" | "crc32h" | "crc32w" | "crc32x" | "crc32cb" | "crc32ch" | "crc32cw" | "crc32cx", [rd, rn, rm]) => {
+            let (d, wide_d) = gpr(rd).ok_or_else(err)?;
+            let (n, wide_n) = gpr(rn).ok_or_else(err)?;
+            let (m, wide_m) = gpr(rm).ok_or_else(err)?;
+            let (c, sz, sf) = match mnemonic {
+                "crc32b" => (0u32, 0u32, false),
+                "crc32h" => (0, 1, false),
+                "crc32w" => (0, 2, false),
+                "crc32x" => (0, 3, true),
+                "crc32cb" => (1, 0, false),
+                "crc32ch" => (1, 1, false),
+                "crc32cw" => (1, 2, false),
+                _ => (1, 3, true),
+            };
+            if wide_d || wide_n || wide_m != sf {
+                return Err(err());
+            }
+            asm.word(u32::from(sf) << 31 | 0x1ac0_4000 | m << 16 | c << 12 | sz << 10 | n << 5 | d);
+        }
+        ("clz" | "cls" | "rbit" | "rev" | "rev16" | "rev32" | "rev64", [rd, rn]) => {
             let (d, wide) = gpr(rd).ok_or_else(err)?;
-            let (n, _) = gpr(rn).ok_or_else(err)?;
+            let (n, wide_n) = gpr(rn).ok_or_else(err)?;
+            if wide != wide_n {
+                return Err(err());
+            }
             let opcode = match (mnemonic, wide) {
                 ("rbit", _) => 0,
                 ("rev16", _) => 1,
                 ("rev32", true) => 2,
                 ("rev", false) => 2,
-                ("rev", true) => 3,
+                ("rev" | "rev64", true) => 3,
                 ("clz", _) => 4,
                 ("cls", _) => 5,
                 _ => return Err(err()),
@@ -2005,8 +2484,15 @@ fn integer(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<()
     Ok(())
 }
 
+fn strip_line_comment(line: &str) -> &str {
+    match line.as_bytes().windows(2).position(|pair| pair[0] == b'/' && pair[1] == b'/') {
+        Some(index) => &line[..index],
+        None => line,
+    }
+}
+
 fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
-    let mut line = line.trim();
+    let mut line = strip_line_comment(line).trim();
     while let Some((label, rest)) = line.split_once(':') {
         let label = label.trim();
         if label.is_empty() || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$') {
@@ -2022,7 +2508,7 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
         asm.labels.push((label.to_string(), asm.out.len()));
         line = rest.trim();
     }
-    if line.is_empty() || line.starts_with(".cfi_") {
+    if line.is_empty() || line.starts_with(".cfi_") || line.starts_with(".arch_extension ") || line.starts_with(".arch ") {
         return Ok(());
     }
     if line.starts_with('.') {
@@ -2033,7 +2519,11 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
         None => (line.to_ascii_lowercase(), ""),
     };
     let args: Vec<Arg> = split_args(rest).iter().map(|arg| parse_arg(arg)).collect::<Result<_, _>>()?;
-    if load_store(asm, &mnemonic, &args, line)? || scalar_fp(asm, &mnemonic, &args, line)? || system(asm, &mnemonic, &args, line)? {
+    if load_store(asm, &mnemonic, &args, line)?
+        || atomic(asm, &mnemonic, &args, line)?
+        || scalar_fp(asm, &mnemonic, &args, line)?
+        || system(asm, &mnemonic, &args, line)?
+    {
         return Ok(());
     }
     if vector(asm, &mnemonic, &args, line)? {
