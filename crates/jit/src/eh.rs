@@ -34,6 +34,7 @@ pub struct ForeignStdEh {
     pub fbase: usize,
     pub panic_cleanup: usize,
     pub payload_as_str: usize,
+    pub panic_count_get: usize,
     pub panic_count_decrease: usize,
     pub dealloc: usize,
 }
@@ -94,6 +95,7 @@ thread_local! {
     };
     static ACTIVE_FOREIGN_EH: Cell<Option<ForeignStdEh>> = const { Cell::new(None) };
     static LANDING_PAD_ADDR: Cell<usize> = const { Cell::new(0) };
+    static CACHED_CANARY_BASE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 static INSTALL_SIGNAL_ONCE: Once = Once::new();
@@ -111,7 +113,7 @@ fn signal_label(sig: i32) -> &'static str {
 
 extern "C" fn jit_signal_handler(sig: i32) {
     let buf = TRAP_STATE.with(|state| {
-        if state.active.get() {
+        if state.active.replace(false) {
             state.signal.set(sig);
             Some(state.buf.get() as *mut u8)
         } else {
@@ -165,7 +167,7 @@ fn read_message(msg_ptr: *const u8, msg_len: usize, fallback: &str) -> String {
 pub extern "C" fn jit_panic_hook(msg_ptr: *const u8, msg_len: usize) -> ! {
     let msg = read_message(msg_ptr, msg_len, "panic");
     let buf = TRAP_STATE.with(|state| {
-        if state.active.get() {
+        if state.active.replace(false) {
             *state.message.borrow_mut() = msg.clone();
             Some(state.buf.get() as *mut u8)
         } else {
@@ -190,11 +192,21 @@ pub extern "C-unwind" fn jit_unwind_hook(msg_ptr: *const u8, msg_len: usize) -> 
     std::panic::resume_unwind(Box::new(read_message(msg_ptr, msg_len, "panic")))
 }
 
+struct ActiveTrapGuard;
+
+impl Drop for ActiveTrapGuard {
+    fn drop(&mut self) {
+        TRAP_STATE.with(|state| state.active.set(false));
+    }
+}
+
 #[inline(never)]
 fn guarded(body: &mut dyn FnMut()) -> i32 {
     let buf = TRAP_STATE.with(|state| state.buf.get() as *mut u8);
     let jumped = unsafe { __sigsetjmp(buf, 1) };
     if jumped == 0 {
+        TRAP_STATE.with(|state| state.active.set(true));
+        let _guard = ActiveTrapGuard;
         body();
     }
     jumped
@@ -242,11 +254,14 @@ unsafe extern "C" fn jit_foreign_catch_personality(
         return URC_CONTINUE_UNWIND;
     };
     let canary_ptr = unsafe { *(exception_object.add(0x20) as *const usize) };
-    let Some(canary_base) = dladdr_fbase(canary_ptr) else {
-        return URC_CONTINUE_UNWIND;
-    };
-    if canary_base != feh.fbase {
-        return URC_CONTINUE_UNWIND;
+    if CACHED_CANARY_BASE.with(Cell::get) != (canary_ptr, feh.fbase) {
+        let Some(canary_base) = dladdr_fbase(canary_ptr) else {
+            return URC_CONTINUE_UNWIND;
+        };
+        if canary_base != feh.fbase {
+            return URC_CONTINUE_UNWIND;
+        }
+        CACHED_CANARY_BASE.with(|c| c.set((canary_ptr, feh.fbase)));
     }
     if (actions & UA_SEARCH_PHASE) != 0 {
         return URC_HANDLER_FOUND;
@@ -267,9 +282,9 @@ unsafe extern "C" fn jit_foreign_catch_personality(
 type TrampolineFn = unsafe extern "C" fn(unsafe extern "C-unwind" fn(*mut c_void), *mut c_void, *mut *mut u8) -> u64;
 
 struct CatchTrampoline {
-    _arena: Arena,
-    _eh_bytes: Box<[u8]>,
     _eh: RegisteredEhFrames,
+    _eh_bytes: Box<[u8]>,
+    _arena: Arena,
     entry: TrampolineFn,
     landing_pad: usize,
 }
@@ -455,6 +470,7 @@ fn scan_libstd_dynsym(path: &Path, lib: &SharedLib) -> Option<ForeignStdEh> {
     let sym_count = dynsym_size / dynsym_entsize;
     let mut sym_cleanup: Option<&str> = None;
     let mut sym_payload: Option<&str> = None;
+    let mut sym_get: Option<&str> = None;
     let mut sym_dec: Option<&str> = None;
     let mut sym_dealloc: Option<&str> = None;
     for i in 0..sym_count {
@@ -477,6 +493,8 @@ fn scan_libstd_dynsym(path: &Path, lib: &SharedLib) -> Option<ForeignStdEh> {
             sym_cleanup = Some(sym);
         } else if sym_payload.is_none() && sym.contains("panicking") && sym.contains("payload_as_str") {
             sym_payload = Some(sym);
+        } else if sym_get.is_none() && sym.contains("panic_count") && sym.contains("9get_count") {
+            sym_get = Some(sym);
         } else if sym_dec.is_none() && sym.contains("panic_count") && sym.contains("8decrease") {
             sym_dec = Some(sym);
         } else if sym_dealloc.is_none() && (sym == "__rust_dealloc" || sym.ends_with("___rust_dealloc")) {
@@ -486,12 +504,14 @@ fn scan_libstd_dynsym(path: &Path, lib: &SharedLib) -> Option<ForeignStdEh> {
     let panic_cleanup = lib.dlsym(sym_cleanup?)?;
     let fbase = dladdr_fbase(panic_cleanup)?;
     let payload_as_str = sym_payload.and_then(|s| lib.dlsym(s)).unwrap_or(0);
+    let panic_count_get = sym_get.and_then(|s| lib.dlsym(s)).unwrap_or(0);
     let panic_count_decrease = sym_dec.and_then(|s| lib.dlsym(s)).unwrap_or(0);
     let dealloc = sym_dealloc.and_then(|s| lib.dlsym(s)).unwrap_or(0);
     Some(ForeignStdEh {
         fbase,
         panic_cleanup,
         payload_as_str,
+        panic_count_get,
         panic_count_decrease,
         dealloc,
     })
@@ -530,6 +550,12 @@ where
         func: Some(f),
         result: None,
     };
+    let count_before = if feh.panic_count_get != 0 {
+        let get_count: unsafe extern "C" fn() -> usize = unsafe { std::mem::transmute(feh.panic_count_get) };
+        unsafe { get_count() }
+    } else {
+        0
+    };
     let mut caught_ex: *mut u8 = std::ptr::null_mut();
     let prev_eh = ACTIVE_FOREIGN_EH.with(|c| c.replace(Some(feh)));
     let prev_lp = LANDING_PAD_ADDR.with(|c| c.replace(tramp.landing_pad));
@@ -540,7 +566,17 @@ where
     match res {
         Ok(0) => state.result.ok_or_else(|| "guarded call returned without a value".to_string()),
         Ok(_) => Err(decode_foreign_panic(feh, caught_ex)),
-        Err(msg) => Err(msg),
+        Err(msg) => {
+            if feh.panic_count_get != 0 && feh.panic_count_decrease != 0 {
+                let get_count: unsafe extern "C" fn() -> usize = unsafe { std::mem::transmute(feh.panic_count_get) };
+                let dec: unsafe extern "C" fn() = unsafe { std::mem::transmute(feh.panic_count_decrease) };
+                let count_after = unsafe { get_count() };
+                for _ in count_before..count_after {
+                    unsafe { dec() };
+                }
+            }
+            Err(msg)
+        }
     }
 }
 
@@ -549,7 +585,7 @@ where
     F: FnOnce() -> T,
 {
     ensure_signal_handlers();
-    let already = TRAP_STATE.with(|state| state.active.replace(true));
+    let already = TRAP_STATE.with(|state| state.active.get());
     assert!(!already, "guarded jit calls do not nest");
     TRAP_STATE.with(|state| {
         state.signal.set(0);
@@ -580,6 +616,7 @@ where
 type FrameFn = unsafe extern "C" fn(*const u8);
 
 static EH_FRAME_FNS: std::sync::OnceLock<(Option<FrameFn>, Option<FrameFn>)> = std::sync::OnceLock::new();
+static EH_LOCK: Mutex<()> = Mutex::new(());
 
 fn eh_frame_fns() -> (Option<FrameFn>, Option<FrameFn>) {
     *EH_FRAME_FNS.get_or_init(|| {
@@ -609,6 +646,7 @@ impl RegisteredEhFrames {
         let (Some(reg_fn), dereg_fn) = eh_frame_fns() else {
             return Self::empty();
         };
+        let _lock = EH_LOCK.lock();
         let mut ptrs = Vec::with_capacity(sections.len());
         for &(addr, len) in sections {
             if addr != 0 && len > EH_TERMINATOR_BYTES {
@@ -630,6 +668,7 @@ impl RegisteredEhFrames {
 impl Drop for RegisteredEhFrames {
     fn drop(&mut self) {
         if let Some(dereg) = self.deregister {
+            let _lock = EH_LOCK.lock();
             for &addr in &self.ptrs {
                 unsafe { dereg(addr as *const u8) };
             }

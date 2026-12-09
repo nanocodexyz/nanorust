@@ -1584,6 +1584,108 @@ stderr: {}",
         format!("workspace warm run did not skip cached tests: {ws_out2}")
     })?;
 
+    let ws_par_src = dir.join("ws_par.rs");
+    let ws_par_dir = dir.join("ws_par_objs");
+    std::fs::create_dir_all(&ws_par_dir).map_err(|e| format!("mkdir ws_par: {e}"))?;
+    let mut par_code = String::from(
+        "use std::sync::atomic::{AtomicUsize, Ordering};
+pub struct DropFlag<'a>(pub &'a AtomicUsize);
+impl Drop for DropFlag<'_> {
+    fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+}
+",
+    );
+    for m in 0..4usize {
+        par_code.push_str(&format!(
+            "mod m{m} {{
+use super::DropFlag;
+use std::sync::atomic::{{AtomicUsize, Ordering}};
+"
+        ));
+        for i in 0..4usize {
+            let idx = m * 4 + i;
+            par_code.push_str(&format!(
+                r#"#[test]
+#[should_panic(expected = "ws_core_boom_payload")]
+fn par_panic_drop_{idx:02}() {{
+    let hits = AtomicUsize::new(0);
+    let _g = DropFlag(&hits);
+    ws_core::core_boom();
+}}
+#[test]
+fn par_catch_drop_{idx:02}() {{
+    let hits = AtomicUsize::new(0);
+    let res = std::panic::catch_unwind(|| {{
+        let _g = DropFlag(&hits);
+        ws_core::core_boom();
+    }});
+    assert!(res.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}}
+"#
+            ));
+        }
+        par_code.push_str(
+            "}
+",
+        );
+    }
+    std::fs::write(&ws_par_src, par_code).map_err(|e| format!("write ws_par.rs: {e}"))?;
+    let ws_par_compile = Command::new(&toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "ws_par",
+            "--test",
+            "-C",
+            "prefer-dynamic",
+            "--emit=obj",
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=4",
+            "--extern",
+        ])
+        .arg(format!("ws_core={}", ws_core_rlib.display()))
+        .arg("--out-dir")
+        .arg(&ws_par_dir)
+        .arg(&ws_par_src)
+        .output()
+        .map_err(|e| format!("rustc ws_par: {e}"))?;
+    if !ws_par_compile.status.success() {
+        return Err(format!("rustc ws_par failed: {}", String::from_utf8_lossy(&ws_par_compile.stderr)));
+    }
+    let ws_par_run = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&ws_par_dir)
+        .arg(&ws_core_rlib)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--test-threads", "32", "--all"])
+        .output()
+        .map_err(|e| format!("run-tests ws_par: {e}"))?;
+    if !ws_par_run.status.success() {
+        return Err(format!(
+            "run-tests ws_par failed:
+stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&ws_par_run.stdout),
+            String::from_utf8_lossy(&ws_par_run.stderr)
+        ));
+    }
+    let ws_par_out = String::from_utf8_lossy(&ws_par_run.stdout);
+    expect(
+        ws_par_out.contains("test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"),
+        || {
+            format!(
+                "unexpected ws_par run-tests output:
+{ws_par_out}"
+            )
+        },
+    )?;
+
     Ok(format!(
         "JIT_REAL_CRATE_OK mcgu_tests=7 ws_tests=7 warm_cli_ms={warm_ms:.2} dep_idx_syms={} dep_idx_cold_ms={idx_cold_ms:.2} dep_idx_warm_ms={idx_warm_ms:.3} worker=ok strict_mode=ok",
         idx_warm.stats().indexed_symbols
