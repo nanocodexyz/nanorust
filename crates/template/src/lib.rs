@@ -4593,12 +4593,10 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.dies[cursor as usize..stop as usize].fill(0);
         locals_max = locals_max.max(locals);
     }
-    if body.layout.len() > 1 {
-        for value in &e.order {
-            if e.shared[value.index()] == serial && e.def_stamps[value.index()] == serial {
-                globals += 1;
-                slots[value.index()] = globals;
-            }
+    for value in &e.order {
+        if e.shared[value.index()] == serial && e.def_stamps[value.index()] == serial {
+            globals += 1;
+            slots[value.index()] = globals;
         }
     }
     if globals > 0 {
