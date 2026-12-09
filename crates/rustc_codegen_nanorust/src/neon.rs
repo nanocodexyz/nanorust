@@ -243,6 +243,18 @@ fn out_ptr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>) -> R<(Value,
     Ok((ptr, None))
 }
 
+fn vector_chunk(text: &str) -> Option<Type> {
+    let body = text.strip_prefix('v')?;
+    let split = body.find(['i', 'f'])?;
+    let count: u64 = body[..split].parse().ok()?;
+    let bits: u64 = body[split + 1..].parse().ok()?;
+    match count * bits {
+        64 => Some(Type::I64),
+        128 => Some(Type::V128),
+        _ => None,
+    }
+}
+
 fn float_shape(text: &str) -> Option<(u64, Type)> {
     let body = text.strip_prefix('v')?;
     let split = body.find('f')?;
@@ -755,6 +767,38 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                 st(fx, out, index, value);
             }
             finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        (memory_op, [vector, "p0"]) if memory_op.len() == 5 && (memory_op.starts_with("ld1x") || memory_op.starts_with("st1x")) => {
+            let count = usize::from(memory_op.as_bytes()[4].wrapping_sub(b'0'));
+            let Some(chunk) = vector_chunk(vector) else {
+                return Ok(false);
+            };
+            if !(2..=4).contains(&count) {
+                return Ok(false);
+            }
+            if memory_op.starts_with("ld") {
+                if values.len() != 1 || dest.layout.size.bytes() != count as u64 * u64::from(chunk.bytes()) {
+                    return Ok(false);
+                }
+                let source = values[0].load_scalar(fx)?;
+                let (out, temp) = out_ptr(fx, dest)?;
+                for index in 0..count as u64 {
+                    let part = ld(fx, source, chunk, index);
+                    st(fx, out, index, part);
+                }
+                finish(fx, dest, temp)?;
+            } else {
+                if values.len() != count + 1 {
+                    return Ok(false);
+                }
+                let target = values[count].load_scalar(fx)?;
+                for (index, value) in values[..count].iter().enumerate() {
+                    let source = ptr_of(fx, *value)?;
+                    let part = ld(fx, source, chunk, 0);
+                    st(fx, target, index as u64, part);
+                }
+            }
             Ok(true)
         }
         (_, [vector]) => {
