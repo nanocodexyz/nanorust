@@ -336,6 +336,7 @@ fn backend_delegates(config: &Config, backend: &Path) -> bool {
     }
     let marker = b"NANORUST_DELEGATE_LLVM";
     let found = fs::read(backend).is_ok_and(|bytes| bytes.windows(marker.len()).any(|window| window == marker));
+    let _ = fs::create_dir_all(config.home.join("backend"));
     let _ = crate::store::write_atomic(&cached, if found { b"1\n" } else { b"0\n" }, 0o644);
     found
 }
@@ -358,6 +359,7 @@ fn backend_digest_cached(config: &Config, backend: &Path) -> nanorust::sha256::D
             return digest;
         }
         let digest = nanorust::sha256::digest(&fs::read(backend).unwrap_or_default());
+        let _ = fs::create_dir_all(config.home.join("backend"));
         let _ = crate::store::write_atomic(&cached, format!("{}\n", digest.hex()).as_bytes(), 0o644);
         return digest;
     }
@@ -547,21 +549,58 @@ pub fn cargo_command_with(
             .env("NANORUST_NATIVE_PENDING", "1");
     }
     let host_opt = std::env::var("NANORUST_HOST_OPT").map_or(true, |value| value != "0");
-    if let Some((manifest_dir, _)) = &workspace
-        && host_opt
-        && !llvm
-        && config.mode == nanorust::policy::Mode::Auto
-        && std::env::var_os("NANORUST_HOST_CRATES").is_none()
-    {
-        let clock = Instant::now();
-        let names = host_crates(&config, &cargo, &rustc, &environment.toolchain, manifest_dir, cargo_args);
+    let host_manifest = workspace
+        .as_ref()
+        .filter(|_| host_opt && !llvm && config.mode == nanorust::policy::Mode::Auto && std::env::var_os("NANORUST_HOST_CRATES").is_none())
+        .map(|(manifest_dir, _)| manifest_dir.as_path());
+    let check_delegates = std::env::var_os("NANORUST_PIPELINE").is_none() && !llvm;
+    let (host_result, delegates, tc_result, store_probe) = std::thread::scope(|scope| {
+        let host_handle = host_manifest.map(|manifest_dir| {
+            let started = Instant::now();
+            let config = &config;
+            let cargo = &cargo;
+            let rustc = &rustc;
+            let toolchain = &environment.toolchain;
+            scope.spawn(move || {
+                (
+                    host_crates(config, cargo, rustc, toolchain, manifest_dir, cargo_args),
+                    started.elapsed(),
+                )
+            })
+        });
+        let delegates_handle = (check_delegates && config.backend.is_some()).then(|| {
+            let config = &config;
+            let backend = config.backend.as_deref().expect("checked");
+            scope.spawn(move || backend_delegates(config, backend))
+        });
+        let tc_handle = {
+            let home = &config.home;
+            let rustc = &rustc;
+            scope.spawn(move || crate::toolchain::identify(home, rustc).ok())
+        };
+        let store_handle = config.store.as_deref().map(|store_dir| {
+            let backend = config.backend.as_deref();
+            scope.spawn(move || {
+                let store = crate::store::Store::open(store_dir).ok()?;
+                let backend_digest = backend.and_then(|b| store.file_digest(b).ok()).map(|d| d.hex());
+                let linker_id = crate::toolchain::linker_identity(&store, None).ok();
+                Some((backend_digest, linker_id))
+            })
+        });
+        let host_result = host_handle.and_then(|h| h.join().ok());
+        let delegates = delegates_handle.is_none_or(|h| h.join().unwrap_or(false));
+        let tc_result = tc_handle.join().ok().flatten();
+        let store_probe = store_handle.and_then(|h| h.join().ok()).flatten();
+        (host_result, delegates, tc_result, store_probe)
+    });
+    if let Some((names, elapsed)) = host_result {
         if config.debug {
             eprintln!(
                 "nanorust: debug: {} host crates built optimized ({:.2}s)",
                 names
                     .as_deref()
                     .map_or(0, |names| names.split(',').filter(|name| !name.is_empty()).count()),
-                clock.elapsed().as_secs_f64()
+                elapsed.as_secs_f64()
             );
         }
         if let Some(names) = names {
@@ -577,11 +616,7 @@ pub fn cargo_command_with(
     if !ir_libraries {
         command.env("NANORUST_IR_LIBRARIES", "0");
     }
-    if std::env::var_os("NANORUST_PIPELINE").is_none()
-        && let Some(backend) = &config.backend
-        && !llvm
-        && !backend_delegates(&config, backend)
-    {
+    if check_delegates && config.backend.is_some() && !delegates {
         command.env("NANORUST_PIPELINE", "0");
     }
     if no_store {
@@ -599,23 +634,19 @@ pub fn cargo_command_with(
             command.env(crate::fnstore::ENV_IDENTITIES, "1");
         }
     }
-    if let Ok(tc) = crate::toolchain::identify(&config.home, &rustc) {
+    if let Some(tc) = tc_result {
         command
             .env("NANORUST_CACHED_RUSTC", &rustc)
             .env("NANORUST_CACHED_SYSROOT", &tc.sysroot)
             .env("NANORUST_CACHED_VERSION", &tc.version);
     }
-    if let Some(store_dir) = &config.store
-        && let Ok(store) = crate::store::Store::open(store_dir)
-    {
-        if let Some(backend) = &config.backend
-            && let Ok(digest) = store.file_digest(backend)
-        {
+    if let Some((backend_digest, linker_id)) = store_probe {
+        if let (Some(backend), Some(digest)) = (&config.backend, backend_digest) {
             command
                 .env("NANORUST_CACHED_BACKEND_PATH", backend)
-                .env("NANORUST_CACHED_BACKEND_DIGEST", digest.hex());
+                .env("NANORUST_CACHED_BACKEND_DIGEST", digest);
         }
-        if let Ok(linker_id) = crate::toolchain::linker_identity(&store, None) {
+        if let Some(linker_id) = linker_id {
             command
                 .env("NANORUST_CACHED_LINKER_KEY", "cc")
                 .env("NANORUST_CACHED_LINKER_ID", linker_id);
@@ -644,6 +675,7 @@ fn note_backend_change(config: &Config, llvm: bool) {
             config.home.display()
         );
     }
+    let _ = fs::create_dir_all(config.home.join("backend"));
     let _ = crate::store::write_atomic(&record, format!("{current}\n").as_bytes(), 0o644);
 }
 
@@ -822,12 +854,32 @@ pub fn cargo(args: &[String]) -> i32 {
     };
     let mut log_text = fs::read_to_string(&prepared.log).unwrap_or_default();
     let mut lto_fallback = log_text.contains(" lto fallback: ");
-    let mut seen_fallbacks = fallback_crates_from_log(&log_text);
-    for _ in 0..6 {
+    let mut seen_fallbacks = retry_crates_from_log(&log_text);
+    let mut keep_going_added = false;
+    for attempt in 0..6 {
         if status.success() || lto_fallback || seen_fallbacks.is_empty() {
             break;
         }
         let retry_crates: Vec<&str> = seen_fallbacks.iter().map(String::as_str).collect();
+        if attempt == 0 && !keep_going_added && supports_keep_going(&cargo_args) {
+            let mut retry_args = with_keep_going(&cargo_args);
+            if journal.is_some() {
+                retry_args.push("--message-format=json-render-diagnostics".to_string());
+            }
+            if let Ok(mut rebuilt) = cargo_command_with(&retry_args, llvm, no_store, None, !ir_off) {
+                if journal.is_some() {
+                    rebuilt.command.stdout(std::process::Stdio::piped());
+                    if let Some(directory) = &units_dir {
+                        rebuilt.command.env("NANORUST_UNITS_DIR", directory);
+                    }
+                }
+                rebuilt.command.env("NANORUST_DRIVER_RETRY", "1");
+                rebuilt.log = prepared.log.clone();
+                rebuilt.command.env("NANORUST_BUILD_LOG", &prepared.log);
+                prepared = rebuilt;
+                keep_going_added = true;
+            }
+        }
         prepared.command.env("NANORUST_RETRY_LLVM_CRATES", retry_crates.join(","));
         let _ = fs::remove_file(&prepared.log);
         (status, units) = match run_collecting(&mut prepared.command) {
@@ -839,7 +891,7 @@ pub fn cargo(args: &[String]) -> i32 {
         };
         log_text = fs::read_to_string(&prepared.log).unwrap_or_default();
         lto_fallback = log_text.contains(" lto fallback: ");
-        let next_fallbacks = fallback_crates_from_log(&log_text);
+        let next_fallbacks = retry_crates_from_log(&log_text);
         if next_fallbacks.is_empty() || next_fallbacks.is_subset(&seen_fallbacks) {
             break;
         }
@@ -916,10 +968,10 @@ fn requested_target_triple(cargo_args: &[String]) -> Option<String> {
     None
 }
 
-fn fallback_crates_from_log(log_text: &str) -> std::collections::BTreeSet<String> {
+fn retry_crates_from_log(log_text: &str) -> std::collections::BTreeSet<String> {
     let mut crates = std::collections::BTreeSet::new();
     for line in log_text.lines() {
-        if !line.contains("fallback: ") {
+        if !line.starts_with("failed ") || !line.contains("fallback: ") {
             continue;
         }
         let mut parts = line.split_whitespace();
@@ -929,4 +981,38 @@ fn fallback_crates_from_log(log_text: &str) -> std::collections::BTreeSet<String
         }
     }
     crates
+}
+
+fn supports_keep_going(cargo_args: &[String]) -> bool {
+    let Some(subcommand) = cargo_args.first().map(String::as_str) else {
+        return false;
+    };
+    if !matches!(subcommand, "build" | "b" | "check" | "c" | "test" | "t" | "bench" | "clippy") {
+        return false;
+    }
+    for arg in cargo_args.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--keep-going" {
+            return false;
+        }
+    }
+    true
+}
+
+fn with_keep_going(cargo_args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(cargo_args.len() + 1);
+    let mut inserted = false;
+    for arg in cargo_args {
+        if !inserted && arg == "--" {
+            out.push("--keep-going".to_string());
+            inserted = true;
+        }
+        out.push(arg.clone());
+    }
+    if !inserted {
+        out.push("--keep-going".to_string());
+    }
+    out
 }

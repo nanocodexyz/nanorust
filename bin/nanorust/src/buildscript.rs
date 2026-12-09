@@ -124,7 +124,18 @@ fn expand_out_dir_text(roots: &Roots, out_dir: &str, text: &str) -> Result<Strin
 fn run_real(real: &str, args: &[String], roots: Option<&Roots>, rewrite: Option<(&str, &str)>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let real = Path::new(real);
     let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
-    run_teed(real, &name, args, roots, rewrite)
+    run_teed(real, &name, args, roots, rewrite, false)
+}
+
+fn run_real_sync(
+    real: &str,
+    args: &[String],
+    roots: Option<&Roots>,
+    rewrite: Option<(&str, &str)>,
+) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    let real = Path::new(real);
+    let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
+    run_teed(real, &name, args, roots, rewrite, true)
 }
 
 fn exec_real(real: &str, args: &[String]) -> i32 {
@@ -280,7 +291,12 @@ fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), Str
             .map_err(|error| format!("output {error}"))?
             .into_bytes())
     };
-    Ok((expand(&run.stdout)?, expand(&run.stderr)?))
+    let stdout = expand(&run.stdout)?;
+    let stderr = expand(&run.stderr)?;
+    if let Some(missing) = missing_static_lib(&stdout, Path::new(&context.out_dir)) {
+        return Err(format!("restored OUT_DIR missing static library {missing}"));
+    }
+    Ok((stdout, stderr))
 }
 
 fn walk_out_dir(root: &Path, relative: &str, directories: &mut Vec<String>, files: &mut Vec<String>) -> Result<(), String> {
@@ -297,6 +313,12 @@ fn walk_out_dir(root: &Path, relative: &str, directories: &mut Vec<String>, file
     }
     names.sort();
     for name in names {
+        if name.ends_with(crate::native::FAILED) {
+            return Err(format!("OUT_DIR holds failed native marker {name}"));
+        }
+        if is_native_transient(&name) {
+            continue;
+        }
         let path = if relative.is_empty() {
             name.clone()
         } else {
@@ -324,8 +346,77 @@ fn walk_out_dir(root: &Path, relative: &str, directories: &mut Vec<String>, file
     Ok(())
 }
 
+fn is_native_transient(name: &str) -> bool {
+    name.ends_with(crate::native::PENDING)
+        || name.ends_with(crate::native::COMPILING)
+        || name.ends_with(".nanorust-queue")
+        || name.ends_with(".nanorust-tmp.a")
+        || name.ends_with(".nanorust-tmp.o")
+}
+
+fn missing_static_lib(stdout: &[u8], out_dir: &Path) -> Option<String> {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return None;
+    };
+    let out_canon = fs::canonicalize(out_dir).ok();
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    let mut external_search = false;
+    let mut static_libs: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        let directive = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")).unwrap_or("");
+        if let Some(rest) = directive.strip_prefix("rustc-link-search=") {
+            let path_text = rest
+                .strip_prefix("native=")
+                .or_else(|| rest.strip_prefix("all="))
+                .unwrap_or_else(|| if rest.contains('=') { "" } else { rest });
+            if path_text.is_empty() {
+                continue;
+            }
+            let dir = PathBuf::from(path_text);
+            let inside = dir.starts_with(out_dir)
+                || out_canon
+                    .as_ref()
+                    .is_some_and(|canon| fs::canonicalize(&dir).is_ok_and(|c| c.starts_with(canon)));
+            if inside {
+                search_dirs.push(dir);
+            } else {
+                external_search = true;
+            }
+        } else if let Some(rest) = directive.strip_prefix("rustc-link-lib=") {
+            let spec = rest
+                .strip_prefix("static=")
+                .or_else(|| rest.strip_prefix("static:").and_then(|s| s.split_once('=').map(|(_, rhs)| rhs)));
+            if let Some(spec) = spec {
+                let name = spec.split(':').next().unwrap_or(spec).trim();
+                if !name.is_empty() {
+                    static_libs.push(name.to_string());
+                }
+            }
+        }
+    }
+    if search_dirs.is_empty() || static_libs.is_empty() || external_search {
+        return None;
+    }
+    for name in static_libs {
+        let unix_name = format!("lib{name}.a");
+        let win_name = format!("{name}.lib");
+        let present = search_dirs.iter().any(|dir| {
+            fs::metadata(dir.join(&unix_name)).is_ok_and(|m| m.is_file() && m.len() > 0)
+                || fs::metadata(dir.join(&win_name)).is_ok_and(|m| m.is_file() && m.len() > 0)
+        });
+        if !present {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) -> Result<String, String> {
     let out_dir = Path::new(&context.out_dir);
+    if let Some(missing) = missing_static_lib(stdout, out_dir) {
+        return Err(format!("OUT_DIR missing static library {missing}"));
+    }
     let mut directories = Vec::new();
     let mut names = Vec::new();
     walk_out_dir(out_dir, "", &mut directories, &mut names)?;
@@ -598,6 +689,7 @@ fn run_teed(
     args: &[String],
     roots: Option<&Roots>,
     rewrite: Option<(&str, &str)>,
+    synchronous_native: bool,
 ) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(program);
@@ -631,7 +723,37 @@ fn run_teed(
             command.env("RUSTFLAGS", updated);
         }
     }
-    configure_c_compiler(&mut command);
+    if synchronous_native {
+        let real_cc = std::env::var("NANORUST_REAL_CC")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "cc".to_string());
+        let real_cxx = std::env::var("NANORUST_REAL_CXX")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "c++".to_string());
+        let real_ar = std::env::var("NANORUST_REAL_AR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "ar".to_string());
+        command
+            .env("CC", &real_cc)
+            .env("CXX", &real_cxx)
+            .env("AR", &real_ar)
+            .env("NANORUST_NATIVE_PIPELINE", "0")
+            .env_remove("NANORUST_NATIVE_PENDING");
+        if let Ok(target) = std::env::var("TARGET")
+            && !target.is_empty()
+        {
+            let under = target.replace('-', "_");
+            command
+                .env(format!("CC_{under}"), &real_cc)
+                .env(format!("CXX_{under}"), &real_cxx)
+                .env(format!("AR_{under}"), &real_ar);
+        }
+    } else {
+        configure_c_compiler(&mut command);
+    }
     let mut child = command.spawn()?;
     let err_rewrite = rewrite.map(|(from, to)| (from.as_bytes().to_vec(), to.as_bytes().to_vec()));
     let child_err = child.stderr.take().expect("piped stderr");
@@ -726,21 +848,38 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
         .filter(|ws| context.store.ws_alias_allowed(ws, context.roots.get(Root::Target)))
         .map(|ws| (context.store.ws_alias_path(ws), ws));
     let rewrite = ws_rewrite.as_ref().map(|(alias, ws)| (alias.as_str(), *ws));
-    let (code, stdout, stderr) = match run_real(real, args, Some(&context.roots), rewrite) {
+    let (mut code, mut stdout, mut stderr) = match run_real(real, args, Some(&context.roots), rewrite) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("nanorust: cannot run build script {real}: {error}");
             return 1;
         }
     };
+    let out_path = Path::new(&context.out_dir);
+    let mut pending = code == 0 && has_pending(out_path);
+    let native_pipeline = std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|value| value == "1");
+    if code == 0 && native_pipeline && (has_failed(out_path) || (!pending && missing_static_lib(&stdout, out_path).is_some())) {
+        clear_native_markers(out_path);
+        match run_real_sync(real, args, Some(&context.roots), rewrite) {
+            Ok((sync_code, sync_out, sync_err)) => {
+                code = sync_code;
+                stdout = sync_out;
+                stderr = sync_err;
+                pending = false;
+            }
+            Err(error) => {
+                eprintln!("nanorust: cannot re-run build script {real} synchronously: {error}");
+                return 1;
+            }
+        }
+    }
     let elapsed = clock.elapsed().as_millis();
     if code != 0 {
         log(&config, Some(&context), "failed", elapsed, "");
         return code;
     }
-    let pending = has_pending(Path::new(&context.out_dir));
     let detach_large = std::env::var("NANORUST_DETACHED_RECORD").map_or(true, |value| value != "0")
-        && out_dir_bytes_at_least(Path::new(&context.out_dir), DETACHED_SCRIPT_BYTES_MIN);
+        && out_dir_bytes_at_least(out_path, DETACHED_SCRIPT_BYTES_MIN);
     if pending || detach_large {
         defer_record(&context, &program, &stdout, &stderr, started, if pending { 0 } else { elapsed });
         return 0;
@@ -750,6 +889,39 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
         Err(reason) => log(&config, Some(&context), "unstored", elapsed, &reason),
     }
     0
+}
+
+fn has_failed(directory: &Path) -> bool {
+    let mut stack = vec![directory.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(crate::native::FAILED) {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+fn clear_native_markers(directory: &Path) {
+    let mut stack = vec![directory.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.ends_with(crate::native::FAILED) || is_native_transient(&text) {
+                let _ = fs::remove_file(entry.path());
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
 }
 
 fn has_pending(directory: &Path) -> bool {
@@ -830,6 +1002,9 @@ pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
     }
     if !context.store.root_intact() {
         return 0;
+    }
+    if has_failed(Path::new(&context.out_dir)) {
+        return 1;
     }
     let started = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
     match record(&context, stdout, stderr, started) {

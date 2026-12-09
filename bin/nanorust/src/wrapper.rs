@@ -153,9 +153,12 @@ struct Buffered {
 
 pub const ATTEMPT_SECONDS_DEFAULT: u64 = 120;
 pub const FRONTEND_THREADS_MAX: usize = 8;
+pub const LIBRARY_FRONTEND_THREADS_MAX: usize = 4;
 pub const SMALL_CRATE_SOURCE_BYTES_MAX: u64 = 32 * 1024;
 pub const SMALL_CRATE_FILES_MAX: usize = 4;
 pub const SMALL_CRATE_EXTERNS_MAX: usize = 16;
+pub const LARGE_CRATE_SOURCE_BYTES_MIN: u64 = 128 * 1024;
+pub const LARGE_CRATE_EXTERNS_MIN: usize = 32;
 
 fn is_small_crate(invocation: &Invocation) -> bool {
     if invocation.is_build_script() {
@@ -193,14 +196,24 @@ fn is_small_crate(invocation: &Invocation) -> bool {
     rs_files <= SMALL_CRATE_FILES_MAX
 }
 
+fn is_large_crate(invocation: &Invocation) -> bool {
+    if invocation.links() || invocation.externs.len() >= LARGE_CRATE_EXTERNS_MIN {
+        return true;
+    }
+    !invocation.source.is_empty() && fs::metadata(&invocation.source).is_ok_and(|meta| meta.len() >= LARGE_CRATE_SOURCE_BYTES_MIN)
+}
+
 fn frontend_flags(invocation: &Invocation) -> Vec<String> {
     let mut flags = Vec::new();
+    let cap = if is_large_crate(invocation) {
+        FRONTEND_THREADS_MAX
+    } else {
+        LIBRARY_FRONTEND_THREADS_MAX
+    };
     let threads = match std::env::var("NANORUST_THREADS").ok().and_then(|text| text.parse::<usize>().ok()) {
         Some(threads) => threads,
         None if is_small_crate(invocation) => 1,
-        None => std::thread::available_parallelism()
-            .map_or(1, |cores| cores.get())
-            .min(FRONTEND_THREADS_MAX),
+        None => std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(cap),
     };
     let user_threads = invocation.args.iter().any(|arg| arg.contains("threads="));
     if threads > 1 && !user_threads {
@@ -471,7 +484,7 @@ fn run_streaming_with(
 }
 
 fn native_dirs(args: &[String]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    let mut roots = Vec::new();
     let mut index = 0usize;
     while index < args.len() {
         let value = if args[index] == "-L" {
@@ -480,19 +493,148 @@ fn native_dirs(args: &[String]) -> Vec<PathBuf> {
         } else {
             args[index].strip_prefix("-L")
         };
-        if let Some(path) = value.and_then(|value| value.strip_prefix("native=").or_else(|| value.strip_prefix("all="))) {
-            out.push(PathBuf::from(path));
+        if let Some(value) = value {
+            let path = if let Some(rest) = value.strip_prefix("native=").or_else(|| value.strip_prefix("all=")) {
+                Some(rest)
+            } else if !value.contains('=') && !value.is_empty() {
+                Some(value)
+            } else {
+                None
+            };
+            if let Some(path) = path {
+                roots.push(PathBuf::from(path));
+            }
         }
         index += 1;
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = roots.into_iter().map(|dir| (dir, 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= 128 {
+            break;
+        }
+        out.push(dir.clone());
+        if depth >= 4 {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    stack.push((entry.path(), depth + 1));
+                }
+            }
+        }
     }
     out
 }
 
+fn requested_static_libs(args: &[String]) -> Vec<String> {
+    let mut libs = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let value = if args[index] == "-l" {
+            index += 1;
+            args.get(index).map(String::as_str)
+        } else {
+            args[index].strip_prefix("-l")
+        };
+        if let Some(value) = value {
+            let rest = value
+                .strip_prefix("static=")
+                .or_else(|| value.strip_prefix("static:").and_then(|s| s.split_once('=').map(|(_, rhs)| rhs)));
+            if let Some(spec) = rest {
+                let name = spec.split(':').next().unwrap_or(spec);
+                if !name.is_empty() {
+                    libs.push(name.to_string());
+                }
+            }
+        }
+        index += 1;
+    }
+    libs
+}
+
+fn has_native_transient(dirs: &[PathBuf]) -> bool {
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.ends_with(".nanorust-tmp.a")
+                || text.ends_with(".nanorust-queue")
+                || text.ends_with(crate::native::PENDING)
+                || text.ends_with(crate::native::COMPILING)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_sysroot_nrx_dir(home: &Path) -> Option<PathBuf> {
+    let base = home.join("sysroot-export");
+    let entries = fs::read_dir(&base).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&path) else { continue };
+        for file in files.flatten() {
+            let name = file.file_name();
+            let text = name.to_string_lossy();
+            if text.starts_with("core-") && text.ends_with(".nrx") {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn find_native_failure(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(crate::native::FAILED) {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+fn static_lib_present(dirs: &[PathBuf], name: &str) -> bool {
+    let unix_name = format!("lib{name}.a");
+    let win_name = format!("{name}.lib");
+    dirs.iter()
+        .any(|dir| dir.join(&unix_name).is_file() || dir.join(&win_name).is_file())
+}
+
 fn wait_native(args: &[String]) {
-    if std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|value| value == "1")
-        && let Err(reason) = crate::native::wait_for(&native_dirs(args))
-    {
+    if !std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|value| value == "1") {
+        return;
+    }
+    let dirs = native_dirs(args);
+    if dirs.is_empty() {
+        return;
+    }
+    if let Err(reason) = crate::native::wait_for(&dirs) {
         eprintln!("nanorust: warning: {reason}");
+    }
+    let libs = requested_static_libs(args);
+    if !libs.is_empty() {
+        let start = Instant::now();
+        while libs.iter().any(|lib| !static_lib_present(&dirs, lib))
+            && has_native_transient(&dirs)
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if let Some(failed) = find_native_failure(&dirs) {
+        eprintln!("nanorust: warning: background native compile failed: {}", failed.display());
     }
 }
 
@@ -684,23 +826,38 @@ fn emit_unshown(stdout: &[u8], stderr: &[u8], shown: &std::collections::BTreeSet
     let _ = out.flush();
 }
 
-fn commit_staged_outputs(staging: &Path, out_dir: &Path, live_rmeta: &Path, rewrites: &[(&str, &str)]) -> std::io::Result<bool> {
+fn commit_staged_outputs(
+    staging: &Path,
+    out_dir: &Path,
+    live_rmeta: &Path,
+    rewrites: &[(&str, &str)],
+    driver_retry: bool,
+) -> std::io::Result<bool> {
     let mut rmeta_changed = false;
     let rmeta_name = live_rmeta.file_name();
+    if let Some(rmeta_name) = rmeta_name {
+        let staged_rmeta = staging.join(rmeta_name);
+        if staged_rmeta.is_file() {
+            let staged_bytes = fs::read(&staged_rmeta)?;
+            let same = fs::read(live_rmeta).is_ok_and(|live_bytes| live_bytes == staged_bytes);
+            if !same {
+                if driver_retry {
+                    let _ = fs::remove_dir_all(staging);
+                    return Ok(true);
+                }
+                fs::rename(&staged_rmeta, live_rmeta)?;
+                rmeta_changed = true;
+            } else {
+                let _ = fs::remove_file(&staged_rmeta);
+            }
+        }
+    }
     for entry in fs::read_dir(staging)? {
         let entry = entry?;
         let name = entry.file_name();
         let src = entry.path();
         let dst = out_dir.join(&name);
         if Some(name.as_os_str()) == rmeta_name {
-            let staged_bytes = fs::read(&src)?;
-            let same = fs::read(live_rmeta).is_ok_and(|live_bytes| live_bytes == staged_bytes);
-            if same {
-                let _ = fs::remove_file(&src);
-            } else {
-                fs::rename(&src, live_rmeta)?;
-                rmeta_changed = true;
-            }
             continue;
         }
         if src.extension().is_some_and(|ext| ext == "d") && src.is_file() {
@@ -840,43 +997,46 @@ fn compile_pipelined(
             if let Some(pair) = rewrite {
                 stream_rewrites.push(pair);
             }
+            let driver_retry = std::env::var_os("NANORUST_DRIVER_RETRY").is_some();
             let outcome = run_staged_fallback(rustc, &staged_args, &with_backend, &fallback_env, &stream_rewrites);
             return match outcome {
-                Ok(rerun) if rerun.code == 0 => match commit_staged_outputs(&staging_abs, &abs_out_dir, &live_rmeta, &stage_rewrites) {
-                    Ok(true) if std::env::var_os("NANORUST_DRIVER_RETRY").is_some() => {
-                        eprintln!(
-                            "nanorust: warning: {crate_name}'s metadata changed under LLVM fallback, so the driver builds again with it on LLVM"
-                        );
-                        Compiled {
-                            code: PIPELINE_RETRY_EXIT,
-                            stdout: rerun.stdout,
-                            stderr: Vec::new(),
-                            backend: Backend::Llvm,
-                            fallback: Some(reason),
+                Ok(rerun) if rerun.code == 0 => {
+                    match commit_staged_outputs(&staging_abs, &abs_out_dir, &live_rmeta, &stage_rewrites, driver_retry) {
+                        Ok(true) if driver_retry => {
+                            eprintln!(
+                                "nanorust: warning: {crate_name}'s metadata changed under LLVM fallback, so the driver builds again with it on LLVM"
+                            );
+                            Compiled {
+                                code: PIPELINE_RETRY_EXIT,
+                                stdout: rerun.stdout,
+                                stderr: Vec::new(),
+                                backend: Backend::Llvm,
+                                fallback: Some(format!("metadata-changed: {reason}")),
+                            }
+                        }
+                        Ok(_) => {
+                            emit_unshown(&rerun.stdout, &rerun.stderr, &shown);
+                            Compiled {
+                                code: 0,
+                                stdout: rerun.stdout,
+                                stderr: rerun.stderr,
+                                backend: Backend::Llvm,
+                                fallback: Some(reason),
+                            }
+                        }
+                        Err(error) => {
+                            let _ = fs::remove_dir_all(&staging_abs);
+                            eprintln!("nanorust: cannot commit fallback outputs for {crate_name}: {error}");
+                            Compiled {
+                                code: 1,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                backend: Backend::Llvm,
+                                fallback: Some(reason),
+                            }
                         }
                     }
-                    Ok(_) => {
-                        emit_unshown(&rerun.stdout, &rerun.stderr, &shown);
-                        Compiled {
-                            code: 0,
-                            stdout: rerun.stdout,
-                            stderr: rerun.stderr,
-                            backend: Backend::Llvm,
-                            fallback: Some(reason),
-                        }
-                    }
-                    Err(error) => {
-                        let _ = fs::remove_dir_all(&staging_abs);
-                        eprintln!("nanorust: cannot commit fallback outputs for {crate_name}: {error}");
-                        Compiled {
-                            code: 1,
-                            stdout: Vec::new(),
-                            stderr: Vec::new(),
-                            backend: Backend::Llvm,
-                            fallback: Some(reason),
-                        }
-                    }
-                },
+                }
                 Ok(rerun) => {
                     let _ = fs::remove_dir_all(&staging_abs);
                     emit_unshown(&rerun.stdout, &rerun.stderr, &shown);
@@ -1671,7 +1831,18 @@ fn detach_record(
     started: SystemTime,
 ) -> Result<(), String> {
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
-    let staged = store.layout.tmp().join(crate::store::temporary_name(DETACHED_RECORD_HINT));
+    let same_device = {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(store.layout.tmp()), fs::metadata(&out_dir)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => true,
+        }
+    };
+    let staged = if same_device {
+        store.layout.tmp().join(crate::store::temporary_name(DETACHED_RECORD_HINT))
+    } else {
+        out_dir.join(crate::store::temporary_name(DETACHED_RECORD_HINT))
+    };
     let job = if fs::create_dir(&staged).is_ok() {
         staged
     } else {
@@ -2144,14 +2315,28 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         if !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
             extra.push("-Zbinary-dep-depinfo".to_string());
         }
-        if crate::fastpath::enabled()
-            && let Some(target) = prepared.roots.get(Root::Target)
-        {
+        let records_requested = std::env::var("NANORUST_RECORDS").is_ok_and(|value| !value.is_empty() && value != "0");
+        let incremental_disabled = std::env::var("CARGO_INCREMENTAL").is_ok_and(|value| value == "0");
+        let unoptimized = invocation
+            .codegen_option("opt-level")
+            .is_none_or(|level| level.is_empty() || level == "0");
+        let eligible_export = !invocation.is_build_script() && !invocation.is_proc_macro() && unoptimized;
+        let workspace_export = invocation.incremental.is_some()
+            && !incremental_disabled
+            && (find_sysroot_nrx_dir(&config.home).is_some()
+                || (invocation.links() && invocation.externs.len() <= LARGE_CRATE_EXTERNS_MIN));
+        let export_on = crate::fastpath::enabled()
+            && std::env::var_os("NANORUST_EXPORT").is_none()
+            && eligible_export
+            && (records_requested || workspace_export);
+        if export_on && let Some(target) = prepared.roots.get(Root::Target) {
             let directory = crate::fastpath::export_directory(target);
             if fs::create_dir_all(&directory).is_ok() {
                 unsafe {
                     std::env::set_var("NANORUST_EXPORT", &directory);
-                    std::env::set_var("NANORUST_EXPORT_EXTERN", "missing");
+                    if std::env::var_os("NANORUST_EXPORT_EXTERN").is_none() {
+                        std::env::set_var("NANORUST_EXPORT_EXTERN", "missing");
+                    }
                 }
             }
         }
