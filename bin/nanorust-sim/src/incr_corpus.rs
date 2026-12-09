@@ -362,7 +362,7 @@ pub fn run(repo: &Path, seeds: (u64, u64), driver: &Driver, keep: bool) -> ExitC
         let mut prng = Prng::new(seed ^ 0x51ce_c0a5_0000_0001);
         let candidates = candidate_order(&all, &pairs, &mut prng);
         let inline = prng.chance(500);
-        let work = std::env::temp_dir().join(format!("nanorust-sim-incr-corpus-{}-{seed}", std::process::id()));
+        let work = crate::temp_dir().join(format!("nanorust-sim-incr-corpus-{}-{seed}", std::process::id()));
         let mut chosen_pair: Option<(usize, usize)> = None;
         let mut last_offline_detail = String::new();
         let mut seed_error: Option<(String, String, String)> = None;

@@ -410,7 +410,7 @@ fn settings(options: &Options) -> Result<programs::Settings, String> {
     Ok(programs::Settings {
         tools,
         toolchain,
-        work: std::env::temp_dir().join(format!("nanorust-sim-{}", std::process::id())),
+        work: temp_dir().join(format!("nanorust-sim-{}", std::process::id())),
         keep: options.keep,
         reduce: options.reduce,
         reduce_budget: options.reduce_budget,
@@ -925,7 +925,7 @@ fn main() -> ExitCode {
     }
     if let Some((path, machine)) = &options.nir {
         CURRENT.with(|current| current.set((u64::MAX, Check::Native)));
-        let work = std::env::temp_dir().join(format!("nanorust-sim-{}", std::process::id()));
+        let work = temp_dir().join(format!("nanorust-sim-{}", std::process::id()));
         let passed = ir::check::run_nir_file(path, &work, *machine);
         let _ = std::fs::remove_dir_all(&work);
         return if passed || *machine { ExitCode::SUCCESS } else { ExitCode::FAILURE };
@@ -934,4 +934,9 @@ fn main() -> ExitCode {
         return run_inline(&options);
     }
     orchestrate(&options)
+}
+
+fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir();
+    std::fs::canonicalize(&dir).unwrap_or(dir)
 }
