@@ -45,7 +45,7 @@ const USAGE: &str = "usage: nanorust <command> [args]
 environment:
   NANORUST_HOME          state directory (default ~/.nanorust)
   NANORUST_STORE         store directory (default $NANORUST_HOME/store)
-  NANORUST_BACKEND       path to librustc_codegen_nanorust.so
+  NANORUST_BACKEND       path to librustc_codegen_nanorust.{so,dylib}
   NANORUST_LLVM_CRATES   comma-separated crates to build with LLVM ('*' for all)
   NANORUST_REMOTE        http://host:port of a 'nanorust store serve': read on a local miss,
                          written after each compile (NANORUST_REMOTE_PUSH=0 to only read)

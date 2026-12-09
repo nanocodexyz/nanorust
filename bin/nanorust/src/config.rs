@@ -3,6 +3,11 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 pub const PINNED_TOOLCHAIN: &str = "nightly-2026-11-13";
+#[cfg(target_os = "macos")]
+pub const BACKEND_FILE: &str = "librustc_codegen_nanorust.dylib";
+#[cfg(target_os = "windows")]
+pub const BACKEND_FILE: &str = "rustc_codegen_nanorust.dll";
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub const BACKEND_FILE: &str = "librustc_codegen_nanorust.so";
 
 #[derive(Clone, Debug)]

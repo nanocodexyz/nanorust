@@ -599,7 +599,12 @@ pub fn runner(args: &[String]) -> i32 {
 
 fn is_jit_input_path(arg: &str) -> bool {
     !arg.starts_with('-')
-        && (arg.ends_with(".o") || arg.ends_with(".rlib") || arg.ends_with(".a") || arg.ends_with(".so") || arg.ends_with(".nr"))
+        && (arg.ends_with(".o")
+            || arg.ends_with(".rlib")
+            || arg.ends_with(".a")
+            || arg.ends_with(".so")
+            || arg.ends_with(".dylib")
+            || arg.ends_with(".nr"))
 }
 
 fn find_jit_binary() -> Result<PathBuf, String> {
@@ -786,7 +791,7 @@ fn find_sysroot_std_so() -> Option<PathBuf> {
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".so"))
+                    .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(std::env::consts::DLL_SUFFIX))
             })
             .collect();
         libs.sort();
@@ -833,11 +838,12 @@ fn build_jit_test_object(pkg_dir: &Path, crate_name: &str, out_obj: &Path) -> Re
         out_obj.to_string_lossy().into_owned(),
         root.to_string_lossy().into_owned(),
     ];
+    let rustc_bin = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     if let Ok(invocation) = nanorust::invocation::parse(&cold_args) {
         let mut front_cfg = config.clone();
         front_cfg.cold_front = true;
         let cwd_str = pkg_dir.to_string_lossy();
-        match crate::wrapper::try_cold_front(&front_cfg, &invocation, &cold_args, &cwd_str, "rustc") {
+        match crate::wrapper::try_cold_front(&front_cfg, &invocation, &cold_args, &cwd_str, &rustc_bin) {
             crate::wrapper::ColdFrontOutcome::Compiled { .. } => return Ok(()),
             crate::wrapper::ColdFrontOutcome::Skipped { source, reason, .. } => {
                 crate::wrapper::enforce_rustc_policy(&config, crate_name, &source, &reason);

@@ -16,6 +16,25 @@ pub fn enabled() -> bool {
     std::env::var(ENV_ROOT).map_or(true, |value| !value.is_empty() && value != "0")
 }
 
+pub fn identities_supported(target: Option<&str>) -> bool {
+    match target {
+        Some(triple) => {
+            triple.contains("linux")
+                || triple.contains("darwin")
+                || triple.contains("freebsd")
+                || triple.contains("netbsd")
+                || triple.contains("openbsd")
+        }
+        None => cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )),
+    }
+}
+
 fn bytes_under(directory: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(directory) else { return 0 };
     let mut total = 0u64;

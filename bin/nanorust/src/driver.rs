@@ -481,8 +481,7 @@ pub fn cargo_command_with(
     if let Some(crates) = llvm_crates {
         config.llvm_crates = crates.to_vec();
     }
-    let ir_libraries =
-        ir_wanted && config.llvm_crates.is_empty() && std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0");
+    let ir_libraries = ir_wanted && config.llvm_crates.is_empty() && std::env::var("NANORUST_IR_LIBRARIES").is_ok_and(|value| value == "1");
     let exe = choice_wrapper(&config, &real_exe, llvm, ir_libraries).unwrap_or(real_exe.clone());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let manifest_path = cargo_args
@@ -588,6 +587,7 @@ pub fn cargo_command_with(
     if no_store {
         command.env("NANORUST_NO_STORE", "1");
     }
+    let requested_target = requested_target_triple(cargo_args);
     if !no_store
         && !llvm
         && crate::fnstore::enabled()
@@ -595,7 +595,7 @@ pub fn cargo_command_with(
         && let Some(store) = &config.store
     {
         command.env(crate::fnstore::ENV_ROOT, crate::fnstore::root(store));
-        if std::env::var_os(crate::fnstore::ENV_IDENTITIES).is_none() {
+        if std::env::var_os(crate::fnstore::ENV_IDENTITIES).is_none() && crate::fnstore::identities_supported(requested_target.as_deref()) {
             command.env(crate::fnstore::ENV_IDENTITIES, "1");
         }
     }
@@ -819,10 +819,13 @@ pub fn cargo(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let log_text = fs::read_to_string(&prepared.log).unwrap_or_default();
-    let lto_fallback = log_text.contains(" lto fallback: ");
-    let had_fallback = log_text.lines().any(|line| line.contains("fallback: "));
-    if !status.success() && had_fallback && !lto_fallback {
+    let mut log_text = fs::read_to_string(&prepared.log).unwrap_or_default();
+    let mut lto_fallback = log_text.contains(" lto fallback: ");
+    let mut seen_fallbacks = fallback_crates_from_log(&log_text);
+    for _ in 0..6 {
+        if status.success() || lto_fallback || seen_fallbacks.is_empty() {
+            break;
+        }
         let _ = fs::remove_file(&prepared.log);
         (status, units) = match run_collecting(&mut prepared.command) {
             Ok(outcome) => outcome,
@@ -831,6 +834,13 @@ pub fn cargo(args: &[String]) -> i32 {
                 return 1;
             }
         };
+        log_text = fs::read_to_string(&prepared.log).unwrap_or_default();
+        lto_fallback = log_text.contains(" lto fallback: ");
+        let next_fallbacks = fallback_crates_from_log(&log_text);
+        if next_fallbacks.is_empty() || next_fallbacks.is_subset(&seen_fallbacks) {
+            break;
+        }
+        seen_fallbacks.extend(next_fallbacks);
     }
     if !status.success() && lto_fallback && std::env::var_os("NANORUST_IR_LIBRARIES").is_none() {
         let _ = fs::remove_file(&prepared.log);
@@ -883,4 +893,37 @@ pub fn cargo(args: &[String]) -> i32 {
     }
     let _ = fs::remove_file(&prepared.log);
     status.code().unwrap_or(1)
+}
+
+fn requested_target_triple(cargo_args: &[String]) -> Option<String> {
+    let mut index = 0usize;
+    while index < cargo_args.len() {
+        let arg = &cargo_args[index];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--target" {
+            return cargo_args.get(index + 1).cloned();
+        }
+        if let Some(rest) = arg.strip_prefix("--target=") {
+            return Some(rest.to_string());
+        }
+        index += 1;
+    }
+    None
+}
+
+fn fallback_crates_from_log(log_text: &str) -> std::collections::BTreeSet<String> {
+    let mut crates = std::collections::BTreeSet::new();
+    for line in log_text.lines() {
+        if !line.contains("fallback: ") {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let _event = parts.next();
+        if let Some(name) = parts.next() {
+            crates.insert(name.to_string());
+        }
+    }
+    crates
 }

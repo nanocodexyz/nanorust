@@ -888,7 +888,7 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
         if path.ends_with(".d") && !dep_infos.contains(path.as_str()) && !readers.contains_key(path) {
             continue;
         }
-        let artifact = path.ends_with(".rlib") || path.ends_with(".rmeta") || path.ends_with(".so");
+        let artifact = path.ends_with(".rlib") || path.ends_with(".rmeta") || path.ends_with(".so") || path.ends_with(".dylib");
         match readers.get(path) {
             Some(list) if !artifact => root_dirty.extend(list.iter().copied()),
             _ => return Outcome::Cargo(format!("{path} is not a source of any unit")),

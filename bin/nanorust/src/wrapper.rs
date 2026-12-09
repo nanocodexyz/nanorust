@@ -122,7 +122,7 @@ fn version_with_backend(rustc: &str, args: &[String]) -> i32 {
             format!(
                 "nanorust-backend: {backend}\nnanorust-llvm-crates: {}\nnanorust-frontend: {frontend}\nnanorust-attempt-seconds: {attempt}\nnanorust-ir-libraries: {}\nnanorust-opt-gate: {}\n",
                 llvm_crates.join(","),
-                std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0"),
+                std::env::var("NANORUST_IR_LIBRARIES").is_ok_and(|value| value == "1"),
                 std::env::var("NANORUST_OPT_GATE").unwrap_or_default()
             )
                 .as_bytes(),
@@ -151,7 +151,7 @@ struct Buffered {
     stderr: Vec<u8>,
 }
 
-pub const ATTEMPT_SECONDS_DEFAULT: u64 = 600;
+pub const ATTEMPT_SECONDS_DEFAULT: u64 = 120;
 pub const FRONTEND_THREADS_MAX: usize = 8;
 
 fn frontend_flags(invocation: &Invocation) -> Vec<String> {
@@ -235,6 +235,23 @@ fn attempt_limit() -> std::time::Duration {
     std::time::Duration::from_secs(seconds.max(1))
 }
 
+#[cfg(unix)]
+fn configure_child_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_child_process_group(_command: &mut Command) {}
+
+fn kill_child_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).status();
+    }
+    let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+}
+
 fn run_buffered(
     rustc: &str,
     args: &[String],
@@ -250,10 +267,12 @@ fn run_buffered(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_child_process_group(&mut command);
     for (name, value) in env {
         command.env(name, value);
     }
     let mut child = command.spawn()?;
+    let pid = child.id();
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let out_thread = std::thread::spawn(move || {
@@ -272,6 +291,7 @@ fn run_buffered(
             break status;
         }
         if clock.elapsed() >= limit {
+            kill_child_tree(pid);
             let _ = child.kill();
             let _ = child.wait();
             let _ = out_thread.join();
@@ -322,7 +342,13 @@ fn run_streaming_with(
     hold_errors: bool,
 ) -> std::io::Result<Streamed> {
     let mut command = rustc_command(rustc);
-    command.args(args).args(extra).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .args(args)
+        .args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child_process_group(&mut command);
     for (name, value) in env {
         command.env(name, value);
     }
@@ -332,7 +358,7 @@ fn run_streaming_with(
     let watchdog = limit.map(|limit| {
         std::thread::spawn(move || {
             if done_receiver.recv_timeout(limit).is_err() {
-                let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+                kill_child_tree(pid);
                 return true;
             }
             false
@@ -441,6 +467,97 @@ fn in_process_fallback(stderr: &[u8], crate_name: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix(&prefix).map(str::to_string))
 }
 
+fn extract_stderr_detail(json_line: bool, rest: &str) -> String {
+    if !json_line {
+        return rest.trim().to_string();
+    }
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' | 'r' => break,
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '"' {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn extract_typed_unsupported(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        let json_line = line.trim_start().starts_with('{');
+        if let Some(start) = line.find("object writer: Unsupported") {
+            let detail = extract_stderr_detail(json_line, &line[start..]);
+            if !detail.is_empty() {
+                return Some(detail);
+            }
+        }
+        if let Some(start) = line.find("read: unsupported ") {
+            let detail = extract_stderr_detail(json_line, &line[start..]);
+            if !detail.is_empty() {
+                return Some(detail);
+            }
+        }
+        if let Some(start) = line.find("object: ") {
+            let detail = extract_stderr_detail(json_line, &line[start..]);
+            if detail.contains(" unsupported for ") {
+                return Some(detail);
+            }
+        }
+        if let Some(start) = line.find("nanorust backend failed on ") {
+            let detail = extract_stderr_detail(json_line, &line[start..]);
+            if detail.contains("Unsupported") || detail.contains("unsupported") {
+                return Some(detail);
+            }
+        }
+    }
+    None
+}
+
+fn extract_backend_error(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        let json_line = line.trim_start().starts_with('{');
+        if let Some(start) = line.find("nanorust backend failed on ") {
+            let detail = extract_stderr_detail(json_line, &line[start..]);
+            if !detail.is_empty() {
+                return Some(detail);
+            }
+        }
+    }
+    None
+}
+
+fn classify_backend_failure(exit_code: Option<i32>, stderr: &str) -> Failure {
+    match policy::classify(exit_code, stderr) {
+        Failure::Source => {
+            if let Some(reason) = extract_typed_unsupported(stderr) {
+                Failure::Unsupported(reason)
+            } else if let Some(reason) = extract_backend_error(stderr) {
+                Failure::Backend(reason)
+            } else {
+                Failure::Source
+            }
+        }
+        other => other,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_pipelined(
     rustc: &str,
@@ -451,6 +568,7 @@ fn compile_pipelined(
     backend: &str,
     crate_name: &str,
     retry: bool,
+    no_rustc: bool,
 ) -> Compiled {
     let mut with_backend = extra.to_vec();
     with_backend.push(format!("-Zcodegen-backend={backend}"));
@@ -469,6 +587,9 @@ fn compile_pipelined(
         }
     };
     if let Some(reason) = in_process_fallback(&attempt.stderr, crate_name) {
+        if no_rustc {
+            panic!("NANORUST_NO_RUSTC: nanorust backend delegated crate '{crate_name}' to LLVM ({reason}); refused silent fallback");
+        }
         return Compiled {
             code: attempt.code,
             stdout: attempt.stdout,
@@ -492,7 +613,7 @@ fn compile_pipelined(
             fallback: None,
         };
     } else {
-        match policy::classify(attempt.raw, &String::from_utf8_lossy(&attempt.stderr)) {
+        match classify_backend_failure(attempt.raw, &String::from_utf8_lossy(&attempt.stderr)) {
             Failure::Source => {
                 show_held(&attempt);
                 return Compiled {
@@ -507,6 +628,10 @@ fn compile_pipelined(
             Failure::Backend(reason) => reason,
         }
     };
+    if no_rustc {
+        show_held(&attempt);
+        panic!("NANORUST_NO_RUSTC: nanorust backend failed for crate '{crate_name}' ({reason}); refused LLVM fallback");
+    }
     eprintln!("{}", policy::warning_line(crate_name, &reason));
     if retry {
         eprintln!(
@@ -565,10 +690,14 @@ fn compile(
     crate_name: &str,
     remembered: Option<&str>,
     pipelined: bool,
+    no_rustc: bool,
 ) -> Compiled {
     if *choice == Choice::Nanorust
         && let Some(reason) = remembered
     {
+        if no_rustc {
+            panic!("NANORUST_NO_RUSTC: refused cached LLVM fallback for crate '{crate_name}': {reason}");
+        }
         eprintln!("{}", policy::warning_line(crate_name, reason));
         return match run_streaming(rustc, llvm_args, extra, env, rewrite) {
             Ok((code, stdout, stderr)) => Compiled {
@@ -600,6 +729,7 @@ fn compile(
             backend.expect("nanorust choice has a backend"),
             crate_name,
             args != llvm_args,
+            no_rustc,
         );
     }
     if *choice == Choice::Nanorust {
@@ -621,7 +751,7 @@ fn compile(
                     fallback: None,
                 };
             }
-            Ok(Buffered { raw, code, stdout, stderr }) => match policy::classify(raw, &String::from_utf8_lossy(&stderr)) {
+            Ok(Buffered { raw, code, stdout, stderr }) => match classify_backend_failure(raw, &String::from_utf8_lossy(&stderr)) {
                 Failure::Source => {
                     emit(&stdout, &stderr);
                     return Compiled {
@@ -632,11 +762,35 @@ fn compile(
                         fallback: None,
                     };
                 }
-                Failure::Unsupported(reason) => format!("unsupported: {reason}"),
-                Failure::Backend(reason) => reason,
+                Failure::Unsupported(reason) => {
+                    if no_rustc {
+                        emit(&stdout, &stderr);
+                        panic!(
+                            "NANORUST_NO_RUSTC: nanorust backend refused crate '{crate_name}' (unsupported: {reason}); refused LLVM fallback"
+                        );
+                    }
+                    format!("unsupported: {reason}")
+                }
+                Failure::Backend(reason) => {
+                    if no_rustc {
+                        emit(&stdout, &stderr);
+                        panic!("NANORUST_NO_RUSTC: nanorust backend failed for crate '{crate_name}' ({reason}); refused LLVM fallback");
+                    }
+                    reason
+                }
             },
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => error.to_string(),
-            Err(error) => format!("cannot run rustc with the backend: {error}"),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                if no_rustc {
+                    panic!("NANORUST_NO_RUSTC: nanorust backend timed out for crate '{crate_name}' ({error}); refused LLVM fallback");
+                }
+                error.to_string()
+            }
+            Err(error) => {
+                if no_rustc {
+                    panic!("NANORUST_NO_RUSTC: cannot run rustc with backend for crate '{crate_name}': {error}");
+                }
+                format!("cannot run rustc with the backend: {error}")
+            }
         };
         let line = policy::warning_line(crate_name, &reason);
         eprintln!("{line}");
@@ -659,6 +813,9 @@ fn compile(
                 }
             }
         };
+    }
+    if no_rustc {
+        panic!("NANORUST_NO_RUSTC: refused to compile crate '{crate_name}' with LLVM rustc");
     }
     match run_streaming(rustc, llvm_args, extra, env, rewrite) {
         Ok((code, stdout, stderr)) => Compiled {
@@ -1566,7 +1723,7 @@ pub const IR_ONLY_EXIT: i32 = 101;
 pub const PIPELINE_RETRY_EXIT: i32 = 101;
 
 fn ir_only_dependencies(invocation: &Invocation, compiled: &Compiled, backend_active: bool) -> bool {
-    let ir_libraries = std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0");
+    let ir_libraries = std::env::var("NANORUST_IR_LIBRARIES").is_ok_and(|value| value == "1");
     let lto_llvm = invocation.lto && invocation.links() && backend_active && compiled.backend == Backend::Llvm;
     if lto_llvm && ir_libraries && compiled.code == 0 {
         eprintln!(
@@ -1897,6 +2054,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             if disable_incremental_linker(&invocation) {
                 alias_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
             }
+            if !crate::fnstore::identities_supported(invocation.target.as_deref()) {
+                alias_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
+            }
             let mut compile_extra = extra.clone();
             if let Some((ws, alias)) = &ws_alias {
                 compile_extra.push(format!("--remap-path-prefix={alias}={REMAPPED_WS}"));
@@ -1953,6 +2113,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 &invocation.crate_name,
                 remembered.as_deref(),
                 pipelined,
+                config.no_rustc,
             );
             if compiled.code == 0
                 && let Some((ws, alias)) = &ws_alias
@@ -2064,6 +2225,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             if disable_incremental_linker(&invocation) {
                 extra_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
             }
+            if !crate::fnstore::identities_supported(invocation.target.as_deref()) {
+                extra_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
+            }
             let compiled = compile(
                 rustc,
                 args,
@@ -2076,6 +2240,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 &invocation.crate_name,
                 remembered.as_deref(),
                 pipelined,
+                config.no_rustc,
             );
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
@@ -2114,18 +2279,52 @@ pub(crate) enum ColdFrontOutcome {
     },
 }
 
+fn is_cold_front_opt_disallowed(invocation: &Invocation) -> bool {
+    invocation
+        .codegen_option("opt-level")
+        .is_some_and(|level| matches!(level.as_str(), "1" | "2" | "3" | "s" | "z"))
+}
+
+fn is_cold_front_eligible(invocation: &Invocation) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    if invocation.test
+        || invocation.is_build_script()
+        || invocation.is_proc_macro()
+        || invocation.target.is_some()
+        || is_cold_front_opt_disallowed(invocation)
+        || invocation.source.is_empty()
+        || !invocation.source.ends_with(".rs")
+    {
+        return false;
+    }
+    let has_bin = invocation.crate_types.is_empty() || invocation.crate_types.contains(&CrateType::Bin);
+    let has_lib = invocation
+        .crate_types
+        .iter()
+        .any(|ct| matches!(ct, CrateType::Lib | CrateType::Rlib));
+    let all_supported = invocation
+        .crate_types
+        .iter()
+        .all(|ct| matches!(ct, CrateType::Bin | CrateType::Lib | CrateType::Rlib));
+    all_supported && !(has_bin && has_lib)
+}
+
 pub(crate) fn is_standalone_bin(invocation: &Invocation) -> bool {
-    !invocation.test
+    cfg!(target_os = "linux")
+        && !invocation.test
         && !invocation.is_build_script()
         && !invocation.is_proc_macro()
         && invocation.target.is_none()
+        && !is_cold_front_opt_disallowed(invocation)
         && invocation.crate_types.len() == 1
         && invocation.crate_types[0] == CrateType::Bin
         && invocation.externs.is_empty()
 }
 
 pub(crate) fn should_try_cold_front(config: &Config, invocation: &Invocation) -> bool {
-    if config.cold_front || config.no_rustc || config.trace_rustc {
+    if config.no_rustc || config.trace_rustc {
         return true;
     }
     if config.mode == policy::Mode::Llvm {
@@ -2133,6 +2332,9 @@ pub(crate) fn should_try_cold_front(config: &Config, invocation: &Invocation) ->
     }
     if config.llvm_crates.iter().any(|name| name == "*" || name == &invocation.crate_name) {
         return false;
+    }
+    if config.cold_front {
+        return is_cold_front_eligible(invocation);
     }
     is_standalone_bin(invocation)
 }
@@ -2226,7 +2428,7 @@ fn cold_opt_level_disallowed(invocation: &Invocation, args: &[String]) -> Option
         return Some("opt-level=2".to_string());
     }
     if let Some(level) = invocation.codegen_option("opt-level")
-        && matches!(level.as_str(), "2" | "3" | "s" | "z")
+        && matches!(level.as_str(), "1" | "2" | "3" | "s" | "z")
     {
         return Some(format!("opt-level={level}"));
     }
@@ -2778,6 +2980,36 @@ fn alloc_shim_object(syslib: &Path) -> Result<Vec<u8>, String> {
         &[nanorust_ir::Type::I64, nanorust_ir::Type::I64],
         &[nanorust_ir::Type::I64],
     );
+    for panic_name in [
+        "panic_const_add_overflow",
+        "panic_const_sub_overflow",
+        "panic_const_mul_overflow",
+        "panic_const_div_overflow",
+        "panic_const_rem_overflow",
+        "panic_const_div_by_zero",
+        "panic_const_rem_by_zero",
+        "panic_const_neg_overflow",
+        "panic_const_shl_overflow",
+        "panic_const_shr_overflow",
+        "panic_bounds_check",
+        "panic_nounwind",
+        "panic_fmt",
+        "panic",
+    ] {
+        let sig = nanorust_ir::Signature::new(&[], &[]);
+        let mut builder = nanorust_ir::FunctionBuilder::new(&sig);
+        builder.trap();
+        module.funcs.push(nanorust_ir::Function {
+            name: panic_name.to_string(),
+            sig,
+            linkage: nanorust_ir::Linkage::Export,
+            visibility: nanorust_ir::Visibility::Default,
+            target_features: 0,
+            inline: nanorust_ir::InlineHint::None,
+            cold: true,
+            body: Some(builder.finish()),
+        });
+    }
     module.datas.push(nanorust_ir::Data {
         name: format!("{prefix}35___rust_no_alloc_shim_is_unstable_v2"),
         linkage: nanorust_ir::Linkage::Export,
@@ -2793,13 +3025,52 @@ fn alloc_shim_object(syslib: &Path) -> Result<Vec<u8>, String> {
     Ok(obj)
 }
 
-fn sysroot_lib_dir(rustc: &str) -> Option<PathBuf> {
-    let rustc_path = fs::canonicalize(rustc).unwrap_or_else(|_| PathBuf::from(rustc));
-    let sysroot = rustc_path.parent()?.parent()?;
+fn sysroot_lib_dir(rustc: &str, allow_rustc_probe: bool) -> Option<PathBuf> {
     let host = invocation::host_triple();
-    let candidate = sysroot.join("lib").join("rustlib").join(host).join("lib");
-    if candidate.is_dir() {
-        return Some(candidate);
+    if let Ok(cached) = std::env::var("NANORUST_CACHED_SYSROOT")
+        && !cached.is_empty()
+    {
+        let candidate = PathBuf::from(cached).join("lib").join("rustlib").join(host).join("lib");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    let rustc_path = fs::canonicalize(rustc).unwrap_or_else(|_| PathBuf::from(rustc));
+    if let Some(sysroot) = rustc_path.parent().and_then(Path::parent) {
+        let candidate = sysroot.join("lib").join("rustlib").join(host).join("lib");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")));
+    if let Some(toolchains_dir) = rustup_home.map(|h| h.join("toolchains"))
+        && let Ok(entries) = fs::read_dir(&toolchains_dir)
+    {
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort_by(|a, b| {
+            let rank = |p: &Path| -> u8 {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with(crate::config::PINNED_TOOLCHAIN) {
+                    0
+                } else if name.starts_with("nightly") {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| b.cmp(a))
+        });
+        for dir in dirs {
+            let candidate = dir.join("lib").join("rustlib").join(host).join("lib");
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    if !allow_rustc_probe {
+        return None;
     }
     let output = Command::new(rustc)
         .args(["--print", "sysroot"])
@@ -2879,7 +3150,7 @@ fn link_cold_binary(
     obj_bytes: &[u8],
     bin_out: &Path,
 ) -> Result<(), String> {
-    let syslib = sysroot_lib_dir(rustc).ok_or_else(|| "cannot locate rustc sysroot lib directory".to_string())?;
+    let syslib = sysroot_lib_dir(rustc, !config.no_rustc).ok_or_else(|| "cannot locate rustc sysroot lib directory".to_string())?;
     let shim_bytes = alloc_shim_object(&syslib)?;
     let sysroot_rlibs = ordered_sysroot_rlibs(&syslib);
     if sysroot_rlibs.is_empty() {
@@ -2966,6 +3237,9 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         source: source_display.clone(),
         reason,
     };
+    if !cfg!(target_os = "linux") {
+        return skip("ineligible: cold-front requires Linux ELF host".to_string());
+    }
     if invocation.is_proc_macro() {
         return skip("ineligible: proc-macro".to_string());
     }
@@ -2999,6 +3273,12 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
     }
     if is_lib && !config.cold_front {
         return skip("lib crate gated behind NANORUST_COLD_FRONT=1".to_string());
+    }
+    if is_lib && !config.no_rustc && !config.trace_rustc && invocation.emits.contains(&Emit::Metadata) {
+        return skip(
+            "deferred to rustc for .rmeta compatibility with downstream rustc crates (set NANORUST_NO_RUSTC=1 to force pure cold-front)"
+                .to_string(),
+        );
     }
     if invocation.source.is_empty() || !invocation.source.ends_with(".rs") {
         return skip("ineligible: missing .rs source root".to_string());
