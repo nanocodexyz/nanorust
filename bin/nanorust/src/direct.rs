@@ -1229,16 +1229,49 @@ fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes:
             paths.extend(parsed.files.iter().map(|file| resolve(file, &unit.cwd)));
         }
     }
-    let entries: Vec<(String, Stamp)> = paths
-        .into_iter()
-        .map(|path| {
-            let mut current = stamp(Path::new(&path));
-            if current != Stamp::ABSENT && target.is_some_and(|target| Path::new(&path).starts_with(target)) {
-                current.ctime = journal::CTIME_ANY;
+    let path_list: Vec<String> = paths.into_iter().collect();
+    let entries: Vec<(String, Stamp)> = if path_list.len() < 256 {
+        path_list
+            .into_iter()
+            .map(|path| {
+                let mut current = stamp(Path::new(&path));
+                if current != Stamp::ABSENT && target.is_some_and(|target| Path::new(&path).starts_with(target)) {
+                    current.ctime = journal::CTIME_ANY;
+                }
+                (path, current)
+            })
+            .collect()
+    } else {
+        let count = path_list.len();
+        let threads = crate::noop::parallelism().min(8).min(count.div_ceil(128)).max(1);
+        let chunk = count.div_ceil(threads);
+        let stamps: Vec<Stamp> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for part in 0..threads {
+                let start = part * chunk;
+                let end = ((part + 1) * chunk).min(count);
+                let slice = &path_list[start..end];
+                handles.push(scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|path| {
+                            let mut current = stamp(Path::new(path));
+                            if current != Stamp::ABSENT && target.is_some_and(|target| Path::new(path).starts_with(target)) {
+                                current.ctime = journal::CTIME_ANY;
+                            }
+                            current
+                        })
+                        .collect::<Vec<Stamp>>()
+                }));
             }
-            (path, current)
-        })
-        .collect();
+            let mut merged = Vec::with_capacity(count);
+            for h in handles {
+                merged.extend(h.join().unwrap_or_default());
+            }
+            merged
+        });
+        path_list.into_iter().zip(stamps).collect()
+    };
     let _ = crate::store::write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
     let neutral_file = crate::noop::neutral_path(plan);
     if let Ok(existing_bytes) = fs::read(&neutral_file)
