@@ -215,6 +215,7 @@ pub enum ConstVal {
     Struct(u32, Vec<ConstVal>),
     Ref(Box<ConstVal>),
     StdInit(StdInitKind),
+    RawBytes(Vec<u8>),
     Uninit,
 }
 

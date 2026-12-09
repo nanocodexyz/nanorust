@@ -1,11 +1,14 @@
 use crate::check::{CheckScratch, Cx, Typeck};
 use crate::collect::{Items, SourceFile, collect, lower_signatures};
 use crate::lower::{Ctx, FnAbi, Lower, LowerScratch, cold_fn_symbol, fn_abi};
-use crate::ty::{K, Ty};
+use crate::syn::Src;
+use crate::ty::{K, Ty, Tys};
 use crate::world::{DefKind, Encoding, ImplsBySelfIndex, Layout, NONE, Pass, Prim, Repr, Scalar, WorkerWorldDelta, World, WorldSnapshot};
 use crate::{Error, R};
 use nanorust_export::{Builder as ExportBuilder, S as ExportSection, schema};
-use nanorust_ir::{Body, Callee, DataId, DataInit, FastMap, FuncId, InstData, Linkage, Module, SigId, Signature, SymbolRef, Visibility};
+use nanorust_ir::{
+    Body, Callee, DataId, DataInit, FastMap, FastSet, FuncId, InstData, Linkage, Module, SigId, Signature, SymbolRef, Visibility,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -362,9 +365,10 @@ pub fn build_crate_with_deps_timed(
             let dep_name = world.syms.intern(&dep.name);
             let dep_root = world.add_def(DefKind::Crate, dep_name, crate::world::NONE, crate::world::NONE);
             world.workspace_crates.insert(dep_name, dep_root);
-            let dep_root_node = dep.root.file.ast.root();
+            let dep_root_sf = ensure_dep_derives(dep.root);
+            let dep_root_node = dep_root_sf.file.ast.root();
             let dep_file_idx = items.files.len() as u32;
-            items.push_file(dep.root, String::new());
+            items.push_file(dep_root_sf, String::new());
             let mut dep_load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
                 let parent_path = std::path::Path::new(parent);
                 let dir = parent_path.parent()?;
@@ -376,7 +380,7 @@ pub fn build_crate_with_deps_timed(
                 };
                 for candidate in candidates {
                     if let Some(sf) = dep.files.remove(&candidate) {
-                        return Some(sf);
+                        return Some(ensure_dep_derives(sf));
                     }
                 }
                 None
@@ -529,12 +533,29 @@ pub fn build_crate_with_deps_timed(
     let mut to_verify: Vec<(FuncId, u32, u8)> = Vec::with_capacity(checked_count);
     let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4);
 
+    let mut pre_lowered: FastSet<u32> = FastSet::default();
+    eval_missing_consts_and_statics(
+        &mut world,
+        &items,
+        &checked_map,
+        &mut module,
+        &mut ctx,
+        &mut lower_scratch,
+        &mut pre_lowered,
+        &mut to_verify,
+        &mut lowered,
+        local_defs_end,
+    );
+
     let mut concrete_jobs: Vec<u32> = Vec::with_capacity(checked_count);
     for (idx, slot) in checked_map.iter().enumerate() {
         if slot.is_none() || world.def_params[idx] != 0 {
             continue;
         }
         let def = idx as u32;
+        if pre_lowered.contains(&def) {
+            continue;
+        }
         if !ctx.fns.contains_key(&def) {
             let err = Error::Unsupported("fn without an ABI", u32::MAX);
             if strict {
@@ -1814,6 +1835,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
     }
 
     let mut assoc_by_container: FastMap<u32, Vec<u32>> = FastMap::default();
+    let mut trait_vtable_defs: FastMap<u32, Vec<u32>> = FastMap::default();
     for def in 0..total_defs {
         let def_u32 = def as u32;
         if world.ext.def_src.contains_key(&def_u32) {
@@ -1829,17 +1851,31 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         if parent == NONE || (parent as usize) >= total_defs {
             continue;
         }
+        let trait_item_row = if let Some(&(tdef, _)) = world.impl_trait.get(&parent) {
+            let name_sym = world.def_name[def];
+            world
+                .trait_items
+                .get(&(tdef, name_sym))
+                .copied()
+                .and_then(|ti| def_map.get(ti as usize).copied())
+                .unwrap_or(NONE)
+        } else {
+            NONE
+        };
         let arow = builder.rows(ExportSection::AssocDef);
         let name = builder.str(world.name(def_u32));
         let mut aflags = schema::ASSOC_HAS_VALUE;
         if world.def_has_self[def] {
             aflags |= schema::ASSOC_HAS_SELF;
+            if world.kind(parent) == DefKind::Trait && kind == schema::ASSOC_FN {
+                trait_vtable_defs.entry(parent).or_default().push(def_map[def]);
+            }
         }
         builder.push_u32(ExportSection::AssocDef, def_map[def]);
         builder.push_u8(ExportSection::AssocKind, kind);
         builder.push_u32(ExportSection::AssocName, name);
         builder.push_u32(ExportSection::AssocContainer, def_map[parent as usize]);
-        builder.push_u32(ExportSection::AssocTraitItem, NONE);
+        builder.push_u32(ExportSection::AssocTraitItem, trait_item_row);
         builder.push_u8(ExportSection::AssocFlags, aflags);
         assoc_by_container.entry(parent).or_default().push(arow);
     }
@@ -1851,12 +1887,13 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         }
         let items_list = assoc_by_container.get(&def_u32).map(|v| v.as_slice()).unwrap_or(&[]);
         let list_id = builder.list(items_list);
+        let vtable_items = trait_vtable_defs.get(&def_u32).map(|v| v.as_slice()).unwrap_or(&[]);
+        let vtable_list = builder.list(vtable_items);
         let trow = builder.rows(ExportSection::TraitDef);
         builder.push_u32(ExportSection::TraitDef, row);
         builder.push_u32(ExportSection::TraitFlags, 0);
         builder.push_u32(ExportSection::TraitAssoc, list_id);
-        let empty_vtable = builder.list(&[]);
-        builder.push_u32(ExportSection::TraitVtable, empty_vtable);
+        builder.push_u32(ExportSection::TraitVtable, vtable_list);
         builder.set(ExportSection::DefExtra, row, trow as u128);
     }
 
@@ -1884,13 +1921,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         } else {
             (NONE, builder.list(&[]))
         };
-        let simple_hash = match world.tys.kind(self_ty) {
-            K::Adt => {
-                let d = world.tys.a(self_ty) as usize;
-                if d < def_hashes.len() { def_hashes[d] } else { 0 }
-            }
-            _ => 0,
-        };
+        let simple_hash = export_simple_key(world, self_ty, &def_hashes);
         let assoc_items = assoc_by_container.get(&idef).map(|v| v.as_slice()).unwrap_or(&[]);
         let assoc_list = builder.list(assoc_items);
         let irow = builder.rows(ExportSection::ImplDef);
@@ -1902,6 +1933,27 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         builder.push_u128(ExportSection::ImplSimple, simple_hash);
         builder.push_u32(ExportSection::ImplAssoc, assoc_list);
         builder.set(ExportSection::DefExtra, def_map[idef as usize], irow as u128);
+    }
+
+    for def in 0..total_defs {
+        let def_u32 = def as u32;
+        if def_map[def] == NONE
+            || world.ext.def_src.contains_key(&def_u32)
+            || !matches!(world.kind(def_u32), DefKind::Const | DefKind::AssocConst)
+        {
+            continue;
+        }
+        let Some(cval) = world.const_values.get(&def_u32).cloned() else {
+            continue;
+        };
+        let cty = world.def_ty[def];
+        if cty.is_none() || world.tys.has_param(cty) || world.tys.has_infer(cty) {
+            continue;
+        }
+        let ety = export_ty(world, &mut builder, &def_map, erased_region, cty, &mut ty_memo);
+        if let Some(mc_row) = export_const_val(world, &mut builder, ety, cty, &cval) {
+            builder.set(ExportSection::DefExtra, def_map[def], mc_row as u128);
+        }
     }
 
     let mut child_rows: Vec<(u32, String, u32, u8)> = Vec::new();
@@ -1939,7 +1991,20 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         builder.push_u8(ExportSection::ChildFlags, flags);
     }
 
+    for def in 0..total_defs {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32)
+            || !matches!(world.kind(def_u32), DefKind::Struct | DefKind::Enum | DefKind::Union)
+            || world.def_params[def] != 0
+        {
+            continue;
+        }
+        let adt_ty = world.tys.adt(def_u32, &[]);
+        let _ = crate::layout::layout(world, adt_ty);
+    }
+
     let mut exported_layouts: FastMap<u32, u32> = FastMap::default();
+    let mut ty_to_lay_row: FastMap<Ty, u32> = FastMap::default();
     let mut lay_pairs: Vec<(Ty, u32)> = Vec::new();
     for (ty_idx, &lay_id) in world.layout_of.iter().enumerate() {
         if lay_id != NONE && (lay_id as usize) < world.layouts.len() {
@@ -1952,7 +2017,8 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         }
         let ety = export_ty(world, &mut builder, &def_map, erased_region, ty, &mut ty_memo);
         let lay = (*world.layouts[lay_id as usize]).clone();
-        emit_export_layout(world, &mut builder, &mut exported_layouts, ety, lay_id, &lay);
+        let lrow = emit_export_layout(world, &mut builder, &mut exported_layouts, ety, lay_id, &lay);
+        ty_to_lay_row.insert(ty, lrow);
     }
 
     let mut symbol_to_func: FastMap<&str, usize> = FastMap::default();
@@ -1975,39 +2041,837 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         } else {
             cold_fn_symbol(crate_name, world, def_u32, &[])
         };
-        if !symbol_to_func.contains_key(symbol.as_str()) {
+        let Some(&fi) = symbol_to_func.get(symbol.as_str()) else {
             continue;
-        }
+        };
         let sig_ty = world.def_ty[def];
         let Ok((_, arg_passes, ret_pass)) = fn_abi(world, sig_ty) else {
             continue;
         };
+        let ir_sig = &program.module.funcs[fi].sig;
         let abi_row = builder.rows(ExportSection::AbiConv);
         builder.push_u8(ExportSection::AbiConv, 0);
         builder.push_u8(ExportSection::AbiFlags, schema::ABI_CAN_UNWIND);
         builder.open(ExportSection::AbiArgStart);
+        let fn_parts: Vec<Ty> = world.tys.args_of(sig_ty).to_vec();
+        let ret_ty = fn_parts.last().copied().unwrap_or(Tys::UNIT);
+        let arg_tys = if fn_parts.len() > 1 { &fn_parts[..fn_parts.len() - 1] } else { &[] };
         let mut all_passes = Vec::with_capacity(arg_passes.len() + 1);
-        all_passes.push(ret_pass);
-        all_passes.extend_from_slice(&arg_passes);
-        for pass in all_passes {
+        all_passes.push((ret_pass, ret_ty));
+        for (i, &pass) in arg_passes.iter().enumerate() {
+            all_passes.push((pass, arg_tys.get(i).copied().unwrap_or(Tys::UNIT)));
+        }
+        for (pass, pty) in all_passes {
+            let lrow = ty_to_lay_row.get(&pty).copied().unwrap_or(NONE);
             builder.push_u8(ExportSection::ArgMode, export_pass_mode(pass));
-            builder.push_u32(ExportSection::ArgLayout, NONE);
+            builder.push_u32(ExportSection::ArgLayout, lrow);
             builder.push_u32(ExportSection::ArgAttrs, 0);
             builder.open(ExportSection::ArgCastStart);
         }
         let empty_list = builder.list(&[]);
         let sym_id = builder.str(&symbol);
-        let sig_ety = export_ty(world, &mut builder, &def_map, erased_region, sig_ty, &mut ty_memo);
+        let sig_str = format_nrx_sig(ir_sig);
+        let sig_id = builder.str(&sig_str);
         builder.push_u32(ExportSection::MonoDef, def_map[def]);
         builder.push_u32(ExportSection::MonoList, empty_list);
         builder.push_u8(ExportSection::MonoKind, schema::MONO_ITEM);
         builder.push_u32(ExportSection::MonoSymbol, sym_id);
         builder.push_u32(ExportSection::MonoAbi, abi_row);
-        builder.push_u32(ExportSection::MonoSig, sig_ety);
+        builder.push_u32(ExportSection::MonoSig, sig_id);
         builder.push_u8(ExportSection::MonoShim, 0);
     }
 
     builder.finish(crate_name, stable_crate_id, out);
+}
+
+fn ensure_dep_derives(sf: SourceFile) -> SourceFile {
+    if !sf.source.contains("derive") {
+        return sf;
+    }
+    let Some(derived) = crate::derive::synthesize(&sf.source, &sf.file) else {
+        return sf;
+    };
+    let path = sf.path.clone();
+    match parse_file(&path, derived) {
+        Ok(parsed) => parsed,
+        Err(_) => sf,
+    }
+}
+
+fn node_slice<'a>(src: &Src<'a>, node: u32) -> &'a str {
+    let lo = src.lo(node) as usize;
+    let hi = src.hi(node) as usize;
+    if lo >= hi || hi > src.tokens.start.len() {
+        return "";
+    }
+    let start = src.tokens.start[lo] as usize;
+    let end = src.tokens.end[hi - 1] as usize;
+    src.source.get(start..end).unwrap_or("")
+}
+
+fn try_std_init_expr(src: &Src<'_>, expr: u32) -> Option<crate::world::ConstVal> {
+    use crate::world::{ConstVal, StdInitKind};
+    use nanorust_syntax::N;
+    match src.kind(expr) {
+        N::ExprParen => {
+            let ch = src.children(expr);
+            ch.first().and_then(|&c| try_std_init_expr(src, c))
+        }
+        N::ExprCall => {
+            let ch = src.children(expr);
+            if ch.is_empty() {
+                return None;
+            }
+            let callee_text = node_slice(src, ch[0]).trim();
+            let args = &ch[1..];
+            if args.is_empty() {
+                if callee_text.ends_with("String::new") || callee_text.ends_with("Vec::new") {
+                    return Some(ConstVal::StdInit(StdInitKind::VecEmpty));
+                }
+                if callee_text.ends_with("BTreeMap::new") || callee_text.ends_with("BTreeSet::new") {
+                    return Some(ConstVal::StdInit(StdInitKind::BTreeMapEmpty));
+                }
+                if callee_text.ends_with("Once::new") {
+                    return Some(ConstVal::StdInit(StdInitKind::Once));
+                }
+                if callee_text.ends_with("OnceLock::new") {
+                    return Some(ConstVal::StdInit(StdInitKind::OnceLock));
+                }
+                return None;
+            }
+            if args.len() == 1 {
+                if callee_text.ends_with("Mutex::new") {
+                    let inner = try_std_init_expr(src, args[0])?;
+                    return Some(ConstVal::StdInit(StdInitKind::Mutex(Box::new(inner))));
+                }
+                if callee_text.ends_with("RwLock::new") {
+                    let inner = try_std_init_expr(src, args[0])?;
+                    return Some(ConstVal::StdInit(StdInitKind::RwLock(Box::new(inner))));
+                }
+            }
+            None
+        }
+        N::ExprLit => {
+            let raw = node_slice(src, expr).trim();
+            if raw == "true" {
+                return Some(ConstVal::Bool(true));
+            }
+            if raw == "false" {
+                return Some(ConstVal::Bool(false));
+            }
+            if let Some(v) = crate::check::parse_int(raw) {
+                return Some(ConstVal::Int(v));
+            }
+            None
+        }
+        N::ExprPath => {
+            let raw = node_slice(src, expr).trim();
+            if raw == "None" || raw.ends_with("::None") {
+                return Some(ConstVal::Int(0));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_lowered_for_const_eval(
+    def: u32,
+    world: &mut World,
+    items: &crate::collect::Items,
+    checked_map: &[Option<Typeck>],
+    module: &mut Module,
+    ctx: &mut Ctx,
+    lower_scratch: &mut LowerScratch,
+    pre_lowered: &mut FastSet<u32>,
+    to_verify: &mut Vec<(FuncId, u32, u8)>,
+    lowered: &mut usize,
+    func_to_def: &FastMap<FuncId, u32>,
+) -> bool {
+    let Some(abi) = ctx.fns.get(&def).cloned() else {
+        return false;
+    };
+    let fid = abi.func;
+    if module.funcs[fid.index()].body.is_some() {
+        return true;
+    }
+    let Some(t) = checked_map.get(def as usize).and_then(|o| o.as_ref()) else {
+        return false;
+    };
+    let Some(&file_idx) = items.def_file.get(&def) else {
+        return false;
+    };
+    let src = items.files[file_idx as usize].src();
+    let built = Lower::new(world, src, t, module, ctx).and_then(|l| l.lower_fn_with_scratch(lower_scratch));
+    let Ok(body) = built else {
+        module.funcs[fid.index()].linkage = Linkage::Import;
+        return false;
+    };
+    let mut callees: Vec<FuncId> = Vec::new();
+    for inst in &body.insts {
+        if let nanorust_ir::InstData::Call {
+            callee: nanorust_ir::Callee::Direct(target),
+            ..
+        } = *inst
+        {
+            callees.push(target);
+        }
+    }
+    module.funcs[fid.index()].body = Some(body);
+    pre_lowered.insert(def);
+    to_verify.push((fid, def, 0));
+    *lowered += 1;
+    for target in callees {
+        if module.funcs[target.index()].body.is_none()
+            && let Some(&cdef) = func_to_def.get(&target)
+            && !ensure_lowered_for_const_eval(
+                cdef,
+                world,
+                items,
+                checked_map,
+                module,
+                ctx,
+                lower_scratch,
+                pre_lowered,
+                to_verify,
+                lowered,
+                func_to_def,
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_missing_consts_and_statics(
+    world: &mut World,
+    items: &crate::collect::Items,
+    checked_map: &[Option<Typeck>],
+    module: &mut Module,
+    ctx: &mut Ctx,
+    lower_scratch: &mut LowerScratch,
+    pre_lowered: &mut FastSet<u32>,
+    to_verify: &mut Vec<(FuncId, u32, u8)>,
+    lowered: &mut usize,
+    local_defs_end: u32,
+) {
+    use nanorust_syntax::N;
+    let mut pending_const_fns: Vec<(u32, u32)> = Vec::new();
+    for def in 0..local_defs_end {
+        if !matches!(world.kind(def), DefKind::Const | DefKind::AssocConst | DefKind::Static) {
+            continue;
+        }
+        if world.const_values.contains_key(&def) {
+            continue;
+        }
+        let node = world.def_node[def as usize];
+        if node == crate::world::NONE {
+            continue;
+        }
+        let Some(&file_idx) = items.def_file.get(&def) else {
+            continue;
+        };
+        let src = items.files[file_idx as usize].src();
+        let ch = src.children(node);
+        let Some(&init_expr) = ch.last() else {
+            continue;
+        };
+        if let Some(val) = try_std_init_expr(&src, init_expr) {
+            world.const_values.insert(def, val);
+            continue;
+        }
+        if src.kind(init_expr) == N::ExprCall {
+            let call_ch = src.children(init_expr);
+            if call_ch.len() == 1 && src.kind(call_ch[0]) == N::ExprPath {
+                let callee_name = node_slice(&src, call_ch[0]).trim();
+                if !callee_name.contains("::") {
+                    let parent = world.def_parent[def as usize];
+                    let sym = world.syms.intern(callee_name);
+                    if let Some(&fn_def) = world.values_ns.get(&(parent, sym))
+                        && matches!(world.kind(fn_def), DefKind::Fn | DefKind::AssocFn)
+                        && checked_map.get(fn_def as usize).and_then(|o| o.as_ref()).is_some()
+                        && ctx.fns.contains_key(&fn_def)
+                    {
+                        pending_const_fns.push((def, fn_def));
+                    }
+                }
+            }
+        }
+    }
+    if pending_const_fns.is_empty() {
+        return;
+    }
+    let mut func_to_def: FastMap<FuncId, u32> = FastMap::default();
+    for (&d, abi) in &ctx.fns {
+        func_to_def.insert(abi.func, d);
+    }
+    for (def, fn_def) in pending_const_fns {
+        let ty = world.def_ty[def as usize];
+        if ty.is_none() {
+            continue;
+        }
+        let Ok(lay_id) = crate::layout::layout(world, ty) else {
+            continue;
+        };
+        let ret_size = world.layouts[lay_id as usize].size as usize;
+        if ret_size == 0 || ret_size > (1 << 20) {
+            continue;
+        }
+        if !ensure_lowered_for_const_eval(
+            fn_def,
+            world,
+            items,
+            checked_map,
+            module,
+            ctx,
+            lower_scratch,
+            pre_lowered,
+            to_verify,
+            lowered,
+            &func_to_def,
+        ) {
+            continue;
+        }
+        let Some(abi) = ctx.fns.get(&fn_def).cloned() else {
+            continue;
+        };
+        if let Some(raw) = eval_ir_const_fn(module, abi.func, abi.ret, ret_size) {
+            world.const_values.insert(def, crate::world::ConstVal::RawBytes(raw));
+        }
+    }
+}
+
+const CONST_EVAL_DATA_TAG: u64 = 1u64 << 60;
+const CONST_EVAL_STACK_TAG: u64 = 2u64 << 60;
+const CONST_EVAL_SRET_TAG: u64 = 3u64 << 60;
+const CONST_EVAL_TAG_MASK: u64 = 0xF000_0000_0000_0000;
+
+struct ConstEvalMem<'a> {
+    module: &'a Module,
+    sret: Vec<u8>,
+    frames: Vec<Vec<Vec<u8>>>,
+    steps: usize,
+    poisoned_sret: bool,
+}
+
+impl<'a> ConstEvalMem<'a> {
+    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Option<()> {
+        let tag = addr & CONST_EVAL_TAG_MASK;
+        let payload = addr & !CONST_EVAL_TAG_MASK;
+        match tag {
+            CONST_EVAL_SRET_TAG => {
+                let off = payload as usize;
+                let end = off.checked_add(out.len())?;
+                if end > self.sret.len() {
+                    return None;
+                }
+                out.copy_from_slice(&self.sret[off..end]);
+                Some(())
+            }
+            CONST_EVAL_STACK_TAG => {
+                let frame_idx = (payload >> 36) as usize;
+                let slot_idx = ((payload >> 24) & 0xFFF) as usize;
+                let off = (payload & 0x00FF_FFFF) as usize;
+                let slot = self.frames.get(frame_idx)?.get(slot_idx)?;
+                let end = off.checked_add(out.len())?;
+                if end > slot.len() {
+                    return None;
+                }
+                out.copy_from_slice(&slot[off..end]);
+                Some(())
+            }
+            CONST_EVAL_DATA_TAG => {
+                let data_idx = (payload >> 32) as usize;
+                let off = (payload & 0xFFFF_FFFF) as usize;
+                let data = self.module.datas.get(data_idx)?;
+                match data.init.as_ref()? {
+                    nanorust_ir::DataInit::Zeros(n) => {
+                        let end = off.checked_add(out.len())?;
+                        if end > *n as usize {
+                            return None;
+                        }
+                        out.fill(0);
+                        Some(())
+                    }
+                    nanorust_ir::DataInit::Bytes { bytes, relocs } => {
+                        let end = off.checked_add(out.len())?;
+                        if end > bytes.len() {
+                            return None;
+                        }
+                        out.copy_from_slice(&bytes[off..end]);
+                        if out.len() == 8 {
+                            for r in relocs {
+                                if r.offset as usize == off {
+                                    if let nanorust_ir::SymbolRef::Data(target) = r.target {
+                                        let base = CONST_EVAL_DATA_TAG | ((target.index() as u64) << 32);
+                                        let ptr = base.wrapping_add(r.addend as u64);
+                                        out.copy_from_slice(&ptr.to_le_bytes());
+                                        break;
+                                    }
+                                    return None;
+                                }
+                            }
+                        }
+                        Some(())
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn write_bytes(&mut self, addr: u64, bytes: &[u8]) -> Option<()> {
+        let tag = addr & CONST_EVAL_TAG_MASK;
+        let payload = addr & !CONST_EVAL_TAG_MASK;
+        match tag {
+            CONST_EVAL_SRET_TAG => {
+                let off = payload as usize;
+                let end = off.checked_add(bytes.len())?;
+                if end > self.sret.len() {
+                    return None;
+                }
+                if bytes.len() == 8 {
+                    let v = u64::from_le_bytes(bytes.try_into().ok()?);
+                    if (v & CONST_EVAL_TAG_MASK) != 0 {
+                        self.poisoned_sret = true;
+                    }
+                }
+                self.sret[off..end].copy_from_slice(bytes);
+                Some(())
+            }
+            CONST_EVAL_STACK_TAG => {
+                let frame_idx = (payload >> 36) as usize;
+                let slot_idx = ((payload >> 24) & 0xFFF) as usize;
+                let off = (payload & 0x00FF_FFFF) as usize;
+                let slot = self.frames.get_mut(frame_idx)?.get_mut(slot_idx)?;
+                let end = off.checked_add(bytes.len())?;
+                if end > slot.len() {
+                    return None;
+                }
+                slot[off..end].copy_from_slice(bytes);
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn eval_type_bits(ty: nanorust_ir::Type) -> u32 {
+    match ty {
+        nanorust_ir::Type::I8 => 8,
+        nanorust_ir::Type::I16 => 16,
+        nanorust_ir::Type::I32 | nanorust_ir::Type::F32 => 32,
+        nanorust_ir::Type::I64 | nanorust_ir::Type::F64 | nanorust_ir::Type::Ptr => 64,
+        nanorust_ir::Type::I128 => 128,
+        _ => 64,
+    }
+}
+
+fn eval_sign_extend(val: u128, bits: u32) -> i128 {
+    let shift = 128 - bits;
+    ((val << shift) as i128) >> shift
+}
+
+fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], depth: usize) -> Option<Vec<u128>> {
+    use nanorust_ir::{BinaryOp, Callee, CastOp, InstData, IntCC, OverflowOp, Type, UnaryOp};
+    if depth > 64 {
+        return None;
+    }
+    let body = mem.module.funcs.get(func.index())?.body.as_ref()?;
+    let frame_idx = mem.frames.len();
+    let mut slots: Vec<Vec<u8>> = Vec::with_capacity(body.slots.len());
+    for slot in &body.slots {
+        if slot.size > (1 << 20) {
+            return None;
+        }
+        slots.push(vec![0u8; slot.size as usize]);
+    }
+    mem.frames.push(slots);
+    let mut vals: Vec<u128> = vec![0; body.values.len()];
+    let mut block = body.entry();
+    {
+        let entry_params = body.block_params(block);
+        if entry_params.len() != call_args.len() {
+            mem.frames.pop();
+            return None;
+        }
+        for (&param_val, &v) in entry_params.iter().zip(call_args) {
+            vals[param_val.index()] = v;
+        }
+    }
+    let mut out_ret: Option<Vec<u128>> = None;
+    'blocks: loop {
+        let bdata = &body.blocks[block.index()];
+        for &inst_id in &bdata.insts {
+            mem.steps += 1;
+            if mem.steps > 4_000_000 {
+                break 'blocks;
+            }
+            let inst_data = body.insts[inst_id.index()];
+            let res_list = body.inst_results(inst_id);
+            match inst_data {
+                InstData::Iconst { ty, imm } => {
+                    vals[res_list[0].index()] = imm & ty.mask();
+                }
+                InstData::Fconst { bits, .. } => {
+                    vals[res_list[0].index()] = bits as u128;
+                }
+                InstData::Unary { op, arg } => {
+                    let ty = body.value_type(arg);
+                    let bits = eval_type_bits(ty);
+                    let mask = ty.mask();
+                    let a = vals[arg.index()] & mask;
+                    let r = match op {
+                        UnaryOp::Ineg => a.wrapping_neg() & mask,
+                        UnaryOp::Bnot => (!a) & mask,
+                        UnaryOp::Clz => ((a << (128 - bits)).leading_zeros()) as u128,
+                        UnaryOp::Ctz => {
+                            if a == 0 {
+                                bits as u128
+                            } else {
+                                a.trailing_zeros() as u128
+                            }
+                        }
+                        UnaryOp::Popcnt => a.count_ones() as u128,
+                        UnaryOp::Bswap => match bits {
+                            16 => (a as u16).swap_bytes() as u128,
+                            32 => (a as u32).swap_bytes() as u128,
+                            64 => (a as u64).swap_bytes() as u128,
+                            128 => a.swap_bytes(),
+                            _ => a,
+                        },
+                        UnaryOp::Bitrev => a.reverse_bits() >> (128 - bits),
+                        _ => break 'blocks,
+                    };
+                    vals[res_list[0].index()] = r;
+                }
+                InstData::Binary { op, args } => {
+                    let ty = body.value_type(args[0]);
+                    let bits = eval_type_bits(ty);
+                    let mask = ty.mask();
+                    let a = vals[args[0].index()] & mask;
+                    let b = vals[args[1].index()] & mask;
+                    let sh = (b as u32) & (bits - 1);
+                    let r = match op {
+                        BinaryOp::Iadd => a.wrapping_add(b) & mask,
+                        BinaryOp::Isub => a.wrapping_sub(b) & mask,
+                        BinaryOp::Imul => a.wrapping_mul(b) & mask,
+                        BinaryOp::Udiv => {
+                            if b == 0 {
+                                break 'blocks;
+                            }
+                            (a / b) & mask
+                        }
+                        BinaryOp::Urem => {
+                            if b == 0 {
+                                break 'blocks;
+                            }
+                            (a % b) & mask
+                        }
+                        BinaryOp::Sdiv => {
+                            let sa = eval_sign_extend(a, bits);
+                            let sb = eval_sign_extend(b, bits);
+                            if sb == 0 {
+                                break 'blocks;
+                            }
+                            (sa.wrapping_div(sb) as u128) & mask
+                        }
+                        BinaryOp::Srem => {
+                            let sa = eval_sign_extend(a, bits);
+                            let sb = eval_sign_extend(b, bits);
+                            if sb == 0 {
+                                break 'blocks;
+                            }
+                            (sa.wrapping_rem(sb) as u128) & mask
+                        }
+                        BinaryOp::Band => (a & b) & mask,
+                        BinaryOp::Bor => (a | b) & mask,
+                        BinaryOp::Bxor => (a ^ b) & mask,
+                        BinaryOp::Ishl => (a << sh) & mask,
+                        BinaryOp::Ushr => (a >> sh) & mask,
+                        BinaryOp::Sshr => ((eval_sign_extend(a, bits) >> sh) as u128) & mask,
+                        BinaryOp::Rotl => ((a << sh) | (a >> ((bits - sh) & (bits - 1)))) & mask,
+                        BinaryOp::Rotr => ((a >> sh) | (a << ((bits - sh) & (bits - 1)))) & mask,
+                        _ => break 'blocks,
+                    };
+                    vals[res_list[0].index()] = r;
+                }
+                InstData::Overflow { op, args } => {
+                    let ty = body.value_type(args[0]);
+                    let bits = eval_type_bits(ty);
+                    let mask = ty.mask();
+                    let a = vals[args[0].index()] & mask;
+                    let b = vals[args[1].index()] & mask;
+                    let (r, ov) = match op {
+                        OverflowOp::Uadd => {
+                            let sum = a.wrapping_add(b) & mask;
+                            let ov = if bits == 128 { a.overflowing_add(b).1 } else { a + b > mask };
+                            (sum, ov)
+                        }
+                        OverflowOp::Usub => (a.wrapping_sub(b) & mask, a < b),
+                        OverflowOp::Umul => {
+                            if bits == 128 {
+                                a.overflowing_mul(b)
+                            } else {
+                                let p = a.wrapping_mul(b);
+                                (p & mask, p > mask)
+                            }
+                        }
+                        OverflowOp::Sadd => {
+                            let sa = eval_sign_extend(a, bits);
+                            let sb = eval_sign_extend(b, bits);
+                            let sum = sa.wrapping_add(sb);
+                            let min = -(1i128 << (bits - 1));
+                            let max = (1i128 << (bits - 1)) - 1;
+                            let ov = if bits == 128 {
+                                sa.overflowing_add(sb).1
+                            } else {
+                                sum < min || sum > max
+                            };
+                            ((sum as u128) & mask, ov)
+                        }
+                        OverflowOp::Ssub => {
+                            let sa = eval_sign_extend(a, bits);
+                            let sb = eval_sign_extend(b, bits);
+                            let diff = sa.wrapping_sub(sb);
+                            let min = -(1i128 << (bits - 1));
+                            let max = (1i128 << (bits - 1)) - 1;
+                            let ov = if bits == 128 {
+                                sa.overflowing_sub(sb).1
+                            } else {
+                                diff < min || diff > max
+                            };
+                            ((diff as u128) & mask, ov)
+                        }
+                        OverflowOp::Smul => {
+                            let sa = eval_sign_extend(a, bits);
+                            let sb = eval_sign_extend(b, bits);
+                            if bits == 128 {
+                                let (p, ov) = sa.overflowing_mul(sb);
+                                (p as u128, ov)
+                            } else {
+                                let p = sa.wrapping_mul(sb);
+                                let min = -(1i128 << (bits - 1));
+                                let max = (1i128 << (bits - 1)) - 1;
+                                ((p as u128) & mask, p < min || p > max)
+                            }
+                        }
+                    };
+                    vals[res_list[0].index()] = r;
+                    if res_list.len() > 1 {
+                        vals[res_list[1].index()] = u128::from(ov);
+                    }
+                }
+                InstData::Icmp { cond, args } => {
+                    let ty = body.value_type(args[0]);
+                    let bits = eval_type_bits(ty);
+                    let mask = ty.mask();
+                    let a = vals[args[0].index()] & mask;
+                    let b = vals[args[1].index()] & mask;
+                    let sa = eval_sign_extend(a, bits);
+                    let sb = eval_sign_extend(b, bits);
+                    let ok = match cond {
+                        IntCC::Eq => a == b,
+                        IntCC::Ne => a != b,
+                        IntCC::Ult => a < b,
+                        IntCC::Ule => a <= b,
+                        IntCC::Ugt => a > b,
+                        IntCC::Uge => a >= b,
+                        IntCC::Slt => sa < sb,
+                        IntCC::Sle => sa <= sb,
+                        IntCC::Sgt => sa > sb,
+                        IntCC::Sge => sa >= sb,
+                    };
+                    vals[res_list[0].index()] = u128::from(ok);
+                }
+                InstData::Select { args } => {
+                    let c = vals[args[0].index()] != 0;
+                    vals[res_list[0].index()] = if c { vals[args[1].index()] } else { vals[args[2].index()] };
+                }
+                InstData::Cast { op, to, arg } => {
+                    let from_ty = body.value_type(arg);
+                    let from_bits = eval_type_bits(from_ty);
+                    let a = vals[arg.index()] & from_ty.mask();
+                    let r = match op {
+                        CastOp::Zext | CastOp::Trunc | CastOp::Bitcast => a & to.mask(),
+                        CastOp::Sext => (eval_sign_extend(a, from_bits) as u128) & to.mask(),
+                        _ => break 'blocks,
+                    };
+                    vals[res_list[0].index()] = r;
+                }
+                InstData::Load { ty, offset, addr, .. } => {
+                    let base = vals[addr.index()] as u64;
+                    let ea = base.wrapping_add(offset as i64 as u64);
+                    let sz = ty.bytes() as usize;
+                    let mut buf = [0u8; 16];
+                    if sz == 0 || sz > 16 || mem.read_bytes(ea, &mut buf[..sz]).is_none() {
+                        break 'blocks;
+                    }
+                    vals[res_list[0].index()] = u128::from_le_bytes(buf) & ty.mask();
+                }
+                InstData::Store { offset, args, .. } => {
+                    let vty = body.value_type(args[0]);
+                    let sz = vty.bytes() as usize;
+                    let val = vals[args[0].index()];
+                    let base = vals[args[1].index()] as u64;
+                    let ea = base.wrapping_add(offset as i64 as u64);
+                    let le = val.to_le_bytes();
+                    if sz == 0 || sz > 16 || mem.write_bytes(ea, &le[..sz]).is_none() {
+                        break 'blocks;
+                    }
+                }
+                InstData::StackAddr { slot, offset } => {
+                    let base = CONST_EVAL_STACK_TAG | ((frame_idx as u64) << 36) | ((slot.index() as u64) << 24);
+                    vals[res_list[0].index()] = base.wrapping_add(offset as i64 as u64) as u128;
+                }
+                InstData::DataAddr { data, offset } => {
+                    let base = CONST_EVAL_DATA_TAG | ((data.index() as u64) << 32);
+                    vals[res_list[0].index()] = base.wrapping_add(offset as i64 as u64) as u128;
+                }
+                InstData::Memcpy { args } | InstData::Memmove { args } => {
+                    let dst = vals[args[0].index()] as u64;
+                    let src_addr = vals[args[1].index()] as u64;
+                    let len = vals[args[2].index()] as usize;
+                    if len > (1 << 20) {
+                        break 'blocks;
+                    }
+                    let mut tmp = vec![0u8; len];
+                    if mem.read_bytes(src_addr, &mut tmp).is_none() || mem.write_bytes(dst, &tmp).is_none() {
+                        break 'blocks;
+                    }
+                }
+                InstData::Memset { args } => {
+                    let dst = vals[args[0].index()] as u64;
+                    let byte = vals[args[1].index()] as u8;
+                    let len = vals[args[2].index()] as usize;
+                    if len > (1 << 20) {
+                        break 'blocks;
+                    }
+                    let tmp = vec![byte; len];
+                    if mem.write_bytes(dst, &tmp).is_none() {
+                        break 'blocks;
+                    }
+                }
+                InstData::Call { callee, args } => {
+                    let Callee::Direct(target) = callee else {
+                        break 'blocks;
+                    };
+                    let cargs: Vec<u128> = body.list(args).iter().map(|v| vals[v.index()]).collect();
+                    let Some(rets) = eval_ir_call(mem, target, &cargs, depth + 1) else {
+                        break 'blocks;
+                    };
+                    for (&rv, &r) in res_list.iter().zip(&rets) {
+                        vals[rv.index()] = r;
+                    }
+                }
+                InstData::Jump { dest } => {
+                    let target = body.block_call(dest).block;
+                    let next_params: Vec<u128> = body.block_call_args(dest).iter().map(|v| vals[v.index()]).collect();
+                    for (&pv, v) in body.block_params(target).iter().zip(next_params) {
+                        vals[pv.index()] = v;
+                    }
+                    block = target;
+                    continue 'blocks;
+                }
+                InstData::Brif {
+                    cond,
+                    then_dest,
+                    else_dest,
+                } => {
+                    let chosen = if vals[cond.index()] != 0 { then_dest } else { else_dest };
+                    let target = body.block_call(chosen).block;
+                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[v.index()]).collect();
+                    for (&pv, v) in body.block_params(target).iter().zip(next_params) {
+                        vals[pv.index()] = v;
+                    }
+                    block = target;
+                    continue 'blocks;
+                }
+                InstData::Switch { arg, table } => {
+                    let jt = &body.jump_tables[table.index()];
+                    let key = vals[arg.index()];
+                    let chosen = jt.cases.iter().find(|(k, _)| *k == key).map(|(_, bc)| *bc).unwrap_or(jt.default);
+                    let target = body.block_call(chosen).block;
+                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[v.index()]).collect();
+                    for (&pv, v) in body.block_params(target).iter().zip(next_params) {
+                        vals[pv.index()] = v;
+                    }
+                    block = target;
+                    continue 'blocks;
+                }
+                InstData::Return { args } => {
+                    let rets: Vec<u128> = body.list(args).iter().map(|v| vals[v.index()]).collect();
+                    out_ret = Some(rets);
+                    break 'blocks;
+                }
+                _ => {
+                    let _ = Type::I64;
+                    break 'blocks;
+                }
+            }
+        }
+        break;
+    }
+    mem.frames.pop();
+    out_ret
+}
+
+fn eval_ir_const_fn(module: &Module, func: FuncId, ret_pass: crate::world::Pass, ret_size: usize) -> Option<Vec<u8>> {
+    let mut mem = ConstEvalMem {
+        module,
+        sret: vec![0u8; ret_size],
+        frames: Vec::new(),
+        steps: 0,
+        poisoned_sret: false,
+    };
+    let sig = &module.funcs.get(func.index())?.sig;
+    match ret_pass {
+        crate::world::Pass::Indirect => {
+            if sig.params.len() != 1 {
+                return None;
+            }
+            eval_ir_call(&mut mem, func, &[CONST_EVAL_SRET_TAG as u128], 0)?;
+            if mem.poisoned_sret {
+                return None;
+            }
+            Some(mem.sret)
+        }
+        crate::world::Pass::Direct => {
+            if !sig.params.is_empty() {
+                return None;
+            }
+            let rets = eval_ir_call(&mut mem, func, &[], 0)?;
+            let v = *rets.first()?;
+            if ret_size > 16 {
+                return None;
+            }
+            let le = v.to_le_bytes();
+            Some(le[..ret_size].to_vec())
+        }
+        crate::world::Pass::Pair => {
+            if !sig.params.is_empty() {
+                return None;
+            }
+            let rets = eval_ir_call(&mut mem, func, &[], 0)?;
+            if rets.len() < 2 || ret_size > 16 {
+                return None;
+            }
+            let mut out = vec![0u8; ret_size];
+            let a = rets[0].to_le_bytes();
+            let b = rets[1].to_le_bytes();
+            let half = ret_size.min(8);
+            out[..half].copy_from_slice(&a[..half]);
+            if ret_size > 8 {
+                let rem = (ret_size - 8).min(8);
+                out[8..8 + rem].copy_from_slice(&b[..rem]);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -2066,6 +2930,167 @@ fn export_pass_mode(pass: Pass) -> u8 {
     }
 }
 
+fn format_nrx_param(param: &nanorust_ir::AbiParam) -> String {
+    let ty = param.ty.name();
+    match param.kind {
+        nanorust_ir::ParamKind::Plain => ty.to_string(),
+        nanorust_ir::ParamKind::Zext => format!("{ty} zext"),
+        nanorust_ir::ParamKind::Sext => format!("{ty} sext"),
+        nanorust_ir::ParamKind::Sret => format!("{ty} sret"),
+        nanorust_ir::ParamKind::NoAlias { bytes: 0 } => format!("{ty} noalias"),
+        nanorust_ir::ParamKind::NoAlias { bytes } => format!("{ty} noalias({bytes})"),
+        nanorust_ir::ParamKind::ByVal { size, align } => format!("{ty} byval({size}, {align})"),
+        nanorust_ir::ParamKind::Vector => format!("{ty} vector"),
+    }
+}
+
+fn format_nrx_sig(sig: &Signature) -> String {
+    let mut params: Vec<String> = sig.params.iter().map(format_nrx_param).collect();
+    if sig.variadic.is_some() {
+        params.push("...".to_string());
+    }
+    let rets: Vec<String> = sig.returns.iter().map(format_nrx_param).collect();
+    format!("{} ({}) -> ({})", sig.call_conv.name(), params.join(", "), rets.join(", "))
+}
+
+fn export_simple_key(world: &World, ty: Ty, def_hashes: &[u128]) -> u128 {
+    let tag = |code: u128, extra: u128| schema::SIMPLE_TAG | (code << 64) | extra;
+    let int_code = |k: K| -> u128 {
+        match k {
+            K::Isize | K::Usize => 0,
+            K::I8 | K::U8 => 1,
+            K::I16 | K::U16 => 2,
+            K::I32 | K::U32 => 3,
+            K::I64 | K::U64 => 4,
+            K::I128 | K::U128 => 5,
+            _ => 0,
+        }
+    };
+    match world.tys.kind(ty) {
+        K::Adt => {
+            let d = world.tys.a(ty) as usize;
+            def_hashes.get(d).copied().unwrap_or(0)
+        }
+        K::Bool => tag(1, 0),
+        K::Char => tag(2, 0),
+        k if k.is_signed() => tag(3, int_code(k)),
+        k if k.is_int() => tag(4, int_code(k)),
+        K::F32 => tag(5, 1),
+        K::F64 => tag(5, 2),
+        K::Str => tag(6, 0),
+        K::Array | K::ArrayConst => tag(7, 0),
+        K::Slice => tag(9, 0),
+        K::Ptr => tag(10, 0),
+        K::PtrMut => tag(10, 1),
+        K::Ref => tag(11, 0),
+        K::RefMut => tag(11, 1),
+        K::FnPtr => tag(12, world.tys.args_of(ty).len() as u128),
+        _ => 0,
+    }
+}
+
+fn export_global_bytes(builder: &mut ExportBuilder, bytes: &[u8], align: u32) -> u32 {
+    let alloc_row = builder.rows(ExportSection::AllocAlign);
+    builder.push_u8(ExportSection::AllocAlign, align.max(1).trailing_zeros() as u8);
+    builder.push_u8(ExportSection::AllocFlags, 0);
+    builder.open(ExportSection::AllocByteStart);
+    for &b in bytes {
+        builder.push_u8(ExportSection::AllocBytes, b);
+    }
+    builder.open(ExportSection::AllocProvStart);
+    let ga_row = builder.rows(ExportSection::GaKind);
+    builder.push_u8(ExportSection::GaKind, schema::GA_MEMORY);
+    builder.push_u32(ExportSection::GaA, alloc_row);
+    builder.push_u32(ExportSection::GaB, 0);
+    builder.push_u32(ExportSection::GaC, 0);
+    ga_row
+}
+
+fn export_const_val(world: &mut World, builder: &mut ExportBuilder, ety: u32, ty: Ty, val: &crate::world::ConstVal) -> Option<u32> {
+    use crate::world::ConstVal;
+    let mc_row = builder.rows(ExportSection::McKind);
+    match val {
+        ConstVal::Int(v) => {
+            builder.push_u8(ExportSection::McKind, schema::MC_INT);
+            builder.push_u32(ExportSection::McTy, ety);
+            builder.push_u32(ExportSection::McA, 0);
+            builder.push_u32(ExportSection::McB, 0);
+            builder.push_u128(ExportSection::McValue, *v);
+            Some(mc_row)
+        }
+        ConstVal::Bool(b) => {
+            builder.push_u8(ExportSection::McKind, schema::MC_INT);
+            builder.push_u32(ExportSection::McTy, ety);
+            builder.push_u32(ExportSection::McA, 0);
+            builder.push_u32(ExportSection::McB, 0);
+            builder.push_u128(ExportSection::McValue, u128::from(*b));
+            Some(mc_row)
+        }
+        ConstVal::Char(c) => {
+            builder.push_u8(ExportSection::McKind, schema::MC_INT);
+            builder.push_u32(ExportSection::McTy, ety);
+            builder.push_u32(ExportSection::McA, 0);
+            builder.push_u32(ExportSection::McB, 0);
+            builder.push_u128(ExportSection::McValue, u128::from(*c));
+            Some(mc_row)
+        }
+        ConstVal::Float(bits) => {
+            let v = if world.tys.kind(ty) == K::F32 {
+                (f64::from_bits(*bits) as f32).to_bits() as u128
+            } else {
+                *bits as u128
+            };
+            builder.push_u8(ExportSection::McKind, schema::MC_INT);
+            builder.push_u32(ExportSection::McTy, ety);
+            builder.push_u32(ExportSection::McA, 0);
+            builder.push_u32(ExportSection::McB, 0);
+            builder.push_u128(ExportSection::McValue, v);
+            Some(mc_row)
+        }
+        ConstVal::Str(s) => {
+            let ga = export_global_bytes(builder, s.as_bytes(), 1);
+            builder.push_u8(ExportSection::McKind, schema::MC_SLICE);
+            builder.push_u32(ExportSection::McTy, ety);
+            builder.push_u32(ExportSection::McA, ga);
+            builder.push_u32(ExportSection::McB, 0);
+            builder.push_u128(ExportSection::McValue, s.len() as u128);
+            Some(mc_row)
+        }
+        ConstVal::Bytes(b) => {
+            let ga = export_global_bytes(builder, b, 1);
+            let is_slice = world.tys.kind(ty) == K::Ref && world.tys.kind(world.tys.inner(ty)) == K::Slice;
+            if is_slice {
+                builder.push_u8(ExportSection::McKind, schema::MC_SLICE);
+                builder.push_u32(ExportSection::McTy, ety);
+                builder.push_u32(ExportSection::McA, ga);
+                builder.push_u32(ExportSection::McB, 0);
+                builder.push_u128(ExportSection::McValue, b.len() as u128);
+            } else {
+                builder.push_u8(ExportSection::McKind, schema::MC_PTR);
+                builder.push_u32(ExportSection::McTy, ety);
+                builder.push_u32(ExportSection::McA, ga);
+                builder.push_u32(ExportSection::McB, 0);
+                builder.push_u128(ExportSection::McValue, 0);
+            }
+            Some(mc_row)
+        }
+        ConstVal::RawBytes(raw) => {
+            let align = crate::layout::layout(world, ty)
+                .ok()
+                .map(|id| world.layouts[id as usize].align)
+                .unwrap_or(1);
+            let ga = export_global_bytes(builder, raw, align);
+            builder.push_u8(ExportSection::McKind, schema::MC_INDIRECT);
+            builder.push_u32(ExportSection::McTy, ety);
+            builder.push_u32(ExportSection::McA, ga);
+            builder.push_u32(ExportSection::McB, 0);
+            builder.push_u128(ExportSection::McValue, 0);
+            Some(mc_row)
+        }
+        _ => None,
+    }
+}
+
 fn export_scalar(builder: &mut ExportBuilder, sc: Scalar) -> u32 {
     let (prim, size_bits) = match sc.prim {
         Prim::I8 => (schema::PRIM_INT, 0u8),
@@ -2073,8 +3098,8 @@ fn export_scalar(builder: &mut ExportBuilder, sc: Scalar) -> u32 {
         Prim::I32 => (schema::PRIM_INT, 2u8),
         Prim::I64 => (schema::PRIM_INT, 3u8),
         Prim::I128 => (schema::PRIM_INT, 4u8),
-        Prim::F32 => (schema::PRIM_FLOAT, 2u8),
-        Prim::F64 => (schema::PRIM_FLOAT, 3u8),
+        Prim::F32 => (schema::PRIM_FLOAT, 1u8),
+        Prim::F64 => (schema::PRIM_FLOAT, 2u8),
         Prim::Ptr => (schema::PRIM_POINTER, 3u8),
     };
     let signed_bit = if sc.signed { schema::PRIM_SIGNED } else { 0 };
@@ -2089,7 +3114,9 @@ fn emit_export_layout(
     lay_id: u32,
     lay: &Layout,
 ) -> u32 {
-    if let Some(&existing) = memo.get(&lay_id) {
+    if ety == NONE
+        && let Some(&existing) = memo.get(&lay_id)
+    {
         return existing;
     }
     let mut variant_rows = Vec::with_capacity(lay.variants.len());
@@ -2108,6 +3135,7 @@ fn emit_export_layout(
         Repr::Unsized => (schema::REPR_MEMORY, NONE, NONE),
     };
     let align_pow = lay.align.max(1).trailing_zeros() as u8;
+    let mut offsets = lay.offsets.clone();
     let (var_kind, tag_sc, tag_field, niche_lo, niche_hi, niche_start, untagged, niche_off, niche_sc) = match lay.tag {
         None => {
             let vk = if lay.repr == Repr::Uninhabited {
@@ -2119,11 +3147,21 @@ fn emit_export_layout(
         }
         Some((sc, off, Encoding::Direct)) => {
             let sc_id = export_scalar(builder, sc);
-            (schema::VARIANTS_DIRECT, sc_id, 0u32, 0u32, 0u32, 0u128, 0u32, off, sc_id)
+            let tf = offsets.iter().position(|&o| o == off).unwrap_or_else(|| {
+                let idx = offsets.len();
+                offsets.push(off);
+                idx
+            }) as u32;
+            (schema::VARIANTS_DIRECT, sc_id, tf, 0u32, 0u32, 0u128, 0u32, off, sc_id)
         }
         Some((sc, off, Encoding::Niche { untagged, lo, hi, start })) => {
             let sc_id = export_scalar(builder, sc);
-            (schema::VARIANTS_NICHE, sc_id, 0u32, lo, hi, start, untagged, off, sc_id)
+            let tf = offsets.iter().position(|&o| o == off).unwrap_or_else(|| {
+                let idx = offsets.len();
+                offsets.push(off);
+                idx
+            }) as u32;
+            (schema::VARIANTS_NICHE, sc_id, tf, lo, hi, start, untagged, off, sc_id)
         }
     };
     let row = builder.rows(ExportSection::LayTy);
@@ -2135,14 +3173,14 @@ fn emit_export_layout(
     builder.push_u32(ExportSection::LayScB, sc_b);
     builder.push_u8(
         ExportSection::LayFields,
-        if lay.offsets.is_empty() {
+        if offsets.is_empty() {
             schema::FIELDS_PRIMITIVE
         } else {
             schema::FIELDS_ARBITRARY
         },
     );
     builder.open(ExportSection::LayFieldStart);
-    for (idx, &off) in lay.offsets.iter().enumerate() {
+    for (idx, &off) in offsets.iter().enumerate() {
         builder.push(ExportSection::FieldOffset, off as u128);
         builder.push_u32(ExportSection::FieldMemIndex, idx as u32);
     }
@@ -2161,7 +3199,9 @@ fn emit_export_layout(
     builder.push(ExportSection::LayNicheOffset, niche_off as u128);
     builder.push_u32(ExportSection::LayNicheScalar, niche_sc);
     builder.push_u8(ExportSection::LayFlags, lay.flags.unwrap_or(0));
-    memo.insert(lay_id, row);
+    if ety == NONE {
+        memo.insert(lay_id, row);
+    }
     row
 }
 
@@ -2209,6 +3249,21 @@ fn export_ty(world: &World, builder: &mut ExportBuilder, def_map: &[u32], erased
             let len_k = builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.b(ty) as u128);
             builder.ty(schema::Ty::Array, elem, len_k, 0, empty_list)
         }
+        K::ArrayConst => {
+            let elem = export_ty(world, builder, def_map, erased_region, world.tys.inner(ty), memo);
+            let usize_ty = builder.ty(schema::Ty::Uint, schema::INT_ISIZE, 0, 0, empty_list);
+            let len_ty = Ty(world.tys.b(ty));
+            let len_k = match world.tys.kind(len_ty) {
+                K::ConstInt => builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.a(len_ty) as u128),
+                K::Param => {
+                    let idx = world.tys.a(len_ty);
+                    let pname = builder.str(&format!("N{idx}"));
+                    builder.konst(schema::Const::Param, idx, pname, empty_list, 0)
+                }
+                _ => builder.konst(schema::Const::Error, 0, 0, empty_list, 0),
+            };
+            builder.ty(schema::Ty::Array, elem, len_k, 0, empty_list)
+        }
         K::Tuple => {
             let args: Vec<u32> = world
                 .tys
@@ -2228,12 +3283,14 @@ fn export_ty(world: &World, builder: &mut ExportBuilder, def_map: &[u32], erased
                 .args_of(ty)
                 .to_vec()
                 .into_iter()
-                .map(|a| {
-                    if world.tys.kind(a) == K::Region {
-                        schema::tagged(schema::TAG_REGION, erased_region)
-                    } else {
-                        schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, a, memo))
+                .map(|a| match world.tys.kind(a) {
+                    K::Region => schema::tagged(schema::TAG_REGION, erased_region),
+                    K::ConstInt => {
+                        let usize_ty = builder.ty(schema::Ty::Uint, schema::INT_ISIZE, 0, 0, empty_list);
+                        let k = builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.a(a) as u128);
+                        schema::tagged(schema::TAG_CONST, k)
                     }
+                    _ => schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, a, memo)),
                 })
                 .collect();
             let list = builder.list(&args);

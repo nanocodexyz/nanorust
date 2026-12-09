@@ -87,7 +87,13 @@ pub fn synthesize(source: &str, file: &File) -> Option<String> {
         }
         if !generated.is_empty() {
             let end_byte = toks.end[hi - 1] as usize;
-            insertions.push((end_byte, generated));
+            let tail = source.get(end_byte..).unwrap_or("").trim_start();
+            let first_line = generated.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let header = first_line.split('{').next().unwrap_or(first_line).trim();
+            let already = !header.is_empty() && tail.starts_with(header);
+            if !already {
+                insertions.push((end_byte, generated));
+            }
         }
     }
     if insertions.is_empty() {
