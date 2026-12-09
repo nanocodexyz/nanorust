@@ -592,6 +592,7 @@ impl<'a> RawSymTable<'a> {
         let name_off = u32::from_le_bytes(chunk[0..4].try_into().expect("u32"));
         let info = chunk[4];
         let bind = info >> 4;
+        let kind = info & 0xf;
         let mut shndx = u32::from(u16::from_le_bytes(chunk[6..8].try_into().expect("u16")));
         let value = u64::from_le_bytes(chunk[8..16].try_into().expect("u64"));
         let size = u64::from_le_bytes(chunk[16..24].try_into().expect("u64"));
@@ -599,7 +600,7 @@ impl<'a> RawSymTable<'a> {
             let off = self.shndx_off.ok_or_else(|| elf_err("SHN_XINDEX without SHT_SYMTAB_SHNDX"))?;
             shndx = read_u32(self.data, off + idx * 4)?;
         }
-        let name = if name_off == 0 || bind == STB_LOCAL {
+        let name = if name_off == 0 || (bind == STB_LOCAL && kind != STT_FUNC) {
             ""
         } else {
             read_cstr(self.strtab, name_off as usize)?
@@ -608,7 +609,7 @@ impl<'a> RawSymTable<'a> {
             name,
             name_off,
             bind,
-            kind: info & 0xf,
+            kind,
             shndx,
             value,
             size,
@@ -1142,6 +1143,7 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
             let name_off = u32::from_le_bytes(chunk[0..4].try_into().expect("u32"));
             let info = chunk[4];
             let bind = info >> 4;
+            let kind = info & 0xf;
             let mut shndx = u32::from(u16::from_le_bytes(chunk[6..8].try_into().expect("u16")));
             let value = u64::from_le_bytes(chunk[8..16].try_into().expect("u64"));
             let size = u64::from_le_bytes(chunk[16..24].try_into().expect("u64"));
@@ -1153,7 +1155,7 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
             } else if shndx == SHN_ABS {
                 has_abs = true;
             }
-            let name = if name_off == 0 || bind == STB_LOCAL {
+            let name = if name_off == 0 || (bind == STB_LOCAL && kind != STT_FUNC) {
                 ""
             } else {
                 read_cstr(strings, name_off as usize)?
@@ -1162,7 +1164,7 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
                 name,
                 name_off,
                 bind,
-                kind: info & 0xf,
+                kind,
                 shndx,
                 value,
                 size,
@@ -1491,10 +1493,11 @@ fn parse_elf_compact_into<'a>(data: &'a [u8], scratch: &mut SingleParseScratch) 
                 has_abs = true;
             }
             let bind = st_info >> 4;
+            let kind = st_info & 0x0f;
             if i < first_global && bind != STB_LOCAL {
                 bad_first_global = true;
             }
-            let name_len = if st_name == 0 || bind == STB_LOCAL {
+            let name_len = if st_name == 0 || (bind == STB_LOCAL && kind != STT_FUNC) {
                 0
             } else {
                 let s = read_cstr(strtab_slice, st_name as usize).unwrap_or("");
@@ -1504,7 +1507,7 @@ fn parse_elf_compact_into<'a>(data: &'a [u8], scratch: &mut SingleParseScratch) 
                 name_off: st_name,
                 name_len,
                 bind,
-                kind: st_info & 0x0f,
+                kind,
                 shndx,
                 value,
                 size,
@@ -4242,9 +4245,9 @@ fn resolve_elf_symbol<'a>(
             name: sym.name.to_string(),
         });
     }
-    if sym.bind != STB_LOCAL
-        && !sym.name.is_empty()
+    if !sym.name.is_empty()
         && sym.kind != STT_TLS
+        && (sym.bind != STB_LOCAL || sym.kind == STT_FUNC)
         && let Some(info) = lookup_global(sym.name)
     {
         return Ok((info.addr, false, info.size as usize));

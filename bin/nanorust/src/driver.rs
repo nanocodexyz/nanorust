@@ -764,7 +764,13 @@ pub fn cargo(args: &[String]) -> i32 {
             std::env::set_var("NANORUST_TRACE_RUSTC", "1");
         }
     }
-    let test_jit = jit || Config::from_env().test_jit;
+    let test_jit = if jit || Config::from_env().test_jit {
+        crate::runfast::JitTestMode::Force
+    } else if std::env::var("NANORUST_TEST_JIT").ok().as_deref() == Some("0") {
+        crate::runfast::JitTestMode::Off
+    } else {
+        crate::runfast::JitTestMode::Auto
+    };
     if let Some(code) = crate::runfast::run(&cargo_args, llvm, no_store, test_jit) {
         return code;
     }

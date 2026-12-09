@@ -298,6 +298,25 @@ pub fn builtin_symbol(name: &str) -> Option<usize> {
     Some(addr)
 }
 
+fn libm_handle() -> Option<usize> {
+    static HANDLE: OnceLock<Option<usize>> = OnceLock::new();
+    *HANDLE.get_or_init(|| {
+        for candidate in ["libm.so.6", "libm.so"] {
+            let Ok(c_name) = CString::new(candidate) else {
+                continue;
+            };
+            let handle = unsafe { dlopen(c_name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+            if !handle.is_null() {
+                return Some(handle as usize);
+            }
+        }
+        None
+    })
+}
+
 pub fn dlsym_default(name: &str) -> Option<usize> {
-    dlsym_with_handle(std::ptr::null_mut(), name)
+    if let Some(addr) = dlsym_with_handle(std::ptr::null_mut(), name) {
+        return Some(addr);
+    }
+    libm_handle().and_then(|handle| dlsym_with_handle(handle as *mut u8, name))
 }

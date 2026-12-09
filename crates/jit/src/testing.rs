@@ -1793,6 +1793,12 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 fn resolve_rela_node(units: &[Unit<'_>], defs: &StrMap<'_, Def>, src_u: usize, rela: &ParsedRela) -> Option<(Node, i64)> {
     let unit = &units[src_u];
     let sym = unit.sym_at(rela.sym_idx)?;
+    if !sym.name.is_empty()
+        && (sym.bind != STB_LOCAL || sym.kind == STT_FUNC)
+        && let Some(def) = defs.get(sym.name)
+    {
+        return Some((def.node, rela.addend));
+    }
     if let Some(local_sec) = unit.symbol_section(rela.sym_idx) {
         return Some(((src_u as u32, local_sec as u32), sym.value as i64 + rela.addend));
     }
@@ -2559,7 +2565,7 @@ impl<'a, 's, 'i> SuiteBuilder<'a, 's, 'i> {
             let unit = &self.units[u];
             let Some(sym) = unit.sym_at(sym_idx) else { continue };
             let local = unit.symbol_section(sym_idx);
-            let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
+            let global = !sym.name.is_empty() && (sym.bind != STB_LOCAL || (sym.kind == STT_FUNC && self.defs.get(sym.name).is_some()));
             if sym.shndx == SHN_COMMON {
                 targets.push((sym.name, None, false));
             } else if global {
@@ -2621,7 +2627,8 @@ impl<'a, 's, 'i> SuiteBuilder<'a, 's, 'i> {
                 let sym_idx = sym_idx as usize;
                 if let Some(sym) = unit.sym_at(sym_idx) {
                     let local_sec = unit.symbol_section(sym_idx);
-                    let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
+                    let global =
+                        !sym.name.is_empty() && (sym.bind != STB_LOCAL || (sym.kind == STT_FUNC && self.defs.get(sym.name).is_some()));
                     if sym.shndx == SHN_COMMON {
                         targets.push((sym.name, None, false));
                     } else if global {
@@ -2670,10 +2677,11 @@ impl<'a, 's, 'i> SuiteBuilder<'a, 's, 'i> {
         targets.clear();
         {
             let unit = &self.units[unit_idx];
+            let defs = &self.defs;
             let _: Result<(), ()> = unit.for_each_section_rela(sec, |rela| {
                 if let Some(sym) = unit.sym_at(rela.sym_idx) {
                     let local_sec = unit.symbol_section(rela.sym_idx);
-                    let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
+                    let global = !sym.name.is_empty() && (sym.bind != STB_LOCAL || (sym.kind == STT_FUNC && defs.get(sym.name).is_some()));
                     if sym.shndx == SHN_COMMON {
                         targets.push((sym.name, None, false));
                     } else if global {
@@ -2688,7 +2696,7 @@ impl<'a, 's, 'i> SuiteBuilder<'a, 's, 'i> {
                 let sym_idx = sym_idx as usize;
                 if let Some(sym) = unit.sym_at(sym_idx) {
                     let local_sec = unit.symbol_section(sym_idx);
-                    let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
+                    let global = !sym.name.is_empty() && (sym.bind != STB_LOCAL || (sym.kind == STT_FUNC && defs.get(sym.name).is_some()));
                     if sym.shndx == SHN_COMMON {
                         targets.push((sym.name, None, false));
                     } else if global {
@@ -2817,7 +2825,7 @@ impl<'a, 's, 'i> SuiteBuilder<'a, 's, 'i> {
             let unit = &self.units[u];
             let Some(sym) = unit.sym_at(sym_idx) else { continue };
             let local = unit.symbol_section(sym_idx);
-            if sym.bind != STB_LOCAL && !sym.name.is_empty() {
+            if !sym.name.is_empty() && (sym.bind != STB_LOCAL || (sym.kind == STT_FUNC && self.defs.get(sym.name).is_some())) {
                 let mut tmp = [0u8; 9];
                 tmp[0..8].copy_from_slice(&addend.to_le_bytes());
                 tmp[8] = b'G';
