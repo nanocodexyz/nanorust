@@ -2617,6 +2617,10 @@ impl<'a> Lower<'a> {
                 callee: nanorust_ir::Callee::Direct(func),
                 ..
             }
+            | InstData::TailCall {
+                callee: nanorust_ir::Callee::Direct(func),
+                ..
+            }
             | InstData::Invoke {
                 callee: nanorust_ir::Callee::Direct(func),
                 ..
@@ -2799,6 +2803,17 @@ impl<'a> Lower<'a> {
         variadic: Option<u32>,
         args: &[Value],
     ) -> Lowered<PRegSet> {
+        self.call_args_for_inner(call_conv, params, variadic, args, false)
+    }
+
+    fn call_args_for_inner(
+        &mut self,
+        call_conv: CallConv,
+        params: &[nanorust_ir::AbiParam],
+        variadic: Option<u32>,
+        args: &[Value],
+        tail: bool,
+    ) -> Lowered<PRegSet> {
         let mut locs = std::mem::take(&mut self.arg_locs);
         let stack_bytes = classify_params_for(self.abi, call_conv, params, variadic, &mut locs)?;
         assert!(args.len() == locs.len());
@@ -2866,7 +2881,7 @@ impl<'a> Lower<'a> {
                         op: MemOp::StrX,
                         rt: Reg::Virtual(hi),
                         offset,
-                        incoming: false,
+                        incoming: tail,
                     });
                     moves.push((int_reg(reg), lo, RegClass::Int));
                     uses.insert(int_preg(reg));
@@ -2895,7 +2910,7 @@ impl<'a> Lower<'a> {
                         op,
                         rt: Reg::Virtual(reg),
                         offset,
-                        incoming: false,
+                        incoming: tail,
                     });
                 }
                 (ArgLoc::StackPair { offset }, Vals::Two(lo, hi)) => {
@@ -2903,19 +2918,21 @@ impl<'a> Lower<'a> {
                         op: MemOp::StrX,
                         rt: Reg::Virtual(lo),
                         offset,
-                        incoming: false,
+                        incoming: tail,
                     });
                     self.push(MInst::ArgMem {
                         op: MemOp::StrX,
                         rt: Reg::Virtual(hi),
                         offset: offset + 8,
-                        incoming: false,
+                        incoming: tail,
                     });
                 }
                 _ => unreachable!("argument shape matches its location"),
             }
         }
-        self.note_outgoing(stack_bytes);
+        if !tail {
+            self.note_outgoing(stack_bytes);
+        }
         for &(dst, src, class) in &moves {
             self.push(MInst::Copy {
                 class,
@@ -3077,10 +3094,48 @@ impl<'a> Lower<'a> {
             self.reachable[target.index()] = false;
         }
         let (target, skip) = self.call_target(callee, args)?;
-        let uses = self.call_args_for(sig.call_conv, &sig.params, None, &args[skip..])?;
+        let uses = self.call_args_for_inner(sig.call_conv, &sig.params, None, &args[skip..], true)?;
         self.push(MInst::TailCall { target, uses });
         self.end();
         Ok(true)
+    }
+
+    pub fn lower_tail_call(&mut self, callee: nanorust_ir::Callee, args: &[Value]) -> Lowered<()> {
+        let sig = self.callee_signature(callee);
+        if sig.call_conv != self.sig.call_conv {
+            return unsupported("tail call across calling conventions");
+        }
+        if sig.variadic.is_some() || self.sig.variadic.is_some() {
+            return unsupported("variadic tail call");
+        }
+        let caller_sret = self.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret));
+        let callee_sret = sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret));
+        if caller_sret != callee_sret {
+            return unsupported("tail call with mismatched sret");
+        }
+        if !self.sig.returns.is_empty() && sig.returns != self.sig.returns {
+            return unsupported("tail call with mismatched return signature");
+        }
+        let mut callee_locs = Vec::new();
+        let callee_stack_bytes = classify_params_for(self.abi, sig.call_conv, &sig.params, None, &mut callee_locs)?;
+        if callee_stack_bytes > 0 {
+            let mut caller_locs = Vec::new();
+            let caller_stack_bytes =
+                classify_params_for(self.abi, self.sig.call_conv, &self.sig.params, self.sig.variadic, &mut caller_locs)?;
+            if callee_stack_bytes > caller_stack_bytes {
+                return unsupported("tail call with more stack arguments than caller");
+            }
+            if callee_locs.iter().any(|loc| matches!(loc, ArgLoc::ByVal { .. }))
+                || caller_locs.iter().any(|loc| matches!(loc, ArgLoc::ByVal { .. }))
+            {
+                return unsupported("tail call with byval stack arguments");
+            }
+        }
+        let (target, skip) = self.call_target(callee, args)?;
+        let uses = self.call_args_for_inner(sig.call_conv, &sig.params, None, &args[skip..], true)?;
+        self.push(MInst::TailCall { target, uses });
+        self.end();
+        Ok(())
     }
 
     pub fn emit_call_with(

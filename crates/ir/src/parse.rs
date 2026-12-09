@@ -1085,6 +1085,10 @@ impl Parser<'_> {
                 let (callee, args, returns) = self.callee(state, module)?;
                 (InstData::Call { callee, args }, returns)
             }
+            "tail_call" => {
+                let (callee, args, _) = self.callee(state, module)?;
+                (InstData::TailCall { callee, args }, vec![])
+            }
             "memcpy" => (InstData::Memcpy { args: self.three(state)? }, vec![]),
             "memmove" => (InstData::Memmove { args: self.three(state)? }, vec![]),
             "memset" => (InstData::Memset { args: self.three(state)? }, vec![]),

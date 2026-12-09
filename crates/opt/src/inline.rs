@@ -33,7 +33,7 @@ pub const CALLER_GROWTH_SLACK: usize = 500;
 fn inst_cost(body: &Body, inst: Inst) -> u32 {
     match body.insts[inst.index()] {
         InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::Jump { .. } => 0,
-        InstData::Call { args, .. } | InstData::Invoke { args, .. } => 3 + args.len() as u32 / 2,
+        InstData::Call { args, .. } | InstData::TailCall { args, .. } | InstData::Invoke { args, .. } => 3 + args.len() as u32 / 2,
         InstData::Switch { table, .. } => 1 + (body.jump_tables[table.index()].cases.len() as u32) / 2,
         InstData::Memcpy { .. } | InstData::Memmove { .. } => 3,
         InstData::Return { .. } => 0,
@@ -380,12 +380,20 @@ fn body_is_nounwind(body: &Body, nounwind: &[bool]) -> bool {
                 InstData::Call {
                     callee: Callee::Direct(func),
                     ..
+                }
+                | InstData::TailCall {
+                    callee: Callee::Direct(func),
+                    ..
                 } => {
                     if !nounwind.get(func.index()).copied().unwrap_or(false) {
                         return false;
                     }
                 }
                 InstData::Call {
+                    callee: Callee::Indirect(_),
+                    ..
+                }
+                | InstData::TailCall {
                     callee: Callee::Indirect(_),
                     ..
                 } => return false,
@@ -432,6 +440,10 @@ pub fn compute_nounwind(module: &Module) -> Vec<bool> {
             for &block in &body.layout {
                 for &inst in &body.blocks[block.index()].insts {
                     if let InstData::Call {
+                        callee: Callee::Direct(target),
+                        ..
+                    }
+                    | InstData::TailCall {
                         callee: Callee::Direct(target),
                         ..
                     }
@@ -587,9 +599,23 @@ pub(crate) fn lower_nounwind_invokes_keep(module: &mut Module) -> (bool, Vec<boo
 fn has_any_call(body: &Body) -> bool {
     for &block in &body.layout {
         for &inst in &body.blocks[block.index()].insts {
-            if matches!(body.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }) {
+            if matches!(
+                body.insts[inst.index()],
+                InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
+            ) {
                 return true;
             }
+        }
+    }
+    false
+}
+
+fn has_tail_call(body: &Body) -> bool {
+    for &block in &body.layout {
+        if let Some(term) = body.terminator(block)
+            && matches!(body.insts[term.index()], InstData::TailCall { .. })
+        {
+            return true;
         }
     }
     false
@@ -598,7 +624,7 @@ fn has_any_call(body: &Body) -> bool {
 fn is_diverging(body: &Body) -> bool {
     for &block in &body.layout {
         if let Some(term) = body.terminator(block)
-            && matches!(body.insts[term.index()], InstData::Return { .. })
+            && matches!(body.insts[term.index()], InstData::Return { .. } | InstData::TailCall { .. })
         {
             return false;
         }
@@ -634,6 +660,10 @@ fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> u32 {
                     callee: Callee::Direct(func),
                     ..
                 }
+                | InstData::TailCall {
+                    callee: Callee::Direct(func),
+                    ..
+                }
                 | InstData::Invoke {
                     callee: Callee::Direct(func),
                     ..
@@ -643,6 +673,10 @@ fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> u32 {
                     }
                 }
                 InstData::Call {
+                    callee: Callee::Indirect(_),
+                    ..
+                }
+                | InstData::TailCall {
                     callee: Callee::Indirect(_),
                     ..
                 }
@@ -928,6 +962,9 @@ fn has_direct_call(body: &Body) -> bool {
                 InstData::Call {
                     callee: Callee::Direct(_),
                     ..
+                } | InstData::TailCall {
+                    callee: Callee::Direct(_),
+                    ..
                 } | InstData::Invoke {
                     callee: Callee::Direct(_),
                     ..
@@ -947,6 +984,9 @@ fn indirect_calls(body: &Body) -> usize {
             if matches!(
                 body.insts[inst.index()],
                 InstData::Call {
+                    callee: Callee::Indirect(_),
+                    ..
+                } | InstData::TailCall {
                     callee: Callee::Indirect(_),
                     ..
                 } | InstData::Invoke {
@@ -1500,7 +1540,10 @@ fn should_inline(
         return false;
     };
     let (caller_function, callee_function) = (module.func(caller), module.func(callee));
-    if callee_function.target_features & !caller_function.target_features != 0 || callee_function.inline == nanorust_ir::InlineHint::Never {
+    if callee_function.target_features & !caller_function.target_features != 0
+        || callee_function.inline == nanorust_ir::InlineHint::Never
+        || has_tail_call(callee_body)
+    {
         return false;
     }
     if callee_function.inline != nanorust_ir::InlineHint::Always && is_diverging(callee_body) {
@@ -1769,6 +1812,10 @@ fn inline_site(
                 callee,
                 args: cloner.list(body, args),
             },
+            InstData::TailCall { callee, args } => InstData::TailCall {
+                callee,
+                args: cloner.list(body, args),
+            },
             InstData::Invoke {
                 callee,
                 args,
@@ -1997,6 +2044,9 @@ pub fn strip_dead_locals(module: &mut Module) {
                     InstData::Call {
                         callee: Callee::Direct(f), ..
                     }
+                    | InstData::TailCall {
+                        callee: Callee::Direct(f), ..
+                    }
                     | InstData::Invoke {
                         callee: Callee::Direct(f), ..
                     }
@@ -2147,7 +2197,7 @@ fn body_fingerprint(function: &nanorust_ir::Function, self_id: FuncId, body: &Bo
                     fnv_mix(&mut h, offset as u64);
                 }
                 InstData::TlsAddr { data } => fnv_mix(&mut h, u64::from(data.0)),
-                InstData::Call { callee, args } => {
+                InstData::Call { callee, args } | InstData::TailCall { callee, args } => {
                     match callee {
                         Callee::Direct(f) => fnv_mix(&mut h, map_f(f)),
                         Callee::Indirect(sig) => fnv_mix(&mut h, u64::from(sig.0) ^ 0x55aa55aa),
@@ -2395,7 +2445,10 @@ fn funcs_structurally_equal(
                 | (InstData::Memset { args: a1 }, InstData::Memset { args: a2 }) => {
                     eq_val(a1[0], a2[0]) && eq_val(a1[1], a2[1]) && eq_val(a1[2], a2[2])
                 }
-                (InstData::Call { callee: c1, args: a1 }, InstData::Call { callee: c2, args: a2 }) => eq_callee(c1, c2) && eq_list(a1, a2),
+                (InstData::Call { callee: c1, args: a1 }, InstData::Call { callee: c2, args: a2 })
+                | (InstData::TailCall { callee: c1, args: a1 }, InstData::TailCall { callee: c2, args: a2 }) => {
+                    eq_callee(c1, c2) && eq_list(a1, a2)
+                }
                 (
                     InstData::Invoke {
                         callee: c1,
@@ -2608,6 +2661,10 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             for inst in &mut body.insts {
                 match inst {
                     InstData::Call {
+                        callee: Callee::Direct(target),
+                        ..
+                    }
+                    | InstData::TailCall {
                         callee: Callee::Direct(target),
                         ..
                     }

@@ -317,7 +317,9 @@ impl Body {
             | InstData::Memmove { args }
             | InstData::Memset { args }
             | InstData::AtomicCas { args, .. } => args.iter().for_each(|value| f(*value)),
-            InstData::Call { args, .. } | InstData::Return { args } => self.list(*args).iter().for_each(|value| f(*value)),
+            InstData::Call { args, .. } | InstData::TailCall { args, .. } | InstData::Return { args } => {
+                self.list(*args).iter().for_each(|value| f(*value))
+            }
             InstData::Invoke { args, normal, cleanup, .. } => {
                 self.list(*args).iter().for_each(|value| f(*value));
                 self.block_call_args(*normal).iter().for_each(|value| f(*value));
@@ -412,7 +414,7 @@ impl Body {
 
     pub fn callee_of(&self, inst: Inst) -> Option<Callee> {
         match self.insts[inst.index()] {
-            InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => Some(callee),
+            InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => Some(callee),
             _ => None,
         }
     }

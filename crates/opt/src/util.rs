@@ -49,7 +49,9 @@ impl Repl {
         Body::map_direct_args(&mut data, |value| self.get(value));
         body.insts[inst.index()] = data;
         match data {
-            InstData::Call { args, .. } | InstData::Return { args } => self.rewrite_list(body, args.range()),
+            InstData::Call { args, .. } | InstData::TailCall { args, .. } | InstData::Return { args } => {
+                self.rewrite_list(body, args.range())
+            }
             InstData::Invoke { args, .. } | InstData::X86 { args, .. } | InstData::Arm { args, .. } => {
                 self.rewrite_list(body, args.range())
             }

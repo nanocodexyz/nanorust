@@ -1446,7 +1446,7 @@ fn remap_body_ids(body: &mut Body, func_map: &[FuncId], data_map: &[DataId], sig
         match inst {
             InstData::FuncAddr { func } => *func = func_map[func.index()],
             InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = data_map[data.index()],
-            InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+            InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
                 Callee::Direct(func) => *func = func_map[func.index()],
                 Callee::Indirect(sig) => *sig = sig_map[sig.index()],
             },
@@ -2228,6 +2228,10 @@ fn ensure_lowered_for_const_eval(
     let mut callees: Vec<FuncId> = Vec::new();
     for inst in &body.insts {
         if let nanorust_ir::InstData::Call {
+            callee: nanorust_ir::Callee::Direct(target),
+            ..
+        }
+        | nanorust_ir::InstData::TailCall {
             callee: nanorust_ir::Callee::Direct(target),
             ..
         } = *inst

@@ -226,7 +226,7 @@ impl GvnScratch {
                         let size = iconst_of(body, args[2]).and_then(|len| u32::try_from(len).ok()).unwrap_or(u32::MAX);
                         self.mod_stores.push(Loc { root, offset, size });
                     }
-                    InstData::Call { .. } | InstData::Invoke { .. } => {
+                    InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
                         if !is_readonly_call(module, readonly, data) {
                             calls = true;
                         }
@@ -1004,7 +1004,7 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                             }
                         }
                     }
-                    InstData::Call { .. } | InstData::Invoke { .. } => {
+                    InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
                         block_had_trap = true;
                         if !is_readonly_call(module, readonly, data) {
                             block_had_call = true;

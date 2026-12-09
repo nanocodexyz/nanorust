@@ -492,6 +492,7 @@ pub fn run(body: &mut Body) -> bool {
                 | InstData::Memcpy { .. }
                 | InstData::Memmove { .. }
                 | InstData::Call { .. }
+                | InstData::TailCall { .. }
                 | InstData::Invoke { .. }
                 | InstData::AtomicLoad { .. }
                 | InstData::AtomicStore { .. }

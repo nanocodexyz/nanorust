@@ -234,7 +234,9 @@ pub(crate) fn print_inst(out: &mut String, body: &Body, inst: Inst) {
         InstData::FuncAddr { func } => write!(out, "{name} {func}"),
         InstData::DataAddr { data, offset } => write!(out, "{name} {data} + {offset}"),
         InstData::TlsAddr { data } => write!(out, "{name} {data}"),
-        InstData::Call { callee, args } => write!(out, "{name} {}", callee_text(body, callee, args)),
+        InstData::Call { callee, args } | InstData::TailCall { callee, args } => {
+            write!(out, "{name} {}", callee_text(body, callee, args))
+        }
         InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
             write!(out, "{name} {}, {}, {}", args[0], args[1], args[2])
         }

@@ -608,6 +608,10 @@ pub(crate) fn escapes_with_owners_nc(
                 InstData::Call {
                     callee: nanorust_ir::Callee::Direct(func),
                     args,
+                }
+                | InstData::TailCall {
+                    callee: nanorust_ir::Callee::Direct(func),
+                    args,
                 } => {
                     let mask = nocapture.get(func.index()).copied().unwrap_or(0);
                     for (arg_idx, &arg) in body.list(args).iter().enumerate() {
@@ -955,6 +959,10 @@ pub fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> b
         InstData::Call {
             callee: nanorust_ir::Callee::Direct(f),
             ..
+        }
+        | InstData::TailCall {
+            callee: nanorust_ir::Callee::Direct(f),
+            ..
         } => {
             if let Some(&flag) = readonly.get(f.index()) {
                 return flag;
@@ -1110,7 +1118,7 @@ pub fn compute_readonly(module: &Module) -> Vec<bool> {
                             break 'blocks;
                         }
                     }
-                    InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
                         nanorust_ir::Callee::Direct(cid) => {
                             if cid.index() != idx {
                                 edges.push(cid.0);
@@ -1317,6 +1325,10 @@ pub fn compute_nocapture(module: &Module) -> Vec<u64> {
                         }
                     }
                     InstData::Call {
+                        callee: nanorust_ir::Callee::Direct(cid),
+                        args,
+                    }
+                    | InstData::TailCall {
                         callee: nanorust_ir::Callee::Direct(cid),
                         args,
                     }

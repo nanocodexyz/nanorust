@@ -670,6 +670,10 @@ pub(crate) fn rewrite_body_symbols(body: &mut Body, func_alias: &[FuncId], data_
                     callee: Callee::Direct(func),
                     ..
                 }
+                | InstData::TailCall {
+                    callee: Callee::Direct(func),
+                    ..
+                }
                 | InstData::Invoke {
                     callee: Callee::Direct(func),
                     ..

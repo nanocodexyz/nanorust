@@ -529,6 +529,11 @@ impl Writer {
                 self.uv(op as u64);
                 self.list(args);
             }
+            InstData::TailCall { callee, args } => {
+                self.u8(40);
+                self.callee_remapped(callee, sig_remap);
+                self.list(args);
+            }
         }
     }
 
@@ -1101,6 +1106,10 @@ impl<'a> Reader<'a> {
             },
             39 => InstData::Arm {
                 op: self.named(ArmOp::ALL, "arm op")?,
+                args: self.list()?,
+            },
+            40 => InstData::TailCall {
+                callee: self.callee()?,
                 args: self.list()?,
             },
             other => return Err(format!("LTO image bad inst tag {other}")),

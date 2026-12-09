@@ -138,6 +138,10 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
                         callee: nanorust_ir::Callee::Direct(func),
                         ..
                     }
+                    | InstData::TailCall {
+                        callee: nanorust_ir::Callee::Direct(func),
+                        ..
+                    }
                     | InstData::Invoke {
                         callee: nanorust_ir::Callee::Direct(func),
                         ..
@@ -162,7 +166,7 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
                 let Some(term) = body.terminator(block) else {
                     continue;
                 };
-                if matches!(body.insts[term.index()], InstData::Return { .. }) {
+                if matches!(body.insts[term.index()], InstData::Return { .. } | InstData::TailCall { .. }) {
                     continue;
                 }
                 let mut has_succ = false;
@@ -1608,6 +1612,7 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                 body.insts[inst.index()] = data;
                 let list_range = match data {
                     InstData::Call { args, .. }
+                    | InstData::TailCall { args, .. }
                     | InstData::Invoke { args, .. }
                     | InstData::Return { args }
                     | InstData::Arm { args, .. }

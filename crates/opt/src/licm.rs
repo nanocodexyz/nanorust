@@ -503,6 +503,7 @@ fn collect_dom_derefs(
         for &inst in body.blocks[parent.index()].insts.iter().rev() {
             match body.insts[inst.index()] {
                 InstData::Call { .. }
+                | InstData::TailCall { .. }
                 | InstData::Invoke { .. }
                 | InstData::AtomicLoad { .. }
                 | InstData::AtomicStore { .. }
@@ -577,7 +578,7 @@ fn loop_writes(module: &Module, body: &Body, lp: &Loop, readonly: &[bool]) -> Wr
                 InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
                     writes.locs.push(mem_span(body, args[0], args[2]));
                 }
-                InstData::Call { .. } | InstData::Invoke { .. } => {
+                InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
                     if !is_readonly_call(module, readonly, data) {
                         writes.calls = true;
                     }
@@ -967,7 +968,7 @@ fn promote(body: &mut Body, memory: &Memory, lp: &Loop, in_loop: &[bool], pre: B
                     memops.push((mem_span(body, args[0], args[2]), None));
                     continue;
                 }
-                InstData::Call { .. } => {
+                InstData::Call { .. } | InstData::TailCall { .. } => {
                     has_calls = true;
                     continue;
                 }
@@ -1359,7 +1360,7 @@ fn forward_loop_loads(
                         args[0],
                     ));
                 }
-                InstData::Call { .. } | InstData::Invoke { .. } => {
+                InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
                     if !is_readonly_call(module, readonly, body.insts[inst.index()]) {
                         has_calls = true;
                     }
@@ -1388,7 +1389,7 @@ fn forward_loop_loads(
     let header_has_mem_write = header_insts.iter().any(|i| {
         matches!(
             body.insts[i.index()],
-            InstData::Store { .. } | InstData::Call { .. } | InstData::Invoke { .. }
+            InstData::Store { .. } | InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
         )
     });
     let mut scan_blocks: Vec<Block> = Vec::with_capacity(2);
@@ -1504,7 +1505,10 @@ fn forward_loop_loads(
                 pairs.push((old_val, phi));
                 promoted.push((loc, ty, phi));
             }
-            if matches!(data, InstData::Store { .. } | InstData::Call { .. } | InstData::Invoke { .. }) {
+            if matches!(
+                data,
+                InstData::Store { .. } | InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
+            ) {
                 break;
             }
             if can_trap(body, &data) {

@@ -1,0 +1,117 @@
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+sig0 = c (i64, i64, ptr, i64) -> (i64)
+
+func f0 "bump" import default c (ptr, ptr) -> ()
+
+; CHECK: file format elf64-x86-64
+; CHECK-LABEL: <done>:
+; CHECK: retq
+func f1 "done" export default c (i64) -> (i64) {
+block0(v0: i64):
+    return v0
+}
+
+; CHECK-LABEL: <direct_framed_escaped>:
+; CHECK: callq
+; CHECK: addq $0x10, %rsp
+; CHECK-NEXT: popq %rbx
+; CHECK-NEXT: jmp
+; CHECK: addq $0x10, %rsp
+; CHECK-NEXT: popq %rbx
+; CHECK-NEXT: jmp
+; CHECK-NOT: retq
+func f2 "direct_framed_escaped" export default c (i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    store v0, [v1 + 0] align 8
+    call f0(v1, v1)
+    v2 = load.i64 [v1 + 0] align 8
+    v3 = iconst.i64 0
+    v4 = icmp eq v2, v3
+    brif v4, block1, block2
+block1:
+    tail_call f1(v2)
+block2:
+    v5 = iconst.i64 1
+    v6 = isub.i64 v2, v5
+    tail_call f2(v6)
+}
+
+; CHECK-LABEL: <indirect_framed_escaped>:
+; CHECK: callq
+; CHECK: movq {{.*}}, %r10
+; CHECK: addq $0x28, %rsp
+; CHECK-NEXT: jmpq *%r10
+; CHECK-NOT: retq
+func f3 "indirect_framed_escaped" export default c (i64, i64, ptr, i64, ptr) -> (i64) {
+    ss0 = slot 8 align 8
+    ss1 = slot 8 align 8
+block0(v0: i64, v1: i64, v2: ptr, v3: i64, v4: ptr):
+    v5 = stack_addr ss0 + 0
+    v6 = stack_addr ss1 + 0
+    store v0, [v5 + 0] align 8
+    store v1, [v6 + 0] align 8
+    call f0(v5, v6)
+    v7 = load.i64 [v5 + 0] align 8
+    v8 = load.i64 [v6 + 0] align 8
+    tail_call sig0 v4(v7, v8, v2, v3)
+}
+
+; CHECK-LABEL: <indirect_realigned>:
+; CHECK: pushq %rbp
+; CHECK: andq $-0x40, %rsp
+; CHECK: callq
+; CHECK: movq {{.*}}, %r10
+; CHECK: movq %rbp, %rsp
+; CHECK-NEXT: popq %rbp
+; CHECK-NEXT: jmpq *%r10
+; CHECK-NOT: retq
+func f4 "indirect_realigned" export default c (i64, i64, ptr, i64, ptr) -> (i64) {
+    ss0 = slot 64 align 64
+block0(v0: i64, v1: i64, v2: ptr, v3: i64, v4: ptr):
+    v5 = stack_addr ss0 + 0
+    store v0, [v5 + 0] align 8
+    call f0(v5, v5)
+    v6 = load.i64 [v5 + 0] align 8
+    tail_call sig0 v4(v6, v1, v2, v3)
+}
+
+; CHECK-LABEL: <leaf_with_slot>:
+; CHECK: pushq %rax
+; CHECK: movq %r8, %r10
+; CHECK-NEXT: addq $0x8, %rsp
+; CHECK-NEXT: jmpq *%r10
+; CHECK-NOT: retq
+func f5 "leaf_with_slot" export default c (i64, i64, ptr, i64, ptr) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64, v1: i64, v2: ptr, v3: i64, v4: ptr):
+    v5 = stack_addr ss0 + 0
+    store v0, [v5 + 0] align 8
+    v6 = load.i64 [v5 + 0] align 8
+    tail_call sig0 v4(v6, v1, v2, v3)
+}
+
+; CHECK-LABEL: <direct_stack_args>:
+; CHECK: callq
+; CHECK: movq {{.*}}, 0x60(%rsp)
+; CHECK: movq {{.*}}, 0x68(%rsp)
+; CHECK: movq {{.*}}, 0x70(%rsp)
+; CHECK: movq {{.*}}, 0x78(%rsp)
+; CHECK: addq $0x48, %rsp
+; CHECK-NEXT: popq %r12
+; CHECK-NEXT: popq %rbx
+; CHECK-NEXT: jmp
+; CHECK-NOT: retq
+func f6 "direct_stack_args" export default c (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64):
+    v10 = stack_addr ss0 + 0
+    store v8, [v10 + 0] align 8
+    call f0(v10, v10)
+    v11 = load.i64 [v10 + 0] align 8
+    v12 = iadd.i64 v11, v9
+    tail_call f6(v0, v1, v2, v3, v4, v5, v6, v7, v11, v12)
+}

@@ -1717,6 +1717,10 @@ fn encode_ir_record(
                     callee: nanorust_ir::Callee::Direct(func),
                     ..
                 }
+                | nanorust_ir::InstData::TailCall {
+                    callee: nanorust_ir::Callee::Direct(func),
+                    ..
+                }
                 | nanorust_ir::InstData::Invoke {
                     callee: nanorust_ir::Callee::Direct(func),
                     ..
@@ -1724,6 +1728,10 @@ fn encode_ir_record(
                     *func = cx.intern_func(*func)?;
                 }
                 nanorust_ir::InstData::Call {
+                    callee: nanorust_ir::Callee::Indirect(sig),
+                    ..
+                }
+                | nanorust_ir::InstData::TailCall {
                     callee: nanorust_ir::Callee::Indirect(sig),
                     ..
                 }

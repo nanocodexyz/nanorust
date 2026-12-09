@@ -304,6 +304,10 @@ fn references(module: &Module, name: &str) -> bool {
                         callee: nanorust_ir::Callee::Direct(_),
                         ..
                     }
+                    | InstData::TailCall {
+                        callee: nanorust_ir::Callee::Direct(_),
+                        ..
+                    }
                     | InstData::Invoke {
                         callee: nanorust_ir::Callee::Direct(_),
                         ..

@@ -617,6 +617,22 @@ impl FunctionBuilder {
         out.extend_from_slice(self.body.inst_results(inst));
     }
 
+    pub fn tail_call(&mut self, func: FuncId, args: &[Value]) {
+        self.tail_call_with(Callee::Direct(func), args);
+    }
+
+    pub fn tail_call_indirect(&mut self, sig: SigId, callee: Value, args: &[Value]) {
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(callee);
+        all.extend_from_slice(args);
+        self.tail_call_with(Callee::Indirect(sig), &all);
+    }
+
+    pub fn tail_call_with(&mut self, callee: Callee, args: &[Value]) {
+        let args = self.body.make_list(args);
+        self.ins(InstData::TailCall { callee, args }, &[]);
+    }
+
     pub fn invoke(
         &mut self,
         callee: Callee,

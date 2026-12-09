@@ -1123,6 +1123,12 @@ impl Folder<'_> {
                 }
                 Action::Keep
             }
+            InstData::TailCall { callee, args } => {
+                if let Some((func, rest)) = self.devirtualize(body, callee, args) {
+                    return self.mutate(body, inst, InstData::TailCall { callee: func, args: rest });
+                }
+                Action::Keep
+            }
             InstData::Invoke {
                 callee,
                 args,

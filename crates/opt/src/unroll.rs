@@ -140,6 +140,7 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
             !matches!(
                 body.insts[inst.index()],
                 InstData::Call { .. }
+                    | InstData::TailCall { .. }
                     | InstData::Invoke { .. }
                     | InstData::AtomicLoad { .. }
                     | InstData::AtomicStore { .. }
@@ -1183,6 +1184,13 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
             InstData::Call { callee, args } => {
                 let values: Vec<Value> = body.list(args).iter().map(|value| map(*value)).collect();
                 InstData::Call {
+                    callee,
+                    args: body.make_list(&values),
+                }
+            }
+            InstData::TailCall { callee, args } => {
+                let values: Vec<Value> = body.list(args).iter().map(|value| map(*value)).collect();
+                InstData::TailCall {
                     callee,
                     args: body.make_list(&values),
                 }

@@ -603,6 +603,7 @@ fn check_align(addr: u64, align: u32) -> Result<(), Trap> {
 enum Flow {
     Next(Block, Vec<u128>),
     Return(Vec<u128>),
+    TailCall(Callee, Vec<u128>),
 }
 
 impl<'m, H: Host> Interp<'m, H> {
@@ -672,45 +673,92 @@ impl<'m, H: Host> Interp<'m, H> {
         self.call(func, args)
     }
 
-    pub fn call(&mut self, func: FuncId, args: &[u128]) -> Result<Vec<u128>, Trap> {
-        let function = self.module.func(func);
-        if args.len() != function.sig.params.len() {
-            return Err(Trap::SignatureMismatch {
-                name: function.name.clone(),
-            });
-        }
-        let Some(body) = &function.body else {
-            assert!(function.linkage == Linkage::Import, "function without body must be an import");
-            let results = self.host.call(&mut self.memory, &function.name, args)?;
-            if results.len() != function.sig.returns.len() {
+    pub fn call(&mut self, mut func: FuncId, args: &[u128]) -> Result<Vec<u128>, Trap> {
+        let mut cur_args = args.to_vec();
+        let mut entered = false;
+        loop {
+            let function = self.module.func(func);
+            if cur_args.len() != function.sig.params.len() {
+                if entered {
+                    self.depth -= 1;
+                }
                 return Err(Trap::SignatureMismatch {
                     name: function.name.clone(),
                 });
             }
-            let masked = results
-                .iter()
-                .zip(&function.sig.returns)
-                .map(|(value, param)| value & param.ty.mask())
-                .collect();
-            return Ok(masked);
-        };
-        if self.depth >= CALL_DEPTH_MAX {
-            return Err(Trap::StackOverflow);
+            let Some(body) = &function.body else {
+                assert!(function.linkage == Linkage::Import, "function without body must be an import");
+                let results = self.host.call(&mut self.memory, &function.name, &cur_args);
+                if entered {
+                    self.depth -= 1;
+                }
+                let results = results?;
+                if results.len() != function.sig.returns.len() {
+                    return Err(Trap::SignatureMismatch {
+                        name: function.name.clone(),
+                    });
+                }
+                let masked = results
+                    .iter()
+                    .zip(&function.sig.returns)
+                    .map(|(value, param)| value & param.ty.mask())
+                    .collect();
+                return Ok(masked);
+            };
+            if !entered {
+                if self.depth >= CALL_DEPTH_MAX {
+                    return Err(Trap::StackOverflow);
+                }
+                self.depth += 1;
+                entered = true;
+            }
+            let mut slots = Vec::with_capacity(body.slots.len());
+            for slot in &body.slots {
+                match self.memory.alloc(u64::from(slot.size), u64::from(slot.align), RegionKind::Stack) {
+                    Ok(addr) => slots.push(addr),
+                    Err(err) => {
+                        for addr in slots {
+                            self.memory.free(addr, RegionKind::Stack).expect("stack slot freed once");
+                        }
+                        self.depth -= 1;
+                        return Err(err);
+                    }
+                }
+            }
+            let outcome = self.run_body(func, &slots, &cur_args);
+            for addr in slots {
+                self.memory.free(addr, RegionKind::Stack).expect("stack slot freed once");
+            }
+            match outcome {
+                Ok(Flow::Return(results)) => {
+                    self.depth -= 1;
+                    return Ok(results);
+                }
+                Ok(Flow::TailCall(callee, next_args)) => match callee {
+                    Callee::Direct(next_func) => {
+                        func = next_func;
+                        cur_args = next_args;
+                    }
+                    Callee::Indirect(_) => {
+                        let addr = next_args[0] as u64;
+                        let Some(next_func) = self.addr_funcs.get(&addr).copied() else {
+                            self.depth -= 1;
+                            return Err(Trap::NotAFunction { addr });
+                        };
+                        func = next_func;
+                        cur_args = next_args[1..].to_vec();
+                    }
+                },
+                Ok(Flow::Next(_, _)) => unreachable!("run_body never returns Flow::Next"),
+                Err(err) => {
+                    self.depth -= 1;
+                    return Err(err);
+                }
+            }
         }
-        self.depth += 1;
-        let mut slots = Vec::with_capacity(body.slots.len());
-        for slot in &body.slots {
-            slots.push(self.memory.alloc(u64::from(slot.size), u64::from(slot.align), RegionKind::Stack)?);
-        }
-        let result = self.run_body(func, &slots, args);
-        for addr in slots {
-            self.memory.free(addr, RegionKind::Stack).expect("stack slot freed once");
-        }
-        self.depth -= 1;
-        result
     }
 
-    fn run_body(&mut self, func: FuncId, slots: &[u64], args: &[u128]) -> Result<Vec<u128>, Trap> {
+    fn run_body(&mut self, func: FuncId, slots: &[u64], args: &[u128]) -> Result<Flow, Trap> {
         let module = self.module;
         let body = module.func(func).body.as_ref().expect("body");
         let mut values: Vec<u128> = vec![0; body.values.len()];
@@ -808,6 +856,10 @@ impl<'m, H: Host> Interp<'m, H> {
                         for (value, r) in results.iter().zip(returned) {
                             values[value.index()] = r;
                         }
+                    }
+                    InstData::TailCall { callee, args } => {
+                        let list: Vec<u128> = body.list(args).iter().map(|value| get(&values, *value)).collect();
+                        flow = Some(Flow::TailCall(callee, list));
                     }
                     InstData::Memcpy { args } | InstData::Memmove { args } => {
                         let (dst, src, len) = (
@@ -967,7 +1019,8 @@ impl<'m, H: Host> Interp<'m, H> {
                     block = next;
                     incoming = args;
                 }
-                Flow::Return(results) => return Ok(results),
+                Flow::Return(results) => return Ok(Flow::Return(results)),
+                Flow::TailCall(callee, args) => return Ok(Flow::TailCall(callee, args)),
             }
         }
     }

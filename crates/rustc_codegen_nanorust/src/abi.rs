@@ -751,6 +751,27 @@ pub fn lower_return(fx: &mut FunctionCx<'_, '_>) -> R<()> {
     Ok(())
 }
 
+fn value_is_local_stack(body: &nanorust_ir::Body, value: Value) -> bool {
+    let mut cur = body.resolve(value);
+    for _ in 0..16 {
+        let nanorust_ir::ValueDef::Result(inst, _) = body.values[cur.index()].def else {
+            return false;
+        };
+        match body.insts[inst.index()] {
+            nanorust_ir::InstData::StackAddr { .. } => return true,
+            nanorust_ir::InstData::Binary {
+                op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub,
+                args: [base, _],
+            } => {
+                cur = body.resolve(base);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_arg_values<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
     value: CValue<'tcx>,
@@ -758,6 +779,7 @@ fn push_arg_values<'tcx>(
     a64_state: &mut A64ArgState,
     variadic_anon: bool,
     owned: bool,
+    is_tail: bool,
     out: &mut Vec<Value>,
 ) -> R<()> {
     match &arg.mode {
@@ -815,8 +837,14 @@ fn push_arg_values<'tcx>(
         PassMode::Indirect { .. } => {
             a64_state.advance_non_cast(fx.tcx, arg, variadic_anon)?;
             if owned && let CValueInner::Ref(ptr, None) = value.inner {
+                if is_tail && value_is_local_stack(&fx.b.body, ptr) {
+                    return unsupported("tail call with indirect argument in caller stack frame");
+                }
                 out.push(ptr);
                 return Ok(());
+            }
+            if is_tail {
+                return unsupported("tail call with indirect argument in caller stack frame");
             }
             let place = CPlace::new_stack_slot(fx, value.layout)?;
             place.write_cvalue(fx, value)?;
@@ -867,6 +895,15 @@ fn return_types_inline(params: &[AbiParam]) -> ([Type; 4], usize, Option<Vec<Typ
     }
 }
 
+pub fn lower_tail_call<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    source_info: mir::SourceInfo,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+) -> R<()> {
+    lower_call_inner(fx, source_info, func, args, Place::return_place(), None, true)
+}
+
 pub fn lower_call<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
     source_info: mir::SourceInfo,
@@ -874,6 +911,18 @@ pub fn lower_call<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
     destination: Place<'tcx>,
     target: Option<Block>,
+) -> R<()> {
+    lower_call_inner(fx, source_info, func, args, destination, target, false)
+}
+
+fn lower_call_inner<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    source_info: mir::SourceInfo,
+    func: &Operand<'tcx>,
+    args: &[Spanned<Operand<'tcx>>],
+    destination: Place<'tcx>,
+    target: Option<Block>,
+    is_tail: bool,
 ) -> R<()> {
     let (callee_value, fn_ty) = match func {
         Operand::Constant(constant) if matches!(constant.const_.ty().kind(), ty::FnDef(..)) => {
@@ -892,31 +941,58 @@ pub fn lower_call<'tcx>(
         };
         let instance = fx.mcx.expect_resolve(def_id, fn_args, source_info.span);
         match instance.def {
-            InstanceKind::Intrinsic(_) => match crate::intrinsics::lower_intrinsic(fx, instance, args, dest, target, source_info)? {
-                None => return Ok(()),
-                Some(fallback) => {
-                    let (c_variadic, is_rust_call, fixed) = fx.mcx.fn_sig_info(def_id);
-                    let extra = if c_variadic && args.len() > fixed {
-                        let extra: Vec<Ty<'tcx>> = args[fixed..]
-                            .iter()
-                            .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
-                            .collect();
-                        fx.tcx.mk_type_list(&extra)
-                    } else {
-                        ty::List::empty()
-                    };
-                    (Some(fallback), is_rust_call, extra, None)
+            InstanceKind::Intrinsic(_) => {
+                let intrinsic_target = if is_tail { Some(fx.b.create_block()) } else { target };
+                let saved_block = if is_tail { fx.b.current_block() } else { None };
+                match crate::intrinsics::lower_intrinsic(fx, instance, args, dest, intrinsic_target, source_info)? {
+                    None => {
+                        if let Some(next) = intrinsic_target
+                            && is_tail
+                        {
+                            fx.b.switch_to_block(next);
+                            return lower_return(fx);
+                        }
+                        return Ok(());
+                    }
+                    Some(fallback) => {
+                        if let Some(next) = intrinsic_target
+                            && is_tail
+                        {
+                            fx.b.switch_to_block(next);
+                            fx.b.unreachable();
+                            if let Some(cur) = saved_block {
+                                fx.b.switch_to_block(cur);
+                            }
+                        }
+                        let (c_variadic, is_rust_call, fixed) = fx.mcx.fn_sig_info(def_id);
+                        let extra = if c_variadic && args.len() > fixed {
+                            let extra: Vec<Ty<'tcx>> = args[fixed..]
+                                .iter()
+                                .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
+                                .collect();
+                            fx.tcx.mk_type_list(&extra)
+                        } else {
+                            ty::List::empty()
+                        };
+                        (Some(fallback), is_rust_call, extra, None)
+                    }
                 }
-            },
+            }
             InstanceKind::LlvmIntrinsic(_) => {
                 let name = fx.mcx.symbol_name_str(instance);
                 if crate::simd::lower_llvm_intrinsic(fx, name, args, dest)? {
+                    if is_tail {
+                        return lower_return(fx);
+                    }
                     finish_call(fx, target);
                     return Ok(());
                 }
                 return unsupported(format!("LLVM intrinsic {name}"));
             }
             InstanceKind::Shim(ShimKind::DropGlue(_, None)) => {
+                if is_tail {
+                    return lower_return(fx);
+                }
                 finish_call(fx, target);
                 return Ok(());
             }
@@ -1093,6 +1169,29 @@ pub fn lower_call<'tcx>(
         }
     };
     let ret_abi = &fn_abi.ret;
+    if is_tail {
+        if fn_abi.c_variadic {
+            fx.call_values = values;
+            return unsupported("variadic tail call");
+        }
+        let caller_sig = &fx.mcx.module.func(fx.func_id).sig;
+        let callee_sig = match callee {
+            Callee::Direct(func) => &fx.mcx.module.func(func).sig,
+            Callee::Indirect(sig_id) => fx.mcx.module.sig(sig_id),
+        };
+        if caller_sig.call_conv != callee_sig.call_conv {
+            fx.call_values = values;
+            return unsupported("tail call across calling conventions");
+        }
+        if caller_sig.returns != callee_sig.returns {
+            fx.call_values = values;
+            return unsupported("tail call with mismatched return ABI");
+        }
+        if matches!(fx.fn_abi.ret.mode, PassMode::Indirect { .. }) != matches!(ret_abi.mode, PassMode::Indirect { .. }) {
+            fx.call_values = values;
+            return unsupported("tail call with mismatched sret");
+        }
+    }
     let mut call_args = std::mem::take(&mut fx.call_args);
     call_args.clear();
     if let Some(pointer) = pointer {
@@ -1115,6 +1214,11 @@ pub fn lower_call<'tcx>(
                 ptr
             }
             _ => {
+                if is_tail {
+                    fx.call_values = values;
+                    fx.call_args = call_args;
+                    return unsupported("tail call with indirect return temp");
+                }
                 let temp = match CPlace::new_stack_slot(fx, ret_abi.layout) {
                     Ok(t) => t,
                     Err(e) => {
@@ -1146,13 +1250,27 @@ pub fn lower_call<'tcx>(
             call_args.push(data);
             continue;
         }
-        if let Err(e) = push_arg_values(fx, value, &fn_abi.args[index], &mut a64_state, variadic_anon, owned, &mut call_args) {
+        if let Err(e) = push_arg_values(
+            fx,
+            value,
+            &fn_abi.args[index],
+            &mut a64_state,
+            variadic_anon,
+            owned,
+            is_tail,
+            &mut call_args,
+        ) {
             fx.call_values = values;
             fx.call_args = call_args;
             return Err(e);
         }
     }
     fx.call_values = values;
+    if is_tail {
+        fx.b.tail_call_with(callee, &call_args);
+        fx.call_args = call_args;
+        return Ok(());
+    }
     let ret_slice: &[Type] = match &ret_heap {
         Some(v) => v.as_slice(),
         None => &ret_inline[..ret_len],
@@ -1276,7 +1394,7 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
             let mut call_args = std::mem::take(&mut fx.call_args);
             call_args.clear();
             let mut a64_state = A64ArgState::new(fx.tcx);
-            if let Err(e) = push_arg_values(fx, reference, &fn_abi.args[0], &mut a64_state, false, true, &mut call_args) {
+            if let Err(e) = push_arg_values(fx, reference, &fn_abi.args[0], &mut a64_state, false, true, false, &mut call_args) {
                 fx.call_args = call_args;
                 return Err(e);
             }
@@ -1288,7 +1406,7 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
                         return Err(e);
                     }
                 };
-                if let Err(e) = push_arg_values(fx, location, &fn_abi.args[1], &mut a64_state, false, false, &mut call_args) {
+                if let Err(e) = push_arg_values(fx, location, &fn_abi.args[1], &mut a64_state, false, false, false, &mut call_args) {
                     fx.call_args = call_args;
                     return Err(e);
                 }

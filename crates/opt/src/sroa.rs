@@ -1180,7 +1180,7 @@ fn cleanup_reaches_return(body: &Body, start: Block) -> bool {
     seen[start.index()] = true;
     while let Some(b) = stack.pop() {
         if let Some(term) = body.terminator(b) {
-            if matches!(body.insts[term.index()], InstData::Return { .. }) {
+            if matches!(body.insts[term.index()], InstData::Return { .. } | InstData::TailCall { .. }) {
                 return true;
             }
             crate::cfg::for_each_successor(body, term, |call| {

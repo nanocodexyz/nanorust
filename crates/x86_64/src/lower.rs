@@ -977,6 +977,7 @@ impl<'a> Lower<'a> {
                 if matches!(
                     body.insts[inst.index()],
                     InstData::Call { .. }
+                        | InstData::TailCall { .. }
                         | InstData::Invoke { .. }
                         | InstData::Memcpy { .. }
                         | InstData::Memmove { .. }
@@ -3412,6 +3413,10 @@ impl<'a> Lower<'a> {
         }
         data.insts.iter().any(|&inst| match self.body.insts[inst.index()] {
             InstData::Call {
+                callee: Callee::Direct(func),
+                ..
+            }
+            | InstData::TailCall {
                 callee: Callee::Direct(func),
                 ..
             }

@@ -67,7 +67,7 @@ fn remap_body(body: &mut Body, funcs: &[FuncId], datas: &[DataId], sigs: &[SigId
         match inst {
             InstData::FuncAddr { func } => *func = funcs[func.index()],
             InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = datas[data.index()],
-            InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => {
+            InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
                 *callee = match *callee {
                     Callee::Direct(func) => Callee::Direct(funcs[func.index()]),
                     Callee::Indirect(sig) => Callee::Indirect(sigs[sig.index()]),

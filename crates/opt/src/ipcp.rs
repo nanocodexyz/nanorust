@@ -110,7 +110,9 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
         for &block in &body.layout {
             for &inst in &body.blocks[block.index()].insts {
                 let (callee, args_list) = match body.insts[inst.index()] {
-                    InstData::Call { callee, args } | InstData::Invoke { callee, args, .. } => (callee, args),
+                    InstData::Call { callee, args } | InstData::TailCall { callee, args } | InstData::Invoke { callee, args, .. } => {
+                        (callee, args)
+                    }
                     _ => continue,
                 };
                 let Callee::Direct(target) = callee else { continue };
@@ -203,18 +205,25 @@ fn propagate_returns(module: &mut Module, dirty: &mut [bool]) -> bool {
         let mut has_ret = false;
         for &block in &body.layout {
             let Some(term) = body.terminator(block) else { continue };
-            if let InstData::Return { args } = body.insts[term.index()] {
-                has_ret = true;
-                let vals = body.list(args);
-                if vals.len() != nret {
+            match body.insts[term.index()] {
+                InstData::Return { args } => {
+                    has_ret = true;
+                    let vals = body.list(args);
+                    if vals.len() != nret {
+                        states.fill(Lattice::Varying);
+                        break;
+                    }
+                    for (slot, &v) in states.iter_mut().zip(vals) {
+                        if *slot != Lattice::Varying {
+                            slot.meet(const_of(body, v));
+                        }
+                    }
+                }
+                InstData::TailCall { .. } => {
                     states.fill(Lattice::Varying);
                     break;
                 }
-                for (slot, &v) in states.iter_mut().zip(vals) {
-                    if *slot != Lattice::Varying {
-                        slot.meet(const_of(body, v));
-                    }
-                }
+                _ => {}
             }
         }
         if !has_ret || !states.iter().any(|s| matches!(s, Lattice::Const(_))) {

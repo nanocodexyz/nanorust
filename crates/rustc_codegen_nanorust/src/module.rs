@@ -1002,6 +1002,10 @@ impl<'tcx> ModuleCx<'tcx> {
                     callee: nanorust_ir::Callee::Direct(id),
                     ..
                 }
+                | nanorust_ir::InstData::TailCall {
+                    callee: nanorust_ir::Callee::Direct(id),
+                    ..
+                }
                 | nanorust_ir::InstData::Invoke {
                     callee: nanorust_ir::Callee::Direct(id),
                     ..
@@ -1019,6 +1023,10 @@ impl<'tcx> ModuleCx<'tcx> {
                     }
                 }
                 nanorust_ir::InstData::Call {
+                    callee: nanorust_ir::Callee::Indirect(sig_id),
+                    ..
+                }
+                | nanorust_ir::InstData::TailCall {
                     callee: nanorust_ir::Callee::Indirect(sig_id),
                     ..
                 }
@@ -2143,6 +2151,10 @@ pub(crate) fn remap_body_ids(body: &mut nanorust_ir::Body, func_map: &[FuncId], 
                 callee: nanorust_ir::Callee::Direct(func),
                 ..
             }
+            | nanorust_ir::InstData::TailCall {
+                callee: nanorust_ir::Callee::Direct(func),
+                ..
+            }
             | nanorust_ir::InstData::Invoke {
                 callee: nanorust_ir::Callee::Direct(func),
                 ..
@@ -2150,6 +2162,10 @@ pub(crate) fn remap_body_ids(body: &mut nanorust_ir::Body, func_map: &[FuncId], 
                 *func = func_map[func.index()];
             }
             nanorust_ir::InstData::Call {
+                callee: nanorust_ir::Callee::Indirect(sig),
+                ..
+            }
+            | nanorust_ir::InstData::TailCall {
                 callee: nanorust_ir::Callee::Indirect(sig),
                 ..
             }

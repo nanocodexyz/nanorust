@@ -121,7 +121,7 @@ pub fn internalize_and_prune_with(
                                 scratch.work.push(SymbolRef::Data(*data));
                             }
                         }
-                        InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => {
+                        InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
                             if let Callee::Direct(func) = callee {
                                 let idx = func.index();
                                 if !scratch.live_funcs[idx] {
@@ -223,7 +223,7 @@ pub fn internalize_and_prune_with(
             match inst {
                 InstData::FuncAddr { func: target } => *target = map_func(*target),
                 InstData::DataAddr { data: target, .. } | InstData::TlsAddr { data: target } => *target = map_data(*target),
-                InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => {
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
                     if let Callee::Direct(target) = callee {
                         *target = map_func(*target);
                     }

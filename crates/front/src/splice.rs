@@ -428,7 +428,7 @@ pub fn transplant(src: &Module, func: FuncId, dst: &mut dyn Sink, prefix: &str) 
     for inst in body.insts.iter_mut() {
         match inst {
             InstData::FuncAddr { func } => *func = map_func(src, dst, &mut funcs, *func),
-            InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+            InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
                 nanorust_ir::Callee::Direct(func) => *func = map_func(src, dst, &mut funcs, *func),
                 nanorust_ir::Callee::Indirect(sig) => *sig = dst.sig(src.sig(*sig)),
             },

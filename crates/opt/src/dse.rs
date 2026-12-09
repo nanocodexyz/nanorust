@@ -573,7 +573,10 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                 continue;
             }
             let term = body.insts[insts[insts.len() - 1].index()];
-            let exits_func = matches!(term, InstData::Return { .. } | InstData::Trap | InstData::Unreachable);
+            let exits_func = matches!(
+                term,
+                InstData::Return { .. } | InstData::TailCall { .. } | InstData::Trap | InstData::Unreachable
+            );
             if has_trackable_slot {
                 if !live_out.is_empty() {
                     let base_i = block.index() * n_tracked;

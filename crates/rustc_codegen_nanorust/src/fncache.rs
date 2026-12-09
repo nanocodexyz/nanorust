@@ -1407,6 +1407,10 @@ pub fn preopt_prepare(
                         callee: Callee::Direct(callee),
                         ..
                     }
+                    | InstData::TailCall {
+                        callee: Callee::Direct(callee),
+                        ..
+                    }
                     | InstData::Invoke {
                         callee: Callee::Direct(callee),
                         ..

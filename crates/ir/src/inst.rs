@@ -268,6 +268,10 @@ pub enum InstData {
         callee: Callee,
         args: ValueList,
     },
+    TailCall {
+        callee: Callee,
+        args: ValueList,
+    },
     Memcpy {
         args: [Value; 3],
     },
@@ -377,6 +381,7 @@ impl InstData {
                 | InstData::Brif { .. }
                 | InstData::Switch { .. }
                 | InstData::Return { .. }
+                | InstData::TailCall { .. }
                 | InstData::Unreachable
                 | InstData::Trap
                 | InstData::Invoke { .. }
@@ -418,6 +423,7 @@ impl InstData {
             InstData::DataAddr { .. } => "data_addr",
             InstData::TlsAddr { .. } => "tls_addr",
             InstData::Call { .. } => "call",
+            InstData::TailCall { .. } => "tail_call",
             InstData::Memcpy { .. } => "memcpy",
             InstData::Memmove { .. } => "memmove",
             InstData::Memset { .. } => "memset",

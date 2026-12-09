@@ -145,6 +145,10 @@ pub fn run(body: &mut Body) -> bool {
                         callee,
                         args: list(&mut out, args),
                     },
+                    InstData::TailCall { callee, args } => InstData::TailCall {
+                        callee,
+                        args: list(&mut out, args),
+                    },
                     InstData::Return { args } => InstData::Return {
                         args: list(&mut out, args),
                     },

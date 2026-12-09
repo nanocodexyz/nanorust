@@ -67,6 +67,7 @@ pub enum VerifyReason {
     InvokeResultMisused { value: Value },
     BlockCallOutOfRange { call: BlockCall },
     CatchTarget { block: Block },
+    TailCallReturnMismatch { expected: Type, found: Type },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1089,6 +1090,30 @@ impl<'a, 's> Checker<'a, 's> {
             InstData::Call { callee, args } => {
                 let returns = self.check_call_args(inst, callee, body.list(args))?;
                 self.expect_abi_results(inst, returns)
+            }
+            InstData::TailCall { callee, args } => {
+                let returns = self.check_call_args(inst, callee, body.list(args))?;
+                if returns.len() != self.sig.returns.len() {
+                    return fail(
+                        location,
+                        VerifyReason::ArgCount {
+                            expected: self.sig.returns.len(),
+                            found: returns.len(),
+                        },
+                    );
+                }
+                for (found, expected) in returns.iter().zip(&self.sig.returns) {
+                    if found.ty != expected.ty {
+                        return fail(
+                            location,
+                            VerifyReason::TailCallReturnMismatch {
+                                expected: expected.ty,
+                                found: found.ty,
+                            },
+                        );
+                    }
+                }
+                self.expect_results(inst, &[])
             }
             InstData::Memcpy { args } | InstData::Memmove { args } => {
                 self.expect_type(inst, args[0], Type::Ptr)?;

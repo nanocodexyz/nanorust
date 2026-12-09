@@ -157,6 +157,12 @@ impl Lower<'_> {
                 let args = body.list(args);
                 self.lower_call(inst, callee, args, LANDING_PAD_NONE)
             }
+            InstData::TailCall { callee, args } => {
+                self.s.recent_stores.clear();
+                let body = self.body;
+                let args = body.list(args);
+                self.lower_tail_call(callee, args)
+            }
             InstData::Memcpy { args } => {
                 self.s.recent_stores.clear();
                 self.lower_memcpy(args)
@@ -1533,6 +1539,193 @@ impl Lower<'_> {
         self.push(MInst::TailCall { target, uses });
         self.end();
         Ok(true)
+    }
+
+    pub(crate) fn lower_tail_call(&mut self, callee: nanorust_ir::Callee, args: &[Value]) -> Lowered<()> {
+        if !self.s.allow_tail_calls {
+            return unsupported("tail call in stencil");
+        }
+        let callee_sig = self.callee_signature(callee);
+        if callee_sig.variadic.is_some() || self.sig.variadic.is_some() {
+            return unsupported("variadic tail call");
+        }
+        if callee_sig.call_conv != self.sig.call_conv {
+            return unsupported("tail call across calling conventions");
+        }
+        let caller_sret = self.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret));
+        let callee_sret = callee_sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret));
+        if caller_sret != callee_sret {
+            return unsupported("tail call with mismatched sret");
+        }
+        if !self.sig.returns.is_empty() && callee_sig.returns != self.sig.returns {
+            return unsupported("tail call with mismatched return signature");
+        }
+        let mut arg_locs = std::mem::take(&mut self.s.arg_locs);
+        let callee_stack_bytes = match classify_params_into(int_arg_regs_for(callee_sig.call_conv), &callee_sig.params, &mut arg_locs) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.s.arg_locs = arg_locs;
+                return Err(err);
+            }
+        };
+        if callee_stack_bytes > 0 {
+            let mut caller_locs = Vec::new();
+            let caller_stack_bytes = classify_params_into(int_arg_regs_for(self.sig.call_conv), &self.sig.params, &mut caller_locs)?;
+            if callee_stack_bytes > caller_stack_bytes {
+                self.s.arg_locs = arg_locs;
+                return unsupported("tail call with more stack arguments than caller");
+            }
+            if arg_locs.iter().any(|loc| matches!(loc, ArgLoc::ByVal { .. }))
+                || caller_locs.iter().any(|loc| matches!(loc, ArgLoc::ByVal { .. }))
+            {
+                self.s.arg_locs = arg_locs;
+                return unsupported("tail call with byval stack arguments");
+            }
+        }
+        let (fn_vreg, arg_values) = match callee {
+            nanorust_ir::Callee::Direct(_) => (None, args),
+            nanorust_ir::Callee::Indirect(_) => {
+                let Some((first, rest)) = args.split_first() else {
+                    self.s.arg_locs = arg_locs;
+                    return unsupported("indirect tail call without target");
+                };
+                match self.get_one(*first) {
+                    Ok(vreg) => (Some(vreg), rest),
+                    Err(err) => {
+                        self.s.arg_locs = arg_locs;
+                        return Err(err);
+                    }
+                }
+            }
+        };
+        let mut moves = std::mem::take(&mut self.s.call_moves);
+        moves.clear();
+        let mut direct: [(Gpr, DirectArg); 12] = [(Gpr::Rax, DirectArg::Imm(0)); 12];
+        let mut direct_len = 0usize;
+        let mut uses = PRegSet::EMPTY;
+        for (index, (arg, loc)) in arg_values.iter().zip(&arg_locs).enumerate() {
+            let ty = self.value_type(*arg);
+            let kind = callee_sig.params[index].kind;
+            if let ArgLoc::Int(gpr) = *loc
+                && let Some(item) = self.try_direct_arg(*arg, ty, kind)
+            {
+                direct[direct_len] = (gpr, item);
+                direct_len += 1;
+                uses.insert(gpr_preg(gpr));
+                continue;
+            }
+            if let ArgLoc::Stack { offset } = *loc
+                && !ty.is_float()
+                && ty != Type::I128
+                && let Some(raw) = self.const_of(*arg)
+            {
+                let imm64 = self.abi_const(kind, ty, raw);
+                if let Ok(imm32) = i32::try_from(imm64) {
+                    self.push(MInst::StoreImm {
+                        width: Width::W64,
+                        imm: imm32,
+                        dst: Amode::Incoming { offset: offset as i32 },
+                    });
+                    continue;
+                }
+            }
+            let vals = match self.get(*arg) {
+                Ok(vals) => vals,
+                Err(err) => {
+                    self.s.arg_locs = arg_locs;
+                    self.s.call_moves = moves;
+                    return Err(err);
+                }
+            };
+            match (*loc, vals) {
+                (ArgLoc::Int(gpr), Vals::One(reg)) => {
+                    let reg = self.extend_for_abi(kind, ty, reg);
+                    moves.push((gpr_reg(gpr), reg, RegClass::Int));
+                    uses.insert(gpr_preg(gpr));
+                }
+                (ArgLoc::IntPair(lo_gpr, hi_gpr), Vals::Two(lo, hi)) => {
+                    moves.push((gpr_reg(lo_gpr), lo, RegClass::Int));
+                    moves.push((gpr_reg(hi_gpr), hi, RegClass::Int));
+                    uses.insert(gpr_preg(lo_gpr));
+                    uses.insert(gpr_preg(hi_gpr));
+                }
+                (ArgLoc::Vector(number), vals) => {
+                    let packed = self.pack_vector(vals);
+                    moves.push((xmm_reg(number), packed, RegClass::Float));
+                    uses.insert(xmm_preg(number));
+                }
+                (ArgLoc::Float(number), Vals::One(reg)) => {
+                    moves.push((xmm_reg(number), reg, RegClass::Float));
+                    uses.insert(xmm_preg(number));
+                }
+                (ArgLoc::Stack { offset }, Vals::One(reg)) => {
+                    let dst = Amode::Incoming { offset: offset as i32 };
+                    if ty.is_float() {
+                        self.push(MInst::FloatStore {
+                            precision: precision(ty),
+                            src: virt(reg),
+                            dst,
+                        });
+                    } else {
+                        let reg = self.extend_for_abi(kind, ty, reg);
+                        self.push(MInst::Store {
+                            width: Width::W64,
+                            src: virt(reg),
+                            dst,
+                        });
+                    }
+                }
+                (ArgLoc::StackPair { offset }, Vals::Two(lo, hi)) => {
+                    let offset = offset as i32;
+                    self.push(MInst::Store {
+                        width: Width::W64,
+                        src: virt(lo),
+                        dst: Amode::Incoming { offset },
+                    });
+                    self.push(MInst::Store {
+                        width: Width::W64,
+                        src: virt(hi),
+                        dst: Amode::Incoming { offset: offset + 8 },
+                    });
+                }
+                (ArgLoc::StackVector { offset }, Vals::One(reg)) => {
+                    self.push(MInst::VectorStore {
+                        src: virt(reg),
+                        dst: Amode::Incoming { offset: offset as i32 },
+                    });
+                }
+                _ => unreachable!("argument shape matches its location"),
+            }
+        }
+        let target = if let Some(fn_vreg) = fn_vreg {
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::R10),
+                src: virt(fn_vreg),
+            });
+            crate::minst::CallTarget::Reg(gpr_reg(Gpr::R10))
+        } else {
+            let nanorust_ir::Callee::Direct(func) = callee else {
+                unreachable!("checked");
+            };
+            let symbol = self.func_symbol(func);
+            crate::minst::CallTarget::Symbol(symbol)
+        };
+        for &(dst, src, class) in &moves {
+            self.push(MInst::Copy {
+                class,
+                dst,
+                src: virt(src),
+            });
+        }
+        for &(gpr, item) in &direct[..direct_len] {
+            self.emit_direct_arg(gpr_reg(gpr), item);
+        }
+        self.s.arg_locs = arg_locs;
+        self.s.call_moves = moves;
+        self.push(MInst::TailCall { target, uses });
+        self.end();
+        Ok(())
     }
 
     fn abi_const(&self, kind: ParamKind, ty: Type, raw: u128) -> i64 {

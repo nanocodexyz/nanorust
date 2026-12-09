@@ -130,7 +130,7 @@ pub fn run(body: &mut Body) -> bool {
                     InstData::Jump { .. } | InstData::Unreachable | InstData::Trap => {}
                     InstData::Brif { cond, .. } => mark(cond, &mut sc.live_value, &mut sc.work),
                     InstData::Switch { arg, .. } => mark(arg, &mut sc.live_value, &mut sc.work),
-                    InstData::Return { args } => {
+                    InstData::Return { args } | InstData::TailCall { args, .. } => {
                         for &value in body.list(args) {
                             mark(value, &mut sc.live_value, &mut sc.work);
                         }

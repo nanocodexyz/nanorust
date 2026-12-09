@@ -150,7 +150,7 @@ fn inst_cost(inst: &InstData) -> u32 {
     match inst {
         InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::StackAddr { .. } => 0,
         InstData::Jump { .. } | InstData::Return { .. } | InstData::Unreachable | InstData::Trap => 0,
-        InstData::Call { .. } | InstData::Invoke { .. } => 6,
+        InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => 6,
         InstData::Memcpy { .. } | InstData::Memmove { .. } | InstData::Memset { .. } => 5,
         InstData::AtomicLoad { .. }
         | InstData::AtomicStore { .. }
@@ -472,6 +472,7 @@ fn for_each_inst_val(body: &Body, inst: &InstData, mut f: impl FnMut(Value)) {
             f(args[2]);
         }
         InstData::Call { args, .. }
+        | InstData::TailCall { args, .. }
         | InstData::Invoke { args, .. }
         | InstData::Return { args }
         | InstData::X86 { args, .. }
@@ -589,7 +590,7 @@ fn analyze_body_properties(
                         is_pure = false;
                     }
                 }
-                InstData::Call { callee, args } | InstData::Invoke { callee, args, .. } => {
+                InstData::Call { callee, args } | InstData::TailCall { callee, args } | InstData::Invoke { callee, args, .. } => {
                     is_pure = false;
                     call_count = call_count.saturating_add(1);
                     if let Callee::Indirect(_) = callee {
@@ -955,7 +956,7 @@ fn analyze_known_values(
                             slot_stores.clear();
                         }
                     }
-                    InstData::Call { callee, args } | InstData::Invoke { callee, args, .. } => {
+                    InstData::Call { callee, args } | InstData::TailCall { callee, args } | InstData::Invoke { callee, args, .. } => {
                         slot_stores.clear();
                         if let Callee::Direct(target) = callee
                             && results.len() == 1
@@ -1086,6 +1087,9 @@ fn extract_ret_info(
     let mut found: Option<RetInfo> = None;
     for &block in &body.layout {
         for &inst in &body.blocks[block.index()].insts {
+            if matches!(body.insts[inst.index()], InstData::TailCall { .. }) {
+                return RetInfo::None;
+            }
             if let InstData::Return { args } = body.insts[inst.index()] {
                 let slice = body.list(args);
                 if slice.len() != 1 {
@@ -1286,6 +1290,10 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                             callee: Callee::Direct(func),
                             ..
                         }
+                        | InstData::TailCall {
+                            callee: Callee::Direct(func),
+                            ..
+                        }
                         | InstData::Invoke {
                             callee: Callee::Direct(func),
                             ..
@@ -1316,6 +1324,10 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
         for inst in &body.insts {
             if let InstData::Call {
+                callee: Callee::Indirect(sig),
+                ..
+            }
+            | InstData::TailCall {
                 callee: Callee::Indirect(sig),
                 ..
             }
@@ -1948,6 +1960,10 @@ fn callee_call_counts_and_refs(
                         callee: Callee::Direct(target),
                         ..
                     }
+                    | InstData::TailCall {
+                        callee: Callee::Direct(target),
+                        ..
+                    }
                     | InstData::Invoke {
                         callee: Callee::Direct(target),
                         ..
@@ -2103,11 +2119,15 @@ fn splice_callee(
     let mut has_return = false;
     for &b in &callee.layout {
         for &ci in &callee.blocks[b.index()].insts {
-            if let InstData::Return { args } = callee.insts[ci.index()] {
-                if callee.list(args).len() != scratch.old_results.len() {
-                    return false;
+            match callee.insts[ci.index()] {
+                InstData::TailCall { .. } => return false,
+                InstData::Return { args } => {
+                    if callee.list(args).len() != scratch.old_results.len() {
+                        return false;
+                    }
+                    has_return = true;
                 }
-                has_return = true;
+                _ => {}
             }
         }
     }
@@ -2356,6 +2376,7 @@ fn splice_callee(
             InstData::FuncAddr { func } => InstData::FuncAddr { func },
             InstData::DataAddr { data, offset } => InstData::DataAddr { data, offset },
             InstData::TlsAddr { data } => InstData::TlsAddr { data },
+            InstData::TailCall { .. } => unreachable!("tail-call callees are not inlined"),
             InstData::Call { callee: target, args } => {
                 let target = match target {
                     Callee::Direct(f) => Callee::Direct(f),
@@ -2949,6 +2970,10 @@ fn build_specialized_function(
                 callee: Callee::Indirect(sig),
                 ..
             }
+            | InstData::TailCall {
+                callee: Callee::Indirect(sig),
+                ..
+            }
             | InstData::Invoke {
                 callee: Callee::Indirect(sig),
                 ..
@@ -3251,10 +3276,12 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
 
     let process_one = |pos: usize, body: &mut Body, scratch: &mut InlineScratch| -> (usize, usize, bool, Vec<SpecSite>) {
         let has_call = body.layout.iter().any(|&b| {
-            body.blocks[b.index()]
-                .insts
-                .iter()
-                .any(|&i| matches!(body.insts[i.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+            body.blocks[b.index()].insts.iter().any(|&i| {
+                matches!(
+                    body.insts[i.index()],
+                    InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
+                )
+            })
         });
         if !has_call {
             return (0, 0, false, Vec::new());

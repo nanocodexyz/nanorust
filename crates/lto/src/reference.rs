@@ -50,6 +50,10 @@ fn body_refs(body: &Body, mut on_ref: impl FnMut(SymbolRef)) {
                     callee: Callee::Direct(func),
                     ..
                 }
+                | InstData::TailCall {
+                    callee: Callee::Direct(func),
+                    ..
+                }
                 | InstData::Invoke {
                     callee: Callee::Direct(func),
                     ..
@@ -75,6 +79,10 @@ fn remap_body_to_final(body: &mut Body, func_of_m: &[u32], data_of_m: &[u32]) {
                     *data = DataId(id);
                 }
                 InstData::Call {
+                    callee: Callee::Direct(func),
+                    ..
+                }
+                | InstData::TailCall {
                     callee: Callee::Direct(func),
                     ..
                 }

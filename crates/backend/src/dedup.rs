@@ -151,7 +151,7 @@ fn is_already_impure_and_may_unwind(module: &Module, body: &Body) -> bool {
                 | InstData::AtomicCas { .. } => {
                     has_write = true;
                 }
-                InstData::Call { callee, .. } => match callee {
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => match callee {
                     Callee::Indirect(_) => {
                         has_write = true;
                         may_unwind = true;
@@ -280,7 +280,7 @@ impl CanonScratch {
         for &block in &body.layout {
             for &inst in &body.blocks[block.index()].insts {
                 match body.insts[inst.index()] {
-                    InstData::Call { .. } | InstData::Invoke { .. } | InstData::Return { .. } => {}
+                    InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } | InstData::Return { .. } => {}
                     InstData::Store { args, .. } => {
                         let addr = resolve_val(body, args[1], no_aliases);
                         self.data_addr_safe[addr.index()] = 0;
@@ -416,7 +416,11 @@ fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut [u
                 mark(v);
             }
         }
-        InstData::Call { args, .. } | InstData::Return { args } | InstData::X86 { args, .. } | InstData::Arm { args, .. } => {
+        InstData::Call { args, .. }
+        | InstData::TailCall { args, .. }
+        | InstData::Return { args }
+        | InstData::X86 { args, .. }
+        | InstData::Arm { args, .. } => {
             for &v in body.list(args) {
                 mark(v);
             }
@@ -472,6 +476,10 @@ fn scan_module(module: &Module) -> ModuleScan {
             for &inst in &body.blocks[block.index()].insts {
                 match body.insts[inst.index()] {
                     InstData::Call {
+                        callee: Callee::Direct(target),
+                        ..
+                    }
+                    | InstData::TailCall {
                         callee: Callee::Direct(target),
                         ..
                     }
@@ -791,8 +799,9 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
                     let k = classify_data_sym(module, scan, fidx, data, addr_only, scratch);
                     hash_sym_kind(&mut h, module, k, SymbolRef::Data(data));
                 }
-                InstData::Call { callee, args } => {
-                    mix(&mut h, 16);
+                inst_data @ (InstData::Call { callee, args } | InstData::TailCall { callee, args }) => {
+                    let tag = if matches!(inst_data, InstData::TailCall { .. }) { 41 } else { 16 };
+                    mix(&mut h, tag);
                     match callee {
                         Callee::Direct(target) => {
                             let k = classify_func_sym(module, scan, fidx, target, scratch);
@@ -1197,7 +1206,8 @@ fn bodies_canon_eq(
                             _ => true,
                         }
                 }
-                (InstData::Call { callee: c1, args: a1 }, InstData::Call { callee: c2, args: a2 }) => {
+                (InstData::Call { callee: c1, args: a1 }, InstData::Call { callee: c2, args: a2 })
+                | (InstData::TailCall { callee: c1, args: a1 }, InstData::TailCall { callee: c2, args: a2 }) => {
                     let callee_eq = match (c1, c2) {
                         (Callee::Direct(fn1), Callee::Direct(fn2)) => {
                             let k1 = classify_func_sym(module, scan, rep_idx, fn1, s1);
@@ -1586,6 +1596,10 @@ fn remap_body(body: &mut Body, remaps: &[(SymbolRef, SymbolRef)]) {
             InstData::FuncAddr { func } => *func = lookup_func(*func),
             InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = lookup_data(*data),
             InstData::Call {
+                callee: Callee::Direct(func),
+                ..
+            }
+            | InstData::TailCall {
                 callee: Callee::Direct(func),
                 ..
             }

@@ -906,6 +906,11 @@ impl Lower<'_> {
                 let (target, skip) = self.call_target(callee, args)?;
                 self.emit_call(target, sig, &args[skip..], Some(inst))
             }
+            InstData::TailCall { callee, args } => {
+                self.recent_compare = None;
+                let args = self.body.list(args);
+                self.lower_tail_call(callee, args)
+            }
             InstData::Memcpy { args } | InstData::Memmove { args }
                 if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) =>
             {

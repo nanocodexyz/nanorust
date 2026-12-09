@@ -637,7 +637,7 @@ impl Worker {
                 match &mut body.insts[inst_id.index()] {
                     InstData::FuncAddr { func } => *func = self.mini.lookup_func(*func),
                     InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = self.mini.lookup_data(*data),
-                    InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
                         Callee::Direct(func) => *func = self.mini.lookup_func(*func),
                         Callee::Indirect(sig) => *sig = self.mini.map_sig(&fin.local_sigs, *sig),
                     },
@@ -683,7 +683,7 @@ impl Worker {
                         };
                         *data = self.mini.lookup_data(target);
                     }
-                    InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
                         Callee::Direct(func) => {
                             let SymbolRef::Func(target) = fin.to_final(SymbolRef::Func(*func)) else {
                                 unreachable!();
@@ -770,6 +770,10 @@ fn body_refs(body: &Body, mut on_ref: impl FnMut(SymbolRef)) {
                     callee: Callee::Direct(func),
                     ..
                 }
+                | InstData::TailCall {
+                    callee: Callee::Direct(func),
+                    ..
+                }
                 | InstData::Invoke {
                     callee: Callee::Direct(func),
                     ..
@@ -786,6 +790,10 @@ fn remap_body(body: &mut Body, func_map: &[FuncId], data_map: &[DataId]) {
             InstData::FuncAddr { func } => *func = func_map[func.index()],
             InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = data_map[data.index()],
             InstData::Call {
+                callee: Callee::Direct(func),
+                ..
+            }
+            | InstData::TailCall {
                 callee: Callee::Direct(func),
                 ..
             }
@@ -813,6 +821,10 @@ fn remap_body_to_final(body: &mut Body, func_of_m: &[u32], data_of_m: &[u32]) {
                     *data = DataId(id);
                 }
                 InstData::Call {
+                    callee: Callee::Direct(func),
+                    ..
+                }
+                | InstData::TailCall {
                     callee: Callee::Direct(func),
                     ..
                 }

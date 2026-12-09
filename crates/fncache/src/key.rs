@@ -833,6 +833,11 @@ impl Keyer {
                         sink.push_u64(res_hdr | (40 << 8) | ((op as u64) << 16));
                         self.hash_val_list(body, args, &mut sink);
                     }
+                    InstData::TailCall { callee, args } => {
+                        sink.push_u64(res_hdr | (41 << 8));
+                        self.hash_callee(sigs, callee, &mut sink);
+                        self.hash_val_list(body, args, &mut sink);
+                    }
                 }
             }
         }
