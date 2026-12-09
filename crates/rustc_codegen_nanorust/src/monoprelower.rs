@@ -285,6 +285,18 @@ pub fn crate_info<'tcx>(
                             rustc_middle::mono::MonoItem::GlobalAsm(_) => {}
                         }
                     }
+                    if let rustc_middle::mono::MonoItem::Static(def_id) = item {
+                        for &(alias_def_id, alias_linkage, alias_visibility) in &tcx.codegen_fn_attrs(def_id).foreign_item_symbol_aliases {
+                            if !matches!(crate::module::map_linkage(alias_linkage, alias_visibility), Ok((Linkage::Local, _))) {
+                                let inst = Instance::mono(tcx, alias_def_id);
+                                let name = tcx.symbol_name(inst).name;
+                                if let Some(s) = shared {
+                                    s.symbols.insert(inst, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
+                                }
+                                exports.insert(name.to_owned());
+                            }
+                        }
+                    }
                 }
             }
             exports
@@ -916,6 +928,10 @@ impl<'a> CollectCx<'a> {
                     self.visiting.push(id);
                     let init_spec = match data.init.as_ref()? {
                         DataInit::Zeros(size) => LocalInitSpec::Zeros(*size),
+                        DataInit::Alias(_) => {
+                            self.visiting.pop();
+                            return None;
+                        }
                         DataInit::Bytes { bytes, relocs } => {
                             if bytes.len() > MONO_LOCAL_DATA_BYTES_MAX || self.total_local_bytes + bytes.len() > MONO_LOCAL_TOTAL_BYTES_MAX
                             {
@@ -1639,17 +1655,23 @@ impl<'a, 's> IrExtractCx<'a, 's> {
         self.scratch.mini_datas.push(id);
         self.scratch.data_flags.push(dflag);
         self.scratch.data_map.insert(id, next);
-        if let Some(DataInit::Bytes { relocs, .. }) = &data.init {
-            for reloc in relocs {
-                match reloc.target {
-                    SymbolRef::Func(fid) => {
-                        self.intern_func(fid)?;
-                    }
-                    SymbolRef::Data(did) => {
-                        self.intern_data(did, depth + 1)?;
+        match &data.init {
+            Some(DataInit::Bytes { relocs, .. }) => {
+                for reloc in relocs {
+                    match reloc.target {
+                        SymbolRef::Func(fid) => {
+                            self.intern_func(fid)?;
+                        }
+                        SymbolRef::Data(did) => {
+                            self.intern_data(did, depth + 1)?;
+                        }
                     }
                 }
             }
+            Some(DataInit::Alias(target)) => {
+                self.intern_data(*target, depth + 1)?;
+            }
+            _ => {}
         }
         Some(next)
     }
@@ -1753,6 +1775,7 @@ fn encode_ir_record(
         let d = &module.datas[did.index()];
         let init = d.init.as_ref().map(|init| match init {
             DataInit::Zeros(size) => DataInit::Zeros(*size),
+            DataInit::Alias(target) => DataInit::Alias(scratch.data_map[target]),
             DataInit::Bytes { bytes, relocs } => DataInit::Bytes {
                 bytes: bytes.clone(),
                 relocs: relocs
@@ -1965,13 +1988,19 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
         data_map.push(id);
     }
     for (id, mut init) in pending_inits {
-        if let DataInit::Bytes { relocs, .. } = &mut init {
-            for reloc in relocs {
-                reloc.target = match reloc.target {
-                    SymbolRef::Func(fid) => SymbolRef::Func(func_map[fid.index()]),
-                    SymbolRef::Data(did) => SymbolRef::Data(data_map[did.index()]),
-                };
+        match &mut init {
+            DataInit::Bytes { relocs, .. } => {
+                for reloc in relocs {
+                    reloc.target = match reloc.target {
+                        SymbolRef::Func(fid) => SymbolRef::Func(func_map[fid.index()]),
+                        SymbolRef::Data(did) => SymbolRef::Data(data_map[did.index()]),
+                    };
+                }
             }
+            DataInit::Alias(target) => {
+                *target = data_map[target.index()];
+            }
+            DataInit::Zeros(_) => {}
         }
         mcx.module.datas[id.index()].init = Some(init);
     }

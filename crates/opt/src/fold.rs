@@ -1211,6 +1211,7 @@ impl Folder<'_> {
         let Some(InstData::DataAddr { data, offset: data_offset }) = def_data(body, base) else {
             return None;
         };
+        let data = self.module.resolve_data_alias(data);
         let object = self.module.data(data);
         if object.mutable || object.tls {
             return None;
@@ -1258,6 +1259,7 @@ impl Folder<'_> {
                 }
                 bytes[start as usize..end as usize].to_vec()
             }
+            DataInit::Alias(_) => return None,
         };
         let mut buffer = [0u8; 16];
         buffer[..bytes.len()].copy_from_slice(&bytes);

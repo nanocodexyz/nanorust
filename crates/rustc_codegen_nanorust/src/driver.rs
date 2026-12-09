@@ -518,6 +518,16 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
                     MonoItem::GlobalAsm(_) => {}
                 }
             }
+            if let MonoItem::Static(def_id) = item {
+                for &(alias_def_id, alias_linkage, alias_visibility) in &tcx.codegen_fn_attrs(*def_id).foreign_item_symbol_aliases {
+                    if matches!(
+                        crate::module::map_linkage(alias_linkage, alias_visibility),
+                        Ok((nanorust_ir::Linkage::Local, _)) | Ok((_, nanorust_ir::Visibility::Hidden))
+                    ) {
+                        set.insert(tcx.symbol_name(rustc_middle::ty::Instance::mono(tcx, alias_def_id)).name.to_owned());
+                    }
+                }
+            }
         }
         std::sync::Arc::new(set)
     });
@@ -1036,6 +1046,15 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
     if count < 2 {
         return;
     }
+    let mut aliased_target = vec![false; count];
+    for idx in 0..count {
+        if matches!(module.datas[idx].init, Some(nanorust_ir::DataInit::Alias(_))) {
+            let target = module.resolve_data_alias(nanorust_ir::DataId::new(idx));
+            if target.index() < count {
+                aliased_target[target.index()] = true;
+            }
+        }
+    }
     let mut remap: Vec<nanorust_ir::DataId> = (0..count).map(nanorust_ir::DataId::new).collect();
     let mut any_dup = false;
     for round in 0..2u8 {
@@ -1050,6 +1069,7 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
                 || data.mutable
                 || data.tls
                 || data.section.is_some()
+                || aliased_target[idx]
                 || pinned_data_names.contains(data.name.as_str())
             {
                 continue;
@@ -1057,6 +1077,9 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
             let Some(init) = &data.init else {
                 continue;
             };
+            if matches!(init, nanorust_ir::DataInit::Alias(_)) {
+                continue;
+            }
             let has_relocs = matches!(init, nanorust_ir::DataInit::Bytes { relocs, .. } if !relocs.is_empty());
             if (round == 0 && has_relocs) || (round == 1 && !has_relocs) {
                 continue;
@@ -1068,6 +1091,7 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
                     0u8.hash(&mut hasher);
                     n.hash(&mut hasher);
                 }
+                nanorust_ir::DataInit::Alias(_) => unreachable!(),
                 nanorust_ir::DataInit::Bytes { bytes, relocs } => {
                     1u8.hash(&mut hasher);
                     bytes.len().hash(&mut hasher);
@@ -1139,12 +1163,18 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
             break;
         }
         for data in &mut module.datas {
-            if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &mut data.init {
-                for r in relocs.iter_mut() {
-                    if let nanorust_ir::SymbolRef::Data(d) = &mut r.target {
-                        *d = remap[d.index()];
+            match &mut data.init {
+                Some(nanorust_ir::DataInit::Bytes { relocs, .. }) => {
+                    for r in relocs.iter_mut() {
+                        if let nanorust_ir::SymbolRef::Data(d) = &mut r.target {
+                            *d = remap[d.index()];
+                        }
                     }
                 }
+                Some(nanorust_ir::DataInit::Alias(d)) => {
+                    *d = remap[d.index()];
+                }
+                _ => {}
             }
         }
     }
@@ -1166,12 +1196,18 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
         }
     }
     for data in &mut kept {
-        if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &mut data.init {
-            for r in relocs.iter_mut() {
-                if let nanorust_ir::SymbolRef::Data(d) = &mut r.target {
-                    *d = new_ids[d.index()];
+        match &mut data.init {
+            Some(nanorust_ir::DataInit::Bytes { relocs, .. }) => {
+                for r in relocs.iter_mut() {
+                    if let nanorust_ir::SymbolRef::Data(d) = &mut r.target {
+                        *d = new_ids[d.index()];
+                    }
                 }
             }
+            Some(nanorust_ir::DataInit::Alias(d)) => {
+                *d = new_ids[d.index()];
+            }
+            _ => {}
         }
     }
     for func in &mut module.funcs {

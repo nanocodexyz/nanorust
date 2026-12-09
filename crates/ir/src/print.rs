@@ -79,6 +79,9 @@ fn print_data(out: &mut String, index: usize, data: &Data) {
         Some(DataInit::Zeros(size)) => {
             let _ = write!(out, " zeros {size}");
         }
+        Some(DataInit::Alias(target)) => {
+            let _ = write!(out, " alias {target}");
+        }
         Some(DataInit::Bytes { bytes, relocs }) => {
             out.push_str(" bytes \"");
             for byte in bytes {

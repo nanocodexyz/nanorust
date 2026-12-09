@@ -223,6 +223,10 @@ fn hash_data_base(data: &Data) -> (Key, bool) {
             sink.push_u64(1);
             sink.push_u64(*len);
         }
+        Some(DataInit::Alias(target)) => {
+            sink.push_u64(3);
+            sink.push_u64(u64::from(target.0));
+        }
         Some(DataInit::Bytes { bytes, relocs }) => {
             if relocs.is_empty() && is_all_zeros(bytes) {
                 sink.push_u64(1);

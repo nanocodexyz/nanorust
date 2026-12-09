@@ -616,10 +616,19 @@ impl<'m, H: Host> Interp<'m, H> {
             func_addrs.push(addr);
             addr_funcs.insert(addr, func);
         }
-        let mut data_addrs = Vec::with_capacity(module.datas.len());
-        for data in &module.datas {
+        let mut data_addrs = vec![0u64; module.datas.len()];
+        for (index, data) in module.datas.iter().enumerate() {
+            if matches!(data.init, Some(DataInit::Alias(_))) {
+                continue;
+            }
             let size = data.init.as_ref().map_or(0, |init| init.size());
-            data_addrs.push(memory.alloc(size, u64::from(data.align), RegionKind::Data)?);
+            data_addrs[index] = memory.alloc(size, u64::from(data.align), RegionKind::Data)?;
+        }
+        for (index, data) in module.datas.iter().enumerate() {
+            if matches!(data.init, Some(DataInit::Alias(_))) {
+                let target = module.resolve_data_alias(nanorust_ir::DataId::new(index));
+                data_addrs[index] = data_addrs[target.index()];
+            }
         }
         for (index, data) in module.datas.iter().enumerate() {
             if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {

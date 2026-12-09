@@ -1725,12 +1725,21 @@ fn run_object_icf(
         }
     }
     for data in &module.datas {
-        if let Some(DataInit::Bytes { relocs, .. }) = &data.init {
-            for reloc in relocs {
-                if let SymbolRef::Func(f) = reloc.target {
-                    icf.func_addr_taken[f.index()] = true;
+        match &data.init {
+            Some(DataInit::Bytes { relocs, .. }) => {
+                for reloc in relocs {
+                    if let SymbolRef::Func(f) = reloc.target {
+                        icf.func_addr_taken[f.index()] = true;
+                    }
                 }
             }
+            Some(DataInit::Alias(target)) => {
+                let resolved = module.resolve_data_alias(*target);
+                if resolved.index() < n_datas {
+                    icf.data_extern_ref[resolved.index()] = true;
+                }
+            }
+            _ => {}
         }
     }
     if !externs.names.is_empty() {
@@ -2295,6 +2304,7 @@ fn write_object_with_scratch(
     scratch.data_symbols.reserve(module.datas.len());
     scratch.data_sections.clear();
     scratch.data_sections.reserve(module.datas.len());
+    let mut has_data_aliases = false;
     for (index, data) in module.datas.iter().enumerate() {
         if scratch.icf.data_alias[index] as usize != index {
             scratch.data_symbols.push(None);
@@ -2307,6 +2317,12 @@ fn write_object_with_scratch(
             scratch.data_sections.push(None);
             continue;
         };
+        if matches!(init, DataInit::Alias(_)) {
+            has_data_aliases = true;
+            scratch.data_symbols.push(None);
+            scratch.data_sections.push(None);
+            continue;
+        }
         let align = u64::from(data.align);
         let (prefix, section_kind) = match (init, data.tls, data.mutable) {
             (DataInit::Zeros(_), true, _) => (".tbss", SectionKind::TlsZeroFill),
@@ -2316,6 +2332,7 @@ fn write_object_with_scratch(
             (DataInit::Bytes { .. }, false, true) => (".data", SectionKind::Data),
             (DataInit::Bytes { relocs, .. }, false, false) if !relocs.is_empty() => (".data.rel.ro", SectionKind::ReadOnlyRelocated),
             (DataInit::Bytes { .. }, false, false) => (".rodata", SectionKind::ReadOnly),
+            (DataInit::Alias(_), _, _) => unreachable!(),
         };
         let custom = data.section.as_deref();
         let section_kind = match custom {
@@ -2340,11 +2357,30 @@ fn write_object_with_scratch(
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
             DataInit::Zeros(size) => object.append_zeros(section, *size, align),
             DataInit::Bytes { bytes, .. } => object.append(section, bytes, align),
+            DataInit::Alias(_) => unreachable!(),
         };
         let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
         object.symbol_mut(symbol).visibility = visibility(data.visibility);
         scratch.data_symbols.push(Some(symbol));
         scratch.data_sections.push(Some((section, offset)));
+    }
+    if has_data_aliases {
+        for (index, data) in module.datas.iter().enumerate() {
+            if !matches!(data.init, Some(DataInit::Alias(_))) {
+                continue;
+            }
+            let target = module.resolve_data_alias(nanorust_ir::DataId::new(index));
+            let canon = scratch.icf.data_alias[target.index()] as usize;
+            let Some((section, offset)) = scratch.data_sections[canon] else {
+                continue;
+            };
+            let size = module.datas[canon].init.as_ref().map_or(0, DataInit::size);
+            let kind = if data.tls { SymbolKind::Tls } else { SymbolKind::Data };
+            let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, size);
+            object.symbol_mut(symbol).visibility = visibility(data.visibility);
+            scratch.data_symbols[index] = Some(symbol);
+            scratch.data_sections[index] = Some((section, offset));
+        }
     }
 
     let mut externs = ExternTable::new();

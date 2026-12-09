@@ -59,6 +59,7 @@ pub enum VerifyReason {
     FuncOutOfRange { func: FuncId },
     SigOutOfRange,
     DataOutOfRange { data: DataId },
+    AliasInvalid { target: DataId },
     TlsMismatch { data: DataId },
     OrderingInvalid { order: AtomicOrdering },
     CastInvalid { op: CastOp, from: Type, to: Type },
@@ -245,6 +246,33 @@ pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
             .is_some_and(|section| section.is_empty() || section.len() > SYMBOL_NAME_BYTES_MAX)
         {
             return fail(location, VerifyReason::NameEmpty);
+        }
+        if let Some(DataInit::Alias(target)) = &data.init {
+            let mut cur = *target;
+            let mut resolved = false;
+            for _ in 0..module.datas.len() {
+                if cur.index() >= module.datas.len() {
+                    return fail(location, VerifyReason::DataOutOfRange { data: cur });
+                }
+                if cur == DataId::new(index) {
+                    return fail(location, VerifyReason::AliasInvalid { target: *target });
+                }
+                let target_data = &module.datas[cur.index()];
+                if target_data.tls != data.tls {
+                    return fail(location, VerifyReason::TlsMismatch { data: cur });
+                }
+                match target_data.init {
+                    None => return fail(location, VerifyReason::AliasInvalid { target: *target }),
+                    Some(DataInit::Alias(next)) => cur = next,
+                    Some(DataInit::Zeros(_) | DataInit::Bytes { .. }) => {
+                        resolved = true;
+                        break;
+                    }
+                }
+            }
+            if !resolved {
+                return fail(location, VerifyReason::AliasInvalid { target: *target });
+            }
         }
         if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
             let mut end: u64 = 0;

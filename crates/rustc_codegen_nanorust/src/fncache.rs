@@ -1578,7 +1578,7 @@ pub fn preopt_prepare(
                                     digest.u8(linkage_tag(data.linkage));
                                     digest.u8(visibility_tag(data.visibility));
                                     let init_len = match &data.init {
-                                        None => 0u64,
+                                        None | Some(DataInit::Alias(_)) => 0u64,
                                         Some(DataInit::Zeros(n)) => *n,
                                         Some(DataInit::Bytes { bytes, .. }) => bytes.len() as u64,
                                     };
@@ -1589,6 +1589,21 @@ pub fn preopt_prepare(
                                             Some(DataInit::Zeros(n)) => {
                                                 digest.u8(1);
                                                 digest.u64(*n);
+                                            }
+                                            Some(DataInit::Alias(target)) => {
+                                                digest.u8(3);
+                                                if !hash_preopt_symbol_ref(
+                                                    shared_module,
+                                                    &mut digest,
+                                                    &mut unique_refs,
+                                                    &mut seen_funcs,
+                                                    &mut seen_datas,
+                                                    SymbolRef::Data(*target),
+                                                    true,
+                                                ) {
+                                                    ok = false;
+                                                    break;
+                                                }
                                             }
                                             Some(DataInit::Bytes { bytes, relocs }) => {
                                                 let Some(bh) = data_hashes_ref[di] else {
@@ -1727,25 +1742,35 @@ pub fn preopt_prepare(
                 }
             }
             while let Some(di) = needs_data_queue.pop_front() {
-                if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
-                    for reloc in relocs {
-                        match reloc.target {
-                            SymbolRef::Func(v) => {
-                                let vi = v.index();
-                                if vi < count && module.funcs[vi].body.is_some() && !needs_body[vi] {
-                                    needs_body[vi] = true;
-                                    needs_queue.push_back(vi);
+                match &module.datas[di].init {
+                    Some(DataInit::Bytes { relocs, .. }) => {
+                        for reloc in relocs {
+                            match reloc.target {
+                                SymbolRef::Func(v) => {
+                                    let vi = v.index();
+                                    if vi < count && module.funcs[vi].body.is_some() && !needs_body[vi] {
+                                        needs_body[vi] = true;
+                                        needs_queue.push_back(vi);
+                                    }
                                 }
-                            }
-                            SymbolRef::Data(d) => {
-                                let ndi = d.index();
-                                if ndi < data_count && !visited_needs_data[ndi] {
-                                    visited_needs_data[ndi] = true;
-                                    needs_data_queue.push_back(ndi);
+                                SymbolRef::Data(d) => {
+                                    let ndi = d.index();
+                                    if ndi < data_count && !visited_needs_data[ndi] {
+                                        visited_needs_data[ndi] = true;
+                                        needs_data_queue.push_back(ndi);
+                                    }
                                 }
                             }
                         }
                     }
+                    Some(DataInit::Alias(d)) => {
+                        let ndi = d.index();
+                        if ndi < data_count && !visited_needs_data[ndi] {
+                            visited_needs_data[ndi] = true;
+                            needs_data_queue.push_back(ndi);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1779,10 +1804,16 @@ pub fn preopt_prepare(
                     let di = d.index();
                     if di < data_count && !visited_hit_data[di] {
                         visited_hit_data[di] = true;
-                        if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
-                            for reloc in relocs {
-                                hit_sym_queue.push_back(reloc.target);
+                        match &module.datas[di].init {
+                            Some(DataInit::Bytes { relocs, .. }) => {
+                                for reloc in relocs {
+                                    hit_sym_queue.push_back(reloc.target);
+                                }
                             }
+                            Some(DataInit::Alias(target)) => {
+                                hit_sym_queue.push_back(SymbolRef::Data(*target));
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1831,10 +1862,16 @@ pub fn preopt_prepare(
                 let di = d.index();
                 if di < data_count && !visited_data[di] {
                     visited_data[di] = true;
-                    if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
-                        for reloc in relocs {
-                            pin_queue.push_back(reloc.target);
+                    match &module.datas[di].init {
+                        Some(DataInit::Bytes { relocs, .. }) => {
+                            for reloc in relocs {
+                                pin_queue.push_back(reloc.target);
+                            }
                         }
+                        Some(DataInit::Alias(target)) => {
+                            pin_queue.push_back(SymbolRef::Data(*target));
+                        }
+                        _ => {}
                     }
                 }
             }

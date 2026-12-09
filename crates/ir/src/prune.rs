@@ -135,8 +135,8 @@ pub fn internalize_and_prune_with(
                     }
                 }
             }
-            SymbolRef::Data(data) => {
-                if let Some(crate::module::DataInit::Bytes { relocs, .. }) = &module.datas[data.index()].init {
+            SymbolRef::Data(data) => match &module.datas[data.index()].init {
+                Some(crate::module::DataInit::Bytes { relocs, .. }) => {
                     for reloc in relocs {
                         match reloc.target {
                             SymbolRef::Func(target) => {
@@ -158,7 +158,16 @@ pub fn internalize_and_prune_with(
                         }
                     }
                 }
-            }
+                Some(crate::module::DataInit::Alias(target)) => {
+                    let idx = target.index();
+                    if !scratch.live_datas[idx] {
+                        scratch.live_datas[idx] = true;
+                        live_data_count += 1;
+                        scratch.work.push(SymbolRef::Data(*target));
+                    }
+                }
+                _ => {}
+            },
         }
     }
     if live_func_count == func_count && live_data_count == data_count {
@@ -224,13 +233,19 @@ pub fn internalize_and_prune_with(
         }
     }
     for item in module.datas.iter_mut() {
-        if let Some(crate::module::DataInit::Bytes { relocs, .. }) = &mut item.init {
-            for reloc in relocs.iter_mut() {
-                reloc.target = match reloc.target {
-                    SymbolRef::Func(target) => SymbolRef::Func(map_func(target)),
-                    SymbolRef::Data(target) => SymbolRef::Data(map_data(target)),
-                };
+        match &mut item.init {
+            Some(crate::module::DataInit::Bytes { relocs, .. }) => {
+                for reloc in relocs.iter_mut() {
+                    reloc.target = match reloc.target {
+                        SymbolRef::Func(target) => SymbolRef::Func(map_func(target)),
+                        SymbolRef::Data(target) => SymbolRef::Data(map_data(target)),
+                    };
+                }
             }
+            Some(crate::module::DataInit::Alias(target)) => {
+                *target = map_data(*target);
+            }
+            _ => {}
         }
     }
     stats

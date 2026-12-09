@@ -654,6 +654,16 @@ impl Parser<'_> {
                 self.punct(']')?;
             }
             Some(DataInit::Bytes { bytes, relocs })
+        } else if self.is_keyword("alias") {
+            self.at += 1;
+            let target_text = self.ident()?;
+            let Some(index) = split_index(&target_text, "d") else {
+                return self.error(ParseReason::Expected {
+                    expected: "dN",
+                    found: target_text,
+                });
+            };
+            Some(DataInit::Alias(DataId(index)))
         } else {
             None
         };

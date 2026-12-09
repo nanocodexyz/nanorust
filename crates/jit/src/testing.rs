@@ -642,6 +642,12 @@ fn ir_node(module: &Module, node: SymbolRef, keyer: &mut Keyer, context: &KeyCon
                     buf.push(1);
                     buf.extend_from_slice(&size.to_le_bytes());
                 }
+                Some(DataInit::Alias(target)) => {
+                    buf.push(3);
+                    buf.extend_from_slice(ir_symbol_name(module, SymbolRef::Data(*target)).as_bytes());
+                    buf.push(0);
+                    edges.push(SymbolRef::Data(*target));
+                }
                 Some(DataInit::Bytes { bytes, relocs }) => {
                     buf.push(2);
                     buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());

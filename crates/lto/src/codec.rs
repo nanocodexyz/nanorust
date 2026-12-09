@@ -189,6 +189,10 @@ impl Writer {
                 self.u8(1);
                 self.uv(*size);
             }
+            Some(DataInit::Alias(target)) => {
+                self.u8(3);
+                self.uv32(target.0);
+            }
             Some(DataInit::Bytes { bytes, relocs }) => {
                 self.u8(2);
                 self.bytes(bytes);
@@ -801,6 +805,7 @@ impl<'a> Reader<'a> {
         let init = match self.u8()? {
             0 => None,
             1 => Some(DataInit::Zeros(self.uv()?)),
+            3 => Some(DataInit::Alias(DataId(self.uv32()?))),
             2 => {
                 let bytes = self.bytes()?.to_vec();
                 let count = self.uv32()? as usize;

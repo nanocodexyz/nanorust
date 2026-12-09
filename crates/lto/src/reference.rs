@@ -307,13 +307,17 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
                     body_refs(body, |target| visit(target, &mut live_funcs, &mut live_datas, &mut work));
                 }
             }
-            SymbolRef::Data(data) => {
-                if let Some(DataInit::Bytes { relocs, .. }) = &linked.datas[data.index()].init {
+            SymbolRef::Data(data) => match &linked.datas[data.index()].init {
+                Some(DataInit::Bytes { relocs, .. }) => {
                     for reloc in relocs {
                         visit(reloc.target, &mut live_funcs, &mut live_datas, &mut work);
                     }
                 }
-            }
+                Some(DataInit::Alias(target)) => {
+                    visit(SymbolRef::Data(*target), &mut live_funcs, &mut live_datas, &mut work);
+                }
+                _ => {}
+            },
         }
     }
 
@@ -415,6 +419,11 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
     for (index, mut data) in linked.datas.drain(..).enumerate() {
         if !live_datas[index] {
             continue;
+        }
+        if let Some(DataInit::Alias(target)) = &mut data.init {
+            let id = data_of_m[target.index()];
+            assert!(id != DEAD, "live data alias references dead target");
+            *target = DataId(id);
         }
         if let Some(DataInit::Bytes { relocs, .. }) = &mut data.init {
             for reloc in relocs.iter_mut() {

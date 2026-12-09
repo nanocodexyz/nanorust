@@ -383,34 +383,45 @@ pub(crate) fn lower_thread_locals(object: &Object) -> Object {
     }
     let vars = lowered.add_section(THREAD_VARS, SectionKind::Data, 8);
     let bootstrap = lowered.import(TLV_BOOTSTRAP, SymbolKind::NoType);
+    let mut descriptors: std::collections::HashMap<(crate::SectionId, u64), u64> = std::collections::HashMap::new();
     for index in tls {
         let original = object.symbols[index].clone();
-        let init = lowered.add_symbol(Symbol {
-            name: format!("{}$tlv$init", original.name),
-            binding: Binding::Local,
-            visibility: Visibility::Default,
-            kind: SymbolKind::Tls,
-            definition: original.definition,
-        });
-        let at = lowered.append(vars, &[0; 24], 8);
-        lowered.add_relocation(
-            vars,
-            Relocation {
-                offset_bytes: at,
-                symbol: bootstrap,
-                addend: 0,
-                kind: RelocKind::Abs64,
-            },
-        );
-        lowered.add_relocation(
-            vars,
-            Relocation {
-                offset_bytes: at + 16,
-                symbol: init,
-                addend: 0,
-                kind: RelocKind::Abs64,
-            },
-        );
+        let at = if let Definition::Defined { section, offset_bytes, .. } = original.definition
+            && let Some(&existing) = descriptors.get(&(section, offset_bytes))
+        {
+            existing
+        } else {
+            let init = lowered.add_symbol(Symbol {
+                name: format!("{}$tlv$init", original.name),
+                binding: Binding::Local,
+                visibility: Visibility::Default,
+                kind: SymbolKind::Tls,
+                definition: original.definition,
+            });
+            let at = lowered.append(vars, &[0; 24], 8);
+            lowered.add_relocation(
+                vars,
+                Relocation {
+                    offset_bytes: at,
+                    symbol: bootstrap,
+                    addend: 0,
+                    kind: RelocKind::Abs64,
+                },
+            );
+            lowered.add_relocation(
+                vars,
+                Relocation {
+                    offset_bytes: at + 16,
+                    symbol: init,
+                    addend: 0,
+                    kind: RelocKind::Abs64,
+                },
+            );
+            if let Definition::Defined { section, offset_bytes, .. } = original.definition {
+                descriptors.insert((section, offset_bytes), at);
+            }
+            at
+        };
         lowered.symbols[index].definition = Definition::Defined {
             section: vars,
             offset_bytes: at,

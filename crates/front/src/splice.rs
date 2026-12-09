@@ -466,6 +466,10 @@ fn map_data(
     if copy.linkage == Linkage::Local {
         copy.name = format!("{prefix}.{}", copy.name);
     }
+    if let Some(nanorust_ir::DataInit::Alias(target)) = copy.init {
+        let mapped = map_data(src, dst, datas, funcs, target, prefix);
+        copy.init = Some(nanorust_ir::DataInit::Alias(mapped));
+    }
     if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &copy.init {
         let targets: Vec<nanorust_ir::SymbolRef> = relocs.iter().map(|reloc| reloc.target).collect();
         let mut mapped = Vec::new();

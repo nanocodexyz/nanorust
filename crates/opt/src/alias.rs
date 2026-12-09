@@ -59,20 +59,34 @@ pub struct Memory {
     pub owner: Vec<u32>,
     entry_param: Vec<u32>,
     entry_noalias: Vec<bool>,
+    data_target: Vec<u32>,
     readonly_data: Vec<bool>,
+}
+
+fn resolve_data_targets(module: &Module) -> (Vec<u32>, Vec<bool>) {
+    let mut targets = Vec::with_capacity(module.datas.len());
+    let mut readonly = Vec::with_capacity(module.datas.len());
+    for index in 0..module.datas.len() {
+        let resolved = module.resolve_data_alias(nanorust_ir::DataId::new(index));
+        targets.push(resolved.0);
+        readonly.push(!module.datas[resolved.index()].mutable);
+    }
+    (targets, readonly)
 }
 
 impl Memory {
     pub fn new(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
         let (slot_owner, escaped) = escapes_with_owners(body, cfg, &mut |_, _| {});
         let (entry_param, entry_noalias) = entry_param_owners(body, cfg, noalias);
+        let (data_target, readonly_data) = resolve_data_targets(module);
         Memory {
             escaped,
             slot_owner,
             owner: noalias_owners(body, cfg, noalias),
             entry_param,
             entry_noalias,
-            readonly_data: module.datas.iter().map(|d| !d.mutable).collect(),
+            data_target,
+            readonly_data,
         }
     }
 
@@ -86,13 +100,15 @@ impl Memory {
     ) -> Memory {
         let (slot_owner, _) = slot_owners(body, cfg);
         let (entry_param, entry_noalias) = entry_param_owners(body, cfg, noalias);
+        let (data_target, readonly_data) = resolve_data_targets(module);
         Memory {
             escaped,
             slot_owner,
             owner: noalias_owners_scoped(body, cfg, noalias, Some(reaches)),
             entry_param,
             entry_noalias,
-            readonly_data: module.datas.iter().map(|d| !d.mutable).collect(),
+            data_target,
+            readonly_data,
         }
     }
 
@@ -166,10 +182,12 @@ impl Memory {
         let overlap = a.offset < b.offset + i64::from(b.size) && b.offset < a.offset + i64::from(a.size);
         match (a.root, b.root) {
             (x, y) if x == y => overlap,
-            (Root::Slot(_), Root::Slot(_))
-            | (Root::Data(_), Root::Data(_))
-            | (Root::Slot(_), Root::Data(_))
-            | (Root::Data(_), Root::Slot(_)) => false,
+            (Root::Data(da), Root::Data(db)) => {
+                let ta = self.data_target.get(da as usize).copied().unwrap_or(da);
+                let tb = self.data_target.get(db as usize).copied().unwrap_or(db);
+                ta == tb && overlap
+            }
+            (Root::Slot(_), Root::Slot(_)) | (Root::Slot(_), Root::Data(_)) | (Root::Data(_), Root::Slot(_)) => false,
             (Root::Slot(slot), Root::Value(_)) => self.escaped[slot as usize] && pb == NO_OWNER,
             (Root::Value(_), Root::Slot(slot)) => self.escaped[slot as usize] && pa == NO_OWNER,
             _ => true,

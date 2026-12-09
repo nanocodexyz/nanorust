@@ -665,7 +665,20 @@ fn read_rodata_known(datas: &DataTable<'_>, data_id: DataId, offset: i64, ty: Ty
     if offset < 0 {
         return KnownVal::Unknown;
     }
-    let Some(data) = datas.get_opt(data_id.index()) else {
+    let mut cur = data_id;
+    for _ in 0..datas.len() {
+        let Some(entry) = datas.get_opt(cur.index()) else {
+            return KnownVal::Unknown;
+        };
+        if let Some(DataInit::Alias(next)) = entry.init
+            && next != cur
+        {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    let Some(data) = datas.get_opt(cur.index()) else {
         return KnownVal::Unknown;
     };
     if data.mutable || data.tls {
@@ -1221,9 +1234,10 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
             }
         }
     }
-    for data in &module.datas {
+    for (index, data) in module.datas.iter().enumerate() {
+        let resolved = module.resolve_data_alias(DataId::new(index));
         if data.linkage != Linkage::Local
-            && let Some(DataInit::Bytes { relocs, .. }) = &data.init
+            && let Some(DataInit::Bytes { relocs, .. }) = &module.datas[resolved.index()].init
         {
             for reloc in relocs {
                 if let SymbolRef::Func(f) = reloc.target {
@@ -3058,16 +3072,26 @@ fn optimize_modified_bodies(
         }
     }
     while let Some(d) = data_work.pop() {
-        if let Some(DataInit::Bytes { relocs, .. }) = &datas.get(d).init {
-            for reloc in relocs {
-                if let SymbolRef::Data(next) = reloc.target {
-                    let ni = next.index();
-                    if ni < need_data.len() && !need_data[ni] {
-                        need_data[ni] = true;
-                        data_work.push(ni);
+        match &datas.get(d).init {
+            Some(DataInit::Bytes { relocs, .. }) => {
+                for reloc in relocs {
+                    if let SymbolRef::Data(next) = reloc.target {
+                        let ni = next.index();
+                        if ni < need_data.len() && !need_data[ni] {
+                            need_data[ni] = true;
+                            data_work.push(ni);
+                        }
                     }
                 }
             }
+            Some(DataInit::Alias(next)) => {
+                let ni = next.index();
+                if ni < need_data.len() && !need_data[ni] {
+                    need_data[ni] = true;
+                    data_work.push(ni);
+                }
+            }
+            _ => {}
         }
     }
     let mut opt_datas: Vec<Data> = Vec::with_capacity(datas.len());

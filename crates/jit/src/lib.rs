@@ -1426,6 +1426,9 @@ fn materialize_datas(
         let Some(init) = &data.init else {
             continue;
         };
+        if matches!(init, DataInit::Alias(_)) {
+            continue;
+        }
         let align = (data.align.max(1) as usize).next_power_of_two();
         let size = (init.size() as usize).max(1);
         if data.tls {
@@ -1464,6 +1467,13 @@ fn materialize_datas(
     }
     for &(idx, off) in &tls_desc_offsets {
         tls_desc_addrs[idx] = ro_base + off;
+    }
+    for (idx, data) in module.datas.iter().enumerate() {
+        if matches!(data.init, Some(DataInit::Alias(_))) {
+            let target = module.resolve_data_alias(DataId::new(idx));
+            data_addrs[idx] = data_addrs[target.index()];
+            tls_desc_addrs[idx] = tls_desc_addrs[target.index()];
+        }
     }
     let copy_and_reloc = |base: usize, idx: usize, off: usize| -> Result<(), JitError> {
         let Some(init) = &module.datas[idx].init else {

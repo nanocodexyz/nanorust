@@ -1065,13 +1065,19 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     for (slot, index) in own_data_slots {
         let source = &own.datas[index];
         let mut init = source.init.clone();
-        if let Some(DataInit::Bytes { relocs, .. }) = &mut init {
-            for reloc in relocs.iter_mut() {
-                reloc.target = match reloc.target {
-                    SymbolRef::Func(f) => SymbolRef::Func(own_func_map[f.index()]),
-                    SymbolRef::Data(d) => SymbolRef::Data(own_data_map[d.index()]),
-                };
+        match &mut init {
+            Some(DataInit::Bytes { relocs, .. }) => {
+                for reloc in relocs.iter_mut() {
+                    reloc.target = match reloc.target {
+                        SymbolRef::Func(f) => SymbolRef::Func(own_func_map[f.index()]),
+                        SymbolRef::Data(d) => SymbolRef::Data(own_data_map[d.index()]),
+                    };
+                }
             }
+            Some(DataInit::Alias(target)) => {
+                *target = own_data_map[target.index()];
+            }
+            _ => {}
         }
         let target = datas.get_mut(slot);
         target.align = source.align;
@@ -1226,15 +1232,17 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 }
                 Src::None => {}
             },
-            SymbolRef::Data(data) => {
-                if let Some(DataInit::Bytes { relocs, .. }) = &datas.get(data.index()).init
-                    && !armed(Canary::LtoFastSkipsDataRefs)
-                {
+            SymbolRef::Data(data) => match &datas.get(data.index()).init {
+                Some(DataInit::Bytes { relocs, .. }) if !armed(Canary::LtoFastSkipsDataRefs) => {
                     for reloc in relocs {
                         visit(reloc.target, &mut live_funcs, &mut live_datas, &mut work);
                     }
                 }
-            }
+                Some(DataInit::Alias(target)) => {
+                    visit(SymbolRef::Data(*target), &mut live_funcs, &mut live_datas, &mut work);
+                }
+                _ => {}
+            },
         }
     }
 
@@ -1510,6 +1518,11 @@ fn finish_prepare<'a>(
             continue;
         }
         let mut data = datas.take_or_clone(index);
+        if let Some(DataInit::Alias(target)) = &mut data.init {
+            let id = data_of_m[target.index()];
+            assert!(id != DEAD, "live data alias references dead target");
+            *target = DataId(id);
+        }
         if let Some(DataInit::Bytes { relocs, .. }) = &mut data.init {
             for reloc in relocs.iter_mut() {
                 let (id, target) = match reloc.target {

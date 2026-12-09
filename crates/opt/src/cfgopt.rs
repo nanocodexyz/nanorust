@@ -743,7 +743,7 @@ fn safe_speculate_load(
         }
         Some(InstData::DataAddr { data, offset: base_off }) => {
             let Some(module) = module else { return false };
-            let obj = module.data(data);
+            let obj = module.data(module.resolve_data_alias(data));
             let Some(init) = obj.init.as_ref() else { return false };
             if obj.mutable || obj.tls {
                 return false;

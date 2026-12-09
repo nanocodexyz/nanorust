@@ -326,13 +326,19 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
             continue;
         };
         let mut init = modules[*module_index].datas[*index].init.take();
-        if let Some(crate::module::DataInit::Bytes { relocs, .. }) = &mut init {
-            for reloc in relocs.iter_mut() {
-                reloc.target = match reloc.target {
-                    SymbolRef::Func(func) => SymbolRef::Func(func_map[func_off[*module_index] + func.index()]),
-                    SymbolRef::Data(data) => SymbolRef::Data(data_map[data_off[*module_index] + data.index()]),
-                };
+        match &mut init {
+            Some(crate::module::DataInit::Bytes { relocs, .. }) => {
+                for reloc in relocs.iter_mut() {
+                    reloc.target = match reloc.target {
+                        SymbolRef::Func(func) => SymbolRef::Func(func_map[func_off[*module_index] + func.index()]),
+                        SymbolRef::Data(data) => SymbolRef::Data(data_map[data_off[*module_index] + data.index()]),
+                    };
+                }
             }
+            Some(crate::module::DataInit::Alias(target)) => {
+                *target = data_map[data_off[*module_index] + target.index()];
+            }
+            _ => {}
         }
         let source = &modules[*module_index].datas[*index];
         let slot = &mut out.datas[id];

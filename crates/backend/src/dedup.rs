@@ -522,6 +522,12 @@ fn scan_module(module: &Module) -> ModuleScan {
     }
 
     for (didx, data) in module.datas.iter().enumerate() {
+        if matches!(data.init, Some(DataInit::Alias(_))) && data_used_in_code[didx] {
+            let target = module.resolve_data_alias(nanorust_ir::DataId::new(didx));
+            data_used_in_code[target.index()] = true;
+        }
+    }
+    for (didx, data) in module.datas.iter().enumerate() {
         if let Some(DataInit::Bytes { relocs, .. }) = data.init.as_ref() {
             let in_code = data_used_in_code[didx];
             for reloc in relocs {

@@ -1536,13 +1536,19 @@ fn merge_wave_deltas(
             new_datas.push(did);
         }
         for did in new_datas {
-            if let Some(DataInit::Bytes { relocs, .. }) = &mut module.datas[did.index()].init {
-                for reloc in relocs {
-                    reloc.target = match reloc.target {
-                        SymbolRef::Func(fid) => SymbolRef::Func(maps.func_map[fid.index()]),
-                        SymbolRef::Data(d) => SymbolRef::Data(maps.data_map[d.index()]),
-                    };
+            match &mut module.datas[did.index()].init {
+                Some(DataInit::Bytes { relocs, .. }) => {
+                    for reloc in relocs {
+                        reloc.target = match reloc.target {
+                            SymbolRef::Func(fid) => SymbolRef::Func(maps.func_map[fid.index()]),
+                            SymbolRef::Data(d) => SymbolRef::Data(maps.data_map[d.index()]),
+                        };
+                    }
                 }
+                Some(DataInit::Alias(d)) => {
+                    *d = maps.data_map[d.index()];
+                }
+                _ => {}
             }
         }
     }
@@ -2395,10 +2401,14 @@ impl<'a> ConstEvalMem<'a> {
                 Some(())
             }
             CONST_EVAL_DATA_TAG => {
-                let data_idx = (payload >> 32) as usize;
+                let data_idx = self
+                    .module
+                    .resolve_data_alias(nanorust_ir::DataId::new((payload >> 32) as usize))
+                    .index();
                 let off = (payload & 0xFFFF_FFFF) as usize;
                 let data = self.module.datas.get(data_idx)?;
                 match data.init.as_ref()? {
+                    nanorust_ir::DataInit::Alias(_) => None,
                     nanorust_ir::DataInit::Zeros(n) => {
                         let end = off.checked_add(out.len())?;
                         if end > *n as usize {

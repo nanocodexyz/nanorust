@@ -128,6 +128,7 @@ pub struct Reloc {
 pub enum DataInit {
     Zeros(u64),
     Bytes { bytes: Vec<u8>, relocs: Vec<Reloc> },
+    Alias(DataId),
 }
 
 impl DataInit {
@@ -135,6 +136,7 @@ impl DataInit {
         match self {
             DataInit::Zeros(size) => *size,
             DataInit::Bytes { bytes, .. } => bytes.len() as u64,
+            DataInit::Alias(_) => 0,
         }
     }
 }
@@ -211,5 +213,15 @@ impl Module {
 
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
         self.datas.iter().position(|data| data.name == name).map(DataId::new)
+    }
+
+    pub fn resolve_data_alias(&self, mut id: DataId) -> DataId {
+        for _ in 0..self.datas.len() {
+            match self.datas.get(id.index()).and_then(|data| data.init.as_ref()) {
+                Some(DataInit::Alias(target)) if *target != id && target.index() < self.datas.len() => id = *target,
+                _ => break,
+            }
+        }
+        id
     }
 }

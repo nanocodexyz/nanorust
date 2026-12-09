@@ -1841,6 +1841,65 @@ impl<'tcx> ModuleCx<'tcx> {
         Ok(())
     }
 
+    fn emit_eii_static_aliases(&mut self, def_id: DefId) -> R<()> {
+        let attrs = self.codegen_fn_attrs(def_id);
+        if attrs.foreign_item_symbol_aliases.is_empty() {
+            return Ok(());
+        }
+        let Some(&(target_id, _)) = self.statics.get(&def_id) else {
+            return Ok(());
+        };
+        let target_data = self.module.data(target_id);
+        if target_data.init.is_none() {
+            return Ok(());
+        }
+        let target_name = target_data.name.clone();
+        let target_align = target_data.align;
+        let target_mutable = target_data.mutable;
+        let target_tls = target_data.tls;
+        let target_section = target_data.section.clone();
+        let aliases: Vec<_> = attrs.foreign_item_symbol_aliases.clone();
+        for (alias_def_id, alias_linkage, alias_visibility) in aliases {
+            let alias_name = self.symbol_name(Instance::mono(self.tcx, alias_def_id));
+            if alias_name == target_name {
+                continue;
+            }
+            let (linkage, visibility) = map_linkage(alias_linkage, alias_visibility)?;
+            let resolved_visibility = if linkage == Linkage::Local {
+                Visibility::Default
+            } else {
+                visibility
+            };
+            let alias_id = match self.names.get(alias_name.as_str()).copied() {
+                Some(SymbolRef::Data(id)) => {
+                    let data = &mut self.module.datas[id.index()];
+                    data.linkage = linkage;
+                    data.visibility = resolved_visibility;
+                    data.align = target_align;
+                    data.mutable = target_mutable;
+                    data.tls = target_tls;
+                    data.section = target_section.clone();
+                    data.init = Some(nanorust_ir::DataInit::Alias(target_id));
+                    id
+                }
+                Some(SymbolRef::Func(_)) => return unsupported(format!("symbol {alias_name} is both a function and data")),
+                None => self.declare_data(Data {
+                    name: alias_name,
+                    linkage,
+                    visibility: resolved_visibility,
+                    align: target_align,
+                    mutable: target_mutable,
+                    tls: target_tls,
+                    section: target_section.clone(),
+                    init: Some(nanorust_ir::DataInit::Alias(target_id)),
+                })?,
+            };
+            self.statics.insert(alias_def_id, (alias_id, true));
+            self.set_data_origin(alias_id, DataOrigin::Static(alias_def_id));
+        }
+        Ok(())
+    }
+
     fn declare_instance_deferred(
         &mut self,
         instance: Instance<'tcx>,
@@ -2036,6 +2095,11 @@ impl<'tcx> ModuleCx<'tcx> {
         }
         crate::shims::maybe_create_entry_wrapper(self, primary)?;
         crate::constant::define_all(self)?;
+        for (item, _) in items {
+            if let MonoItem::Static(def_id) = item {
+                self.emit_eii_static_aliases(*def_id)?;
+            }
+        }
         if (use_ir || use_compiled)
             && let Some(cfg) = self.mono_prelower.as_ref()
         {
