@@ -375,7 +375,7 @@ pub fn check_invoke_unwind_live_values(seed: u64, settings: &crate::programs::Se
     for (case_module, case_args, case_norm, case_catch, opt) in cases {
         std::fs::write(&harness_path, unwind_harness_c(case_args))
             .map_err(|error| native_violation(seed, "HarnessWriteFailed", error.to_string(), case_module))?;
-        let object = native::compile_for(case_module, Target::X86_64Linux, opt).map_err(|error| {
+        let object = native::compile_for(case_module, native::host(), opt).map_err(|error| {
             let detail = match error {
                 native::NativeError::Unsupported(what) | native::NativeError::Failed(what) => what,
             };

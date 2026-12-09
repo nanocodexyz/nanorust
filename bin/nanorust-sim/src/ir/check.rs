@@ -279,7 +279,7 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
             let object = match native::compile_for(module, target, opt) {
                 Ok(object) => object,
                 Err(native::NativeError::Unsupported(what)) => {
-                    skipped.push(if target == nanorust_object::Target::X86_64Linux {
+                    skipped.push(if target == native::host() {
                         what
                     } else {
                         format!("{}: {what}", target.name())
@@ -542,7 +542,7 @@ fn check_regalloc_edge_cycles(seed: u64, settings: &crate::programs::Settings, s
                 body.pool[range.start + 2] = first_val;
             }
         }
-        let target = nanorust_object::Target::X86_64Linux;
+        let target = native::host();
         let object = native::compile_for(&compile_mod, target, nanorust_backend::OptLevel::Speed).map_err(|error| {
             let detail = match error {
                 native::NativeError::Unsupported(what) | native::NativeError::Failed(what) => what,
@@ -674,7 +674,7 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
                 }
             }
         }
-        let target = nanorust_object::Target::X86_64Linux;
+        let target = native::host();
         let object = native::compile_for(&compile_mod, target, nanorust_backend::OptLevel::Speed).map_err(|error| {
             let detail = match error {
                 native::NativeError::Unsupported(what) | native::NativeError::Failed(what) => what,
