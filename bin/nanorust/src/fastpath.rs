@@ -353,6 +353,9 @@ fn path_matches_root(syn_root: &str, want: &str) -> bool {
     if strip_ws_alias(syn_root).is_some_and(|tail| want.ends_with(tail)) {
         return true;
     }
+    if syn_root.strip_prefix("/nanorust/ws/").is_some_and(|tail| want.ends_with(tail)) {
+        return true;
+    }
     if !syn_root.starts_with('/')
         && want.ends_with(syn_root)
         && want.as_bytes().get(want.len().saturating_sub(syn_root.len() + 1)) == Some(&b'/')
@@ -400,6 +403,33 @@ fn find_latest_session(crate_dirs: &[PathBuf], norm_root: Option<&str>) -> Optio
         }
     }
     best_match.or(best_any).map(|(_, dir)| dir)
+}
+
+fn find_latest_rustc_session(crate_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for crate_dir in crate_dirs {
+        let Ok(sessions) = fs::read_dir(crate_dir) else { continue };
+        for session in sessions.flatten() {
+            let dir = session.path();
+            let dep_graph = dir.join("dep-graph.bin");
+            let work_products = dir.join("work-products.bin");
+            let Ok(meta) = fs::metadata(&dep_graph) else { continue };
+            if !work_products.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
+                best = Some((modified, dir));
+            }
+        }
+    }
+    best.map(|(_, dir)| dir)
+}
+
+fn latest_rustc_session_cached(cache: &mut IncDirCache, incremental: &Path, crate_name: &str) -> Option<PathBuf> {
+    cached_inc_dirs(cache, incremental)
+        .get(crate_name)
+        .and_then(|dirs| find_latest_rustc_session(dirs))
 }
 
 fn latest_session_for(incremental: &Path, crate_name: &str, root_file: Option<&str>) -> Option<PathBuf> {
@@ -2937,17 +2967,21 @@ struct BinTarget {
     image_path: String,
 }
 
+const RUSTC_DELTA_CANDIDATE_OBJS_MAX: usize = 1024;
+const RUSTC_DELTA_CHANGED_OBJS_MAX: usize = 8;
+
 #[allow(clippy::too_many_arguments)]
 fn try_rustc_delta_live_patch(
     root_unit: &Unit,
     target: &Path,
     crate_name: &str,
     session_dir: &Path,
-    new_syntax: &[u8],
+    new_syntax: Option<&[u8]>,
     bin_targets: &[BinTarget],
     archive_targets: &[(PathBuf, Vec<PathBuf>)],
     all_dirty_len: usize,
     is_root_bin: bool,
+    root_is_elf: bool,
     start: Instant,
     trace: bool,
     strict: bool,
@@ -2997,7 +3031,7 @@ fn try_rustc_delta_live_patch(
     if !stage_session_dir(&base_session_dir, &staged_base) {
         return None;
     }
-    let mut cmd = build_rustc_delta_command(root_unit, target, &tmp_out, &tmp_inc_root, is_root_bin)?;
+    let mut cmd = build_rustc_delta_command(root_unit, target, &tmp_out, &tmp_inc_root, root_is_elf)?;
     let compile_t0 = Instant::now();
     let output = cmd.output().ok()?;
     stages.compile_us += compile_t0.elapsed().as_micros();
@@ -3033,7 +3067,7 @@ fn try_rustc_delta_live_patch(
             None => candidate_paths.push((name, session_dir_new.join(name), false)),
         }
     }
-    if candidate_paths.len() > 32 {
+    if candidate_paths.len() > RUSTC_DELTA_CANDIDATE_OBJS_MAX {
         if trace {
             let same_names = new_objs.keys().filter(|k| old_objs.contains_key(*k)).count();
             let same_inos = new_objs
@@ -3048,7 +3082,8 @@ fn try_rustc_delta_live_patch(
         }
         return None;
     }
-    let mut changed_obj_paths: Vec<PathBuf> = Vec::new();
+    let syntax_verified = new_syntax.is_some();
+    let mut changed_obj_entries: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for (name, path, had_old) in candidate_paths {
         if had_old {
             let old_path = base_session_dir.join(name);
@@ -3057,11 +3092,13 @@ fn try_rustc_delta_live_patch(
             {
                 continue;
             }
+            changed_obj_entries.push((path, Some(old_path)));
+        } else {
+            changed_obj_entries.push((path, None));
         }
-        changed_obj_paths.push(path);
     }
-    changed_obj_paths.sort();
-    if changed_obj_paths.len() > 8 {
+    changed_obj_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if changed_obj_entries.len() > RUSTC_DELTA_CHANGED_OBJS_MAX {
         if trace {
             let same_names = new_objs.keys().filter(|k| old_objs.contains_key(*k)).count();
             let same_sizes = new_objs
@@ -3074,15 +3111,49 @@ fn try_rustc_delta_live_patch(
                 .count();
             eprintln!(
                 "nanorust-fastpath: rustc-delta declined crate={crate_name}: {} changed objs (same_names={same_names}/{} same_inos={same_inos} same_sizes={same_sizes})",
-                changed_obj_paths.len(),
+                changed_obj_entries.len(),
                 new_objs.len()
             );
         }
         return None;
     }
-    if changed_obj_paths.is_empty() {
+    let mut delta_objs: Vec<Vec<u8>> = Vec::with_capacity(changed_obj_entries.len());
+    let mut only_per_obj: Vec<Option<HashSet<Vec<u8>>>> = Vec::with_capacity(changed_obj_entries.len());
+    for (path, old_path_opt) in &changed_obj_entries {
+        let Ok(bytes) = fs::read(path) else {
+            return None;
+        };
+        let only_syms = if let Some(old_path) = old_path_opt
+            && let Ok(old_bytes) = fs::read(old_path)
+            && let Some((changed_funcs, data_changed)) = elf_patch::diff_changed_symbols(&bytes, &old_bytes)
+        {
+            if !syntax_verified && data_changed {
+                if trace {
+                    eprintln!("nanorust-fastpath: rustc-delta rejected crate={crate_name}: data section changed without syntax table");
+                }
+                return None;
+            }
+            if changed_funcs.is_empty() && !data_changed {
+                continue;
+            }
+            if changed_funcs.is_empty() { None } else { Some(changed_funcs) }
+        } else {
+            if !syntax_verified {
+                if trace {
+                    eprintln!("nanorust-fastpath: rustc-delta rejected crate={crate_name}: new cgu without syntax table");
+                }
+                return None;
+            }
+            None
+        };
+        delta_objs.push(bytes);
+        only_per_obj.push(only_syms);
+    }
+    if delta_objs.is_empty() {
         commit_delta_session(&delta_store_dir, &session_dir_new, old_session_name);
-        let _ = crate::store::write_atomic(&session_dir.join(SYNTAX_TABLE), new_syntax, 0o644);
+        if let Some(syn) = new_syntax {
+            let _ = crate::store::write_atomic(&session_dir.join(SYNTAX_TABLE), syn, 0o644);
+        }
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if trace {
             stages.emit(start.elapsed().as_micros());
@@ -3099,26 +3170,24 @@ fn try_rustc_delta_live_patch(
             !is_root_bin,
         ));
     }
-    let mut delta_objs: Vec<Vec<u8>> = Vec::with_capacity(changed_obj_paths.len());
-    for path in &changed_obj_paths {
-        let Ok(bytes) = fs::read(path) else {
-            return None;
-        };
-        delta_objs.push(bytes);
-    }
-    let state_paths: Vec<&Path> = bin_targets.iter().map(|bt| Path::new(bt.state_path.as_str())).collect();
-    if let Err(err) = elf_patch::validate_rustc_delta_objects(&delta_objs, &state_paths) {
+    let target_states: Vec<(&Path, &str)> = bin_targets
+        .iter()
+        .map(|bt| (Path::new(bt.state_path.as_str()), bt.image_path.as_str()))
+        .collect();
+    if let Err(err) = elf_patch::validate_rustc_delta_objects(&delta_objs, &only_per_obj, &target_states) {
         if trace {
             eprintln!("nanorust-fastpath: rustc-delta rejected crate={crate_name}: {err}");
         }
         return None;
     }
     let patch_t0 = Instant::now();
+    let require_all = !syntax_verified;
     let mut total_bin_symbols = 0usize;
     let mut total_arch_symbols = 0usize;
     let mut total_bytes = 0usize;
     let mut patched_set: HashSet<PathBuf> = HashSet::new();
-    for delta_obj in &delta_objs {
+    for (delta_obj, only_syms) in delta_objs.iter().zip(only_per_obj.iter()) {
+        let only_ref = only_syms.as_ref();
         let (bin_results, arch_res) = std::thread::scope(|scope| {
             let arch_h = (!archive_targets.is_empty()).then(|| scope.spawn(|| patch_archive_targets(delta_obj, archive_targets)));
             let bin_out: Vec<Result<(usize, usize, usize), String>> = if bin_targets.len() <= 1 {
@@ -3131,9 +3200,10 @@ fn try_rustc_delta_live_patch(
                             delta_obj,
                             &bt.bin_out,
                             &extra_refs,
-                            false,
+                            require_all,
                             Some((&bt.state_path, &bt.image_path)),
                             true,
+                            only_ref,
                         )
                         .map(|r| (pos, r.patched_symbols, r.bytes_written))
                     })
@@ -3152,9 +3222,10 @@ fn try_rustc_delta_live_patch(
                                 delta_obj,
                                 &bt.bin_out,
                                 &extra_refs,
-                                false,
+                                require_all,
                                 Some((&bt.state_path, &bt.image_path)),
                                 true,
+                                only_ref,
                             )
                             .map(|rep| (base + off, rep.patched_symbols, rep.bytes_written));
                             part.push(r);
@@ -3223,7 +3294,9 @@ fn try_rustc_delta_live_patch(
         return None;
     }
     commit_delta_session(&delta_store_dir, &session_dir_new, old_session_name);
-    let _ = crate::store::write_atomic(&session_dir.join(SYNTAX_TABLE), new_syntax, 0o644);
+    if let Some(syn) = new_syntax {
+        let _ = crate::store::write_atomic(&session_dir.join(SYNTAX_TABLE), syn, 0o644);
+    }
     let total_symbols = total_bin_symbols + total_arch_symbols;
     let patched_paths: Vec<PathBuf> = patched_set.into_iter().collect();
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -3390,6 +3463,16 @@ fn try_live_patch_root(
         return None;
     };
     let inc_path = PathBuf::from(resolve_path(incremental, &root_unit.cwd));
+    let root_is_test = is_test_build(&root_inv.args);
+    let root_is_cdylib = !root_is_test && root_types.iter().any(|ct| ct == "cdylib" || ct == "dylib");
+    let root_is_elf = root_is_test || root_types.iter().any(|ct| ct == "bin" || ct == "cdylib" || ct == "dylib");
+    let root_is_staticlib = !root_is_test && root_types.iter().any(|ct| ct == "staticlib");
+    let root_is_rlib = !root_is_test && root_types.iter().any(|ct| ct == "lib" || ct == "rlib");
+    let is_root_bin = root_is_elf && !root_is_staticlib && !root_is_rlib && all_dirty.len() == 1;
+    let is_leaf_bin_only = is_root_bin && !root_is_cdylib;
+    let has_non_elf = root_is_rlib || root_is_staticlib;
+    let is_lib_edit = !is_root_bin || has_non_elf;
+
     let session_dir = match latest_session_cached(inc_cache, &inc_path, &root_inv.crate_name, Some(&root_file)) {
         Some(dir) => dir,
         None => {
@@ -3408,41 +3491,79 @@ fn try_live_patch_root(
             if seeded {
                 inc_cache.dirs.remove(&inc_path);
                 inc_cache.sessions.remove(&(inc_path.clone(), root_inv.crate_name.clone()));
-                match latest_session_cached(inc_cache, &inc_path, &root_inv.crate_name, Some(&root_file)) {
-                    Some(dir) => dir,
-                    None => {
-                        refuse_body_edit(
-                            strict,
-                            trace,
-                            &stages,
-                            start,
-                            &root_inv.crate_name,
-                            &target_desc,
-                            changes,
-                            &empty_only,
-                            "no incremental session after seed",
-                        );
-                        return None;
-                    }
+            }
+            match latest_session_cached(inc_cache, &inc_path, &root_inv.crate_name, Some(&root_file))
+                .or_else(|| latest_rustc_session_cached(inc_cache, &inc_path, &root_inv.crate_name))
+            {
+                Some(dir) => dir,
+                None => {
+                    let reason = if seeded {
+                        "no incremental session after seed"
+                    } else {
+                        "no incremental session"
+                    };
+                    refuse_body_edit(
+                        strict,
+                        trace,
+                        &stages,
+                        start,
+                        &root_inv.crate_name,
+                        &target_desc,
+                        changes,
+                        &empty_only,
+                        reason,
+                    );
+                    return None;
                 }
-            } else {
-                refuse_body_edit(
-                    strict,
-                    trace,
-                    &stages,
-                    start,
-                    &root_inv.crate_name,
-                    &target_desc,
-                    changes,
-                    &empty_only,
-                    "no incremental session",
-                );
-                return None;
             }
         }
     };
     let syntax_path = session_dir.join(SYNTAX_TABLE);
     let Some(old_syntax) = map_file(&syntax_path) else {
+        stages.session_us = stage_t0.elapsed().as_micros();
+        if is_leaf_bin_only && !strict && rustc_delta_enabled() {
+            let targets_t0 = Instant::now();
+            let mut idx = BinaryStateIndex::new();
+            let root_bin_outs = binary_outputs_for_unit_indexed(root_unit, &mut idx);
+            let mut bin_targets: Vec<BinTarget> = Vec::with_capacity(root_bin_outs.len());
+            for (bin_out, state_path, image_path) in root_bin_outs {
+                let uplifts = matching_uplifts(root_unit, &bin_out);
+                bin_targets.push(BinTarget {
+                    unit_idx: root_idx,
+                    bin_out,
+                    uplifts,
+                    sess_key: None,
+                    state_path,
+                    image_path,
+                });
+            }
+            stages.targets_us = targets_t0.elapsed().as_micros();
+            if !bin_targets.is_empty()
+                && let Some(res) = try_rustc_delta_live_patch(
+                    root_unit,
+                    target,
+                    &root_inv.crate_name,
+                    &session_dir,
+                    None,
+                    &bin_targets,
+                    &[],
+                    all_dirty.len(),
+                    is_root_bin,
+                    root_is_elf,
+                    start,
+                    trace,
+                    strict,
+                    &mut stages,
+                )
+            {
+                if let Ok(table) = crate_table::build(&root_file, edition, "", &mut DiskSources) {
+                    let mut syn_bytes = Vec::new();
+                    crate_table::encode(&table, &mut syn_bytes);
+                    let _ = crate::store::write_atomic(&syntax_path, &syn_bytes, 0o644);
+                }
+                return Some(res);
+            }
+        }
         refuse_body_edit(
             strict,
             trace,
@@ -3472,14 +3593,6 @@ fn try_live_patch_root(
     };
     stages.session_us = stage_t0.elapsed().as_micros();
     let diff_t0 = Instant::now();
-
-    let root_is_test = is_test_build(&root_inv.args);
-    let root_is_elf = root_is_test || root_types.iter().any(|ct| ct == "bin" || ct == "cdylib" || ct == "dylib");
-    let root_is_staticlib = !root_is_test && root_types.iter().any(|ct| ct == "staticlib");
-    let root_is_rlib = !root_is_test && root_types.iter().any(|ct| ct == "lib" || ct == "rlib");
-    let is_root_bin = root_is_elf && !root_is_staticlib && !root_is_rlib && all_dirty.len() == 1;
-    let has_non_elf = root_is_rlib || root_is_staticlib;
-    let is_lib_edit = !is_root_bin || has_non_elf;
     let cfg = cfg_from_args(&root_inv.args);
     let overflow_checks = overflow_checks_from_args(&root_inv.args);
 
@@ -3500,7 +3613,8 @@ fn try_live_patch_root(
             || rel_root.as_deref() == Some(rec_root)
             || rec_root.ends_with(&format!("/{}", root_inv.source))
             || rec_root == root_inv.source
-            || strip_ws_alias(rec_root).is_some_and(|tail| norm_root.ends_with(tail));
+            || strip_ws_alias(rec_root).is_some_and(|tail| norm_root.ends_with(tail))
+            || rec_root.strip_prefix("/nanorust/ws/").is_some_and(|tail| norm_root.ends_with(tail));
         if !root_matches {
             return FastDiff::Fallback;
         }
@@ -3736,7 +3850,52 @@ fn try_live_patch_root(
             if only.is_empty() {
                 return None;
             }
-            (only, new_syntax, HashMap::new(), Some(table), false, false)
+            let mut fb_cache: HashMap<String, SourceFile> = HashMap::new();
+            let mut changed_fn_names: HashSet<&str> = HashSet::new();
+            for key in &only {
+                if let Some(fn_name) = last_segment(key).strip_prefix("fn ") {
+                    let base = fn_name.split_once('#').map_or(fn_name, |(name, _)| name);
+                    changed_fn_names.insert(base);
+                }
+            }
+            let forbid_inline = root_is_rlib || all_dirty.len() > 1;
+            let mut fb_rlib_safe = !changed_fn_names.is_empty();
+            let mut matched_any_item = false;
+            for path in changes {
+                let norm = crate_table::normalize(&resolve_path(path, &root_unit.cwd));
+                let Ok(source) = fs::read_to_string(&norm) else {
+                    fb_rlib_safe = false;
+                    continue;
+                };
+                let mut file = nanorust_syntax::File::default();
+                if file.parse(&source, edition).is_some() {
+                    fb_rlib_safe = false;
+                    continue;
+                }
+                let mut items = Vec::new();
+                nanorust_syntax::identity::items(&source, &file.tokens, &file.ast, &mut items);
+                for (item_idx, item) in items.iter().enumerate() {
+                    if let Some(fn_name) = last_segment(&item.key).strip_prefix("fn ") {
+                        let base_name = fn_name.split_once('#').map_or(fn_name, |(name, _)| name);
+                        if changed_fn_names.contains(base_name) {
+                            matched_any_item = true;
+                            if has_inline_always_in_text(&source, base_name)
+                                || (forbid_inline && has_inline_attr(&source, &file.tokens, item))
+                            {
+                                return None;
+                            }
+                            if fb_rlib_safe && !is_rlib_safe_fn(&source, &file.tokens, &items, item_idx) {
+                                fb_rlib_safe = false;
+                            }
+                        }
+                    }
+                }
+                fb_cache.insert(norm.clone(), SourceFile { path: norm, source, file });
+            }
+            if !matched_any_item {
+                fb_rlib_safe = false;
+            }
+            (only, new_syntax, fb_cache, Some(table), false, fb_rlib_safe)
         }
     };
 
@@ -3923,6 +4082,62 @@ fn try_live_patch_root(
 
     let export_dir = target.join(EXPORT_DIRECTORY);
     let Some(local_static) = map_file(&session_dir.join(SESSION_RECORD)) else {
+        let mut idx = BinaryStateIndex::new();
+        if root_is_elf {
+            let root_bin_outs = binary_outputs_for_unit_indexed(root_unit, &mut idx);
+            for (bin_out, state_path, image_path) in root_bin_outs {
+                let uplifts = matching_uplifts(root_unit, &bin_out);
+                bin_targets.push(BinTarget {
+                    unit_idx: root_idx,
+                    bin_out,
+                    uplifts,
+                    sess_key: None,
+                    state_path,
+                    image_path,
+                });
+            }
+        }
+        if !is_root_bin {
+            for (cidx, unit, sess_key) in &elf_candidates {
+                let outs = binary_outputs_for_unit_indexed(unit, &mut idx);
+                for (bin_out, state_path, image_path) in outs {
+                    let uplifts = matching_uplifts(unit, &bin_out);
+                    bin_targets.push(BinTarget {
+                        unit_idx: *cidx,
+                        bin_out,
+                        uplifts,
+                        sess_key: sess_key.clone(),
+                        state_path,
+                        image_path,
+                    });
+                }
+            }
+        }
+        if root_is_rlib && !root_is_elf && !root_is_staticlib && rlib_safe && !bin_targets.is_empty() {
+            archive_targets.extend(archive_outputs_for_unit(root_unit, ".rlib"));
+        }
+        if !root_is_elf && bin_targets.is_empty() && archive_targets.is_empty() && rlib_safe {
+            archive_targets.extend(archive_outputs_for_unit(root_unit, ".rlib"));
+        }
+        stages.targets_us = targets_t0.elapsed().as_micros();
+        if let Some(res) = try_rustc_delta_live_patch(
+            root_unit,
+            target,
+            &root_inv.crate_name,
+            &session_dir,
+            Some(&new_syntax),
+            &bin_targets,
+            &archive_targets,
+            all_dirty.len(),
+            is_root_bin,
+            root_is_elf,
+            start,
+            trace,
+            strict,
+            &mut stages,
+        ) {
+            return Some(res);
+        }
         refuse_body_edit(
             strict,
             trace,
@@ -4250,11 +4465,12 @@ fn try_live_patch_root(
             target,
             &root_inv.crate_name,
             &session_dir,
-            &new_syntax,
+            Some(&new_syntax),
             &bin_targets,
             &archive_targets,
             all_dirty.len(),
             is_root_bin,
+            root_is_elf,
             start,
             trace,
             strict,
@@ -4365,11 +4581,12 @@ fn try_live_patch_root(
             target,
             &root_inv.crate_name,
             &session_dir,
-            &new_syntax,
+            Some(&new_syntax),
             &bin_targets,
             &archive_targets,
             all_dirty.len(),
             is_root_bin,
+            root_is_elf,
             start,
             trace,
             strict,
@@ -4464,7 +4681,9 @@ fn try_live_patch_root(
                     }
                 }
             }
-            DeltaResult::Failed(_) | DeltaResult::HardRefused(_) if local_shards_pruned || nrx_tier0_pruned || !all_deps_loaded => {
+            DeltaResult::Failed(_) | DeltaResult::HardRefused(_) | DeltaResult::Unsupported(_)
+                if local_shards_pruned || nrx_tier0_pruned || !all_deps_loaded =>
+            {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
@@ -4687,7 +4906,7 @@ fn try_live_patch_root(
                     }
                 }
             }
-            DeltaResult::Failed(_) | DeltaResult::HardRefused(_) if local_pruned_any => {
+            DeltaResult::Failed(_) | DeltaResult::HardRefused(_) | DeltaResult::Unsupported(_) if local_pruned_any => {
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
@@ -4781,6 +5000,7 @@ fn try_live_patch_root(
                     require_all,
                     Some((&bt.state_path, &bt.image_path)),
                     skip_v0,
+                    None,
                 ),
                 None,
             )
@@ -4794,6 +5014,7 @@ fn try_live_patch_root(
                     require_all,
                     Some((&bt.state_path, &bt.image_path)),
                     skip_v0,
+                    None,
                 );
                 let arch_r = arch_h.join().unwrap_or_else(|_| Err("archive patch panic".to_string()));
                 (bin_r, Some(arch_r))
@@ -4897,7 +5118,9 @@ fn try_live_patch_root(
                 DeltaResult::MissingCallee(msgs) if shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len() => {
                     Some(msgs.clone())
                 }
-                DeltaResult::Failed(_) | DeltaResult::HardRefused(_) if local_shards_pruned || nrx_tier0_pruned || !all_deps_loaded => {
+                DeltaResult::Failed(_) | DeltaResult::HardRefused(_) | DeltaResult::Unsupported(_)
+                    if local_shards_pruned || nrx_tier0_pruned || !all_deps_loaded =>
+                {
                     Some(Vec::new())
                 }
                 _ => None,
@@ -4979,6 +5202,7 @@ fn try_live_patch_root(
                                         false,
                                         Some((&bt.state_path, &bt.image_path)),
                                         rlib_safe,
+                                        None,
                                     ) {
                                         Ok(r) => Ok((pos, r.patched_symbols, r.bytes_written)),
                                         Err(_) => Err(pos),
@@ -5256,7 +5480,7 @@ fn try_live_patch_root(
                 );
                 let union_retry_missing: Option<Vec<String>> = match &union_res {
                     DeltaResult::MissingCallee(msgs) => Some(msgs.clone()),
-                    DeltaResult::Failed(_) | DeltaResult::HardRefused(_) => Some(Vec::new()),
+                    DeltaResult::Failed(_) | DeltaResult::HardRefused(_) | DeltaResult::Unsupported(_) => Some(Vec::new()),
                     _ => None,
                 };
                 if let Some(missing_msgs) = union_retry_missing {
@@ -5378,6 +5602,7 @@ fn try_live_patch_root(
                                                 false,
                                                 Some((&bt.state_path, &bt.image_path)),
                                                 rlib_safe,
+                                                None,
                                             )
                                             .ok()
                                             .map(|r| (r.patched_symbols, r.bytes_written));
@@ -5476,7 +5701,7 @@ fn try_live_patch_root(
                 );
                 let primary_retry_missing: Option<Vec<String>> = match &primary_res {
                     DeltaResult::MissingCallee(msgs) => Some(msgs.clone()),
-                    DeltaResult::Failed(_) | DeltaResult::HardRefused(_) => Some(Vec::new()),
+                    DeltaResult::Failed(_) | DeltaResult::HardRefused(_) | DeltaResult::Unsupported(_) => Some(Vec::new()),
                     _ => None,
                 };
                 if let Some(missing_msgs) = primary_retry_missing {
@@ -5605,6 +5830,7 @@ fn try_live_patch_root(
                                 false,
                                 Some((&bt.state_path, &bt.image_path)),
                                 rlib_safe,
+                                None,
                             ) {
                                 Ok(r) => Some(Some((pos, r.patched_symbols, r.bytes_written))),
                                 Err(e) => {
@@ -5648,6 +5874,7 @@ fn try_live_patch_root(
                                         false,
                                         Some((&bt.state_path, &bt.image_path)),
                                         rlib_safe,
+                                        None,
                                     ) {
                                         Ok(r) => Some(Some((pos, r.patched_symbols, r.bytes_written))),
                                         Err(e2) => {
@@ -5802,6 +6029,7 @@ fn try_live_patch_root(
                                     false,
                                     Some((&bt.state_path, &bt.image_path)),
                                     rlib_safe,
+                                    None,
                                 ) {
                                     Ok(r) => Some(Some((pos, r.patched_symbols, r.bytes_written))),
                                     Err(e) => {
@@ -5845,6 +6073,7 @@ fn try_live_patch_root(
                                             false,
                                             Some((&bt.state_path, &bt.image_path)),
                                             rlib_safe,
+                                            None,
                                         ) {
                                             Ok(r) => Some(Some((pos, r.patched_symbols, r.bytes_written))),
                                             Err(e2) => {
@@ -8449,12 +8678,195 @@ mod elf_patch {
         h
     }
 
-    pub(super) fn validate_rustc_delta_objects(objs: &[Vec<u8>], state_paths: &[&Path]) -> Result<(), String> {
+    fn hash_section_fingerprint(obj: &ElfObj<'_>, rela_for_sec: &[Vec<usize>], sec_idx: usize, visited: &mut Vec<bool>, h: &mut u64) {
+        let mix = |acc: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *acc ^= b as u64;
+                *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        if sec_idx >= obj.sections.len() || visited[sec_idx] {
+            mix(h, &sec_idx.to_le_bytes());
+            return;
+        }
+        visited[sec_idx] = true;
+        let sec = &obj.sections[sec_idx];
+        mix(h, &sec.kind.to_le_bytes());
+        mix(h, &sec.flags.to_le_bytes());
+        mix(h, &sec.size.to_le_bytes());
+        if sec.kind != SHT_NOBITS {
+            mix(h, sec.data);
+        }
+        for &ridx in &rela_for_sec[sec_idx] {
+            let rela_sec = &obj.sections[ridx];
+            let es = (rela_sec.entsize as usize).max(24);
+            let count = rela_sec.data.len() / es;
+            for r in 0..count {
+                let rb = r * es;
+                let r_offset = u64_at(rela_sec.data, rb);
+                let r_info = u64_at(rela_sec.data, rb + 8);
+                let r_addend = u64_at(rela_sec.data, rb + 16);
+                let r_type = (r_info & 0xffff_ffff) as u32;
+                if r_type == R_X86_64_NONE {
+                    continue;
+                }
+                mix(h, &r_offset.to_le_bytes());
+                mix(h, &r_type.to_le_bytes());
+                mix(h, &r_addend.to_le_bytes());
+                let r_sym = (r_info >> 32) as usize;
+                if let Some(sym) = obj.symbols.get(r_sym) {
+                    if sym.bind == STB_LOCAL && sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS {
+                        mix(h, &[1u8]);
+                        mix(h, &sym.value.to_le_bytes());
+                        hash_section_fingerprint(obj, rela_for_sec, sym.shndx as usize, visited, h);
+                    } else {
+                        mix(h, &[2u8]);
+                        mix(h, sym.name);
+                    }
+                }
+            }
+        }
+    }
+
+    type SymbolFingerprints<'a> = (HashMap<&'a [u8], u64>, HashMap<&'a [u8], u64>);
+
+    fn build_symbol_fingerprints<'a>(obj: &ElfObj<'a>) -> SymbolFingerprints<'a> {
+        let mut rela_for_sec: Vec<Vec<usize>> = vec![Vec::new(); obj.sections.len()];
+        for (ridx, sec) in obj.sections.iter().enumerate() {
+            if sec.kind == SHT_RELA && (sec.info as usize) < obj.sections.len() {
+                rela_for_sec[sec.info as usize].push(ridx);
+            }
+        }
+        let mut funcs: HashMap<&'a [u8], u64> = HashMap::new();
+        let mut datas: HashMap<&'a [u8], u64> = HashMap::new();
+        let mut visited = vec![false; obj.sections.len()];
+        for sym in &obj.symbols {
+            if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS || sym.name.is_empty() {
+                continue;
+            }
+            let sidx = sym.shndx as usize;
+            let Some(sec) = obj.sections.get(sidx) else {
+                continue;
+            };
+            if (sec.flags & SHF_ALLOC) == 0 || sec.name == b".eh_frame" || sec.name.starts_with(b".debug") {
+                continue;
+            }
+            visited.fill(false);
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in &sym.value.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for &b in &sym.size.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash_section_fingerprint(obj, &rela_for_sec, sidx, &mut visited, &mut h);
+            if (sec.flags & SHF_EXECINSTR) != 0 {
+                if sym.kind == STT_FUNC || sym.size > 0 {
+                    funcs.insert(sym.name, h);
+                }
+            } else if !sym.name.starts_with(b"DW.ref.") {
+                datas.insert(sym.name, h);
+            }
+        }
+        (funcs, datas)
+    }
+
+    pub(super) fn diff_changed_symbols(new_bytes: &[u8], old_bytes: &[u8]) -> Option<(HashSet<Vec<u8>>, bool)> {
+        let new_obj = ElfObj::parse(new_bytes).ok()?;
+        let old_obj = ElfObj::parse(old_bytes).ok()?;
+        let (new_funcs, new_datas) = build_symbol_fingerprints(&new_obj);
+        let (old_funcs, old_datas) = build_symbol_fingerprints(&old_obj);
+        let mut changed_funcs: HashSet<Vec<u8>> = HashSet::new();
+        for (name, new_h) in &new_funcs {
+            if old_funcs.get(name).copied() != Some(*new_h) {
+                changed_funcs.insert(name.to_vec());
+            }
+        }
+        let mut data_changed = false;
+        for (name, new_h) in &new_datas {
+            if old_datas.get(name).copied() != Some(*new_h) {
+                data_changed = true;
+                break;
+            }
+        }
+        Some((changed_funcs, data_changed))
+    }
+
+    fn reachable_sections_from(obj: &ElfObj<'_>, filter: &HashSet<Vec<u8>>) -> Vec<bool> {
+        let mut rela_for_sec: Vec<Vec<usize>> = vec![Vec::new(); obj.sections.len()];
+        for (ridx, sec) in obj.sections.iter().enumerate() {
+            if sec.kind == SHT_RELA && (sec.info as usize) < obj.sections.len() {
+                rela_for_sec[sec.info as usize].push(ridx);
+            }
+        }
+        let mut live = vec![false; obj.sections.len()];
+        let mut queue: Vec<usize> = Vec::new();
+        for sym in &obj.symbols {
+            if sym.bind != STB_LOCAL && sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS && filter.contains(sym.name) {
+                let sidx = sym.shndx as usize;
+                if sidx < live.len() && !live[sidx] {
+                    live[sidx] = true;
+                    queue.push(sidx);
+                }
+            }
+        }
+        while let Some(cur) = queue.pop() {
+            for &ridx in &rela_for_sec[cur] {
+                let rela_sec = &obj.sections[ridx];
+                let es = (rela_sec.entsize as usize).max(24);
+                let count = rela_sec.data.len() / es;
+                for r in 0..count {
+                    let rb = r * es;
+                    let r_info = u64_at(rela_sec.data, rb + 8);
+                    let r_type = (r_info & 0xffff_ffff) as u32;
+                    if r_type == R_X86_64_NONE {
+                        continue;
+                    }
+                    let r_sym = (r_info >> 32) as usize;
+                    if let Some(sym) = obj.symbols.get(r_sym)
+                        && sym.shndx != SHN_UNDEF
+                        && sym.shndx != SHN_ABS
+                    {
+                        let ts = sym.shndx as usize;
+                        if ts < live.len() && !live[ts] {
+                            live[ts] = true;
+                            queue.push(ts);
+                        }
+                    }
+                }
+            }
+        }
+        live
+    }
+
+    pub(super) fn validate_rustc_delta_objects(
+        objs: &[Vec<u8>],
+        only_per_obj: &[Option<HashSet<Vec<u8>>>],
+        target_states: &[(&Path, &str)],
+    ) -> Result<(), String> {
+        let mut mapped_states: Vec<super::MappedArchive> = Vec::with_capacity(target_states.len());
+        for (state_path, _) in target_states {
+            let file = File::open(state_path).map_err(|e| format!("open {}: {e}", state_path.display()))?;
+            mapped_states.push(super::MappedArchive::open(&file)?);
+        }
+        let mut states: Vec<LinkState<'_>> = Vec::with_capacity(mapped_states.len());
+        for (mapped, (state_path, _)) in mapped_states.iter().zip(target_states.iter()) {
+            let state = LinkState::parse(mapped.as_slice()).ok_or_else(|| format!("invalid link state {}", state_path.display()))?;
+            states.push(state);
+        }
+        let mut symtabs: Vec<LocalSymtab> = (0..target_states.len()).map(|_| LocalSymtab::new()).collect();
         let mut parsed = Vec::with_capacity(objs.len());
         let mut defined_per_obj: Vec<HashSet<&[u8]>> = Vec::with_capacity(objs.len());
         let mut undef_per_obj: Vec<HashSet<&[u8]>> = Vec::with_capacity(objs.len());
-        for bytes in objs {
+        let mut data_needed: Vec<&[u8]> = Vec::new();
+        for (obj_idx, bytes) in objs.iter().enumerate() {
             let obj = ElfObj::parse(bytes)?;
+            let live_filter = only_per_obj
+                .get(obj_idx)
+                .and_then(|o| o.as_ref())
+                .map(|f| reachable_sections_from(&obj, f));
             let mut defined = HashSet::new();
             let mut undef = HashSet::new();
             for sym in &obj.symbols {
@@ -8471,22 +8883,18 @@ mod elf_patch {
                 if shndx >= obj.sections.len() {
                     continue;
                 }
+                if let Some(live) = &live_filter
+                    && !live[shndx]
+                {
+                    continue;
+                }
                 let flags = obj.sections[shndx].flags;
                 if sym.bind != STB_LOCAL {
                     if (flags & SHF_ALLOC) != 0 && (flags & SHF_EXECINSTR) == 0 && !sym.name.starts_with(b"DW.ref.") {
-                        if state_paths.is_empty() {
+                        if states.is_empty() {
                             return Err(format!("non-local allocated data symbol: {}", String::from_utf8_lossy(sym.name)));
                         }
-                        for state_path in state_paths {
-                            let raw = std::fs::read(state_path).map_err(|e| format!("read {}: {e}", state_path.display()))?;
-                            let state = LinkState::parse(&raw).ok_or_else(|| format!("invalid link state {}", state_path.display()))?;
-                            if state.symbol(sym.name, b"").is_none() && state.address(sym.name).is_none() {
-                                return Err(format!(
-                                    "non-local allocated data symbol missing from link state: {}",
-                                    String::from_utf8_lossy(sym.name)
-                                ));
-                            }
-                        }
+                        data_needed.push(sym.name);
                     }
                     if (flags & SHF_EXECINSTR) != 0 && sym.size > 0 {
                         defined.insert(sym.name);
@@ -8497,7 +8905,29 @@ mod elf_patch {
             undef_per_obj.push(undef);
             parsed.push(obj);
         }
-        if parsed.len() > 1 && !state_paths.is_empty() {
+        if !data_needed.is_empty() {
+            data_needed.sort_unstable();
+            data_needed.dedup();
+            for ((state, (_, image_path)), symtab) in states.iter().zip(target_states.iter()).zip(symtabs.iter_mut()) {
+                let missing: Vec<&[u8]> = data_needed
+                    .iter()
+                    .copied()
+                    .filter(|&name| state.symbol(name, b"").is_none() && state.address(name).is_none())
+                    .collect();
+                if !missing.is_empty() {
+                    let resolved = symtab.resolve_batch(image_path, &missing);
+                    for (name, (exact, v0)) in missing.into_iter().zip(resolved) {
+                        if exact.is_none() && v0.is_empty() {
+                            return Err(format!(
+                                "non-local allocated data symbol missing from link state: {}",
+                                String::from_utf8_lossy(name)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if parsed.len() > 1 && !states.is_empty() {
             let mut cross_needed: Vec<&[u8]> = Vec::new();
             for (i, undef) in undef_per_obj.iter().enumerate() {
                 for &name in undef {
@@ -8507,15 +8937,23 @@ mod elf_patch {
                 }
             }
             if !cross_needed.is_empty() {
-                for state_path in state_paths {
-                    let raw = std::fs::read(state_path).map_err(|e| format!("read {}: {e}", state_path.display()))?;
-                    let state = LinkState::parse(&raw).ok_or_else(|| format!("invalid link state {}", state_path.display()))?;
-                    for &name in &cross_needed {
-                        if state.symbol(name, b"").is_none() {
-                            return Err(format!(
-                                "cross-cgu new symbol missing from link state: {}",
-                                String::from_utf8_lossy(name)
-                            ));
+                cross_needed.sort_unstable();
+                cross_needed.dedup();
+                for ((state, (_, image_path)), symtab) in states.iter().zip(target_states.iter()).zip(symtabs.iter_mut()) {
+                    let missing: Vec<&[u8]> = cross_needed
+                        .iter()
+                        .copied()
+                        .filter(|&name| state.symbol(name, b"").is_none() && state.address(name).is_none())
+                        .collect();
+                    if !missing.is_empty() {
+                        let resolved = symtab.resolve_batch(image_path, &missing);
+                        for (name, (exact, v0)) in missing.into_iter().zip(resolved) {
+                            if exact.is_none() && v0.is_empty() {
+                                return Err(format!(
+                                    "cross-cgu new symbol missing from link state: {}",
+                                    String::from_utf8_lossy(name)
+                                ));
+                            }
                         }
                     }
                 }
@@ -8531,6 +8969,7 @@ mod elf_patch {
         require_all_symbols: bool,
         state_override: Option<(&str, &str)>,
         skip_v0_scan: bool,
+        only_symbols: Option<&HashSet<Vec<u8>>>,
     ) -> Result<PatchReport, String> {
         let (state_path, image_path) = match state_override {
             Some((s, i)) => (s.to_string(), i.to_string()),
@@ -8555,6 +8994,11 @@ mod elf_patch {
         let mut def_queries: Vec<(usize, &[u8], Vec<u64>)> = Vec::new();
         for (sym_idx, sym) in obj.symbols.iter().enumerate() {
             if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS {
+                continue;
+            }
+            if let Some(filter) = only_symbols
+                && !filter.contains(sym.name)
+            {
                 continue;
             }
             if sym.kind != STT_FUNC && sym.size == 0 {
@@ -8640,7 +9084,7 @@ mod elf_patch {
             });
         }
 
-        let live_sec: Vec<bool> = if require_all_symbols {
+        let live_sec: Vec<bool> = if require_all_symbols && only_symbols.is_none() {
             allocatable.clone()
         } else {
             let mut def_sec_by_name: HashMap<&[u8], usize> = HashMap::new();
@@ -8690,7 +9134,13 @@ mod elf_patch {
                             && !sym.name.starts_with(b"DW.ref.")
                             && obj.sections.get(sym.shndx as usize).is_some_and(|s| (s.flags & SHF_EXECINSTR) == 0)
                             && (state.symbol(sym.name, b"").is_some() || state.address(sym.name).is_some());
-                        let target_sidx = if is_existing_global_data {
+                        let is_existing_unchanged_fn = only_symbols.is_some_and(|filter| !filter.contains(sym.name))
+                            && sym.bind != STB_LOCAL
+                            && sym.shndx != SHN_UNDEF
+                            && sym.shndx != SHN_ABS
+                            && obj.sections.get(sym.shndx as usize).is_some_and(|s| (s.flags & SHF_EXECINSTR) != 0)
+                            && (state.symbol(sym.name, b"").is_some() || state.address(sym.name).is_some());
+                        let target_sidx = if is_existing_global_data || is_existing_unchanged_fn {
                             None
                         } else if sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS {
                             Some(sym.shndx as usize)
