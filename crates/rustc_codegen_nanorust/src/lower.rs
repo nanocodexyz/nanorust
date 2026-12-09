@@ -168,42 +168,45 @@ fn compute_empty_cleanup<'tcx>(fx: &mut FunctionCx<'_, 'tcx>) {
     }
     let n = mir.basic_blocks.len();
     fx.empty_cleanup.resize(n, false);
+    let mut state = vec![0u8; n];
+    let mut path: Vec<usize> = Vec::new();
     for (bb, data) in mir.basic_blocks.iter_enumerated() {
-        if !data.is_cleanup {
+        let start = bb.index();
+        if !data.is_cleanup || state[start] != 0 {
             continue;
         }
+        path.clear();
         let mut cur = bb;
-        let mut steps = 0usize;
-        while steps < n {
+        let result = loop {
+            let ci = cur.index();
+            let s = state[ci];
+            if s != 0 {
+                break s == 2;
+            }
+            state[ci] = 1;
+            path.push(ci);
             let cur_data = &mir.basic_blocks[cur];
-            if !cur_data.is_cleanup || !cur_data.statements.iter().all(|s| is_noop_statement(&s.kind)) {
-                break;
+            if !cur_data.is_cleanup || !cur_data.statements.iter().all(|st| is_noop_statement(&st.kind)) {
+                break false;
             }
             match cur_data.terminator().kind {
-                TerminatorKind::UnwindResume => {
-                    fx.empty_cleanup[bb.index()] = true;
-                    break;
-                }
+                TerminatorKind::UnwindResume => break true,
                 TerminatorKind::Goto { target, .. } => {
-                    if fx.empty_cleanup[target.index()] {
-                        fx.empty_cleanup[bb.index()] = true;
-                        break;
-                    }
                     cur = target;
-                    steps += 1;
                 }
                 TerminatorKind::Drop { place, target, .. } => {
                     if !place_is_noop_drop(fx, place) {
-                        break;
-                    }
-                    if fx.empty_cleanup[target.index()] {
-                        fx.empty_cleanup[bb.index()] = true;
-                        break;
+                        break false;
                     }
                     cur = target;
-                    steps += 1;
                 }
-                _ => break,
+                _ => break false,
+            }
+        };
+        if result {
+            for &idx in &path {
+                state[idx] = 2;
+                fx.empty_cleanup[idx] = true;
             }
         }
     }
@@ -2302,9 +2305,11 @@ fn plan_stack_slots<'tcx>(
         shared: Vec::new(),
     };
     let mut cands: Vec<Local> = Vec::new();
+    let mut total_cand_bytes = 0u64;
     if matches!(fx.fn_abi.ret.mode, rustc_target::callconv::PassMode::Indirect { .. }) {
         let layout = layouts[RETURN_PLACE];
         if !layout.is_unsized() && layout.size.bytes() >= SLOT_COALESCE_MIN_BYTES {
+            total_cand_bytes = total_cand_bytes.saturating_add(layout.size.bytes());
             cands.push(RETURN_PLACE);
         }
     }
@@ -2319,9 +2324,10 @@ fn plan_stack_slots<'tcx>(
         if layout.is_zst() || layout.is_unsized() || layout.size.bytes() < SLOT_COALESCE_MIN_BYTES {
             continue;
         }
+        total_cand_bytes = total_cand_bytes.saturating_add(layout.size.bytes());
         cands.push(local);
     }
-    if cands.len() < 2 {
+    if cands.len() < 2 || (fx.mcx.fast_debug && total_cand_bytes < 8192) {
         return empty;
     }
     if cands.len() > SLOT_CANDIDATES_MAX {
@@ -2517,7 +2523,9 @@ fn plan_stack_slots<'tcx>(
     let class_is_ret: Vec<bool> = cands.iter().map(|&l| l == RETURN_PLACE).collect();
     let mut killed_borrow = vec![false; n];
     let mut elided_sites: Vec<(usize, usize)> = Vec::new();
-    let mut bfs_vis = vec![false; block_count];
+    let mut bfs_stamp = vec![0u32; block_count];
+    let mut target_stamp = vec![0u32; block_count];
+    let mut cur_stamp = 0u32;
     let mut bfs_q: Vec<usize> = Vec::with_capacity(block_count);
     for &(bi, si, dc, sc) in &copies {
         let rd = uf_find(&mut parent, dc);
@@ -2554,73 +2562,119 @@ fn plan_stack_slots<'tcx>(
         if !borrow_ok {
             continue;
         }
-        bfs_vis.fill(false);
-        bfs_q.clear();
-        for &p in &preds[bi] {
-            if !bfs_vis[p] {
-                bfs_vis[p] = true;
-                bfs_q.push(p);
-            }
-        }
-        let mut head = 0;
-        while head < bfs_q.len() {
-            let cur = bfs_q[head];
-            head += 1;
-            for &p in &preds[cur] {
-                if !bfs_vis[p] {
-                    bfs_vis[p] = true;
-                    bfs_q.push(p);
-                }
-            }
+        cur_stamp = cur_stamp.wrapping_add(1);
+        if cur_stamp == 0 {
+            bfs_stamp.fill(0);
+            target_stamp.fill(0);
+            cur_stamp = 1;
         }
         let mut dst_before = false;
-        'check_dst: for &m in &members[rd] {
+        let mut has_other_dst = false;
+        'check_dst_local: for &m in &members[rd] {
             for &(ub, us) in &uses[m] {
                 if elided_sites.contains(&(ub, us)) {
                     continue;
                 }
-                if (ub == bi && us < si) || bfs_vis[ub] {
+                if ub == bi && us < si {
                     dst_before = true;
-                    break 'check_dst;
+                    break 'check_dst_local;
+                }
+                if ub != bi {
+                    target_stamp[ub] = cur_stamp;
+                    has_other_dst = true;
                 }
             }
         }
         if dst_before {
             continue;
         }
-        bfs_vis.fill(false);
-        bfs_q.clear();
-        for &s in &succs[bi] {
-            if !bfs_vis[s] {
-                bfs_vis[s] = true;
-                bfs_q.push(s);
-            }
-        }
-        head = 0;
-        while head < bfs_q.len() {
-            let cur = bfs_q[head];
-            head += 1;
-            for &s in &succs[cur] {
-                if !bfs_vis[s] {
-                    bfs_vis[s] = true;
-                    bfs_q.push(s);
+        if has_other_dst {
+            bfs_q.clear();
+            for &p in &preds[bi] {
+                if target_stamp[p] == cur_stamp {
+                    dst_before = true;
+                    break;
+                }
+                if bfs_stamp[p] != cur_stamp {
+                    bfs_stamp[p] = cur_stamp;
+                    bfs_q.push(p);
                 }
             }
+            let mut head = 0;
+            while !dst_before && head < bfs_q.len() {
+                let cur = bfs_q[head];
+                head += 1;
+                for &p in &preds[cur] {
+                    if target_stamp[p] == cur_stamp {
+                        dst_before = true;
+                        break;
+                    }
+                    if bfs_stamp[p] != cur_stamp {
+                        bfs_stamp[p] = cur_stamp;
+                        bfs_q.push(p);
+                    }
+                }
+            }
+            if dst_before {
+                continue;
+            }
+        }
+        cur_stamp = cur_stamp.wrapping_add(1);
+        if cur_stamp == 0 {
+            bfs_stamp.fill(0);
+            target_stamp.fill(0);
+            cur_stamp = 1;
         }
         let mut src_after = false;
-        'check_src: for &m in &members[rs] {
+        let mut has_other_src = false;
+        'check_src_local: for &m in &members[rs] {
             for &(ub, us) in &uses[m] {
                 if elided_sites.contains(&(ub, us)) {
                     continue;
                 }
-                if (ub == bi && us > si) || bfs_vis[ub] {
+                if ub == bi && us > si {
                     src_after = true;
-                    break 'check_src;
+                    break 'check_src_local;
+                }
+                if ub != bi {
+                    target_stamp[ub] = cur_stamp;
+                    has_other_src = true;
                 }
             }
         }
         if src_after {
             continue;
+        }
+        if has_other_src {
+            bfs_q.clear();
+            for &s in &succs[bi] {
+                if target_stamp[s] == cur_stamp {
+                    src_after = true;
+                    break;
+                }
+                if bfs_stamp[s] != cur_stamp {
+                    bfs_stamp[s] = cur_stamp;
+                    bfs_q.push(s);
+                }
+            }
+            let mut head = 0;
+            while !src_after && head < bfs_q.len() {
+                let cur = bfs_q[head];
+                head += 1;
+                for &s in &succs[cur] {
+                    if target_stamp[s] == cur_stamp {
+                        src_after = true;
+                        break;
+                    }
+                    if bfs_stamp[s] != cur_stamp {
+                        bfs_stamp[s] = cur_stamp;
+                        bfs_q.push(s);
+                    }
+                }
+            }
+            if src_after {
+                continue;
+            }
         }
         for &m in &members[rs] {
             if borrowed[m] {
@@ -2639,36 +2693,58 @@ fn plan_stack_slots<'tcx>(
             always_live.set(i);
         }
     }
+    let mut block_gen = vec![BitSet256::default(); block_count];
+    let mut block_kill = vec![BitSet256::default(); block_count];
+    for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+        let bi = bb.index();
+        if !reachable[bi] {
+            continue;
+        }
+        let mut bgen = BitSet256::default();
+        let mut kill = BitSet256::default();
+        for stmt in &data.statements {
+            match stmt.kind {
+                StatementKind::StorageLive(l) => {
+                    let c = cand_of[l.index()];
+                    if c != u16::MAX {
+                        let ci = usize::from(c);
+                        bgen.set(ci);
+                        kill.clear(ci);
+                    }
+                }
+                StatementKind::StorageDead(l) => {
+                    let c = cand_of[l.index()];
+                    if c != u16::MAX && !always_live.get(usize::from(c)) {
+                        let ci = usize::from(c);
+                        bgen.clear(ci);
+                        kill.set(ci);
+                    }
+                }
+                _ => {}
+            }
+        }
+        block_gen[bi] = bgen;
+        block_kill[bi] = kill;
+    }
     let mut live_in = vec![BitSet256::default(); block_count];
     let mut live_out = vec![BitSet256::default(); block_count];
     live_in[START_BLOCK.index()] = always_live;
     let mut changed = true;
     while changed {
         changed = false;
-        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
-            let bi = bb.index();
+        for bi in 0..block_count {
             if !reachable[bi] {
                 continue;
             }
-            let mut cur = live_in[bi];
-            cur.or_assign(always_live);
-            for stmt in &data.statements {
-                match stmt.kind {
-                    StatementKind::StorageLive(l) => {
-                        let c = cand_of[l.index()];
-                        if c != u16::MAX {
-                            cur.set(usize::from(c));
-                        }
-                    }
-                    StatementKind::StorageDead(l) => {
-                        let c = cand_of[l.index()];
-                        if c != u16::MAX && !always_live.get(usize::from(c)) {
-                            cur.clear(usize::from(c));
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let lin = live_in[bi];
+            let bgen = block_gen[bi];
+            let kill = block_kill[bi];
+            let cur = BitSet256([
+                ((lin.0[0] | always_live.0[0]) & !kill.0[0]) | bgen.0[0],
+                ((lin.0[1] | always_live.0[1]) & !kill.0[1]) | bgen.0[1],
+                ((lin.0[2] | always_live.0[2]) & !kill.0[2]) | bgen.0[2],
+                ((lin.0[3] | always_live.0[3]) & !kill.0[3]) | bgen.0[3],
+            ]);
             if cur != live_out[bi] {
                 live_out[bi] = cur;
                 for &s in &succs[bi] {

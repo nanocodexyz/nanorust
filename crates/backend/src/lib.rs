@@ -138,21 +138,46 @@ impl X86Generator {
     fn compile(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
         let is_local = matches!(opt, OptLevel::None | OptLevel::Template);
         self.compiler.local = is_local;
-        let templated = if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
-            nanorust_template::compile_function(module, func).ok()
-        } else {
-            None
-        };
-        let compiled = match templated {
-            Some(compiled) => compiled,
-            None => self
-                .compiler
-                .compile_function(module, func)
-                .map_err(|error| BackendError::Unsupported {
-                    symbol: module.func(func).name.clone(),
-                    what: error.what,
-                })?,
-        };
+        if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
+            let debug = opt == OptLevel::None;
+            if let Ok(compiled) =
+                nanorust_template::compile_function_with(module, func, debug, |code, raw_relocs, cfi, call_sites, personality| {
+                    let mut relocs = Vec::with_capacity(raw_relocs.len());
+                    for reloc in raw_relocs {
+                        relocs.push(CodeReloc {
+                            offset: u64::from(reloc.offset),
+                            kind: nanorust_x86_64::compile::object_reloc_kind(reloc.kind),
+                            target: match reloc.target {
+                                nanorust_x86_64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
+                                nanorust_x86_64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
+                            },
+                            addend: reloc.addend,
+                        });
+                    }
+                    let personality = personality.map(|target| match target {
+                        nanorust_x86_64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
+                        nanorust_x86_64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
+                    });
+                    CompiledFunction {
+                        code: code.to_vec(),
+                        align: nanorust_x86_64::compile::FUNCTION_ALIGN_BYTES,
+                        relocs,
+                        cfi,
+                        call_sites,
+                        personality,
+                    }
+                })
+            {
+                return Ok(compiled);
+            }
+        }
+        let compiled = self
+            .compiler
+            .compile_function(module, func)
+            .map_err(|error| BackendError::Unsupported {
+                symbol: module.func(func).name.clone(),
+                what: error.what,
+            })?;
         let mut relocs = Vec::with_capacity(compiled.relocs.len());
         for reloc in compiled.relocs {
             relocs.push(CodeReloc {

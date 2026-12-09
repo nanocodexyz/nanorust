@@ -1710,6 +1710,144 @@ fn emit_load_plain_mem(code: &mut Vec<u8>, use_rsp: bool, dst: u8, width: usize,
     }
 }
 
+const COND_CODES: [u8; 10] = [0x04, 0x05, 0x0c, 0x0e, 0x0f, 0x0d, 0x02, 0x06, 0x07, 0x03];
+const ALU_RM_OPS: [u8; 5] = [0x03, 0x2b, 0x23, 0x0b, 0x33];
+const ALU_RAX_IMM32_OPS: [u8; 5] = [0x05, 0x2d, 0x25, 0x0d, 0x35];
+const SHIFT_EXTS: [u8; 3] = [4, 5, 7];
+
+#[inline(always)]
+fn push_reg_disp(code: &mut Vec<u8>, base: u8, reg: u8, disp: i32) {
+    let b = base & 7;
+    let r = (reg & 7) << 3;
+    if disp == 0 && b != 5 {
+        code.push(r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+    } else if (-128..=127).contains(&disp) {
+        code.push(0x40 | r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+        code.push(disp as i8 as u8);
+    } else {
+        code.push(0x80 | r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+#[inline(always)]
+fn emit_load_plain_base(code: &mut Vec<u8>, base: u8, dst: u8, width: usize, disp: i32) {
+    match width {
+        0 => {
+            push_rex(code, false, dst, base);
+            code.extend_from_slice(&[0x0f, 0xb6]);
+        }
+        1 => {
+            push_rex(code, false, dst, base);
+            code.extend_from_slice(&[0x0f, 0xb7]);
+        }
+        2 => {
+            push_rex(code, false, dst, base);
+            code.push(0x8b);
+        }
+        _ => {
+            push_rex(code, true, dst, base);
+            code.push(0x8b);
+        }
+    }
+    push_reg_disp(code, base, dst, disp);
+}
+
+#[inline(always)]
+fn emit_load_signed_mem(code: &mut Vec<u8>, use_rsp: bool, dst: u8, width: usize, disp: i32) {
+    match width {
+        0 => {
+            push_rex(code, true, dst, 0);
+            code.extend_from_slice(&[0x0f, 0xbe]);
+        }
+        1 => {
+            push_rex(code, true, dst, 0);
+            code.extend_from_slice(&[0x0f, 0xbf]);
+        }
+        2 => {
+            push_rex(code, true, dst, 0);
+            code.push(0x63);
+        }
+        _ => {
+            push_rex(code, true, dst, 0);
+            code.push(0x8b);
+        }
+    }
+    push_base_disp(code, use_rsp, dst, disp);
+}
+
+#[inline(always)]
+fn emit_store_base(code: &mut Vec<u8>, base: u8, width: usize, src: u8, disp: i32) {
+    match width {
+        0 => {
+            if src >= 4 || base >= 8 {
+                code.push(0x40 | ((src >> 3) << 2) | (base >> 3));
+            }
+            code.push(0x88);
+        }
+        1 => {
+            code.push(0x66);
+            push_rex(code, false, src, base);
+            code.push(0x89);
+        }
+        2 => {
+            push_rex(code, false, src, base);
+            code.push(0x89);
+        }
+        _ => {
+            push_rex(code, true, src, base);
+            code.push(0x89);
+        }
+    }
+    push_reg_disp(code, base, src, disp);
+}
+
+#[inline(always)]
+fn emit_store_mem(code: &mut Vec<u8>, use_rsp: bool, width: usize, src: u8, disp: i32) {
+    let base = if use_rsp { 4 } else { 5 };
+    emit_store_base(code, base, width, src, disp);
+}
+
+#[inline(always)]
+fn emit_store_imm_base(code: &mut Vec<u8>, base: u8, width: usize, disp: i32, imm: i64) {
+    match width {
+        0 => {
+            push_rex(code, false, 0, base);
+            code.push(0xc6);
+            push_reg_disp(code, base, 0, disp);
+            code.push(imm as u8);
+        }
+        1 => {
+            code.push(0x66);
+            push_rex(code, false, 0, base);
+            code.push(0xc7);
+            push_reg_disp(code, base, 0, disp);
+            code.extend_from_slice(&(imm as u16).to_le_bytes());
+        }
+        2 => {
+            push_rex(code, false, 0, base);
+            code.push(0xc7);
+            push_reg_disp(code, base, 0, disp);
+            code.extend_from_slice(&(imm as i32).to_le_bytes());
+        }
+        _ => {
+            push_rex(code, true, 0, base);
+            code.push(0xc7);
+            push_reg_disp(code, base, 0, disp);
+            code.extend_from_slice(&(imm as i32).to_le_bytes());
+        }
+    }
+}
+
 #[inline(always)]
 fn emit_store64_mem(code: &mut Vec<u8>, use_rsp: bool, src: u8, disp: i32) {
     push_rex(code, true, src, 0);
@@ -1895,6 +2033,330 @@ pub(crate) fn try_emit_hot_shape(
             if variant & KEEP == 0 {
                 emit_store64_mem(code, use_rsp, RAX, disps[2]);
             }
+            true
+        }
+        Shape::Bin if a < 5 && b <= 1 => {
+            let is64 = b != 0;
+            if variant & IN_RAX == 0 {
+                emit_load_plain_mem(code, use_rsp, RAX, if is64 { 3 } else { 2 }, disps[0]);
+            }
+            if is64 {
+                code.push(0x48);
+            }
+            code.push(ALU_RM_OPS[a]);
+            push_base_disp(code, use_rsp, RAX, disps[1]);
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::BinImm if a < 5 && b <= 1 => {
+            let is64 = b != 0;
+            if variant & IN_RAX == 0 {
+                emit_load_plain_mem(code, use_rsp, RAX, if is64 { 3 } else { 2 }, disps[0]);
+            }
+            if is64 {
+                code.push(0x48);
+            }
+            code.push(ALU_RAX_IMM32_OPS[a]);
+            code.extend_from_slice(&(imm as i32).to_le_bytes());
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::ShiftImm if a < 3 && b <= 3 => {
+            if !(a == 0 || b >= 2) || variant & IN_RAX == 0 {
+                if a == 2 && b < 2 {
+                    emit_load_signed_mem(code, use_rsp, RAX, b, disps[0]);
+                } else {
+                    emit_load_plain_mem(code, use_rsp, RAX, b, disps[0]);
+                }
+            }
+            let modrm = 0xc0 | (SHIFT_EXTS[a] << 3);
+            if b == 3 {
+                code.push(0x48);
+            }
+            let amt = imm as u8;
+            if amt == 1 {
+                code.extend_from_slice(&[0xd1, modrm]);
+            } else {
+                code.extend_from_slice(&[0xc1, modrm, amt]);
+            }
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::Const32 => {
+            code.extend_from_slice(&[0x48, 0xc7]);
+            push_base_disp(code, use_rsp, 0, disps[2]);
+            code.extend_from_slice(&(imm as i32).to_le_bytes());
+            true
+        }
+        Shape::Const64 if a <= 1 => {
+            let reg = if a == 0 { RAX } else { RCX };
+            code.extend_from_slice(&[0x48, 0xb8 | reg]);
+            code.extend_from_slice(&imm.to_le_bytes());
+            if a != 0 || variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, reg, disps[2]);
+            }
+            true
+        }
+        Shape::StackAddr => {
+            code.extend_from_slice(&[0x48, 0x8d]);
+            push_base_disp(code, use_rsp, RAX, disps[0]);
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::ArgStackAddr => {
+            let dst = if a < ARG_REGS.len() { ARG_REGS[a] } else { RAX };
+            push_rex(code, true, dst, 0);
+            code.push(0x8d);
+            push_base_disp(code, use_rsp, dst, disps[0]);
+            true
+        }
+        Shape::SymbolLocal => {
+            let at = code.len() + 3;
+            code.extend_from_slice(&[0x48, 0x8d, 0x05, 0, 0, 0, 0]);
+            relocs.push(nanorust_x86_64::CodeReloc {
+                offset: at as u32,
+                kind: nanorust_x86_64::RelocKind::Pc32,
+                target: target.expect("symbol target"),
+                addend: extra - 4,
+            });
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::SymbolGot => {
+            let at = code.len() + 3;
+            code.extend_from_slice(&[0x48, 0x8b, 0x05, 0, 0, 0, 0]);
+            relocs.push(nanorust_x86_64::CodeReloc {
+                offset: at as u32,
+                kind: nanorust_x86_64::RelocKind::GotPcRel,
+                target: target.expect("symbol target"),
+                addend: extra - 4,
+            });
+            if a != 0 {
+                code.extend_from_slice(&[0x48, 0x05]);
+                code.extend_from_slice(&(imm as i32).to_le_bytes());
+            }
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::LoadSlot | Shape::Zext if b <= 3 => {
+            emit_load_plain_mem(code, use_rsp, RAX, b, disps[0]);
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::Sext if b <= 3 => {
+            emit_load_signed_mem(code, use_rsp, RAX, b, disps[0]);
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::ZextRax if b <= 2 => {
+            match b {
+                0 => code.extend_from_slice(&[0x0f, 0xb6, 0xc0]),
+                1 => code.extend_from_slice(&[0x0f, 0xb7, 0xc0]),
+                _ => code.extend_from_slice(&[0x89, 0xc0]),
+            }
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::Load if b <= 3 => {
+            if a < 2 {
+                if variant & IN_RAX == 0 {
+                    emit_load_plain_mem(code, use_rsp, RAX, 3, disps[0]);
+                }
+                emit_load_plain_base(code, RAX, RAX, b, if a == 1 { 0 } else { disps[3] });
+            } else {
+                let (reg_idx, zero) = if a >= 13 { (a - 13, true) } else { (a - 2, false) };
+                if reg_idx >= ALL_HW_REGS.len() {
+                    return false;
+                }
+                emit_load_plain_base(code, ALL_HW_REGS[reg_idx], RAX, b, if zero { 0 } else { disps[3] });
+            }
+            if variant & KEEP == 0 {
+                emit_store64_mem(code, use_rsp, RAX, disps[2]);
+            }
+            true
+        }
+        Shape::StoreSlot if b <= 3 => {
+            if variant & IN_RAX == 0 {
+                emit_load_plain_mem(code, use_rsp, RAX, 3, disps[1]);
+            }
+            emit_store_mem(code, use_rsp, b, RAX, disps[0]);
+            true
+        }
+        Shape::Store if b <= 3 => {
+            if variant & IN_RAX == 0 {
+                emit_load_plain_mem(code, use_rsp, RAX, 3, disps[1]);
+            }
+            if a < 2 {
+                emit_load_plain_mem(code, use_rsp, RCX, 3, disps[0]);
+                emit_store_base(code, RCX, b, RAX, if a == 1 { 0 } else { disps[3] });
+            } else {
+                let (reg_idx, zero) = if a >= 13 { (a - 13, true) } else { (a - 2, false) };
+                if reg_idx >= ALL_HW_REGS.len() {
+                    return false;
+                }
+                emit_store_base(code, ALL_HW_REGS[reg_idx], b, RAX, if zero { 0 } else { disps[3] });
+            }
+            true
+        }
+        Shape::StoreSlotImm if b <= 3 => {
+            emit_store_imm_base(code, if use_rsp { 4 } else { 5 }, b, disps[0], imm);
+            true
+        }
+        Shape::StoreImm if b <= 3 => {
+            if a < 2 {
+                if variant & IN_RAX == 0 {
+                    emit_load_plain_mem(code, use_rsp, RAX, 3, disps[0]);
+                }
+                emit_store_imm_base(code, RAX, b, if a == 1 { 0 } else { disps[3] }, imm);
+            } else {
+                let (reg_idx, zero) = if a >= 13 { (a - 13, true) } else { (a - 2, false) };
+                if reg_idx >= ALL_HW_REGS.len() {
+                    return false;
+                }
+                emit_store_imm_base(code, ALL_HW_REGS[reg_idx], b, if zero { 0 } else { disps[3] }, imm);
+            }
+            true
+        }
+        Shape::CmpImm8 => {
+            code.extend_from_slice(&[0x48, 0x83, 0xf8, imm as i8 as u8]);
+            true
+        }
+        Shape::CmpImm => {
+            code.extend_from_slice(&[0x48, 0x3d]);
+            code.extend_from_slice(&(imm as i32).to_le_bytes());
+            true
+        }
+        Shape::Test if b <= 3 => {
+            if variant & IN_RAX == 0 {
+                emit_load_plain_mem(code, use_rsp, RAX, 3, disps[0]);
+            }
+            match b {
+                0 => code.extend_from_slice(&[0x84, 0xc0]),
+                1 => code.extend_from_slice(&[0x66, 0x85, 0xc0]),
+                2 => code.extend_from_slice(&[0x85, 0xc0]),
+                _ => code.extend_from_slice(&[0x48, 0x85, 0xc0]),
+            }
+            true
+        }
+        Shape::TestMem if b <= 3 => {
+            match b {
+                0 => {
+                    code.push(0x80);
+                    push_base_disp(code, use_rsp, 7, disps[0]);
+                    code.push(0);
+                }
+                1 => {
+                    code.extend_from_slice(&[0x66, 0x83]);
+                    push_base_disp(code, use_rsp, 7, disps[0]);
+                    code.push(0);
+                }
+                2 => {
+                    code.push(0x83);
+                    push_base_disp(code, use_rsp, 7, disps[0]);
+                    code.push(0);
+                }
+                _ => {
+                    code.extend_from_slice(&[0x48, 0x83]);
+                    push_base_disp(code, use_rsp, 7, disps[0]);
+                    code.push(0);
+                }
+            }
+            true
+        }
+        Shape::Icmp | Shape::IcmpFlags if a < 10 && b <= 3 => {
+            if variant & IN_RAX == 0 {
+                emit_load_plain_mem(code, use_rsp, RAX, 3, disps[0]);
+            }
+            match b {
+                0 => code.push(0x3a),
+                1 => code.extend_from_slice(&[0x66, 0x3b]),
+                2 => code.push(0x3b),
+                _ => code.extend_from_slice(&[0x48, 0x3b]),
+            }
+            push_base_disp(code, use_rsp, RAX, disps[1]);
+            if shape == Shape::Icmp {
+                code.extend_from_slice(&[0x0f, 0x90 | COND_CODES[a], 0xc0]);
+                if variant & KEEP == 0 {
+                    emit_store64_mem(code, use_rsp, RAX, disps[2]);
+                }
+            }
+            true
+        }
+        Shape::IcmpImm8 | Shape::IcmpImmFlags8 if a < 10 && b <= 3 => {
+            let signed = (2..6).contains(&a);
+            if b < 2 || variant & IN_RAX == 0 {
+                if b < 2 && signed {
+                    emit_load_signed_mem(code, use_rsp, RAX, b, disps[0]);
+                } else {
+                    emit_load_plain_mem(code, use_rsp, RAX, b, disps[0]);
+                }
+            }
+            if b == 3 {
+                code.extend_from_slice(&[0x48, 0x83, 0xf8, imm as i8 as u8]);
+            } else {
+                code.extend_from_slice(&[0x83, 0xf8, imm as i8 as u8]);
+            }
+            if shape == Shape::IcmpImm8 {
+                code.extend_from_slice(&[0x0f, 0x90 | COND_CODES[a], 0xc0]);
+                if variant & KEEP == 0 {
+                    emit_store64_mem(code, use_rsp, RAX, disps[2]);
+                }
+            }
+            true
+        }
+        Shape::IcmpImm | Shape::IcmpImmFlags if a < 10 && b <= 3 => {
+            let signed = (2..6).contains(&a);
+            if b < 2 || variant & IN_RAX == 0 {
+                if b < 2 && signed {
+                    emit_load_signed_mem(code, use_rsp, RAX, b, disps[0]);
+                } else {
+                    emit_load_plain_mem(code, use_rsp, RAX, b, disps[0]);
+                }
+            }
+            if b == 3 {
+                code.extend_from_slice(&[0x48, 0x3d]);
+            } else {
+                code.push(0x3d);
+            }
+            code.extend_from_slice(&(imm as i32).to_le_bytes());
+            if shape == Shape::IcmpImm {
+                code.extend_from_slice(&[0x0f, 0x90 | COND_CODES[a], 0xc0]);
+                if variant & KEEP == 0 {
+                    emit_store64_mem(code, use_rsp, RAX, disps[2]);
+                }
+            }
+            true
+        }
+        Shape::RspStore => {
+            emit_store64_mem(code, true, RAX, disps[2]);
+            true
+        }
+        Shape::RspStoreImm => {
+            code.extend_from_slice(&[0x48, 0xc7]);
+            push_base_disp(code, true, 0, disps[2]);
+            code.extend_from_slice(&(imm as i32).to_le_bytes());
+            true
+        }
+        Shape::Trap => {
+            code.extend_from_slice(&[0x0f, 0x0b]);
             true
         }
         _ => false,

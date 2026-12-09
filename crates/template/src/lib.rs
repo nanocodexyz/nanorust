@@ -390,6 +390,7 @@ fn layout(body: &Body, values: u64, mut slots: Vec<(i32, u32)>) -> Result<Frame>
 struct Emitter {
     frameless: bool,
     rbp_slots: bool,
+    debug_mode: bool,
     code: Vec<u8>,
     relocs: Vec<CodeReloc>,
     block_offsets: Vec<u32>,
@@ -511,6 +512,7 @@ impl Emitter {
         Emitter {
             frameless: false,
             rbp_slots: false,
+            debug_mode: false,
             code: Vec::new(),
             relocs: Vec::new(),
             block_offsets: Vec::new(),
@@ -749,7 +751,7 @@ impl Emitter {
 
     #[inline]
     fn cache_rax_slot(&mut self, disp: i32) {
-        if is_home_disp(disp) || self.find_cached_reg(disp).is_some() {
+        if self.debug_mode || is_home_disp(disp) || self.find_cached_reg(disp).is_some() {
             return;
         }
         let Some(idx) = self.pick_cache_slot() else { return };
@@ -761,7 +763,7 @@ impl Emitter {
 
     #[inline]
     fn cache_rax_slot_dirty(&mut self, disp: i32) {
-        if is_home_disp(disp) || self.pinned_params[0] == Some(disp) || self.pinned_params[1] == Some(disp) {
+        if self.debug_mode || is_home_disp(disp) || self.pinned_params[0] == Some(disp) || self.pinned_params[1] == Some(disp) {
             return;
         }
         let idx = if let Some(existing) = self.find_cached_reg(disp)
@@ -782,6 +784,9 @@ impl Emitter {
 
     #[inline]
     fn load_into_cache(&mut self, disp: i32) -> Option<usize> {
+        if self.debug_mode {
+            return None;
+        }
         if let Some(existing) = self.find_cached_reg(disp) {
             return Some(existing);
         }
@@ -807,6 +812,113 @@ impl Emitter {
             disps[0]
         };
         let take = stencil::chain_in(shape, a, b) && self.rax == Some(chain);
+        if self.debug_mode {
+            self.rax = if stencil::chain_keep(shape, a)
+                || (shape == Shape::RegStore && a == STORE_RAX)
+                || matches!(shape, Shape::Overflow | Shape::OverflowFlags)
+            {
+                Some(disps[2])
+            } else if matches!(shape, Shape::Store | Shape::StoreSib | Shape::StoreSibReg0 | Shape::StoreSibReg) {
+                Some(disps[1])
+            } else if shape == Shape::StoreSlot {
+                if b < 3 && (disps[1] - disps[0]).abs() < 8 {
+                    None
+                } else {
+                    Some(disps[1])
+                }
+            } else if (shape == Shape::StoreImm && a < 2)
+                || matches!(shape, Shape::Test | Shape::IcmpFlags | Shape::IcmpRegFlags | Shape::LoadRaxFromReg)
+                || (matches!(shape, Shape::IcmpImmFlags | Shape::IcmpImmFlags8 | Shape::LoadRax) && b == 3)
+                || (shape == Shape::ArgLoad && a == REG_RAX && b == 3)
+            {
+                Some(disps[0])
+            } else if (shape == Shape::StoreImm && a >= 2)
+                || (shape == Shape::StoreSlotImm && !matches!(self.rax, Some(r) if (r - disps[0]).abs() < 8))
+                || (shape == Shape::Const32 && self.rax != Some(disps[2]))
+                || (shape == Shape::Const64 && a == 1 && self.rax != Some(disps[2]))
+                || matches!(
+                    shape,
+                    Shape::RspStore
+                        | Shape::RspStoreImm
+                        | Shape::ArgFromRax
+                        | Shape::FloatLoad
+                        | Shape::VecLoad
+                        | Shape::CmpImm
+                        | Shape::CmpImm8
+                        | Shape::TestMem
+                        | Shape::Store128
+                        | Shape::RspStore128
+                )
+                || (matches!(shape, Shape::ArgImm | Shape::ArgStackAddr | Shape::ArgLoad) && a < 6)
+                || (matches!(shape, Shape::Copy128 | Shape::Load128 | Shape::Zero128)
+                    && !matches!(self.rax, Some(r) if r == disps[2] || r == disps[2].wrapping_add(8)))
+            {
+                self.rax
+            } else {
+                None
+            };
+            let use_rsp = self.frameless && !self.rbp_slots;
+            let variant = usize::from(take) * stencil::IN_RAX;
+            if fast_x86::try_emit_hot_shape(
+                &mut self.code,
+                &mut self.relocs,
+                use_rsp,
+                shape,
+                a,
+                b,
+                variant,
+                disps,
+                imm,
+                target,
+                extra,
+            ) {
+                return;
+            }
+            let mut d = disps;
+            if matches!(shape, Shape::RetImm | Shape::RetReg) {
+                d = [0; 4];
+            } else if take || matches!(shape, Shape::ZextRax | Shape::SextRax) {
+                if matches!(
+                    shape,
+                    Shape::Store | Shape::StoreSlot | Shape::StoreSib | Shape::StoreSibReg0 | Shape::StoreSibReg
+                ) {
+                    d[1] = 0;
+                } else {
+                    d[0] = 0;
+                }
+            }
+            let narrow = ((d[0].wrapping_add(128) | d[1].wrapping_add(128) | d[2].wrapping_add(128) | d[3].wrapping_add(128)) as u32) < 256;
+            let variant = variant + usize::from(narrow) * stencil::DISP8;
+            let baked = stencil::shared_get(use_rsp, shape, a, b, variant);
+            let base = self.code.len();
+            self.code.extend_from_slice(baked.bytes());
+            let holes = baked.holes();
+            if !holes.is_empty() {
+                let dst = &mut self.code[base..];
+                for hole in holes {
+                    let at = hole.at as usize;
+                    match hole.kind {
+                        HoleKind::Disp(k) => dst[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes()),
+                        HoleKind::Disp8(k) => dst[at] = disps[k as usize] as u8,
+                        HoleKind::Imm32 => dst[at..at + 4].copy_from_slice(&(imm as i32).to_le_bytes()),
+                        HoleKind::Imm64 => dst[at..at + 8].copy_from_slice(&imm.to_le_bytes()),
+                        HoleKind::Imm16 => dst[at..at + 2].copy_from_slice(&(imm as u16).to_le_bytes()),
+                        HoleKind::Imm8 => dst[at] = imm as u8,
+                        HoleKind::Reloc(kind, addend, symbol) => self.relocs.push(CodeReloc {
+                            offset: (base + at) as u32,
+                            kind,
+                            target: if symbol == 0 {
+                                target.expect("relocated stencil has a target")
+                            } else {
+                                RelocTarget::Extern(TLS_GET_ADDR)
+                            },
+                            addend: addend + if symbol == 0 { extra } else { 0 },
+                        }),
+                    }
+                }
+            }
+            return;
+        }
         let preserves_pending = matches!(
             shape,
             Shape::StoreSlotImm
@@ -1766,7 +1878,7 @@ impl Function<'_> {
     }
 
     fn prepare(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
-        if e.elided_store_stamps.get(inst.index()).copied() == Some(e.serial) {
+        if !e.debug_mode && e.elided_store_stamps.get(inst.index()).copied() == Some(e.serial) {
             return Ok(());
         }
         let data = self.body.insts[inst.index()];
@@ -2582,7 +2694,7 @@ impl Function<'_> {
                     } else {
                         let rhs_val = if a == self.v(args[0]) { args[1] } else { args[0] };
                         let rhs_r = self.resolve(rhs_val);
-                        if e.uses[rhs_r.index()] >= 3 && e.pending != Some(b) && e.rax != Some(b) {
+                        if !e.debug_mode && e.uses[rhs_r.index()] >= 3 && e.pending != Some(b) && e.rax != Some(b) {
                             e.load_into_cache(b)
                         } else {
                             None
@@ -2954,7 +3066,7 @@ impl Function<'_> {
                 }
             },
             InstData::Load { ty, offset, addr, .. } => {
-                if e.forwarded_stamps.get(results[0].index()).copied() == Some(e.serial) {
+                if !e.debug_mode && e.forwarded_stamps.get(results[0].index()).copied() == Some(e.serial) {
                     return Ok(());
                 }
                 let w = width(ty)?;
@@ -3045,7 +3157,7 @@ impl Function<'_> {
                 }
             }
             InstData::Store { offset, args, .. } => {
-                if e.elided_store_stamps.get(inst.index()).copied() == Some(e.serial) {
+                if !e.debug_mode && e.elided_store_stamps.get(inst.index()).copied() == Some(e.serial) {
                     return Ok(());
                 }
                 let w = width(self.ty(args[0]))?;
@@ -3731,6 +3843,32 @@ pub fn compile_function(module: &Module, func: FuncId) -> Result<CompiledCode> {
     })
 }
 
+pub fn compile_function_debug(module: &Module, func: FuncId) -> Result<CompiledCode> {
+    EMITTER.with(|emitter| {
+        let mut e = emitter.borrow_mut();
+        compile_into_emitter_debug(&mut e, module, func)?;
+        Ok(finish_compiled(&e, module, func))
+    })
+}
+
+pub fn compile_function_with<R>(
+    module: &Module,
+    func: FuncId,
+    debug: bool,
+    f: impl FnOnce(&[u8], &[CodeReloc], Vec<(u32, Cfi)>, Vec<CallSite>, Option<RelocTarget>) -> R,
+) -> Result<R> {
+    EMITTER.with(|emitter| {
+        let mut e = emitter.borrow_mut();
+        if debug {
+            compile_into_emitter_debug(&mut e, module, func)?;
+        } else {
+            compile_into_emitter(&mut e, module, func)?;
+        }
+        let (cfi, call_sites, personality) = finish_metadata(&e, module, func);
+        Ok(f(&e.code, &e.relocs, cfi, call_sites, personality))
+    })
+}
+
 pub fn compile_function_borrowed<R>(module: &Module, func: FuncId, f: impl FnOnce(&[u8], &[CodeReloc]) -> R) -> Result<R> {
     EMITTER.with(|emitter| {
         let mut e = emitter.borrow_mut();
@@ -3739,7 +3877,7 @@ pub fn compile_function_borrowed<R>(module: &Module, func: FuncId, f: impl FnOnc
     })
 }
 
-fn finish_compiled(e: &Emitter, module: &Module, func: FuncId) -> CompiledCode {
+fn finish_metadata(e: &Emitter, module: &Module, func: FuncId) -> (Vec<(u32, Cfi)>, Vec<CallSite>, Option<RelocTarget>) {
     let body = module.func(func).body.as_ref().expect("checked body");
     let cfi = if e.frameless {
         Vec::new()
@@ -3779,16 +3917,560 @@ fn finish_compiled(e: &Emitter, module: &Module, func: FuncId) -> CompiledCode {
     } else {
         Vec::new()
     };
+    (cfi, call_sites, landing.then_some(RelocTarget::Extern(PERSONALITY)))
+}
+
+fn finish_compiled(e: &Emitter, module: &Module, func: FuncId) -> CompiledCode {
+    let (cfi, call_sites, personality) = finish_metadata(e, module, func);
     CompiledCode {
         code: e.code.clone(),
         relocs: e.relocs.clone(),
         cfi,
         call_sites,
-        personality: landing.then_some(RelocTarget::Extern(PERSONALITY)),
+        personality,
     }
 }
 
+fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) -> Result<()> {
+    let canary = nanorust_sim_core::armed_canary();
+    if canary != nanorust_sim_core::Canary::None {
+        return compile_into_emitter(e, module, func);
+    }
+    let function = module.func(func);
+    let Some(body) = &function.body else {
+        return unsupported("function without a body");
+    };
+    if fast_x86::try_compile_fast_leaf(&mut e.fast_leaf, &mut e.code, body, &function.sig) {
+        e.frameless = true;
+        e.relocs.clear();
+        e.calls.clear();
+        e.pads.clear();
+        return Ok(());
+    }
+    if function.sig.call_conv != nanorust_ir::CallConv::C {
+        return unsupported("non-C calling convention");
+    }
+    if function.sig.variadic.is_some() {
+        return unsupported("variadic function");
+    }
+    let value_count = body.values.len();
+    let mut has_alias = false;
+    for value in &body.values {
+        if !value_supported(value.ty) {
+            return unsupported("a value wider than 64 bits");
+        }
+        has_alias |= matches!(value.def, ValueDef::Alias(_));
+    }
+    let inst_count = body.insts.len();
+    e.debug_mode = true;
+    e.const_canary = 0;
+    e.careless = false;
+    e.serial = e.serial.wrapping_add(1);
+    if e.serial == 0 {
+        e.def_stamps.fill(0);
+        e.shared.fill(0);
+        e.serial = 1;
+    }
+    let serial = e.serial;
+    if e.defs.len() < value_count {
+        e.defs.resize(value_count, Def::None);
+        e.def_stamps.resize(value_count, 0);
+        e.stored.resize(value_count, 0);
+    }
+    let mut slots = std::mem::take(&mut e.slots);
+    slots.clear();
+    slots.resize(value_count, 0);
+    e.stacks.clear();
+    e.home_count = 0;
+    e.rbp_slots = false;
+    e.zf_slot = None;
+    e.rcx_imm = None;
+
+    let mut calls = false;
+    let mut outgoing_align = 16u32;
+    let reuse_slots = value_count > 1024;
+
+    let count = if reuse_slots {
+        if e.home.len() < value_count {
+            e.home.resize(value_count, 0);
+            e.shared.resize(value_count, 0);
+            e.born.resize(value_count, 0);
+            e.last.resize(value_count, 0);
+        }
+        e.order.clear();
+        e.starts.clear();
+        let mut pos = 0u32;
+        for block in &body.layout {
+            e.block_serial = e.block_serial.wrapping_add(1);
+            if e.block_serial == 0 {
+                e.home.fill(0);
+                e.block_serial = 1;
+            }
+            let here = e.block_serial;
+            e.starts.push((e.order.len() as u32, pos));
+            for &param in &body.blocks[block.index()].params {
+                let pi = param.index();
+                e.home[pi] = here;
+                e.shared[pi] = serial;
+                e.born[pi] = pos;
+                e.last[pi] = pos;
+                e.order.push(param);
+            }
+            pos += 1;
+            for inst in &body.blocks[block.index()].insts {
+                let inst_data = body.insts[inst.index()];
+                if let InstData::Call { callee, .. } | InstData::Invoke { callee, .. } = inst_data {
+                    let sig = match callee {
+                        Callee::Direct(target) => &module.func(target).sig,
+                        Callee::Indirect(sig) => module.sig(sig),
+                    };
+                    for param in &sig.params {
+                        if let ParamKind::ByVal { align, .. } = param.kind
+                            && align > outgoing_align
+                        {
+                            outgoing_align = align;
+                        }
+                    }
+                }
+                calls |= inst_needs_call(inst_data, body);
+                body.for_each_arg(*inst, |value| {
+                    let value = if has_alias { body.resolve(value) } else { value };
+                    let vi = value.index();
+                    if e.home[vi] != here {
+                        e.shared[vi] = serial;
+                    }
+                    e.last[vi] = pos;
+                });
+                let results = body.inst_results(*inst);
+                let def = match inst_data {
+                    InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
+                    InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
+                    InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+                        let idx = e.stacks.len() as i32;
+                        e.stacks.push((results[0], stack.index(), offset));
+                        Def::Stack(idx)
+                    }
+                    InstData::Binary {
+                        op: BinaryOp::Iadd,
+                        args: [a, b],
+                    } if matches!(body.value_type(results[0]), Type::Ptr | Type::I64) => {
+                        let ra = if has_alias { body.resolve(a) } else { a };
+                        let rb = if has_alias { body.resolve(b) } else { b };
+                        let da = if e.def_stamps[ra.index()] == serial {
+                            e.defs[ra.index()]
+                        } else {
+                            Def::None
+                        };
+                        let db = if e.def_stamps[rb.index()] == serial {
+                            e.defs[rb.index()]
+                        } else {
+                            Def::None
+                        };
+                        let folded = match (da, db) {
+                            (Def::Stack(idx), Def::Const(c)) | (Def::Const(c), Def::Stack(idx))
+                                if (-0x1000_0000..=0x1000_0000).contains(&c) =>
+                            {
+                                let (_, sidx, off1) = e.stacks[idx as usize];
+                                off1.checked_add(c as i32).filter(|s| s.abs() <= 0x1000_0000).map(|sum| (sidx, sum))
+                            }
+                            _ => None,
+                        };
+                        if let Some((sidx, sum)) = folded {
+                            let idx = e.stacks.len() as i32;
+                            e.stacks.push((results[0], sidx, sum));
+                            Def::Stack(idx)
+                        } else {
+                            Def::None
+                        }
+                    }
+                    _ => Def::None,
+                };
+                if def != Def::None {
+                    let ri = results[0].index();
+                    e.defs[ri] = def;
+                    e.def_stamps[ri] = serial;
+                }
+                for &result in results {
+                    let ri = result.index();
+                    e.home[ri] = here;
+                    if is_wide(body.value_type(result)) || e.def_stamps[ri] == serial {
+                        e.shared[ri] = serial;
+                    }
+                    e.born[ri] = pos;
+                    e.last[ri] = pos;
+                    e.order.push(result);
+                }
+                pos += 1;
+            }
+        }
+        e.starts.push((e.order.len() as u32, pos));
+        if e.dies.len() < pos as usize {
+            e.dies.resize(pos as usize, 0);
+        }
+        let mut locals_max = 0i32;
+        let mut globals = 0i32;
+        for window in 0..e.starts.len() - 1 {
+            let mut locals = 0i32;
+            e.free.clear();
+            let (first, mut cursor) = e.starts[window];
+            let (end, stop) = e.starts[window + 1];
+            for index in first as usize..end as usize {
+                let value = e.order[index];
+                let vi = value.index();
+                if e.shared[vi] == serial {
+                    if e.def_stamps[vi] != serial {
+                        let words = if is_wide(body.value_type(value)) { 2 } else { 1 };
+                        globals += words;
+                        slots[vi] = globals;
+                    }
+                    continue;
+                }
+                let born = e.born[vi];
+                while cursor < born {
+                    let mut slot = std::mem::take(&mut e.dies[cursor as usize]);
+                    while slot != 0 {
+                        e.free.push(slot);
+                        slot = e.link[slot as usize];
+                    }
+                    cursor += 1;
+                }
+                let slot = match e.free.pop() {
+                    Some(slot) => slot,
+                    None => {
+                        locals += 1;
+                        if e.link.len() <= locals as usize {
+                            e.link.resize(locals as usize + 1, 0);
+                        }
+                        locals
+                    }
+                };
+                let last = e.last[vi] as usize;
+                e.link[slot as usize] = e.dies[last];
+                e.dies[last] = slot;
+                slots[vi] = -8 * slot;
+            }
+            e.dies[cursor as usize..stop as usize].fill(0);
+            locals_max = locals_max.max(locals);
+        }
+        for &value in &e.order {
+            let vi = value.index();
+            if e.shared[vi] == serial && e.def_stamps[vi] == serial {
+                globals += 1;
+                slots[vi] = globals;
+            }
+        }
+        if globals > 0 {
+            for &value in &e.order {
+                let slot = &mut slots[value.index()];
+                if *slot > 0 {
+                    *slot = -8 * (locals_max + *slot);
+                }
+            }
+        }
+        locals_max + globals
+    } else {
+        for block in &body.layout {
+            for inst in &body.blocks[block.index()].insts {
+                let inst_data = body.insts[inst.index()];
+                if let InstData::Call { callee, .. } | InstData::Invoke { callee, .. } = inst_data {
+                    let sig = match callee {
+                        Callee::Direct(target) => &module.func(target).sig,
+                        Callee::Indirect(sig) => module.sig(sig),
+                    };
+                    for param in &sig.params {
+                        if let ParamKind::ByVal { align, .. } = param.kind
+                            && align > outgoing_align
+                        {
+                            outgoing_align = align;
+                        }
+                    }
+                }
+                calls |= inst_needs_call(inst_data, body);
+                match inst_data {
+                    InstData::Iconst { ty, imm } if !is_wide(ty) => {
+                        let ri = body.inst_results(*inst)[0].index();
+                        e.defs[ri] = Def::Const(signed_bits(ty, imm as u64));
+                        e.def_stamps[ri] = serial;
+                    }
+                    InstData::Fconst { ty, bits } => {
+                        let ri = body.inst_results(*inst)[0].index();
+                        e.defs[ri] = Def::Const(signed_bits(ty, bits));
+                        e.def_stamps[ri] = serial;
+                    }
+                    InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+                        let res = body.inst_results(*inst)[0];
+                        let idx = e.stacks.len() as i32;
+                        e.stacks.push((res, stack.index(), offset));
+                        e.defs[res.index()] = Def::Stack(idx);
+                        e.def_stamps[res.index()] = serial;
+                    }
+                    InstData::Binary {
+                        op: BinaryOp::Iadd,
+                        args: [a, b],
+                    } => {
+                        let res = body.inst_results(*inst)[0];
+                        if matches!(body.value_type(res), Type::Ptr | Type::I64) {
+                            let ra = if has_alias { body.resolve(a) } else { a };
+                            let rb = if has_alias { body.resolve(b) } else { b };
+                            let da = if e.def_stamps[ra.index()] == serial {
+                                e.defs[ra.index()]
+                            } else {
+                                Def::None
+                            };
+                            let db = if e.def_stamps[rb.index()] == serial {
+                                e.defs[rb.index()]
+                            } else {
+                                Def::None
+                            };
+                            let folded = match (da, db) {
+                                (Def::Stack(idx), Def::Const(c)) | (Def::Const(c), Def::Stack(idx))
+                                    if (-0x1000_0000..=0x1000_0000).contains(&c) =>
+                                {
+                                    let (_, sidx, off1) = e.stacks[idx as usize];
+                                    off1.checked_add(c as i32).filter(|s| s.abs() <= 0x1000_0000).map(|sum| (sidx, sum))
+                                }
+                                _ => None,
+                            };
+                            if let Some((sidx, sum)) = folded {
+                                let idx = e.stacks.len() as i32;
+                                e.stacks.push((res, sidx, sum));
+                                e.defs[res.index()] = Def::Stack(idx);
+                                e.def_stamps[res.index()] = serial;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut count = 0i32;
+        for (vi, value) in body.values.iter().enumerate() {
+            if matches!(value.def, ValueDef::Alias(_)) {
+                continue;
+            }
+            let words = if is_wide(value.ty) { 2 } else { 1 };
+            count += words;
+            slots[vi] = -8 * count;
+        }
+        count
+    };
+
+    let stack_slots = std::mem::take(&mut e.stack_slots);
+    let frame = match layout(body, 8 * count as u64, stack_slots) {
+        Ok(frame) => frame,
+        Err(err) => {
+            e.slots = slots;
+            return Err(err);
+        }
+    };
+    e.frameless = !calls && frame.bytes <= RED_ZONE_BYTES && body.slots.iter().all(|slot| slot.align <= 8);
+    for &(value, stack, offset) in &e.stacks {
+        e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
+    }
+
+    let entry = body.entry();
+    let params = &body.blocks[entry.index()].params;
+    let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
+        .then(|| params[0]);
+    let mut f = Function {
+        module,
+        body,
+        signature: &function.sig,
+        features: function.target_features,
+        frame,
+        sret,
+        next: None,
+        has_alias,
+        slots,
+    };
+    e.code.clear();
+    e.code.reserve(inst_count.saturating_mul(16).max(128));
+    e.relocs.clear();
+    e.fixups.clear();
+    e.calls.clear();
+    e.pads.clear();
+    e.pad_offsets.clear();
+    e.block_offsets.clear();
+    e.block_offsets.resize(body.blocks.len(), u32::MAX);
+    e.outgoing = 0;
+    e.rax = None;
+    e.pending = None;
+    e.keep = None;
+    e.reg_cache = [None; 4];
+    e.reg_cache_mask = 0;
+    e.reg_cache_dirty = 0;
+    e.reg_lru = 0;
+    e.pinned_inv_count = 0;
+    e.pinned_params = [None; 2];
+    e.pinned_params_mask = 0;
+    let frame_hole = (!e.frameless).then(|| {
+        e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
+        let hole = e.code.len() - 4;
+        if outgoing_align > 16 {
+            e.put(Shape::AlignRsp, 0, 0, [0; 4], -i64::from(outgoing_align), None);
+        }
+        hole
+    });
+    let incoming = if e.frameless { 8 } else { 16 };
+    let mut locs = std::mem::take(&mut e.locs);
+    classify(&function.sig.params, INT_ARG_REGS, FLOAT_ARG_REGS, &mut locs);
+    for (param, loc) in params.iter().zip(&locs) {
+        let dst = f.slot(*param);
+        match *loc {
+            Loc::Int(r) => e.put(Shape::RegStore, r, 0, [0, 0, dst, 0], 0, None),
+            Loc::IntPair(r0, r1) => {
+                e.put(Shape::RegStore, r0, 0, [0, 0, dst, 0], 0, None);
+                e.put(Shape::RegStore, r1, 0, [0, 0, dst + 8, 0], 0, None);
+            }
+            Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, dst, 0], 0, None),
+            Loc::Vector(x) => e.put(Shape::VecStore, x, 0, [0, 0, dst, 0], 0, None),
+            Loc::Stack(k) => e.copy(incoming + 8 * k as i32, dst),
+            Loc::StackPair(k) | Loc::StackVector(k) => e.copy128(incoming + 8 * k as i32, dst),
+            Loc::ByVal { offset, .. } => {
+                e.put(Shape::StackAddr, 0, 0, [incoming + 8 * offset as i32, 0, dst, 0], 0, None);
+            }
+        }
+    }
+    e.locs = locs;
+    for (position, block) in body.layout.iter().enumerate() {
+        e.rax = None;
+        e.flags = None;
+        e.epoch += 1;
+        e.block_offsets[block.index()] = e.code.len() as u32;
+        f.next = body.layout.get(position + 1).copied();
+        let insts = &body.blocks[block.index()].insts;
+        for (idx, &inst) in insts.iter().enumerate() {
+            let inst_data = body.insts[inst.index()];
+            match inst_data {
+                InstData::Iconst { ty, .. } if !is_wide(ty) => continue,
+                InstData::Fconst { .. } => continue,
+                InstData::Trap => {
+                    e.code.extend_from_slice(&[0x0f, 0x0b]);
+                    continue;
+                }
+                InstData::Jump { dest } => {
+                    let target = body.block_call(dest);
+                    if target.args.is_empty() {
+                        if f.next != Some(target.block) {
+                            let dest = e.block_offsets[target.block.index()];
+                            if dest != u32::MAX {
+                                e.code.push(0xe9);
+                                let rel = dest as i64 - (e.code.len() as i64 + 4);
+                                e.code.extend_from_slice(&(rel as i32).to_le_bytes());
+                            } else {
+                                e.code.push(0xe9);
+                                let at = e.code.len() as u32;
+                                e.code.extend_from_slice(&[0; 4]);
+                                e.fixups.push((at, target.block));
+                            }
+                            e.rax = None;
+                        }
+                        continue;
+                    }
+                }
+                InstData::StackAddr { .. } | InstData::Binary { op: BinaryOp::Iadd, .. } => {
+                    let res = body.inst_results(inst)[0];
+                    if e.def_stamps[res.index()] == serial {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            e.keep = None;
+            e.fuse = if matches!(inst_data, InstData::Icmp { .. })
+                && let Some(&next) = insts.get(idx + 1)
+                && let InstData::Brif { cond, .. } = body.insts[next.index()]
+                && f.resolve(cond) == body.inst_results(inst)[0]
+            {
+                Some(f.slot(body.inst_results(inst)[0]))
+            } else {
+                None
+            };
+            e.lone = false;
+            f.prepare(e, inst)?;
+            f.inst(e, inst)?;
+        }
+    }
+    e.rax = None;
+    f.next = None;
+    for index in 0..e.pads.len() {
+        let call = e.pads[index].1;
+        let offset = e.code.len() as u32;
+        e.pads[index].0 = offset;
+        let target = body.block_call(call).block;
+        let exception = body.blocks[target.index()].params[0];
+        e.rax = None;
+        e.epoch += 1;
+        e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, f.slot(exception), 0], 0, None);
+        f.edge(e, call, 1, false);
+    }
+    e.slots = std::mem::take(&mut f.slots);
+    e.stack_slots = std::mem::take(&mut f.frame.slots);
+    let bytes = (f.frame.bytes + 8 * e.outgoing as u64).div_ceil(16) * 16;
+    if bytes > FRAME_BYTES_MAX {
+        return unsupported("frame too large");
+    }
+    if let Some(hole) = frame_hole {
+        e.code[hole..hole + 4].copy_from_slice(&(bytes as u32).to_le_bytes());
+    }
+    for index in 0..e.fixups.len() {
+        let (at, block) = e.fixups[index];
+        let target = e.block_offsets[block.index()];
+        assert!(target != u32::MAX, "branch to a block outside the layout");
+        e.patch(at, target);
+    }
+    Ok(())
+}
+
+#[inline]
+fn inst_needs_call(inst_data: InstData, body: &Body) -> bool {
+    matches!(
+        inst_data,
+        InstData::Call { .. }
+            | InstData::Invoke { .. }
+            | InstData::Memcpy { .. }
+            | InstData::Memmove { .. }
+            | InstData::Memset { .. }
+            | InstData::TlsAddr { .. }
+    ) || matches!(
+        inst_data,
+        InstData::Binary {
+            op: BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem,
+            args,
+        } if body.value_type(args[0]) == Type::I128
+    ) || matches!(
+        inst_data,
+        InstData::Binary { op: BinaryOp::Frem, .. }
+            | InstData::Unary {
+                op: UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Ftrunc | UnaryOp::Nearest,
+                ..
+            }
+    ) || matches!(
+        inst_data,
+        InstData::Cast {
+            op: CastOp::UtoF | CastOp::StoF | CastOp::FtoUSat | CastOp::FtoSSat,
+            to,
+            arg,
+        } if body.value_type(arg) == Type::I128 || to == Type::I128
+    ) || matches!(
+        inst_data,
+        InstData::AtomicLoad { ty: Type::I128, .. }
+            | InstData::AtomicRmw { ty: Type::I128, .. }
+            | InstData::AtomicCas { ty: Type::I128, .. }
+    ) || matches!(
+        inst_data,
+        InstData::AtomicStore { args, .. } if body.value_type(args[0]) == Type::I128
+    ) || matches!(
+        inst_data,
+        InstData::X86 {
+            op: X86Op::Fmadd32 | X86Op::Fmadd64,
+            ..
+        }
+    )
+}
+
 fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Result<()> {
+    e.debug_mode = false;
     let function = module.func(func);
     let Some(body) = &function.body else {
         return unsupported("function without a body");
@@ -3826,8 +4508,10 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.home.resize(body.values.len(), 0);
         e.shared.resize(body.values.len(), 0);
         e.born.resize(body.values.len(), 0);
-        e.uses.resize(body.values.len(), 0);
         e.last.resize(body.values.len(), 0);
+    }
+    if e.uses.len() < body.values.len() {
+        e.uses.resize(body.values.len(), 0);
     }
     let mut slots = std::mem::take(&mut e.slots);
     slots.clear();
