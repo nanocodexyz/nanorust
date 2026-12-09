@@ -660,6 +660,7 @@ fn parse_arg(text: &str, symbols: &[String]) -> Result<Arg, AsmError> {
         ("dword", 4),
         ("qword", 8),
         ("xmmword", 16),
+        ("oword", 16),
         ("ymmword", 32),
     ];
     let mut size = None;
@@ -1798,6 +1799,17 @@ fn integer(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<()
                 asm.out.push(prefix);
             }
             asm.out.extend_from_slice(&[0x0f, 0xc8 + (gpr & 7)]);
+        }
+        ("cmpxchg16b", [Arg::Mem(mem, size)]) if size.is_none() || *size == Some(16) => {
+            asm.legacy(Legacy {
+                osize: false,
+                mandatory: None,
+                w: true,
+                opcode: &[0x0f, 0xc7],
+                reg: 1,
+                rm: Rm::Mem(*mem),
+                force_rex: false,
+            })?;
         }
         ("push", [Arg::Reg(gpr, 8)]) => asm.push(*gpr),
         ("pop", [Arg::Reg(gpr, 8)]) => asm.pop(*gpr),

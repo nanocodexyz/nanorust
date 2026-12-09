@@ -1497,8 +1497,114 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             st(fx, out, 0, f);
             Ok(true)
         }
+        "llvm.x86.sse42.crc32.32.8" | "llvm.x86.sse42.crc32.32.16" | "llvm.x86.sse42.crc32.32.32" | "llvm.x86.sse42.crc32.64.64" => {
+            let Some((_, _, bits)) = x86_crc32_op(name) else {
+                return Ok(false);
+            };
+            let crc = values[0].load_scalar(fx)?;
+            let mut crc = fx.convert_int(crc, Type::I32, false)?;
+            let data = values[1].load_scalar(fx)?;
+            let mut data = fx.convert_int(data, Type::I64, false)?;
+            let poly = imm(fx, Type::I32, 0x82f6_3b78);
+            let zero = imm(fx, Type::I32, 0);
+            let one32 = imm(fx, Type::I32, 1);
+            let one64 = imm(fx, Type::I64, 1);
+            for _ in 0..bits {
+                let data_lo = fx.b.cast(CastOp::Trunc, Type::I32, data);
+                let xor = fx.b.binary(BinaryOp::Bxor, crc, data_lo);
+                let lsb = fx.b.binary(BinaryOp::Band, xor, one32);
+                let mask = fx.b.binary(BinaryOp::Isub, zero, lsb);
+                let term = fx.b.binary(BinaryOp::Band, mask, poly);
+                let shifted = fx.b.binary(BinaryOp::Ushr, crc, one32);
+                crc = fx.b.binary(BinaryOp::Bxor, shifted, term);
+                data = fx.b.binary(BinaryOp::Ushr, data, one64);
+            }
+            write_scalar(fx, dest, crc)?;
+            Ok(true)
+        }
+        "llvm.x86.avx512.vpmadd52l.uq.128"
+        | "llvm.x86.avx512.vpmadd52l.uq.256"
+        | "llvm.x86.avx512.vpmadd52l.uq.512"
+        | "llvm.x86.avx512.vpmadd52h.uq.128"
+        | "llvm.x86.avx512.vpmadd52h.uq.256"
+        | "llvm.x86.avx512.vpmadd52h.uq.512" => {
+            let high = name.contains("vpmadd52h");
+            let lanes = values[0].layout.size.bytes() / 8;
+            let acc_ptr = vec_ptr(fx, values[0])?;
+            let a_ptr = vec_ptr(fx, values[1])?;
+            let b_ptr = vec_ptr(fx, values[2])?;
+            let (out, _) = dest.addr()?;
+            let mask52 = imm(fx, Type::I64, 0x000f_ffff_ffff_ffff);
+            let shift52 = imm(fx, Type::I128, 52);
+            for index in 0..lanes {
+                let offset = index * 8;
+                let acc = ld(fx, acc_ptr, Type::I64, offset);
+                let a = ld(fx, a_ptr, Type::I64, offset);
+                let b = ld(fx, b_ptr, Type::I64, offset);
+                let a = fx.b.binary(BinaryOp::Band, a, mask52);
+                let b = fx.b.binary(BinaryOp::Band, b, mask52);
+                let a128 = fx.b.cast(CastOp::Zext, Type::I128, a);
+                let b128 = fx.b.cast(CastOp::Zext, Type::I128, b);
+                let prod = fx.b.binary(BinaryOp::Imul, a128, b128);
+                let term = if high {
+                    let hi = fx.b.binary(BinaryOp::Ushr, prod, shift52);
+                    fx.b.cast(CastOp::Trunc, Type::I64, hi)
+                } else {
+                    let lo = fx.b.cast(CastOp::Trunc, Type::I64, prod);
+                    fx.b.binary(BinaryOp::Band, lo, mask52)
+                };
+                let sum = fx.b.binary(BinaryOp::Iadd, acc, term);
+                st(fx, out, offset, sum);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sse41.ptestz"
+        | "llvm.x86.sse41.ptestc"
+        | "llvm.x86.sse41.ptestnzc"
+        | "llvm.x86.avx.ptestz.256"
+        | "llvm.x86.avx.ptestc.256"
+        | "llvm.x86.avx.ptestnzc.256" => {
+            let lanes = values[0].layout.size.bytes() / 8;
+            let a_ptr = vec_ptr(fx, values[0])?;
+            let b_ptr = vec_ptr(fx, values[1])?;
+            let zero64 = imm(fx, Type::I64, 0);
+            let mut and_or = zero64;
+            let mut andn_or = zero64;
+            for index in 0..lanes {
+                let offset = index * 8;
+                let a = ld(fx, a_ptr, Type::I64, offset);
+                let b = ld(fx, b_ptr, Type::I64, offset);
+                let ab = fx.b.binary(BinaryOp::Band, a, b);
+                and_or = fx.b.binary(BinaryOp::Bor, and_or, ab);
+                let not_a = fx.b.unary(UnaryOp::Bnot, a);
+                let nab = fx.b.binary(BinaryOp::Band, not_a, b);
+                andn_or = fx.b.binary(BinaryOp::Bor, andn_or, nab);
+            }
+            let flag = if name.contains("ptestnzc") {
+                let nz = fx.b.icmp(IntCC::Ne, and_or, zero64);
+                let nc = fx.b.icmp(IntCC::Ne, andn_or, zero64);
+                fx.b.binary(BinaryOp::Band, nz, nc)
+            } else if name.contains("ptestc") {
+                fx.b.icmp(IntCC::Eq, andn_or, zero64)
+            } else {
+                fx.b.icmp(IntCC::Eq, and_or, zero64)
+            };
+            let result = fx.b.cast(CastOp::Zext, Type::I32, flag);
+            write_scalar(fx, dest, result)?;
+            Ok(true)
+        }
         _ => Ok(false),
     }
+}
+
+fn x86_crc32_op(name: &str) -> Option<(X86Op, Type, u32)> {
+    Some(match name {
+        "llvm.x86.sse42.crc32.32.8" => (X86Op::Crc32U8, Type::I8, 8),
+        "llvm.x86.sse42.crc32.32.16" => (X86Op::Crc32U16, Type::I16, 16),
+        "llvm.x86.sse42.crc32.32.32" => (X86Op::Crc32U32, Type::I32, 32),
+        "llvm.x86.sse42.crc32.64.64" => (X86Op::Crc32U64, Type::I64, 64),
+        _ => return None,
+    })
 }
 
 fn operand_scalar<'tcx>(fx: &FunctionCx<'_, 'tcx>, layout: rustc_middle::ty::layout::TyAndLayout<'tcx>) -> R<Type> {
@@ -1900,6 +2006,21 @@ fn try_x86<'tcx>(
     values: &[CValue<'tcx>],
     dest: CPlace<'tcx>,
 ) -> R<bool> {
+    if let Some((op, data_ty, _)) = x86_crc32_op(name) {
+        if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            && values.len() == 2
+            && function_features(fx) & op.feature() == op.feature()
+        {
+            let crc = values[0].load_scalar(fx)?;
+            let crc = fx.convert_int(crc, Type::I32, false)?;
+            let data = values[1].load_scalar(fx)?;
+            let data = fx.convert_int(data, data_ty, false)?;
+            let result = fx.b.x86(op, &[crc, data], 0);
+            write_scalar(fx, dest, result)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
     if let Some((op, chunks)) = wide_x86_op(name) {
         return lower_x86_chunks(fx, op, chunks, values, dest);
     }

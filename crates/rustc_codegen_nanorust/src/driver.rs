@@ -1724,23 +1724,14 @@ fn with_active_pool<'tcx, T>(tcx: TyCtxt<'tcx>, f: impl FnOnce(Option<&CachePool
 }
 
 pub fn prelower_units(tcx: TyCtxt<'_>) {
-    if frontend_threads(tcx) < 2 || std::env::var("NANORUST_PRELOWER").is_ok_and(|value| value == "0") {
+    if frontend_threads(tcx) < 2 || tcx.dep_graph.is_fully_enabled() || std::env::var("NANORUST_PRELOWER").is_ok_and(|value| value == "0") {
         return;
     }
-    let incremental = tcx.dep_graph.is_fully_enabled();
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
     let mut mir_weights = crate::partition::MirWeightCache::default();
     let mut pending: Vec<(usize, Symbol)> = units
         .iter()
-        .filter(|cgu| !incremental || tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_none())
-        .map(|cgu| {
-            let weight = if incremental {
-                cgu.size_estimate()
-            } else {
-                crate::partition::cgu_weight_cached(tcx, cgu, &mut mir_weights)
-            };
-            (weight, cgu.name())
-        })
+        .map(|cgu| (crate::partition::cgu_weight_cached(tcx, cgu, &mut mir_weights), cgu.name()))
         .collect();
     if pending.len() < 2 {
         return;
