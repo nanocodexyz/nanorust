@@ -884,9 +884,14 @@ impl Compiler {
             InstData::Return { args } => {
                 let mut locs = std::mem::take(&mut self.locs);
                 classify_ints(sig, &mut locs, true)?;
-                for (value, loc) in body.list(args).iter().zip(&locs) {
+                for ((value, ret), loc) in body.list(args).iter().zip(&sig.returns).zip(&locs) {
                     if let ArgLoc::Int(register) = *loc {
                         self.load(module, body, x(register), *value)?;
+                        match ret.kind {
+                            ParamKind::Sext => self.extend(x(register), ret.ty, true)?,
+                            ParamKind::Zext => self.extend(x(register), ret.ty, false)?,
+                            _ => {}
+                        }
                     }
                 }
                 self.locs = locs;

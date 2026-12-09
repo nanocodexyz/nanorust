@@ -1,7 +1,7 @@
 ; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
-; RUN: %objdump --disassemble --no-show-raw-insn "%t.elf.o" | FileCheck "%s" --check-prefix=LINUX
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s" --check-prefix=LINUX
 ; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
-; RUN: %objdump --disassemble --no-show-raw-insn "%t.macho.o" | FileCheck "%s" --check-prefix=DARWIN
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s" --check-prefix=DARWIN
 
 ; LINUX-LABEL: <pass_u8_i128>:
 ; LINUX: mov x0, x2

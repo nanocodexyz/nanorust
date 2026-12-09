@@ -97,25 +97,6 @@ fn is_aarch64_darwin(tcx: TyCtxt<'_>) -> bool {
     crate::target_of(&tcx.sess.target.llvm_target) == Some(nanorust_backend::Target::Aarch64Darwin)
 }
 
-fn darwin_narrow_ret_ext(tcx: TyCtxt<'_>, ret: &ArgAbi<'_, Ty<'_>>) -> Option<(Type, bool)> {
-    if !is_aarch64_darwin(tcx) {
-        return None;
-    }
-    let PassMode::Direct(attrs) = &ret.mode else {
-        return None;
-    };
-    let signed = match attrs.arg_ext {
-        ArgExtension::Sext => true,
-        ArgExtension::Zext => false,
-        ArgExtension::None => return None,
-    };
-    let BackendRepr::Scalar(scalar) = ret.layout.backend_repr else {
-        return None;
-    };
-    let ty = crate::module::scalar_type(tcx, scalar).ok()?;
-    matches!(ty, Type::I8 | Type::I16).then_some((ty, signed))
-}
-
 #[derive(Clone, Copy)]
 struct A64ArgState {
     enabled: bool,
@@ -399,9 +380,6 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
             kind: ParamKind::Sret,
         }),
         PassMode::IndirectUnsized { .. } => return unsupported("unsized return value"),
-        _ if darwin_narrow_ret_ext(tcx, &fn_abi.ret).is_some() => {
-            returns.push(AbiParam::new(Type::I32));
-        }
         _ => {
             push_arg_params(tcx, &fn_abi.ret, None, false, &mut returns)?;
             for ret in &mut returns {
@@ -743,13 +721,9 @@ pub fn lower_return(fx: &mut FunctionCx<'_, '_>) -> R<()> {
             fx.b.ret(&[value]);
         }
         PassMode::Direct(_) => {
+            let ret_ty = fx.mcx.module.func(fx.func_id).sig.returns[0].ty;
             let value = place.to_cvalue(fx)?.load_scalar(fx)?;
-            let value = if let Some((_, signed)) = darwin_narrow_ret_ext(fx.tcx, &fn_abi.ret) {
-                fx.convert_int(value, Type::I32, signed)?
-            } else {
-                let ret_ty = fx.mcx.module.func(fx.func_id).sig.returns[0].ty;
-                fx.convert(value, ret_ty)?
-            };
+            let value = fx.convert(value, ret_ty)?;
             fx.b.ret(&[value]);
         }
         PassMode::Pair(..) => {

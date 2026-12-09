@@ -1,7 +1,7 @@
 ; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
-; RUN: %objdump --disassemble --no-show-raw-insn "%t.elf.o" | FileCheck "%s"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s"
 ; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
-; RUN: %objdump --disassemble --no-show-raw-insn "%t.macho.o" | FileCheck "%s"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s"
 
 ; CHECK-LABEL: pn_pick_a0>:
 ; CHECK: mov x0, x20
