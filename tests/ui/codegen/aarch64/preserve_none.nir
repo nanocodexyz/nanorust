@@ -1,0 +1,112 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %objdump --disassemble --no-show-raw-insn "%t.elf.o" | FileCheck "%s"
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %objdump --disassemble --no-show-raw-insn "%t.macho.o" | FileCheck "%s"
+
+; CHECK-LABEL: pn_pick_a0>:
+; CHECK: mov x0, x20
+; CHECK-NEXT: ret
+
+func f0 "pn_pick_a0" export default preserve_none (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    return v0
+}
+
+; CHECK-LABEL: pn_pick_a23>:
+; CHECK: mov x0, x15
+; CHECK-NEXT: ret
+
+func f1 "pn_pick_a23" export default preserve_none (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v21: i64, v22: i64, v23: i64, v24: i64):
+    return v23
+}
+
+; CHECK-LABEL: pn_pick_a24_stack>:
+; CHECK: ldr x0, [sp]
+; CHECK-NEXT: ret
+
+func f2 "pn_pick_a24_stack" export default preserve_none (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v21: i64, v22: i64, v23: i64, v24: i64):
+    return v24
+}
+
+; CHECK-LABEL: pn_mix_narrow>:
+; CHECK: add x0, x20, x21
+; CHECK-NEXT: ret
+
+func f3 "pn_mix_narrow" export default preserve_none (i64, i8, i64) -> (i64) {
+block0(v0: i64, v1: i8, v2: i64):
+    v3 = iadd.i64 v0, v2
+    return v3
+}
+
+; CHECK-LABEL: pn_sret>:
+; CHECK: str x21, [x20]
+; CHECK-NEXT: ret
+
+func f4 "pn_sret" export default preserve_none (ptr sret, i64) -> () {
+block0(v0: ptr, v1: i64):
+    store v1, [v0 + 0] align 8
+    return
+}
+
+; CHECK-LABEL: pn_tail>:
+; CHECK-NOT: stp
+; CHECK: b {{.*}}
+
+func f5 "pn_tail" export default preserve_none (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f0(v1, v0)
+    return v2
+}
+
+; CHECK-LABEL: pn_calls_pn>:
+; CHECK: stp x29, x30, [sp, #-0x{{[0-9a-f]+}}]!
+; CHECK-NOT: stp x20, x19
+; CHECK: bl {{.*}}
+; CHECK: ldp x29, x30, [sp], #0x{{[0-9a-f]+}}
+; CHECK-NEXT: ret
+
+func f6 "pn_calls_pn" export default preserve_none (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f0(v0, v1)
+    v3 = iadd.i64 v2, v1
+    return v3
+}
+
+; CHECK-LABEL: c_calls_pn>:
+; CHECK: mov x20, x0
+; CHECK: mov x21, x1
+; CHECK: bl {{.*}}
+; CHECK: ret
+
+func f7 "c_calls_pn" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f0(v0, v1)
+    v3 = iadd.i64 v2, v1
+    return v3
+}
+
+; CHECK-LABEL: pn_23_i128>:
+; CHECK: ldr x1, [sp]
+; CHECK-NEXT: mov x0, x15
+; CHECK-NEXT: ret
+
+func f8 "pn_23_i128" export default preserve_none (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i128) -> (i128) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v21: i64, v22: i64, v23: i128):
+    return v23
+}
+
+; CHECK-LABEL: pn_tail_with_slot>:
+; CHECK-NOT: bl
+; CHECK: b {{.*}}
+
+func f9 "pn_tail_with_slot" export default preserve_none (i64, i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    v3 = load.i64 [v2 + 0] align 8
+    v4 = call f0(v3, v1)
+    return v4
+}

@@ -1,0 +1,88 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %objdump --disassemble --no-show-raw-insn "%t.elf.o" | FileCheck "%s" --check-prefix=LINUX
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %objdump --disassemble --no-show-raw-insn "%t.macho.o" | FileCheck "%s" --check-prefix=DARWIN
+
+; LINUX-LABEL: <pass_u8_i128>:
+; LINUX: mov x0, x2
+; LINUX-NEXT: mov x1, x3
+; LINUX-NEXT: ret
+
+; DARWIN-LABEL: <_pass_u8_i128>:
+; DARWIN: mov x0, x1
+; DARWIN-NEXT: mov x1, x2
+; DARWIN-NEXT: ret
+
+func f0 "pass_u8_i128" export default c (i8, i128) -> (i128) {
+block0(v0: i8, v1: i128):
+    return v1
+}
+
+; LINUX-LABEL: <pass_7_i128_after>:
+; LINUX: ldp x{{[0-9]+}}, x0, [sp, #0x8]
+; LINUX-NEXT: ret
+
+; DARWIN-LABEL: <_pass_7_i128_after>:
+; DARWIN: ldp x{{[0-9]+}}, x0, [sp, #0x8]
+; DARWIN-NEXT: ret
+
+func f1 "pass_7_i128_after" export default c (i64, i64, i64, i64, i64, i64, i64, i128, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i128, v8: i64):
+    return v8
+}
+
+; LINUX-LABEL: <ret_i8_sext>:
+; LINUX: sxtb w0, w0
+; LINUX-NEXT: ret
+
+; DARWIN-LABEL: <_ret_i8_sext>:
+; DARWIN: sxtb w0, w0
+; DARWIN-NEXT: ret
+
+func f2 "ret_i8_sext" export default c (i64) -> (i8 sext) {
+block0(v0: i64):
+    v1 = trunc.i8 v0
+    return v1
+}
+
+; LINUX-LABEL: <ret_u8_zext>:
+; LINUX: uxtb w0, w0
+; LINUX-NEXT: ret
+
+; DARWIN-LABEL: <_ret_u8_zext>:
+; DARWIN: uxtb w0, w0
+; DARWIN-NEXT: ret
+
+func f3 "ret_u8_zext" export default c (i64) -> (i8 zext) {
+block0(v0: i64):
+    v1 = trunc.i8 v0
+    return v1
+}
+
+; LINUX-LABEL: <ret_i16_sext>:
+; LINUX: sxth w0, w0
+; LINUX-NEXT: ret
+
+; DARWIN-LABEL: <_ret_i16_sext>:
+; DARWIN: sxth w0, w0
+; DARWIN-NEXT: ret
+
+func f4 "ret_i16_sext" export default c (i64) -> (i16 sext) {
+block0(v0: i64):
+    v1 = trunc.i16 v0
+    return v1
+}
+
+; LINUX-LABEL: <ret_u16_zext>:
+; LINUX: uxth w0, w0
+; LINUX-NEXT: ret
+
+; DARWIN-LABEL: <_ret_u16_zext>:
+; DARWIN: uxth w0, w0
+; DARWIN-NEXT: ret
+
+func f5 "ret_u16_zext" export default c (i64) -> (i16 zext) {
+block0(v0: i64):
+    v1 = trunc.i16 v0
+    return v1
+}

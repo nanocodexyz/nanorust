@@ -124,6 +124,7 @@ impl Compiler {
             lowered.has_calls,
             false,
             lowered.vector,
+            lowered.preserve_none,
         );
         if !laid_out {
             if self.local {
@@ -142,6 +143,7 @@ impl Compiler {
                 lowered.has_calls,
                 true,
                 lowered.vector,
+                lowered.preserve_none,
             );
         }
         observe(Phase::Allocated);

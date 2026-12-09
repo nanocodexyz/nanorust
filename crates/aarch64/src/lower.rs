@@ -1,12 +1,12 @@
-use crate::abi::{Abi, ArgLoc, classify_params, classify_returns};
+use crate::abi::{Abi, ArgLoc, classify_params_for, classify_returns_for};
 use crate::encode::{Sym, logical_immediate};
 use crate::inst::{AddOp, Addr, BitfieldOp, Extend, FpUnOp, IndexExtend, Inst, LogicImmOp, LogicOp, MemOp, MovOp, MulOp, Shift};
 use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, Ops, def, float_preg, float_reg, int_preg, int_reg, use_, v, x};
 use crate::regs::{Fp, Reg as Hw, Size};
 use nanorust_codegen::{MachFunction, Operand, PRegSet, Reg, RegClass, VReg};
 use nanorust_ir::{
-    Block, Body, Callee, DataId, FuncId, Inst as IrInst, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value, ValueDef,
-    Visibility,
+    Block, Body, CallConv, Callee, DataId, FuncId, Inst as IrInst, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value,
+    ValueDef, Visibility,
 };
 type SymbolIds = nanorust_ir::FastMap<RelocTarget, u32>;
 
@@ -263,6 +263,8 @@ pub struct Lower<'a> {
     pub inst_index: usize,
     pub has_calls: bool,
     pub tail_called: bool,
+    pub stack_addr_escapes: bool,
+    current_layout_index: u32,
     pub vector: bool,
     pub recent_compare: Option<(Value, crate::regs::Cond, usize)>,
     pub absorbed: Vec<bool>,
@@ -369,6 +371,8 @@ impl<'a> Lower<'a> {
             inst_index: 0,
             has_calls: false,
             tail_called: false,
+            stack_addr_escapes: false,
+            current_layout_index: 0,
             vector,
             recent_compare: None,
             absorbed: reset(&mut spare.absorbed, body.insts.len(), false),
@@ -431,17 +435,47 @@ impl<'a> Lower<'a> {
             }
         }
         lower.stack = stack;
+        let has_slots = !body.slots.is_empty();
+        let is_stack_addr = |val: Value| -> bool {
+            let resolved = if has_aliases { body.resolve(val) } else { val };
+            matches!(
+                body.values[resolved.index()].def,
+                ValueDef::Result(def, 0) if matches!(body.insts[def.index()], InstData::StackAddr { .. })
+            )
+        };
         for block in &body.layout {
             if !lower.reachable[block.index()] {
                 continue;
             }
             for inst in &body.blocks[block.index()].insts {
+                let data = body.insts[inst.index()];
                 body.for_each_arg(*inst, |value| {
                     let value = if has_aliases { body.resolve(value) } else { value };
                     lower.use_counts[value.index()] += 1;
                 });
+                if has_slots && !lower.stack_addr_escapes {
+                    match data {
+                        InstData::Load { .. }
+                        | InstData::AtomicLoad { .. }
+                        | InstData::Memcpy { .. }
+                        | InstData::Memmove { .. }
+                        | InstData::Memset { .. } => {}
+                        InstData::Store { args, .. } | InstData::AtomicStore { args, .. } => {
+                            if is_stack_addr(args[0]) {
+                                lower.stack_addr_escapes = true;
+                            }
+                        }
+                        _ => {
+                            body.for_each_arg(*inst, |value| {
+                                if is_stack_addr(value) {
+                                    lower.stack_addr_escapes = true;
+                                }
+                            });
+                        }
+                    }
+                }
                 if !lower.vector
-                    && let InstData::Memcpy { args } | InstData::Memmove { args } = body.insts[inst.index()]
+                    && let InstData::Memcpy { args } | InstData::Memmove { args } = data
                 {
                     let resolved = if has_aliases { body.resolve(args[2]) } else { args[2] };
                     if matches!(body.values[resolved.index()].def, ValueDef::Result(c, 0) if matches!(body.insts[c.index()], InstData::Iconst { imm, .. } if (16..=64).contains(&imm)))
@@ -1785,14 +1819,12 @@ impl<'a> Lower<'a> {
     }
 
     pub fn lower_function(mut self) -> Lowered<LoweredFunction> {
-        if self.sig.call_conv == nanorust_ir::CallConv::PreserveNone {
-            return unsupported("calling convention preserve_none");
-        }
         let body = self.body;
         for (index, block) in body.layout.iter().enumerate() {
             if !self.reachable[block.index()] {
                 continue;
             }
+            self.current_layout_index = index as u32;
             self.lower_block(index as u32, *block)?;
             for position in 0..self.pending_edges.len() {
                 let (id, target, start, end) = self.pending_edges[position];
@@ -1823,6 +1855,7 @@ impl<'a> Lower<'a> {
             has_landing_pads: self.has_landing_pads,
             has_calls,
             vector: self.vector,
+            preserve_none: self.sig.call_conv == CallConv::PreserveNone,
             scratch: Scratch {
                 func: self.func,
                 symbols: self.symbols,
@@ -1934,7 +1967,7 @@ impl<'a> Lower<'a> {
             return unsupported("defining a C-variadic function");
         }
         let mut locs = std::mem::take(&mut self.arg_locs);
-        classify_params(self.abi, &self.sig.params, None, &mut locs)?;
+        classify_params_for(self.abi, self.sig.call_conv, &self.sig.params, None, &mut locs)?;
         let body = self.body;
         let params = body.block_params(block);
         assert!(params.len() == locs.len());
@@ -1957,6 +1990,19 @@ impl<'a> Lower<'a> {
                         class: RegClass::Int,
                         dst: Reg::Virtual(hi),
                         src: int_reg(hi_number),
+                    });
+                }
+                (ArgLoc::IntAndStack { reg, offset }, Vals::Two(lo, hi)) => {
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: Reg::Virtual(lo),
+                        src: int_reg(reg),
+                    });
+                    self.push(MInst::ArgMem {
+                        op: MemOp::LdrX,
+                        rt: Reg::Virtual(hi),
+                        offset,
+                        incoming: true,
                     });
                 }
                 (ArgLoc::Float(number), Vals::One(dst)) if self.func.vreg_class(dst) == RegClass::Int => {
@@ -2156,7 +2202,20 @@ impl<'a> Lower<'a> {
     }
 
     pub fn call_clobbers(&self) -> PRegSet {
+        self.call_clobbers_for(CallConv::C)
+    }
+
+    pub fn call_clobbers_for(&self, call_conv: CallConv) -> PRegSet {
         let mut set = caller_saved();
+        if call_conv == CallConv::PreserveNone {
+            for number in 19u8..=28 {
+                set.insert(int_preg(number));
+            }
+            for number in CALLEE_SAVED_FLOAT_LOW_HALVES {
+                set.insert(float_preg(number));
+            }
+            return set;
+        }
         if self.vector {
             for number in CALLEE_SAVED_FLOAT_LOW_HALVES {
                 set.insert(float_preg(number));
@@ -2235,15 +2294,22 @@ impl<'a> Lower<'a> {
     }
 
     pub fn call_args(&mut self, sig: &Signature, args: &[Value]) -> Lowered<PRegSet> {
-        if sig.call_conv == nanorust_ir::CallConv::PreserveNone {
-            return unsupported("calling convention preserve_none");
-        }
-        self.call_args_parts(&sig.params, sig.variadic, args)
+        self.call_args_for(sig.call_conv, &sig.params, sig.variadic, args)
     }
 
     pub fn call_args_parts(&mut self, params: &[nanorust_ir::AbiParam], variadic: Option<u32>, args: &[Value]) -> Lowered<PRegSet> {
+        self.call_args_for(CallConv::C, params, variadic, args)
+    }
+
+    pub fn call_args_for(
+        &mut self,
+        call_conv: CallConv,
+        params: &[nanorust_ir::AbiParam],
+        variadic: Option<u32>,
+        args: &[Value],
+    ) -> Lowered<PRegSet> {
         let mut locs = std::mem::take(&mut self.arg_locs);
-        let stack_bytes = classify_params(self.abi, params, variadic, &mut locs)?;
+        let stack_bytes = classify_params_for(self.abi, call_conv, params, variadic, &mut locs)?;
         assert!(args.len() == locs.len());
         for (index, (arg, loc)) in args.iter().zip(locs.iter()).enumerate() {
             if let ArgLoc::ByVal { offset, size } = *loc {
@@ -2303,6 +2369,16 @@ impl<'a> Lower<'a> {
                     moves.push((int_reg(hi_number), hi, RegClass::Int));
                     uses.insert(int_preg(lo_number));
                     uses.insert(int_preg(hi_number));
+                }
+                (ArgLoc::IntAndStack { reg, offset }, Vals::Two(lo, hi)) => {
+                    self.push(MInst::ArgMem {
+                        op: MemOp::StrX,
+                        rt: Reg::Virtual(hi),
+                        offset,
+                        incoming: false,
+                    });
+                    moves.push((int_reg(reg), lo, RegClass::Int));
+                    uses.insert(int_preg(reg));
                 }
                 (ArgLoc::Float(number), Vals::One(reg)) if self.func.vreg_class(reg) == RegClass::Int => {
                     let bits = self.vector_reg_from_int(reg);
@@ -2378,24 +2454,96 @@ impl<'a> Lower<'a> {
     }
 
     pub fn try_lower_tail_call(&mut self, inst: IrInst, callee: nanorust_ir::Callee, sig: &Signature, args: &[Value]) -> Lowered<bool> {
-        if !self.body.slots.is_empty() || self.has_landing_pads || self.cleanup_targets.iter().any(|&c| c) {
+        if self.stack_addr_escapes || self.has_landing_pads || self.cleanup_targets.iter().any(|&c| c) {
             return Ok(false);
         }
-        if sig.call_conv != nanorust_ir::CallConv::C || self.sig.call_conv != nanorust_ir::CallConv::C {
+        if sig.call_conv != self.sig.call_conv {
             return Ok(false);
         }
-        if sig.variadic.is_some() || self.sig.variadic.is_some() {
+        if sig.variadic.is_some()
+            || self.sig.variadic.is_some()
+            || self.sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. }))
+            || sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. }))
+        {
             return Ok(false);
+        }
+        let caller_sret = self.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret);
+        let callee_sret = sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret);
+        if caller_sret != callee_sret {
+            return Ok(false);
+        }
+        let skip_preview = usize::from(matches!(callee, Callee::Indirect(_)));
+        let call_args = &args[skip_preview..];
+        if caller_sret {
+            let entry_params = self.body.block_params(self.body.layout[0]);
+            if entry_params.is_empty()
+                || call_args.is_empty()
+                || !sig.returns.is_empty()
+                || self.resolve(call_args[0]) != self.resolve(entry_params[0])
+            {
+                return Ok(false);
+            }
         }
         let Some(next) = self.next_inst else {
             return Ok(false);
         };
-        let InstData::Return { args: ret_values } = self.body.insts[next.index()] else {
-            return Ok(false);
-        };
+        let mut dead_return_block: Option<Block> = None;
+        let mut resolved_ret = [Value(0); 8];
+        let ret_len;
+        match self.body.insts[next.index()] {
+            InstData::Return { args: ret_values } => {
+                let raw_ret = self.body.list(ret_values);
+                if raw_ret.len() > resolved_ret.len() {
+                    return Ok(false);
+                }
+                ret_len = raw_ret.len();
+                resolved_ret[..ret_len].copy_from_slice(raw_ret);
+            }
+            InstData::Jump { dest } => {
+                let target_call = self.body.block_call(dest);
+                let target = self.forward[target_call.block.index()];
+                let target_block = &self.body.blocks[target.index()];
+                if target_block.insts.len() != 1 {
+                    return Ok(false);
+                }
+                let InstData::Return { args: ret_values } = self.body.insts[target_block.insts[0].index()] else {
+                    return Ok(false);
+                };
+                let raw_ret = self.body.list(ret_values);
+                if raw_ret.len() > resolved_ret.len() {
+                    return Ok(false);
+                }
+                let target_params = &target_block.params;
+                let jump_args = self.body.list(target_call.args);
+                let mut uses_non_param = false;
+                for (ri, &rv) in raw_ret.iter().enumerate() {
+                    let rv_res = self.resolve(rv);
+                    if let Some(pi) = target_params.iter().position(|&p| self.resolve(p) == rv_res) {
+                        if pi >= jump_args.len() {
+                            return Ok(false);
+                        }
+                        resolved_ret[ri] = jump_args[pi];
+                    } else {
+                        uses_non_param = true;
+                        resolved_ret[ri] = rv;
+                    }
+                }
+                if uses_non_param {
+                    if self.incoming[target.index()] != 1 || self.block_ids[target.index()] <= self.current_layout_index {
+                        return Ok(false);
+                    }
+                    dead_return_block = Some(target);
+                }
+                ret_len = raw_ret.len();
+            }
+            _ => return Ok(false),
+        }
         if self.sig.returns.is_empty() {
+            if ret_len != 0 {
+                return Ok(false);
+            }
             let mut callee_returns = std::mem::take(&mut self.arg_locs);
-            let ok = classify_returns(&sig.returns, &mut callee_returns).is_ok();
+            let ok = classify_returns_for(self.abi, &sig.returns, &mut callee_returns).is_ok();
             self.arg_locs = callee_returns;
             if !ok {
                 return Ok(false);
@@ -2404,7 +2552,7 @@ impl<'a> Lower<'a> {
             if sig.returns != self.sig.returns {
                 return Ok(false);
             }
-            let ret_vals = self.body.list(ret_values);
+            let ret_vals = &resolved_ret[..ret_len];
             let call_results = self.body.inst_results(inst);
             if ret_vals.len() != call_results.len() {
                 return Ok(false);
@@ -2416,20 +2564,29 @@ impl<'a> Lower<'a> {
             }
         }
         let mut param_locs = std::mem::take(&mut self.arg_locs);
-        let stack_bytes = match classify_params(self.abi, &sig.params, None, &mut param_locs) {
+        let stack_bytes = match classify_params_for(self.abi, sig.call_conv, &sig.params, None, &mut param_locs) {
             Ok(bytes) => bytes,
             Err(_) => {
                 self.arg_locs = param_locs;
                 return Ok(false);
             }
         };
-        let has_stack_arg = stack_bytes != 0 || param_locs.iter().any(|loc| matches!(loc, ArgLoc::Stack { .. }));
+        let has_stack_arg = stack_bytes != 0
+            || param_locs.iter().any(|loc| {
+                matches!(
+                    loc,
+                    ArgLoc::Stack { .. } | ArgLoc::StackPair { .. } | ArgLoc::IntAndStack { .. } | ArgLoc::ByVal { .. }
+                )
+            });
         self.arg_locs = param_locs;
         if has_stack_arg {
             return Ok(false);
         }
+        if let Some(target) = dead_return_block {
+            self.reachable[target.index()] = false;
+        }
         let (target, skip) = self.call_target(callee, args)?;
-        let uses = self.call_args_parts(&sig.params, None, &args[skip..])?;
+        let uses = self.call_args_for(sig.call_conv, &sig.params, None, &args[skip..])?;
         self.push(MInst::TailCall { target, uses });
         self.end();
         Ok(true)
@@ -2443,10 +2600,16 @@ impl<'a> Lower<'a> {
         results: Option<IrInst>,
         landing_pad: u32,
     ) -> Lowered<()> {
-        if sig.call_conv == nanorust_ir::CallConv::PreserveNone {
-            return unsupported("calling convention preserve_none");
-        }
-        self.emit_call_parts(target, &sig.params, &sig.returns, sig.variadic, args, results, landing_pad)
+        self.emit_call_parts_for(
+            sig.call_conv,
+            target,
+            &sig.params,
+            &sig.returns,
+            sig.variadic,
+            args,
+            results,
+            landing_pad,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2460,9 +2623,24 @@ impl<'a> Lower<'a> {
         results: Option<IrInst>,
         landing_pad: u32,
     ) -> Lowered<()> {
-        let uses = self.call_args_parts(params, variadic, args)?;
+        self.emit_call_parts_for(CallConv::C, target, params, return_params, variadic, args, results, landing_pad)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_call_parts_for(
+        &mut self,
+        call_conv: CallConv,
+        target: CallTarget,
+        params: &[nanorust_ir::AbiParam],
+        return_params: &[nanorust_ir::AbiParam],
+        variadic: Option<u32>,
+        args: &[Value],
+        results: Option<IrInst>,
+        landing_pad: u32,
+    ) -> Lowered<()> {
+        let uses = self.call_args_for(call_conv, params, variadic, args)?;
         let mut returns = std::mem::take(&mut self.arg_locs);
-        classify_returns(return_params, &mut returns)?;
+        classify_returns_for(self.abi, return_params, &mut returns)?;
         let mut defs = PRegSet::EMPTY;
         for loc in &returns {
             match *loc {
@@ -2480,7 +2658,7 @@ impl<'a> Lower<'a> {
             target,
             uses,
             defs,
-            clobbers: self.call_clobbers(),
+            clobbers: self.call_clobbers_for(call_conv),
             landing_pad,
         });
         let Some(inst) = results else {
@@ -2524,14 +2702,17 @@ impl<'a> Lower<'a> {
 
     pub fn lower_return(&mut self, args: &[Value]) -> Lowered<()> {
         let mut returns = std::mem::take(&mut self.arg_locs);
-        classify_returns(&self.sig.returns, &mut returns)?;
+        classify_returns_for(self.abi, &self.sig.returns, &mut returns)?;
         let mut uses = PRegSet::EMPTY;
         let mut moves = std::mem::take(&mut self.moves);
         moves.clear();
-        for (arg, loc) in args.iter().zip(returns.iter()) {
+        for (index, (arg, loc)) in args.iter().zip(returns.iter()).enumerate() {
             let vals = self.get(*arg)?;
+            let kind = self.sig.returns[index].kind;
+            let ty = self.sig.returns[index].ty;
             match (*loc, vals) {
                 (ArgLoc::Int(number), Vals::One(reg)) => {
+                    let reg = self.extend_for_abi(kind, ty, reg);
                     moves.push((int_reg(number), reg, RegClass::Int));
                     uses.insert(int_preg(number));
                 }
@@ -3040,5 +3221,6 @@ pub struct LoweredFunction {
     pub has_landing_pads: bool,
     pub has_calls: bool,
     pub vector: bool,
+    pub preserve_none: bool,
     pub scratch: Scratch,
 }

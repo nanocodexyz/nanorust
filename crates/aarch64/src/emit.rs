@@ -53,46 +53,49 @@ impl Frame {
         has_calls: bool,
         wide: bool,
         vector: bool,
+        preserve_none: bool,
     ) -> bool {
         self.int_pairs.clear();
-        let mut used_ints = [0u8; 10];
-        let mut used_int_len = 0usize;
-        let mut spare_int = 20u8;
-        for reg in 19u8..=28 {
-            if used.contains(PReg::new(RegClass::Int, reg)) {
-                used_ints[used_int_len] = reg;
-                used_int_len += 1;
-            } else {
-                spare_int = reg;
-            }
-        }
-        let mut idx = 0usize;
-        while idx + 1 < used_int_len {
-            self.int_pairs.push((used_ints[idx], used_ints[idx + 1]));
-            idx += 2;
-        }
-        if idx < used_int_len {
-            self.int_pairs.push((used_ints[idx], spare_int));
-        }
         self.float_pairs.clear();
-        let mut used_floats = [0u8; 8];
-        let mut used_float_len = 0usize;
-        let mut spare_float = 9u8;
-        for reg in 8u8..=15 {
-            if used.contains(PReg::new(RegClass::Float, reg)) {
-                used_floats[used_float_len] = reg;
-                used_float_len += 1;
-            } else {
-                spare_float = reg;
+        if !preserve_none {
+            let mut used_ints = [0u8; 10];
+            let mut used_int_len = 0usize;
+            let mut spare_int = 20u8;
+            for reg in 19u8..=28 {
+                if used.contains(PReg::new(RegClass::Int, reg)) {
+                    used_ints[used_int_len] = reg;
+                    used_int_len += 1;
+                } else {
+                    spare_int = reg;
+                }
             }
-        }
-        let mut fidx = 0usize;
-        while fidx + 1 < used_float_len {
-            self.float_pairs.push((used_floats[fidx], used_floats[fidx + 1]));
-            fidx += 2;
-        }
-        if fidx < used_float_len {
-            self.float_pairs.push((used_floats[fidx], spare_float));
+            let mut idx = 0usize;
+            while idx + 1 < used_int_len {
+                self.int_pairs.push((used_ints[idx], used_ints[idx + 1]));
+                idx += 2;
+            }
+            if idx < used_int_len {
+                self.int_pairs.push((used_ints[idx], spare_int));
+            }
+            let mut used_floats = [0u8; 8];
+            let mut used_float_len = 0usize;
+            let mut spare_float = 9u8;
+            for reg in 8u8..=15 {
+                if used.contains(PReg::new(RegClass::Float, reg)) {
+                    used_floats[used_float_len] = reg;
+                    used_float_len += 1;
+                } else {
+                    spare_float = reg;
+                }
+            }
+            let mut fidx = 0usize;
+            while fidx + 1 < used_float_len {
+                self.float_pairs.push((used_floats[fidx], used_floats[fidx + 1]));
+                fidx += 2;
+            }
+            if fidx < used_float_len {
+                self.float_pairs.push((used_floats[fidx], spare_float));
+            }
         }
         let spill_base = u64::from(outgoing_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
         let slot_bytes = if vector { VECTOR_SPILL_SLOT_BYTES } else { SPILL_SLOT_BYTES };
