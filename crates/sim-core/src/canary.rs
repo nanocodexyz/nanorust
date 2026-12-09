@@ -177,6 +177,7 @@ pub enum Canary {
     NodeIgnoresStamp,
     NodeNoFallback,
     NodeExitDropsForwards,
+    TargetConfigDropsFeatures,
 }
 
 impl Check {
@@ -379,6 +380,7 @@ impl Canary {
         Canary::NodeIgnoresStamp,
         Canary::NodeNoFallback,
         Canary::NodeExitDropsForwards,
+        Canary::TargetConfigDropsFeatures,
     ];
 
     pub fn name(self) -> &'static str {
@@ -540,6 +542,7 @@ impl Canary {
             Canary::NodeIgnoresStamp => "node-ignores-stamp",
             Canary::NodeNoFallback => "node-no-fallback",
             Canary::NodeExitDropsForwards => "node-exit-drops-forwards",
+            Canary::TargetConfigDropsFeatures => "target-config-drops-features",
         }
     }
 
@@ -697,6 +700,7 @@ impl Canary {
             Canary::RelocateAcceptsTokenText | Canary::RootsHeldSkipsHome | Canary::ScriptTreeLosesSlash | Canary::ScriptRootsDropHome => {
                 Check::StoreKeys
             }
+            Canary::TargetConfigDropsFeatures => Check::RustCrates,
         }
     }
 

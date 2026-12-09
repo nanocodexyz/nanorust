@@ -394,6 +394,24 @@ fn check_split_program(
         ));
     }
     stats.programs += 1;
+    match settings.toolchain.fallback_hashes(dir, library, optimize, &build(program)) {
+        Ok(hashes) => {
+            if let Some((backend, nanorust, llvm)) = hashes.into_iter().find(|(_, nanorust, llvm)| nanorust != llvm) {
+                return Err(crates(
+                    "FallbackCrateHash",
+                    format!(
+                        "{}: the library's crate hash is {nanorust} under nanorust and {llvm} under its LLVM fallback, so crates built against one cannot load the other (E0463)",
+                        backend.short()
+                    ),
+                ));
+            }
+        }
+        Err(CompileError::Unsupported(construct)) => *stats.unsupported.entry(construct).or_insert(0) += 1,
+        Err(CompileError::Timeout) => return Err(crates("CompilerTimeout", "fallback-hash did not finish compiling".to_string())),
+        Err(CompileError::Failed(detail)) => {
+            return Err(crates("CompilerFailed", format!("fallback-hash: {}", first_lines(&detail, 12))));
+        }
+    }
     let splits = [
         Split {
             library: Backend::Nanorust,
