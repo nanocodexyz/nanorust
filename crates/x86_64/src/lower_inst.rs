@@ -1178,7 +1178,7 @@ impl Lower<'_> {
         assert!(args.len() == arg_locs.len());
         let mut moves = std::mem::take(&mut self.s.call_moves);
         moves.clear();
-        let mut direct: [(Gpr, DirectArg); 10] = [(Gpr::Rdi, DirectArg::Imm(0)); 10];
+        let mut direct: [(Gpr, DirectArg); 12] = [(Gpr::Rdi, DirectArg::Imm(0)); 12];
         let mut direct_len = 0usize;
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(arg_locs.iter()).enumerate() {
@@ -1380,7 +1380,7 @@ impl Lower<'_> {
     pub(crate) fn try_lower_tail_call(
         &mut self,
         call_inst: Inst,
-        callee_id: nanorust_ir::FuncId,
+        callee: nanorust_ir::Callee,
         args: &[Value],
         ret_args: &[Value],
     ) -> Lowered<bool> {
@@ -1391,7 +1391,16 @@ impl Lower<'_> {
         {
             return Ok(false);
         }
-        let callee_sig = self.callee_signature(nanorust_ir::Callee::Direct(callee_id));
+        let (target_val, call_args) = match callee {
+            nanorust_ir::Callee::Direct(_) => (None, args),
+            nanorust_ir::Callee::Indirect(_) => {
+                if args.is_empty() {
+                    return Ok(false);
+                }
+                (Some(args[0]), &args[1..])
+            }
+        };
+        let callee_sig = self.callee_signature(callee);
         let callee_sret = callee_sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret);
         if caller_sret != callee_sret {
             return Ok(false);
@@ -1399,9 +1408,9 @@ impl Lower<'_> {
         if caller_sret {
             let entry_params = self.body.block_params(self.body.entry());
             if entry_params.is_empty()
-                || args.is_empty()
+                || call_args.is_empty()
                 || !callee_sig.returns.is_empty()
-                || self.body.resolve(args[0]) != self.body.resolve(entry_params[0])
+                || self.body.resolve(call_args[0]) != self.body.resolve(entry_params[0])
             {
                 return Ok(false);
             }
@@ -1438,13 +1447,23 @@ impl Lower<'_> {
             self.s.arg_locs = arg_locs;
             return Ok(false);
         }
-        assert!(args.len() == arg_locs.len());
+        assert!(call_args.len() == arg_locs.len());
+        let fn_vreg = match target_val {
+            Some(ptr_val) => match self.get_one(ptr_val) {
+                Ok(v) => Some(v),
+                Err(err) => {
+                    self.s.arg_locs = arg_locs;
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
         let mut moves = std::mem::take(&mut self.s.call_moves);
         moves.clear();
-        let mut direct: [(Gpr, DirectArg); 10] = [(Gpr::Rdi, DirectArg::Imm(0)); 10];
+        let mut direct: [(Gpr, DirectArg); 12] = [(Gpr::Rdi, DirectArg::Imm(0)); 12];
         let mut direct_len = 0usize;
         let mut uses = PRegSet::EMPTY;
-        for (index, (arg, loc)) in args.iter().zip(arg_locs.iter()).enumerate() {
+        for (index, (arg, loc)) in call_args.iter().zip(arg_locs.iter()).enumerate() {
             let ty = self.value_type(*arg);
             let kind = callee_sig.params[index].kind;
             if let ArgLoc::Int(gpr) = *loc
@@ -1487,6 +1506,18 @@ impl Lower<'_> {
                 _ => unreachable!("register tail-call argument matches its location"),
             }
         }
+        let target = if let Some(fn_vreg) = fn_vreg {
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::R10),
+                src: virt(fn_vreg),
+            });
+            crate::minst::CallTarget::Reg(gpr_reg(Gpr::R10))
+        } else if let nanorust_ir::Callee::Direct(callee_id) = callee {
+            crate::minst::CallTarget::Symbol(self.func_symbol(callee_id))
+        } else {
+            unreachable!("direct tail call has a function id");
+        };
         for &(dst, src, class) in &moves {
             self.push(MInst::Copy {
                 class,
@@ -1499,8 +1530,7 @@ impl Lower<'_> {
         }
         self.s.call_moves = moves;
         self.s.arg_locs = arg_locs;
-        let symbol = self.func_symbol(callee_id);
-        self.push(MInst::TailCall { target: symbol, uses });
+        self.push(MInst::TailCall { target, uses });
         self.end();
         Ok(true)
     }

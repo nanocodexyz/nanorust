@@ -2366,10 +2366,19 @@ impl Allocator {
                         self.bit_live_out[sweep..block_count].fill(0);
                     }
                     for b in (0..sweep).rev() {
-                        let mut out = 0u64;
-                        for edge in func.block_edges(b as u32) {
-                            out |= self.bit_live_in[edge.block as usize];
-                        }
+                        let edges = func.block_edges(b as u32);
+                        let out = match edges.len() {
+                            0 => 0u64,
+                            1 => self.bit_live_in[edges[0].block as usize],
+                            2 => self.bit_live_in[edges[0].block as usize] | self.bit_live_in[edges[1].block as usize],
+                            _ => {
+                                let mut o = 0u64;
+                                for edge in edges {
+                                    o |= self.bit_live_in[edge.block as usize];
+                                }
+                                o
+                            }
+                        };
                         self.bit_live_out[b] = out;
                         self.bit_live_in[b] = self.bit_use[b] | (out & !self.bit_def[b]);
                     }
@@ -2377,10 +2386,19 @@ impl Allocator {
                     for _ in 0..=block_count {
                         let mut changed = false;
                         for b in (0..block_count).rev() {
-                            let mut out = 0u64;
-                            for edge in func.block_edges(b as u32) {
-                                out |= self.bit_live_in[edge.block as usize];
-                            }
+                            let edges = func.block_edges(b as u32);
+                            let out = match edges.len() {
+                                0 => 0u64,
+                                1 => self.bit_live_in[edges[0].block as usize],
+                                2 => self.bit_live_in[edges[0].block as usize] | self.bit_live_in[edges[1].block as usize],
+                                _ => {
+                                    let mut o = 0u64;
+                                    for edge in edges {
+                                        o |= self.bit_live_in[edge.block as usize];
+                                    }
+                                    o
+                                }
+                            };
                             self.bit_live_out[b] = out;
                             let new_in = self.bit_use[b] | (out & !self.bit_def[b]);
                             if new_in != self.bit_live_in[b] {

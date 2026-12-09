@@ -76,7 +76,7 @@ pub const INT_ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr:
 pub const FLOAT_ARG_REGS: u8 = 8;
 pub const INT_RET_REGS: [Gpr; 2] = [Gpr::Rax, Gpr::Rdx];
 pub const FLOAT_RET_REGS: u8 = 2;
-pub const PRESERVE_NONE_INT_ARG_REGS: [Gpr; 10] = [
+pub const PRESERVE_NONE_INT_ARG_REGS: [Gpr; 12] = [
     Gpr::R12,
     Gpr::R13,
     Gpr::R14,
@@ -87,6 +87,8 @@ pub const PRESERVE_NONE_INT_ARG_REGS: [Gpr; 10] = [
     Gpr::Rcx,
     Gpr::R8,
     Gpr::R9,
+    Gpr::R11,
+    Gpr::Rax,
 ];
 pub const CALLER_SAVED_GPRS: [Gpr; 9] = [
     Gpr::Rax,
@@ -191,8 +193,7 @@ pub struct AbiLayout {
     pub stack_bytes: u32,
 }
 
-pub fn classify_params_into(int_regs: &[Gpr], params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
-    locs.clear();
+fn classify_params_with(int_regs: &[Gpr], params: &[AbiParam], mut push: impl FnMut(ArgLoc)) -> Lowered<u32> {
     let mut next_int = 0usize;
     let mut next_float = 0u8;
     let mut stack: u32 = 0;
@@ -202,28 +203,28 @@ pub fn classify_params_into(int_regs: &[Gpr], params: &[AbiParam], locs: &mut Ve
                 return unsupported(format!("byval parameter aligned to {align} bytes"));
             }
             stack = stack.next_multiple_of(align.max(8));
-            locs.push(ArgLoc::ByVal { offset: stack, size });
+            push(ArgLoc::ByVal { offset: stack, size });
             stack += size.next_multiple_of(8);
             continue;
         }
         if (param.kind == ParamKind::Vector || param.ty == Type::V128) && next_float >= FLOAT_ARG_REGS {
             if param.ty == Type::V128 {
                 stack = stack.next_multiple_of(16);
-                locs.push(ArgLoc::StackVector { offset: stack });
+                push(ArgLoc::StackVector { offset: stack });
                 stack += 16;
             } else if param.ty == Type::I128 {
                 stack = stack.next_multiple_of(16);
-                locs.push(ArgLoc::StackPair { offset: stack });
+                push(ArgLoc::StackPair { offset: stack });
                 stack += 16;
             } else {
-                locs.push(ArgLoc::Stack { offset: stack });
+                push(ArgLoc::Stack { offset: stack });
                 stack += 8;
             }
             continue;
         }
         if (param.kind == ParamKind::Vector || param.ty == Type::V128) && next_float < FLOAT_ARG_REGS {
             next_float += 1;
-            locs.push(ArgLoc::Vector(next_float - 1));
+            push(ArgLoc::Vector(next_float - 1));
             continue;
         }
         let loc = match param.ty {
@@ -240,8 +241,6 @@ pub fn classify_params_into(int_regs: &[Gpr], params: &[AbiParam], locs: &mut Ve
                 if next_int + 2 <= int_regs.len() {
                     next_int += 2;
                     ArgLoc::IntPair(int_regs[next_int - 2], int_regs[next_int - 1])
-                } else if int_regs.len() == PRESERVE_NONE_INT_ARG_REGS.len() {
-                    return unsupported("preserve_none with more than 10 integer arguments");
                 } else {
                     stack = stack.next_multiple_of(16) + 16;
                     ArgLoc::StackPair { offset: stack - 16 }
@@ -251,26 +250,25 @@ pub fn classify_params_into(int_regs: &[Gpr], params: &[AbiParam], locs: &mut Ve
                 if next_int < int_regs.len() {
                     next_int += 1;
                     ArgLoc::Int(int_regs[next_int - 1])
-                } else if int_regs.len() == PRESERVE_NONE_INT_ARG_REGS.len() {
-                    return unsupported("preserve_none with more than 10 integer arguments");
                 } else {
                     stack += 8;
                     ArgLoc::Stack { offset: stack - 8 }
                 }
             }
         };
-        locs.push(loc);
+        push(loc);
     }
     Ok(stack.next_multiple_of(16))
 }
 
+pub fn classify_params_into(int_regs: &[Gpr], params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
+    locs.clear();
+    classify_params_with(int_regs, params, |loc| locs.push(loc))
+}
+
 pub fn classify_params(int_regs: &[Gpr], params: &[AbiParam]) -> Lowered<AbiLayout> {
-    let mut vec = Vec::with_capacity(params.len());
-    let stack_bytes = classify_params_into(int_regs, params, &mut vec)?;
     let mut locs = ArgLocs::new(ArgLoc::Stack { offset: 0 });
-    for loc in vec {
-        locs.push(loc);
-    }
+    let stack_bytes = classify_params_with(int_regs, params, |loc| locs.push(loc))?;
     Ok(AbiLayout { locs, stack_bytes })
 }
 
@@ -393,7 +391,9 @@ pub fn call_clobbers(call_conv: nanorust_ir::CallConv) -> PRegSet {
         nanorust_ir::CallConv::PreserveNone => {
             let mut set = caller_saved();
             for &gpr in &crate::emit::CALLEE_SAVED {
-                set.insert(gpr_preg(gpr));
+                if gpr != Gpr::Rbp {
+                    set.insert(gpr_preg(gpr));
+                }
             }
             set
         }
@@ -404,8 +404,8 @@ pub fn call_clobbers(call_conv: nanorust_ir::CallConv) -> PRegSet {
 pub fn callee_saved_for(call_conv: nanorust_ir::CallConv) -> &'static [Gpr] {
     match call_conv {
         nanorust_ir::CallConv::PreserveNone => {
-            const EMPTY: [Gpr; 0] = [];
-            &EMPTY
+            const PRESERVE_NONE_SAVED: [Gpr; 1] = [Gpr::Rbp];
+            &PRESERVE_NONE_SAVED
         }
         _ => &crate::emit::CALLEE_SAVED,
     }
@@ -1892,10 +1892,7 @@ impl<'a> Lower<'a> {
             }
             if index + 2 == insts.len()
                 && self.s.allow_tail_calls
-                && let InstData::Call {
-                    callee: Callee::Direct(callee_id),
-                    args,
-                } = body.insts[inst.index()]
+                && let InstData::Call { callee, args } = body.insts[inst.index()]
             {
                 match body.insts[insts[index + 1].index()] {
                     InstData::Return { args: ret_args } => {
@@ -1906,7 +1903,7 @@ impl<'a> Lower<'a> {
                             }
                             sunk.clear();
                         }
-                        if self.try_lower_tail_call(*inst, callee_id, body.list(args), body.list(ret_args))? {
+                        if self.try_lower_tail_call(*inst, callee, body.list(args), body.list(ret_args))? {
                             break;
                         }
                     }
@@ -1943,7 +1940,7 @@ impl<'a> Lower<'a> {
                                         }
                                         sunk.clear();
                                     }
-                                    if self.try_lower_tail_call(*inst, callee_id, body.list(args), &resolved_ret[..raw_ret.len()])? {
+                                    if self.try_lower_tail_call(*inst, callee, body.list(args), &resolved_ret[..raw_ret.len()])? {
                                         break;
                                     }
                                 }

@@ -359,7 +359,7 @@ pub enum MInst {
         landing_pad: u32,
     },
     TailCall {
-        target: Symbol,
+        target: CallTarget,
         uses: PRegSet,
     },
     Ret {
@@ -669,7 +669,12 @@ impl MInst {
                 set_operands(f, *uses, Use);
                 set_operands(f, *defs, Def);
             }
-            MInst::TailCall { uses, .. } => set_operands(f, *uses, Use),
+            MInst::TailCall { target, uses } => {
+                if let CallTarget::Reg(reg) = target {
+                    f(reg, Use);
+                }
+                set_operands(f, *uses, Use);
+            }
             MInst::Ret { uses } => set_operands(f, *uses, Use),
             MInst::JumpTable { target, .. } => f(target, Use),
             MInst::Packed { op, dst, src } => {
@@ -1042,7 +1047,13 @@ impl MachInst for MInst {
                 push_set_operands(operands, uses, Use);
                 push_set_operands(operands, defs, Def);
             }
-            MInst::TailCall { uses, .. } | MInst::Ret { uses } => push_set_operands(operands, uses, Use),
+            MInst::TailCall { target, uses } => {
+                if let CallTarget::Reg(reg) = target {
+                    operands.push(Operand::use_of(reg));
+                }
+                push_set_operands(operands, uses, Use);
+            }
+            MInst::Ret { uses } => push_set_operands(operands, uses, Use),
             MInst::ShiftCl { dst, .. } => {
                 operands.push(Operand::mod_of(dst));
                 operands.push(Operand::use_of(gpr_reg(Gpr::Rcx)));

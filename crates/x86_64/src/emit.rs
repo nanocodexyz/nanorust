@@ -1180,8 +1180,17 @@ impl BlockLiveness {
                 }
             }
             match insts[i as usize] {
-                MInst::Ret { uses } | MInst::TailCall { uses, .. } => {
+                MInst::Ret { uses } => {
                     live_gpr = preg_set_gpr_mask(uses);
+                }
+                MInst::TailCall { target, uses } => {
+                    live_gpr = preg_set_gpr_mask(uses);
+                    if let CallTarget::Reg(_) = target {
+                        let pregs = allocation.inst_pregs(i);
+                        if !pregs.is_empty() && pregs[0].class() == RegClass::Int {
+                            live_gpr |= 1u16 << pregs[0].index();
+                        }
+                    }
                 }
                 MInst::Trap | MInst::Unreachable => {
                     live_gpr = 0;
@@ -1701,7 +1710,16 @@ fn reg_dead_after(insts: &[MInst], allocation: &Allocation, start: u32, end: u32
             return true;
         }
         match insts[i as usize] {
-            MInst::Ret { uses } | MInst::TailCall { uses, .. } => return !uses.contains(preg),
+            MInst::Ret { uses } => return !uses.contains(preg),
+            MInst::TailCall { target, uses } => {
+                if let CallTarget::Reg(_) = target {
+                    let pregs = allocation.inst_pregs(i);
+                    if !pregs.is_empty() && pregs[0] == preg {
+                        return false;
+                    }
+                }
+                return !uses.contains(preg);
+            }
             MInst::Trap | MInst::Unreachable => return true,
             MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::JumpTable { .. } => return false,
             MInst::Call {
@@ -1761,7 +1779,16 @@ fn reg_dead_after(insts: &[MInst], allocation: &Allocation, start: u32, end: u32
 
 fn inst_reg_effect(insts: &[MInst], allocation: &Allocation, i: u32, preg: PReg) -> Option<bool> {
     match insts[i as usize] {
-        MInst::Ret { uses } | MInst::TailCall { uses, .. } => Some(!uses.contains(preg)),
+        MInst::Ret { uses } => Some(!uses.contains(preg)),
+        MInst::TailCall { target, uses } => {
+            if let CallTarget::Reg(_) = target {
+                let pregs = allocation.inst_pregs(i);
+                if !pregs.is_empty() && pregs[0] == preg {
+                    return Some(false);
+                }
+            }
+            Some(!uses.contains(preg))
+        }
         MInst::Trap | MInst::Unreachable => Some(true),
         MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::JumpTable { .. } => Some(false),
         MInst::Call {
@@ -5594,7 +5621,7 @@ impl Frame {
                     CALLEE_CANDS
                         .iter()
                         .copied()
-                        .find(|reg| !self.saved.contains(reg))
+                        .find(|reg| callee_saved.contains(reg) && !used.contains(crate::minst::gpr_preg(*reg)) && !self.saved.contains(reg))
                         .map(|reg| (reg, true))
                 }
             } else {
@@ -5709,7 +5736,11 @@ impl Frame {
                                 CANDIDATES2
                                     .iter()
                                     .copied()
-                                    .find(|reg| !self.saved.contains(reg))
+                                    .find(|reg| {
+                                        callee_saved.contains(reg)
+                                            && !used.contains(crate::minst::gpr_preg(*reg))
+                                            && !self.saved.contains(reg)
+                                    })
                                     .map(|reg| (reg, true))
                             };
                             if let Some((reg2, needs_save2)) = cand2 {
@@ -5780,7 +5811,11 @@ impl Frame {
                                                     CANDIDATES2
                                                         .iter()
                                                         .copied()
-                                                        .find(|reg| !self.saved.contains(reg))
+                                                        .find(|reg| {
+                                                            callee_saved.contains(reg)
+                                                                && !used.contains(crate::minst::gpr_preg(*reg))
+                                                                && !self.saved.contains(reg)
+                                                        })
                                                         .map(|reg| (reg, true))
                                                 };
                                                 if let Some((reg3, needs_save3)) = cand3 {
@@ -6834,9 +6869,11 @@ impl Emitter<'_> {
                 let end = self.encoder.offset();
                 self.calls.push((start, end, landing_pad));
             }
-            MInst::TailCall { target, .. } => {
+            MInst::TailCall { target, uses } => {
                 if !self.stencil {
-                    if !self.frame.frame_pointer && self.frame.frame_bytes == 8 {
+                    let r10_live =
+                        uses.contains(crate::minst::gpr_preg(Gpr::R10)) || matches!(target, CallTarget::Reg(reg) if gpr(reg) == Gpr::R10);
+                    if !self.frame.frame_pointer && self.frame.frame_bytes == 8 && !r10_live {
                         self.put(Inst::Pop { dst: Gpr::R10 });
                         for index in (0..self.frame.saved.len()).rev() {
                             let dst = self.frame.saved[index];
@@ -6845,7 +6882,10 @@ impl Emitter<'_> {
                     } else {
                         self.epilogue_body();
                     }
-                    self.put(Inst::JmpSym { target });
+                    match target {
+                        CallTarget::Symbol(target) => self.put(Inst::JmpSym { target }),
+                        CallTarget::Reg(reg) => self.put(Inst::JmpR { target: gpr(reg) }),
+                    }
                 }
             }
             MInst::Ret { .. } => {
@@ -7819,7 +7859,10 @@ fn tail_merge_blocks(
             MInst::Ret { .. } => (1u64 << 33) | cold_bit,
             MInst::Trap => (2u64 << 33) | cold_bit,
             MInst::Unreachable => (3u64 << 33) | cold_bit,
-            MInst::TailCall { target, .. } => (4u64 << 33) | cold_bit | u64::from(target.0),
+            MInst::TailCall {
+                target: CallTarget::Symbol(target),
+                ..
+            } => (4u64 << 33) | cold_bit | u64::from(target.0),
             _ => continue,
         };
         groups.push((key, bu));
