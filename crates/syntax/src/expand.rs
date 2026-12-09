@@ -1313,7 +1313,7 @@ pub fn module_of(relative: &str) -> String {
     }
 }
 
-pub const HOST_CFG: [(&str, Option<&str>); 21] = [
+pub const LINUX_X86_64_CFG: [(&str, Option<&str>); 21] = [
     ("debug_assertions", None),
     ("unix", None),
     ("target_os", Some("linux")),
@@ -1336,6 +1336,68 @@ pub const HOST_CFG: [(&str, Option<&str>); 21] = [
     ("ub_checks", None),
     ("fmt_debug", Some("full")),
 ];
+
+pub const MACOS_AARCH64_CFG: [(&str, Option<&str>); 53] = [
+    ("debug_assertions", None),
+    ("unix", None),
+    ("target_os", Some("macos")),
+    ("target_family", Some("unix")),
+    ("target_arch", Some("aarch64")),
+    ("target_pointer_width", Some("64")),
+    ("target_endian", Some("little")),
+    ("target_env", Some("")),
+    ("target_vendor", Some("apple")),
+    ("panic", Some("unwind")),
+    ("target_has_atomic", Some("8")),
+    ("target_has_atomic", Some("16")),
+    ("target_has_atomic", Some("32")),
+    ("target_has_atomic", Some("64")),
+    ("target_has_atomic", Some("128")),
+    ("target_has_atomic", Some("ptr")),
+    ("target_feature", Some("aes")),
+    ("target_feature", Some("crc")),
+    ("target_feature", Some("dit")),
+    ("target_feature", Some("dotprod")),
+    ("target_feature", Some("dpb")),
+    ("target_feature", Some("dpb2")),
+    ("target_feature", Some("fcma")),
+    ("target_feature", Some("fhm")),
+    ("target_feature", Some("flagm")),
+    ("target_feature", Some("flagm2")),
+    ("target_feature", Some("fp16")),
+    ("target_feature", Some("frintts")),
+    ("target_feature", Some("jsconv")),
+    ("target_feature", Some("lor")),
+    ("target_feature", Some("lse")),
+    ("target_feature", Some("lse2")),
+    ("target_feature", Some("neon")),
+    ("target_feature", Some("paca")),
+    ("target_feature", Some("pacg")),
+    ("target_feature", Some("pan")),
+    ("target_feature", Some("pmuv3")),
+    ("target_feature", Some("ras")),
+    ("target_feature", Some("rcpc")),
+    ("target_feature", Some("rcpc2")),
+    ("target_feature", Some("rdm")),
+    ("target_feature", Some("sb")),
+    ("target_feature", Some("sha2")),
+    ("target_feature", Some("sha3")),
+    ("target_feature", Some("ssbs")),
+    ("target_feature", Some("v8.1a")),
+    ("target_feature", Some("v8.2a")),
+    ("target_feature", Some("v8.3a")),
+    ("target_feature", Some("v8.4a")),
+    ("target_feature", Some("vh")),
+    ("overflow_checks", None),
+    ("ub_checks", None),
+    ("fmt_debug", Some("full")),
+];
+
+pub const HOST_CFG: &[(&str, Option<&str>)] = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    &MACOS_AARCH64_CFG
+} else {
+    &LINUX_X86_64_CFG
+};
 
 pub fn expand(source: &str, edition: Edition) -> Result<Expansion, ExpandError> {
     let options = Options {
