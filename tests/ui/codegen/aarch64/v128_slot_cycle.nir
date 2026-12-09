@@ -7,11 +7,13 @@
 ; ELF-LABEL: <v128_slot_swap_cycle>:
 ; MACHO: file format mach-o arm64
 ; MACHO-LABEL: <_v128_slot_swap_cycle>:
-; CODE: ldr q31, [sp, #[[A:0x[0-9a-f]+]]]
-; CODE-NOT: ldr q31,
-; CODE: ldr q30, [sp, #[[B:0x[0-9a-f]+]]]
-; CODE-NEXT: str q30, [sp, #[[A]]]
-; CODE-NEXT: str q31, [sp, #[[B]]]
+; CODE: ldr q[[TMP:[0-9]+]], [sp, #[[A:0x[0-9a-f]+]]]
+; CODE-NOT: ldr q[[TMP]],
+; CODE: ldr x16, [sp, #[[B:0x[0-9a-f]+]]]
+; CODE-NEXT: str x16, [sp, #[[A]]]
+; CODE-NEXT: ldr x16, [sp, #0x{{[0-9a-f]+}}]
+; CODE-NEXT: str x16, [sp, #0x{{[0-9a-f]+}}]
+; CODE-NEXT: str q[[TMP]], [sp, #[[B]]]
 func f0 "ext_clobber" import default c () -> ()
 func f1 "v128_slot_swap_cycle" export default c (i64, v128, v128) -> (v128) {
 block0(v0: i64, v1: v128, v2: v128):

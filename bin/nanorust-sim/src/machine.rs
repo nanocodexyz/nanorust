@@ -566,37 +566,40 @@ block3:
                     )
                 })?
                 .code;
-            let mut scratch_live = false;
+            let mut cycle_reg: Option<u32> = None;
             let mut saw_cycle_swap = false;
-            let mut saw_emit_load = false;
-            let mut saw_emit_store = false;
+            let mut emit_loads = 0u32;
+            let mut emit_stores = 0u32;
             for &chunk in code.as_chunks::<4>().0 {
                 let word = u32::from_le_bytes(chunk);
-                let is_ldr_q31_sp = (word & 0xffc0_03ff) == 0x3dc0_03ff;
-                let is_str_q31_sp = (word & 0xffc0_03ff) == 0x3d80_03ff;
-                let is_ldr_q30_sp = (word & 0xffc0_03ff) == 0x3dc0_03fe;
-                let is_str_q30_sp = (word & 0xffc0_03ff) == 0x3d80_03fe;
-                if is_ldr_q31_sp {
-                    if scratch_live {
+                let is_ldr_q_sp = (word & 0xffc0_03e0) == 0x3dc0_03e0;
+                let is_str_q_sp = (word & 0xffc0_03e0) == 0x3d80_03e0;
+                let is_ldr_x16_sp = (word & 0xffc0_03ff) == 0xf940_03f0;
+                let is_str_x16_sp = (word & 0xffc0_03ff) == 0xf900_03f0;
+                let rt = word & 0x1f;
+                if is_ldr_q_sp {
+                    if cycle_reg == Some(rt) {
                         return Err(violation(
                             Check::Objects,
                             "Aarch64V128CycleScratchClobber",
                             seed,
-                            format!("{} {opt:?}: ldr q31 clobbered live cycle-breaker q31", target.name()),
+                            format!("{} {opt:?}: ldr q{rt} clobbered live cycle-breaker q{rt}", target.name()),
                         ));
                     }
-                    scratch_live = true;
-                    saw_emit_load = false;
-                    saw_emit_store = false;
-                } else if is_ldr_q30_sp && scratch_live {
-                    saw_emit_load = true;
-                } else if is_str_q30_sp && scratch_live {
-                    saw_emit_store = true;
-                } else if is_str_q31_sp && scratch_live {
-                    if saw_emit_load && saw_emit_store {
+                    cycle_reg = Some(rt);
+                    emit_loads = 0;
+                    emit_stores = 0;
+                } else if is_ldr_x16_sp && cycle_reg.is_some() {
+                    emit_loads += 1;
+                } else if is_str_x16_sp && cycle_reg.is_some() {
+                    emit_stores += 1;
+                } else if is_str_q_sp && cycle_reg == Some(rt) {
+                    if emit_loads >= 2 && emit_stores >= 2 {
                         saw_cycle_swap = true;
                     }
-                    scratch_live = false;
+                    cycle_reg = None;
+                } else {
+                    cycle_reg = None;
                 }
             }
             if !saw_cycle_swap {
@@ -604,7 +607,7 @@ block3:
                     Check::Objects,
                     "Aarch64V128CycleMissingSwap",
                     seed,
-                    format!("{} {opt:?}: expected v128 stack-slot swap cycle using q31/q30", target.name()),
+                    format!("{} {opt:?}: expected v128 stack-slot swap cycle using x16", target.name()),
                 ));
             }
         }

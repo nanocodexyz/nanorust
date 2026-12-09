@@ -208,6 +208,25 @@ pub enum Fused {
         cc2: nanorust_ir::IntCC,
         a2: [Value; 2],
     },
+    LoadDZeroHi {
+        addr: Value,
+        offset: i32,
+    },
+    CopyVec {
+        src: Value,
+    },
+    GprToLowZeroHi {
+        src: Value,
+    },
+    StoreLane0D {
+        vec: Value,
+        addr: Value,
+        offset: i32,
+    },
+    Ld1r {
+        arr: crate::neon::Arr,
+        addr: Value,
+    },
 }
 
 #[derive(Default)]
@@ -1006,6 +1025,73 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
+                if let InstData::InsertLane {
+                    lanes: nanorust_ir::Lanes::I64x2,
+                    lane: 1,
+                    args,
+                } = body.insts[inst.index()]
+                {
+                    if lower.const_of(args[1]) == Some(0)
+                        && let Some(splat_inst) = can_absorb(&lower, args[0])
+                        && let InstData::Splat {
+                            lanes: nanorust_ir::Lanes::I64x2,
+                            arg: src,
+                        } = body.insts[splat_inst.index()]
+                    {
+                        let resolved_src = if has_aliases { body.resolve(src) } else { src };
+                        let fused_load = if lower.use_counts[resolved_src.index()] == 1
+                            && let ValueDef::Result(load_inst, 0) = body.values[resolved_src.index()].def
+                            && !pinned[load_inst.index()]
+                            && !lower.absorbed[load_inst.index()]
+                            && !lower.has_fused[load_inst.index()]
+                            && let InstData::Load {
+                                ty: Type::I64,
+                                offset,
+                                addr,
+                                flags,
+                            } = body.insts[load_inst.index()]
+                            && !flags.volatile
+                        {
+                            lower.absorbed[splat_inst.index()] = true;
+                            lower.set_fused(&load_inst, Fused::LoadDZeroHi { addr, offset });
+                            lower.set_fused(inst, Fused::CopyVec { src });
+                            lower.vector = true;
+                            true
+                        } else {
+                            false
+                        };
+                        if !fused_load && !lower.is_absorbed_value(src) {
+                            lower.absorbed[splat_inst.index()] = true;
+                            lower.set_fused(inst, Fused::GprToLowZeroHi { src });
+                            lower.vector = true;
+                        }
+                    }
+                    continue;
+                }
+                if let InstData::Store { offset, args, flags } = body.insts[inst.index()] {
+                    if !flags.volatile
+                        && !lower.has_fused[inst.index()]
+                        && let Some(prod) = can_absorb(&lower, args[0])
+                        && let InstData::ExtractLane {
+                            lanes: nanorust_ir::Lanes::I64x2 | nanorust_ir::Lanes::F64x2,
+                            lane: 0,
+                            arg: vec,
+                        } = body.insts[prod.index()]
+                        && !lower.is_absorbed_value(vec)
+                    {
+                        lower.absorbed[prod.index()] = true;
+                        lower.set_fused(
+                            inst,
+                            Fused::StoreLane0D {
+                                vec,
+                                addr: args[1],
+                                offset,
+                            },
+                        );
+                        lower.vector = true;
+                    }
+                    continue;
+                }
                 let InstData::Binary { op, args } = body.insts[inst.index()] else {
                     continue;
                 };
@@ -1656,6 +1742,109 @@ impl<'a> Lower<'a> {
                     }
                     _ => {}
                 }
+            }
+        }
+        for block in &body.layout {
+            if !lower.reachable[block.index()] {
+                continue;
+            }
+            let bid = block.index() as u32;
+            let insts = &body.blocks[block.index()].insts;
+            for (pos, inst) in insts.iter().enumerate() {
+                if lower.absorbed[inst.index()] || lower.has_fused[inst.index()] {
+                    continue;
+                }
+                let InstData::Splat { lanes, arg } = body.insts[inst.index()] else {
+                    continue;
+                };
+                let resolved = if has_aliases { body.resolve(arg) } else { arg };
+                if lower.use_counts[resolved.index()] != 1 {
+                    continue;
+                }
+                let ValueDef::Result(load_inst, 0) = body.values[resolved.index()].def else {
+                    continue;
+                };
+                if def_block[load_inst.index()] != bid
+                    || pinned[load_inst.index()]
+                    || lower.absorbed[load_inst.index()]
+                    || lower.has_fused[load_inst.index()]
+                {
+                    continue;
+                }
+                let InstData::Load {
+                    ty,
+                    offset: 0,
+                    addr,
+                    flags,
+                } = body.insts[load_inst.index()]
+                else {
+                    continue;
+                };
+                let lane_ty = match lanes {
+                    nanorust_ir::Lanes::I8x16 => Type::I8,
+                    nanorust_ir::Lanes::I16x8 => Type::I16,
+                    nanorust_ir::Lanes::I32x4 => Type::I32,
+                    nanorust_ir::Lanes::I64x2 => Type::I64,
+                    nanorust_ir::Lanes::F32x4 => Type::F32,
+                    nanorust_ir::Lanes::F64x2 => Type::F64,
+                };
+                if flags.volatile || ty != lane_ty || lower.is_absorbed_value(addr) {
+                    continue;
+                }
+                let Some(load_pos) = insts[..pos].iter().rposition(|&candidate| candidate == load_inst) else {
+                    continue;
+                };
+                let safe_to_sink = insts[load_pos + 1..pos].iter().all(|&mid| {
+                    matches!(
+                        body.insts[mid.index()],
+                        InstData::Iconst { .. }
+                            | InstData::Fconst { .. }
+                            | InstData::Unary { .. }
+                            | InstData::Cast { .. }
+                            | InstData::Icmp { .. }
+                            | InstData::Fcmp { .. }
+                            | InstData::Select { .. }
+                            | InstData::Vector { .. }
+                            | InstData::VectorShift { .. }
+                            | InstData::Splat { .. }
+                            | InstData::ExtractLane { .. }
+                            | InstData::InsertLane { .. }
+                            | InstData::Shuffle { .. }
+                            | InstData::Arm { .. }
+                            | InstData::X86 { .. }
+                            | InstData::Binary {
+                                op: nanorust_ir::BinaryOp::Iadd
+                                    | nanorust_ir::BinaryOp::Isub
+                                    | nanorust_ir::BinaryOp::Imul
+                                    | nanorust_ir::BinaryOp::Band
+                                    | nanorust_ir::BinaryOp::Bor
+                                    | nanorust_ir::BinaryOp::Bxor
+                                    | nanorust_ir::BinaryOp::Ishl
+                                    | nanorust_ir::BinaryOp::Ushr
+                                    | nanorust_ir::BinaryOp::Sshr
+                                    | nanorust_ir::BinaryOp::Rotl
+                                    | nanorust_ir::BinaryOp::Rotr
+                                    | nanorust_ir::BinaryOp::Fadd
+                                    | nanorust_ir::BinaryOp::Fsub
+                                    | nanorust_ir::BinaryOp::Fmul
+                                    | nanorust_ir::BinaryOp::Fdiv
+                                    | nanorust_ir::BinaryOp::Frem,
+                                ..
+                            }
+                    )
+                });
+                if !safe_to_sink {
+                    continue;
+                }
+                lower.absorbed[load_inst.index()] = true;
+                lower.set_fused(
+                    inst,
+                    Fused::Ld1r {
+                        arr: crate::lower_vector::arr_of(lanes),
+                        addr,
+                    },
+                );
+                lower.vector = true;
             }
         }
         lower.pinned = pinned;

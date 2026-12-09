@@ -4,7 +4,7 @@ use crate::util::{def_data, iconst_of, remove_unreachable, set_call};
 use nanorust_ir::{BinaryOp, Block, BlockCall, Body, Inst, InstData, IntCC, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
-pub const TRIPS_MAX: u64 = 16;
+pub const TRIPS_MAX: u64 = 32;
 pub const UNROLLED_INSTS_MAX: usize = 1024;
 pub const ROUNDS_MAX: u32 = 8;
 pub const EXITS_MAX: usize = 8;
@@ -17,7 +17,7 @@ struct Plan {
     header: Block,
     blocks: Vec<Block>,
     exits: Vec<Block>,
-    entry_call: BlockCall,
+    entry_calls: Vec<BlockCall>,
     exit_call: BlockCall,
     latch: Option<Block>,
     trips: u64,
@@ -978,34 +978,48 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         return None;
     }
     let outside: Vec<Block> = cfg.preds(header).iter().copied().filter(|pred| !in_loop[pred.index()]).collect();
-    if outside.len() != 1 || cfg.edges_in[header.index()] as usize != 1 + latches.len() {
+    if outside.is_empty() {
         return None;
     }
-    let mut entry_call = None;
+    let mut entry_calls: Vec<BlockCall> = Vec::new();
+    let mut starts: Vec<Option<u128>> = Vec::new();
     let mut steps: Vec<Option<u128>> = Vec::new();
-    let mut preds = vec![outside[0]];
-    preds.extend_from_slice(latches);
-    for pred in preds {
+    let mut seen_edges = 0usize;
+    for &pred in &outside {
         let pred_term = body.terminator(pred)?;
-        let is_latch = pred != outside[0];
         crate::cfg::for_each_successor(body, pred_term, |call| {
             if body.block_calls[call.index()].block != header {
                 return;
             }
+            seen_edges += 1;
             let arg = body.block_call_args(call)[index as usize];
-            if is_latch {
-                let step = match def_data(body, arg) {
-                    Some(InstData::Binary { op: BinaryOp::Iadd, args }) if args[0] == iv => iconst_of(body, args[1]),
-                    Some(InstData::Binary { op: BinaryOp::Iadd, args }) if args[1] == iv => iconst_of(body, args[0]),
-                    _ => None,
-                };
-                steps.push(step);
-            } else {
-                entry_call = Some((call, iconst_of(body, arg)));
-            }
+            entry_calls.push(call);
+            starts.push(iconst_of(body, arg));
         });
     }
-    let (entry_call, Some(start)) = entry_call? else { return None };
+    for &pred in latches {
+        let pred_term = body.terminator(pred)?;
+        crate::cfg::for_each_successor(body, pred_term, |call| {
+            if body.block_calls[call.index()].block != header {
+                return;
+            }
+            seen_edges += 1;
+            let arg = body.block_call_args(call)[index as usize];
+            let step = match def_data(body, arg) {
+                Some(InstData::Binary { op: BinaryOp::Iadd, args }) if args[0] == iv => iconst_of(body, args[1]),
+                Some(InstData::Binary { op: BinaryOp::Iadd, args }) if args[1] == iv => iconst_of(body, args[0]),
+                _ => None,
+            };
+            steps.push(step);
+        });
+    }
+    if seen_edges != cfg.edges_in[header.index()] as usize || entry_calls.is_empty() {
+        return None;
+    }
+    let start = starts.first().copied().flatten()?;
+    if starts.iter().any(|candidate| *candidate != Some(start)) {
+        return None;
+    }
     let step = steps.first().copied().flatten()?;
     if steps.iter().any(|candidate| *candidate != Some(step)) {
         return None;
@@ -1036,7 +1050,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         header,
         blocks,
         exits,
-        entry_call,
+        entry_calls,
         exit_call,
         latch: latch_exit.map(|(latch, _)| latch),
         trips,
@@ -1087,8 +1101,10 @@ fn apply(body: &mut Body, plan: &Plan) {
         set_call(body, call, plan.header, &args);
     }
     if let Some(first) = first_header {
-        let args = body.block_call_args(plan.entry_call).to_vec();
-        set_call(body, plan.entry_call, first, &args);
+        for &entry_call in &plan.entry_calls {
+            let args = body.block_call_args(entry_call).to_vec();
+            set_call(body, entry_call, first, &args);
+        }
     }
     if plan.latch.is_none() {
         let term = body.terminator(plan.header).expect("header terminator");

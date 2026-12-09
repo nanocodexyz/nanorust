@@ -797,6 +797,13 @@ impl Lower<'_> {
                     self.set_val(self.body.inst_results(inst)[0], Vals::One(dst));
                     return Ok(());
                 }
+                if let Some(Fused::LoadDZeroHi { addr, offset }) = self.fused_of(inst) {
+                    let address = self.access_addr(addr, i64::from(offset), Type::F64)?;
+                    let dst = self.float();
+                    self.mem(MemOp::LdrD, dst, address);
+                    self.set_val(self.body.inst_results(inst)[0], Vals::One(dst));
+                    return Ok(());
+                }
                 let address = self.access_addr(addr, i64::from(offset), ty)?;
                 match self.result(inst, 0) {
                     Vals::One(dst) => self.mem(load_op(ty), dst, address),
@@ -812,6 +819,12 @@ impl Lower<'_> {
                     let src = self.get_one(val)?;
                     let address = self.mem_addr(addr, i64::from(offset))?;
                     self.mem(MemOp::StrQ, src, address);
+                    return Ok(());
+                }
+                if let Some(Fused::StoreLane0D { vec, addr, offset }) = self.fused_of(inst) {
+                    let src = self.get_one(vec)?;
+                    let address = self.access_addr(addr, i64::from(offset), Type::F64)?;
+                    self.mem(MemOp::StrD, src, address);
                     return Ok(());
                 }
                 let ty = self.value_type(args[0]);
@@ -1845,7 +1858,12 @@ impl Lower<'_> {
                 | Fused::WideCopyStore { .. }
                 | Fused::WideMul { .. }
                 | Fused::WideShiftTrunc { .. }
-                | Fused::CondCmp { .. } => unreachable!("handled outside scalar lower_binary"),
+                | Fused::CondCmp { .. }
+                | Fused::LoadDZeroHi { .. }
+                | Fused::CopyVec { .. }
+                | Fused::GprToLowZeroHi { .. }
+                | Fused::StoreLane0D { .. }
+                | Fused::Ld1r { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(

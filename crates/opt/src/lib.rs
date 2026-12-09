@@ -282,7 +282,7 @@ fn early(
     let mut dirty = cfgopt::tco(module, func, body);
     dirty |= step(module, body, Pass::Fold, observer, noalias);
     let sret = sret_param_of(module, func, body);
-    if sroa::elide_sret_copies(module, body, sret) {
+    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias) {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }

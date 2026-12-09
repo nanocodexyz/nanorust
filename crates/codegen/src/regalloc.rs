@@ -305,6 +305,10 @@ pub struct Allocator {
     dyn_hint: Vec<u8>,
     dyn_hint_weight: Vec<u32>,
     dyn_hint_dirty: Vec<u32>,
+    hint_reserve_vreg: [u32; PREG_COUNT],
+    hint_reserve_from: [u32; PREG_COUNT],
+    hint_reserve_to: [u32; PREG_COUNT],
+    hint_reserve_mask: u64,
     copy_edges: Vec<(u32, u32, u32)>,
     block_cold: Vec<bool>,
     dfs_state: Vec<u8>,
@@ -467,6 +471,10 @@ impl Default for Allocator {
             dyn_hint: Vec::new(),
             dyn_hint_weight: Vec::new(),
             dyn_hint_dirty: Vec::new(),
+            hint_reserve_vreg: [VREG_NONE; PREG_COUNT],
+            hint_reserve_from: [POSITION_NONE; PREG_COUNT],
+            hint_reserve_to: [0; PREG_COUNT],
+            hint_reserve_mask: 0,
             copy_edges: Vec::new(),
             block_cold: Vec::new(),
             dfs_state: Vec::new(),
@@ -4732,6 +4740,11 @@ impl Allocator {
             self.next_busy_from[idx] = u32::MAX;
         }
         self.union_touched = PRegSet::EMPTY;
+        while self.hint_reserve_mask != 0 {
+            let idx = self.hint_reserve_mask.trailing_zeros() as usize;
+            self.hint_reserve_mask &= self.hint_reserve_mask - 1;
+            self.hint_reserve_vreg[idx] = VREG_NONE;
+        }
         for preg in self.fixed_touched.iter() {
             self.fixed_cursor[preg.index()] = 0;
         }
@@ -5184,7 +5197,7 @@ impl Allocator {
                     {
                         continue;
                     }
-                    let is_avoid = avoid_preg == Some(preg);
+                    let is_avoid = avoid_preg == Some(preg) || self.preg_hint_reserved(idx, vreg, from, to);
                     if !is_avoid && first_free.is_none() {
                         first_free = Some(preg);
                     } else if is_avoid && avoid_free.is_none() {
@@ -5313,8 +5326,10 @@ impl Allocator {
                         self.free_for_multi_slow(idx, from)
                     }
                 {
-                    if avoid_preg == Some(preg) {
-                        avoid_free = Some(preg);
+                    if avoid_preg == Some(preg) || self.preg_hint_reserved(idx, vreg, from, to) {
+                        if avoid_free.is_none() {
+                            avoid_free = Some(preg);
+                        }
                         continue;
                     }
                     if let Some(ap) = avoid_free
@@ -5500,18 +5515,53 @@ impl Allocator {
     }
 
     #[inline(always)]
+    fn preg_hint_reserved(&self, idx: usize, vreg: u32, from: u32, to: u32) -> bool {
+        if (self.hint_reserve_mask & (1u64 << idx)) == 0 {
+            return false;
+        }
+        let owner = self.hint_reserve_vreg[idx];
+        owner != VREG_NONE
+            && owner != vreg
+            && self.homes[owner as usize] == Home::Unassigned
+            && from <= self.hint_reserve_to[idx]
+            && self.hint_reserve_from[idx] <= to
+    }
+
+    #[inline(always)]
+    fn reserve_hint_partner(&mut self, idx: usize, partner: u32, weight: u32) {
+        let partner_idx = partner as usize;
+        let partner_from = self.start[partner_idx];
+        if self.homes[partner_idx] == Home::Unassigned
+            && partner_from != POSITION_NONE
+            && partner_from > self.now
+            && weight >= (HOT_BASE_WEIGHT as u32).saturating_mul(4)
+        {
+            self.hint_reserve_vreg[idx] = partner;
+            self.hint_reserve_from[idx] = partner_from;
+            self.hint_reserve_to[idx] = self.end[partner_idx];
+            self.hint_reserve_mask |= 1u64 << idx;
+        }
+    }
+
+    #[inline(always)]
     fn assign(&mut self, vreg: u32, preg: PReg, to: u32) {
         assert!(self.homes[vreg as usize] == Home::Unassigned);
         self.homes[vreg as usize] = Home::Reg(preg);
+        let idx = preg.index();
+        if self.hint_reserve_vreg[idx] == vreg {
+            self.hint_reserve_vreg[idx] = VREG_NONE;
+            self.hint_reserve_mask &= !(1u64 << idx);
+        }
         if self.has_hints {
             let h = self.hints[vreg as usize];
-            let p_idx = preg.index() as u8;
+            let p_idx = idx as u8;
             if h.param != VREG_NONE && h.param_weight > self.dyn_hint_weight[h.param as usize] {
                 if self.dyn_hint[h.param as usize] == PREG_NONE {
                     self.dyn_hint_dirty.push(h.param);
                 }
                 self.dyn_hint[h.param as usize] = p_idx;
                 self.dyn_hint_weight[h.param as usize] = h.param_weight;
+                self.reserve_hint_partner(idx, h.param, h.param_weight);
             }
             if h.vreg != VREG_NONE && h.vreg_weight > self.dyn_hint_weight[h.vreg as usize] {
                 if self.dyn_hint[h.vreg as usize] == PREG_NONE {
@@ -5519,6 +5569,7 @@ impl Allocator {
                 }
                 self.dyn_hint[h.vreg as usize] = p_idx;
                 self.dyn_hint_weight[h.vreg as usize] = h.vreg_weight;
+                self.reserve_hint_partner(idx, h.vreg, h.vreg_weight);
             }
             if h.entry != VREG_NONE && h.entry_weight > self.dyn_hint_weight[h.entry as usize] {
                 if self.dyn_hint[h.entry as usize] == PREG_NONE {
@@ -5528,7 +5579,6 @@ impl Allocator {
                 self.dyn_hint_weight[h.entry as usize] = h.entry_weight;
             }
         }
-        let idx = preg.index();
         self.union_touched.insert(preg);
         self.active_end[idx] = to;
         self.active_owner[idx] = vreg;

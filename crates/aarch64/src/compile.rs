@@ -1,5 +1,5 @@
 use crate::abi::Abi;
-use crate::emit::{EMIT_SCRATCH, EMIT_SCRATCH_FLOAT, Emitted, Frame, WIDE_SCRATCH, emit_function};
+use crate::emit::{EMIT_SCRATCH, Emitted, Frame, WIDE_SCRATCH, emit_function};
 use crate::encode::Encoder;
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
 use crate::minst::LANDING_PAD_NONE;
@@ -12,8 +12,8 @@ use nanorust_object::unwind::{Action, CallSite, Cfi};
 pub const ALLOCATABLE_INTS: [u8; 26] = [
     9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
 ];
-pub const ALLOCATABLE_FLOATS: [u8; 30] = [
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+pub const ALLOCATABLE_FLOATS: [u8; 32] = [
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 ];
 pub const SCRATCH_INT: u8 = 17;
 pub const SCRATCH_FLOAT: u8 = 31;
@@ -51,16 +51,28 @@ const fn contains_reg(regs: &[u8], target: u8) -> bool {
 pub fn machine_env() -> MachineEnv {
     const {
         assert!(SCRATCH_INT != EMIT_SCRATCH);
-        assert!(SCRATCH_FLOAT != EMIT_SCRATCH_FLOAT);
         assert!(!contains_reg(&ALLOCATABLE_INTS, SCRATCH_INT));
         assert!(!contains_reg(&ALLOCATABLE_INTS, EMIT_SCRATCH));
-        assert!(!contains_reg(&ALLOCATABLE_FLOATS, SCRATCH_FLOAT));
-        assert!(!contains_reg(&ALLOCATABLE_FLOATS, EMIT_SCRATCH_FLOAT));
     };
     MachineEnv {
         order: [
             ALLOCATABLE_INTS.iter().map(|n| int_preg(*n)).collect(),
             ALLOCATABLE_FLOATS.iter().map(|n| float_preg(*n)).collect(),
+        ],
+        scratch: [Some(int_preg(SCRATCH_INT)), None],
+    }
+}
+
+pub fn local_machine_env() -> MachineEnv {
+    MachineEnv {
+        order: [
+            ALLOCATABLE_INTS.iter().map(|n| int_preg(*n)).collect(),
+            ALLOCATABLE_FLOATS
+                .iter()
+                .copied()
+                .filter(|&n| n != SCRATCH_FLOAT)
+                .map(float_preg)
+                .collect(),
         ],
         scratch: [Some(int_preg(SCRATCH_INT)), Some(float_preg(SCRATCH_FLOAT))],
     }
@@ -76,6 +88,8 @@ pub struct Compiler {
     abi: Abi,
     env: MachineEnv,
     narrow_env: MachineEnv,
+    local_env: MachineEnv,
+    local_narrow_env: MachineEnv,
     allocator: Allocator,
     allocation: Allocation,
     encoder: Encoder,
@@ -91,10 +105,15 @@ impl Compiler {
         let env = machine_env();
         let mut narrow_env = machine_env();
         narrow_env.order[0].retain(|preg| preg.hardware() != WIDE_SCRATCH);
+        let local_env = local_machine_env();
+        let mut local_narrow_env = local_machine_env();
+        local_narrow_env.order[0].retain(|preg| preg.hardware() != WIDE_SCRATCH);
         Compiler {
             abi,
             env,
             narrow_env,
+            local_env,
+            local_narrow_env,
             allocator: Allocator::new(),
             allocation: Allocation::default(),
             encoder: Encoder::new(),
@@ -129,7 +148,7 @@ impl Compiler {
     fn generate(&mut self, lowered: &LoweredFunction, observe: &mut dyn FnMut(Phase)) -> Lowered<CompiledCode> {
         if self.local {
             self.local_allocator
-                .allocate(&lowered.scratch.func, &self.env, &mut self.allocation);
+                .allocate(&lowered.scratch.func, &self.local_env, &mut self.allocation);
         } else {
             self.allocator.allocate(&lowered.scratch.func, &self.env, &mut self.allocation);
         }
@@ -147,7 +166,7 @@ impl Compiler {
         if !laid_out {
             if self.local {
                 self.local_allocator
-                    .allocate(&lowered.scratch.func, &self.narrow_env, &mut self.allocation);
+                    .allocate(&lowered.scratch.func, &self.local_narrow_env, &mut self.allocation);
             } else {
                 self.allocator
                     .allocate(&lowered.scratch.func, &self.narrow_env, &mut self.allocation);

@@ -477,6 +477,11 @@ pub enum Neon {
         rd: Reg,
         rn: Reg,
     },
+    Ld1r {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+    },
     DupElem {
         arr: Arr,
         rd: Reg,
@@ -668,6 +673,14 @@ impl Neon {
                 arr.not_1d()?;
                 Ok(0x0e00_0c00 | arr.q() | (arr.elem.imm5(0)? << 16) | (gz(rn, "source")? << 5) | vr(rd, "destination")?)
             }
+            Neon::Ld1r { arr, rd, rn } => {
+                let base = if rn.is_gpr() || rn.is_sp() {
+                    Ok(u32::from(rn.number()))
+                } else {
+                    Err(EncodeError::BadRegister { what: "base", reg: rn })
+                }?;
+                Ok(0x0d40_c000 | arr.q() | (arr.elem.size() << 10) | (base << 5) | vr(rd, "destination")?)
+            }
             Neon::DupElem { arr, rd, rn, index } => {
                 arr.not_1d()?;
                 Ok(0x0e00_0400 | arr.q() | (arr.elem.imm5(index)? << 16) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
@@ -802,6 +815,16 @@ impl Neon {
                 rm.vector_name('v')
             ),
             Neon::Dup { arr, rd, rn } => format!("dup {}.{}, {}", rd.vector_name('v'), arr.name(), gpr_name(rn, arr.elem)),
+            Neon::Ld1r { arr, rd, rn } => format!(
+                "ld1r {{ {}.{} }}, [{}]",
+                rd.vector_name('v'),
+                arr.name(),
+                if rn.is_sp() {
+                    "sp".to_string()
+                } else {
+                    rn.gpr_name(crate::regs::Size::X)
+                }
+            ),
             Neon::DupElem { arr, rd, rn, index } => format!("dup {}.{}, {}", rd.vector_name('v'), arr.name(), lane(rn, arr.elem, index)),
             Neon::DupScalar { elem, rd, rn, index } => format!("mov {}, {}", rd.vector_name(elem.name()), lane(rn, elem, index)),
             Neon::Umov { elem, rd, rn, index } => format!("umov {}, {}", gpr_name(rd, elem), lane(rn, elem, index)),
@@ -973,6 +996,7 @@ impl Neon {
                 index,
             },
             Neon::Dup { arr, rd, rn } => Neon::Dup { arr, rd: g(rd), rn: g(rn) },
+            Neon::Ld1r { arr, rd, rn } => Neon::Ld1r { arr, rd: g(rd), rn: g(rn) },
             Neon::DupElem { arr, rd, rn, index } => Neon::DupElem {
                 arr,
                 rd: g(rd),

@@ -306,11 +306,58 @@ impl Lower<'_> {
         Ok(dst)
     }
 
+    fn v3_into(&mut self, op: Op3, arr: Arr, dst: VReg, a: VReg, b: VReg) {
+        self.neon(
+            Neon::Op3 {
+                op,
+                arr,
+                rd: v(0),
+                rn: v(1),
+                rm: v(2),
+            },
+            &[def(dst), use_(a), use_(b)],
+        );
+    }
+
     pub fn lower_vector(&mut self, inst: IrInst, op: VectorOp, lanes: Lanes, args: [Value; 2]) -> Lowered<()> {
         let a = self.get_one(args[0])?;
         let b = self.get_one(args[1])?;
-        let result = self.vector_op(op, lanes, a, b)?;
         let dst = self.result(inst, 0).one();
+        let arr = arr_of(lanes);
+        let float = lanes.is_float();
+        let wide = arr.elem == Elem::D;
+        let direct = match op {
+            VectorOp::And => Some((Op3::And, Arr::B16, a, b)),
+            VectorOp::Or => Some((Op3::Orr, Arr::B16, a, b)),
+            VectorOp::Xor => Some((Op3::Eor, Arr::B16, a, b)),
+            VectorOp::AndNot => Some((Op3::Bic, Arr::B16, b, a)),
+            VectorOp::Add => Some((if float { Op3::Fadd } else { Op3::Add }, arr, a, b)),
+            VectorOp::Sub => Some((if float { Op3::Fsub } else { Op3::Sub }, arr, a, b)),
+            VectorOp::Mul if float => Some((Op3::Fmul, arr, a, b)),
+            VectorOp::Mul if !wide => Some((Op3::Mul, arr, a, b)),
+            VectorOp::Div => Some((Op3::Fdiv, arr, a, b)),
+            VectorOp::MinS if !wide => Some((Op3::Smin, arr, a, b)),
+            VectorOp::MaxS if !wide => Some((Op3::Smax, arr, a, b)),
+            VectorOp::MinU if !wide => Some((Op3::Umin, arr, a, b)),
+            VectorOp::MaxU if !wide => Some((Op3::Umax, arr, a, b)),
+            VectorOp::CmpEq => Some((if float { Op3::Fcmeq } else { Op3::Cmeq }, arr, a, b)),
+            VectorOp::CmpGtS => Some((Op3::Cmgt, arr, a, b)),
+            VectorOp::CmpLt => Some((Op3::Fcmgt, arr, b, a)),
+            VectorOp::CmpLe => Some((Op3::Fcmge, arr, b, a)),
+            VectorOp::AvgU => Some((Op3::Urhadd, arr, a, b)),
+            VectorOp::AddSatS => Some((Op3::Sqadd, arr, a, b)),
+            VectorOp::AddSatU => Some((Op3::Uqadd, arr, a, b)),
+            VectorOp::SubSatS => Some((Op3::Sqsub, arr, a, b)),
+            VectorOp::SubSatU => Some((Op3::Uqsub, arr, a, b)),
+            VectorOp::UnpackLo => Some((Op3::Zip1, arr, a, b)),
+            VectorOp::UnpackHi => Some((Op3::Zip2, arr, a, b)),
+            _ => None,
+        };
+        if let Some((op3, op_arr, lhs, rhs)) = direct {
+            self.v3_into(op3, op_arr, dst, lhs, rhs);
+            return Ok(());
+        }
+        let result = self.vector_op(op, lanes, a, b)?;
         self.copy(RegClass::Float, dst, result);
         Ok(())
     }
@@ -447,6 +494,11 @@ impl Lower<'_> {
 
     pub fn lower_splat(&mut self, inst: IrInst, lanes: Lanes, arg: Value) -> Lowered<()> {
         let dst = self.result(inst, 0).one();
+        if let Some(crate::lower::Fused::Ld1r { arr, addr }) = self.fused_of(inst) {
+            let base = self.get_one(addr)?;
+            self.neon(Neon::Ld1r { arr, rd: v(0), rn: x(1) }, &[def(dst), use_(base)]);
+            return Ok(());
+        }
         let arr = arr_of(lanes);
         if let Some(imm) = self.const_of(arg) {
             let mask = self.value_type(arg).mask();
@@ -494,9 +546,19 @@ impl Lower<'_> {
     }
 
     pub fn lower_insert_lane(&mut self, inst: IrInst, lanes: Lanes, lane: u8, args: [Value; 2]) -> Lowered<()> {
+        let dst = self.result(inst, 0).one();
+        if let Some(crate::lower::Fused::CopyVec { src }) = self.fused_of(inst) {
+            let vector = self.get_one(src)?;
+            self.copy(RegClass::Float, dst, vector);
+            return Ok(());
+        }
+        if let Some(crate::lower::Fused::GprToLowZeroHi { src }) = self.fused_of(inst) {
+            let gpr = self.get_one(src)?;
+            self.gpr_to_low(dst, gpr);
+            return Ok(());
+        }
         let vector = self.get_one(args[0])?;
         let value = self.get_one(args[1])?;
-        let dst = self.result(inst, 0).one();
         let elem = elem_of(lanes);
         self.copy(RegClass::Float, dst, vector);
         if lanes.is_float() {
@@ -683,7 +745,6 @@ impl Lower<'_> {
         }
         if matches!(op, ArmOp::Bcax | ArmOp::Eor3) {
             let (a, b, c) = (self.get_one(args[0])?, self.get_one(args[1])?, self.get_one(args[2])?);
-            let out = self.float();
             let inst = if op == ArmOp::Bcax {
                 Neon::Bcax {
                     rd: v(0),
@@ -699,22 +760,19 @@ impl Lower<'_> {
                     ra: v(3),
                 }
             };
-            self.neon(inst, &[def(out), use_(a), use_(b), use_(c)]);
-            self.copy(RegClass::Float, dst, out);
+            self.neon(inst, &[def(dst), use_(a), use_(b), use_(c)]);
             return Ok(());
         }
         if op == ArmOp::Rax1 {
             let (a, b) = (self.get_one(args[0])?, self.get_one(args[1])?);
-            let out = self.float();
             self.neon(
                 Neon::Rax1 {
                     rd: v(0),
                     rn: v(1),
                     rm: v(2),
                 },
-                &[def(out), use_(a), use_(b)],
+                &[def(dst), use_(a), use_(b)],
             );
-            self.copy(RegClass::Float, dst, out);
             return Ok(());
         }
         if op == ArmOp::Xar {
@@ -731,7 +789,6 @@ impl Lower<'_> {
                     None
                 }
             });
-            let out = self.float();
             if let Some(imm) = const_imm {
                 self.neon(
                     Neon::Xar {
@@ -740,9 +797,12 @@ impl Lower<'_> {
                         rm: v(2),
                         imm6: (imm & 63) as u8,
                     },
-                    &[def(out), use_(a), use_(b)],
+                    &[def(dst), use_(a), use_(b)],
                 );
-            } else {
+                return Ok(());
+            }
+            let out = self.float();
+            {
                 let shift = self.get_one(args[2])?;
                 let xored = self.float();
                 self.neon(
