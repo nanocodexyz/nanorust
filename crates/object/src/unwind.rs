@@ -471,7 +471,9 @@ pub fn compact_encoding(frame: &Frame) -> u32 {
     let mut cfa_offset = 0i64;
     let mut saved = SavedRegs::new();
     for &(_, cfi) in &frame.cfi {
-        let leaves_frame = cfa_register == AARCH64_FP && matches!(cfi, Cfi::DefCfa { .. } | Cfi::DefCfaRegister(_) | Cfi::DefCfaOffset(_));
+        let leaves_frame = (cfa_register == AARCH64_FP
+            && matches!(cfi, Cfi::DefCfa { .. } | Cfi::DefCfaRegister(_) | Cfi::DefCfaOffset(_)))
+            || (cfa_register == AARCH64_SP && matches!(cfi, Cfi::DefCfaOffset(offset) if offset < cfa_offset));
         if leaves_frame {
             break;
         }

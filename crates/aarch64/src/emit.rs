@@ -61,43 +61,15 @@ impl Frame {
         self.int_pairs.clear();
         self.float_pairs.clear();
         if !preserve_none {
-            let mut used_ints = [0u8; 10];
-            let mut used_int_len = 0usize;
-            let mut spare_int = 20u8;
-            for reg in 19u8..=28 {
-                if used.contains(PReg::new(RegClass::Int, reg)) {
-                    used_ints[used_int_len] = reg;
-                    used_int_len += 1;
-                } else {
-                    spare_int = reg;
+            for &(lo, hi) in &INT_PAIRS {
+                if used.contains(PReg::new(RegClass::Int, lo)) || used.contains(PReg::new(RegClass::Int, hi)) {
+                    self.int_pairs.push((lo, hi));
                 }
             }
-            let mut idx = 0usize;
-            while idx + 1 < used_int_len {
-                self.int_pairs.push((used_ints[idx], used_ints[idx + 1]));
-                idx += 2;
-            }
-            if idx < used_int_len {
-                self.int_pairs.push((used_ints[idx], spare_int));
-            }
-            let mut used_floats = [0u8; 8];
-            let mut used_float_len = 0usize;
-            let mut spare_float = 9u8;
-            for reg in 8u8..=15 {
-                if used.contains(PReg::new(RegClass::Float, reg)) {
-                    used_floats[used_float_len] = reg;
-                    used_float_len += 1;
-                } else {
-                    spare_float = reg;
+            for &(lo, hi) in &FLOAT_PAIRS {
+                if used.contains(PReg::new(RegClass::Float, lo)) || used.contains(PReg::new(RegClass::Float, hi)) {
+                    self.float_pairs.push((lo, hi));
                 }
-            }
-            let mut fidx = 0usize;
-            while fidx + 1 < used_float_len {
-                self.float_pairs.push((used_floats[fidx], used_floats[fidx + 1]));
-                fidx += 2;
-            }
-            if fidx < used_float_len {
-                self.float_pairs.push((used_floats[fidx], spare_float));
             }
         }
         let spill_base = u64::from(outgoing_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
@@ -137,25 +109,15 @@ impl Frame {
         self.realign_bytes = realign_bytes;
         self.wide = wide;
         self.vector = vector;
-        if outgoing_bytes == 0 && realign_bytes == 0 && !self.frameless {
-            if !self.leaf_frameless {
-                let save_bytes = 16 + 16 * self.pair_count();
-                let total = u64::from(save_bytes) + body;
-                if total > 16 && total <= 504 && (u64::from(save_bytes) + spill_end <= u64::from(SPILL_AREA_MAX_BYTES) || wide) {
-                    self.preindex_frame = true;
-                    self.preindex_total = total as u32;
-                    self.spill_base = save_bytes;
-                    self.slot_base = save_bytes + slot_base as u32;
-                }
-            } else if body > 0 && (!self.int_pairs.is_empty() || !self.float_pairs.is_empty()) {
-                let save_bytes = 16 * self.pair_count();
-                let total = u64::from(save_bytes) + body;
-                if total <= 504 && (u64::from(save_bytes) + spill_end <= u64::from(SPILL_AREA_MAX_BYTES) || wide) {
-                    self.preindex_frame = true;
-                    self.preindex_total = total as u32;
-                    self.spill_base = save_bytes;
-                    self.slot_base = save_bytes + slot_base as u32;
-                }
+        if body == 0 && outgoing_bytes == 0 && realign_bytes == 0 && !self.frameless {
+            let total = if self.leaf_frameless {
+                16 * self.pair_count()
+            } else {
+                16 + 16 * self.pair_count()
+            };
+            if total > 0 && total <= 504 {
+                self.preindex_frame = true;
+                self.preindex_total = total;
             }
         }
         true
@@ -174,8 +136,6 @@ impl Frame {
             (Hw::SP, 0)
         } else if self.leaf_frameless {
             (Hw::SP, i64::from(self.leaf_frame_bytes()))
-        } else if self.preindex_frame {
-            (Hw::FP, i64::from(self.preindex_total))
         } else {
             (Hw::FP, 16)
         }
@@ -1361,174 +1321,21 @@ impl Emitter<'_> {
         let frame = self.frame;
         if frame.preindex_frame {
             let total = frame.preindex_total;
-            if !frame.leaf_frameless {
-                self.put(Inst::Pair {
-                    op: PairOp::Stp,
-                    class: PairClass::X,
-                    rt: Hw::FP,
-                    rt2: Hw::LR,
-                    base: Hw::SP,
-                    offset: -(total as i16),
-                    mode: PairMode::PreIndex,
-                })?;
-                self.mark(Cfi::DefCfaOffset(i64::from(total)));
-                self.mark(Cfi::Offset {
-                    register: DWARF_FP,
-                    cfa_offset: -i64::from(total),
-                });
-                self.mark(Cfi::Offset {
-                    register: DWARF_LR,
-                    cfa_offset: -i64::from(total) + 8,
-                });
-                self.put(Inst::AddImm {
-                    op: AddOp::Add,
-                    flags: false,
-                    size: Size::X,
-                    rd: Hw::FP,
-                    rn: Hw::SP,
-                    imm12: 0,
-                    shift12: false,
-                })?;
-                self.mark(Cfi::DefCfa {
-                    register: DWARF_FP,
-                    offset: i64::from(total),
-                });
-                let mut offset = 16i16;
-                for &(first, second) in &frame.int_pairs {
-                    self.put(Inst::Pair {
-                        op: PairOp::Stp,
-                        class: PairClass::X,
-                        rt: Hw::x(second),
-                        rt2: Hw::x(first),
-                        base: Hw::SP,
-                        offset,
-                        mode: PairMode::Offset,
-                    })?;
-                    self.mark(Cfi::Offset {
-                        register: dwarf_int(second),
-                        cfa_offset: -i64::from(total) + i64::from(offset),
-                    });
-                    self.mark(Cfi::Offset {
-                        register: dwarf_int(first),
-                        cfa_offset: -i64::from(total) + i64::from(offset) + 8,
-                    });
-                    offset += 16;
-                }
-                for &(first, second) in &frame.float_pairs {
-                    self.put(Inst::Pair {
-                        op: PairOp::Stp,
-                        class: PairClass::D,
-                        rt: Hw::v(second),
-                        rt2: Hw::v(first),
-                        base: Hw::SP,
-                        offset,
-                        mode: PairMode::Offset,
-                    })?;
-                    self.mark(Cfi::Offset {
-                        register: dwarf_float(second),
-                        cfa_offset: -i64::from(total) + i64::from(offset),
-                    });
-                    self.mark(Cfi::Offset {
-                        register: dwarf_float(first),
-                        cfa_offset: -i64::from(total) + i64::from(offset) + 8,
-                    });
-                    offset += 16;
-                }
-                return Ok(());
-            }
-            if !frame.int_pairs.is_empty() {
-                let (first0, second0) = frame.int_pairs[0];
-                self.put(Inst::Pair {
-                    op: PairOp::Stp,
-                    class: PairClass::X,
-                    rt: Hw::x(second0),
-                    rt2: Hw::x(first0),
-                    base: Hw::SP,
-                    offset: -(total as i16),
-                    mode: PairMode::PreIndex,
-                })?;
-                self.mark(Cfi::DefCfaOffset(i64::from(total)));
-                self.mark(Cfi::Offset {
-                    register: dwarf_int(second0),
-                    cfa_offset: -i64::from(total),
-                });
-                self.mark(Cfi::Offset {
-                    register: dwarf_int(first0),
-                    cfa_offset: -i64::from(total) + 8,
-                });
-                let mut offset = 16i16;
-                for &(first, second) in &frame.int_pairs[1..] {
-                    self.put(Inst::Pair {
-                        op: PairOp::Stp,
-                        class: PairClass::X,
-                        rt: Hw::x(second),
-                        rt2: Hw::x(first),
-                        base: Hw::SP,
-                        offset,
-                        mode: PairMode::Offset,
-                    })?;
-                    self.mark(Cfi::Offset {
-                        register: dwarf_int(second),
-                        cfa_offset: -i64::from(total) + i64::from(offset),
-                    });
-                    self.mark(Cfi::Offset {
-                        register: dwarf_int(first),
-                        cfa_offset: -i64::from(total) + i64::from(offset) + 8,
-                    });
-                    offset += 16;
-                }
-                for &(first, second) in &frame.float_pairs {
-                    self.put(Inst::Pair {
-                        op: PairOp::Stp,
-                        class: PairClass::D,
-                        rt: Hw::v(second),
-                        rt2: Hw::v(first),
-                        base: Hw::SP,
-                        offset,
-                        mode: PairMode::Offset,
-                    })?;
-                    self.mark(Cfi::Offset {
-                        register: dwarf_float(second),
-                        cfa_offset: -i64::from(total) + i64::from(offset),
-                    });
-                    self.mark(Cfi::Offset {
-                        register: dwarf_float(first),
-                        cfa_offset: -i64::from(total) + i64::from(offset) + 8,
-                    });
-                    offset += 16;
-                }
-                return Ok(());
-            }
-            let (first0, second0) = frame.float_pairs[0];
-            self.put(Inst::Pair {
-                op: PairOp::Stp,
-                class: PairClass::D,
-                rt: Hw::v(second0),
-                rt2: Hw::v(first0),
-                base: Hw::SP,
-                offset: -(total as i16),
-                mode: PairMode::PreIndex,
-            })?;
-            self.mark(Cfi::DefCfaOffset(i64::from(total)));
-            self.mark(Cfi::Offset {
-                register: dwarf_float(second0),
-                cfa_offset: -i64::from(total),
-            });
-            self.mark(Cfi::Offset {
-                register: dwarf_float(first0),
-                cfa_offset: -i64::from(total) + 8,
-            });
-            let mut offset = 16i16;
-            for &(first, second) in &frame.float_pairs[1..] {
+            let mut offset = 0i16;
+            for &(first, second) in frame.float_pairs.iter().rev() {
+                let first_store = offset == 0;
                 self.put(Inst::Pair {
                     op: PairOp::Stp,
                     class: PairClass::D,
                     rt: Hw::v(second),
                     rt2: Hw::v(first),
                     base: Hw::SP,
-                    offset,
-                    mode: PairMode::Offset,
+                    offset: if first_store { -(total as i16) } else { offset },
+                    mode: if first_store { PairMode::PreIndex } else { PairMode::Offset },
                 })?;
+                if first_store {
+                    self.mark(Cfi::DefCfaOffset(i64::from(total)));
+                }
                 self.mark(Cfi::Offset {
                     register: dwarf_float(second),
                     cfa_offset: -i64::from(total) + i64::from(offset),
@@ -1538,6 +1345,67 @@ impl Emitter<'_> {
                     cfa_offset: -i64::from(total) + i64::from(offset) + 8,
                 });
                 offset += 16;
+            }
+            for &(first, second) in frame.int_pairs.iter().rev() {
+                let first_store = offset == 0;
+                self.put(Inst::Pair {
+                    op: PairOp::Stp,
+                    class: PairClass::X,
+                    rt: Hw::x(second),
+                    rt2: Hw::x(first),
+                    base: Hw::SP,
+                    offset: if first_store { -(total as i16) } else { offset },
+                    mode: if first_store { PairMode::PreIndex } else { PairMode::Offset },
+                })?;
+                if first_store {
+                    self.mark(Cfi::DefCfaOffset(i64::from(total)));
+                }
+                self.mark(Cfi::Offset {
+                    register: dwarf_int(second),
+                    cfa_offset: -i64::from(total) + i64::from(offset),
+                });
+                self.mark(Cfi::Offset {
+                    register: dwarf_int(first),
+                    cfa_offset: -i64::from(total) + i64::from(offset) + 8,
+                });
+                offset += 16;
+            }
+            if !frame.leaf_frameless {
+                let first_store = offset == 0;
+                let fp_off = (total - 16) as i16;
+                self.put(Inst::Pair {
+                    op: PairOp::Stp,
+                    class: PairClass::X,
+                    rt: Hw::FP,
+                    rt2: Hw::LR,
+                    base: Hw::SP,
+                    offset: if first_store { -(total as i16) } else { fp_off },
+                    mode: if first_store { PairMode::PreIndex } else { PairMode::Offset },
+                })?;
+                if first_store {
+                    self.mark(Cfi::DefCfaOffset(i64::from(total)));
+                }
+                self.mark(Cfi::Offset {
+                    register: DWARF_FP,
+                    cfa_offset: -16,
+                });
+                self.mark(Cfi::Offset {
+                    register: DWARF_LR,
+                    cfa_offset: -8,
+                });
+                self.put(Inst::AddImm {
+                    op: AddOp::Add,
+                    flags: false,
+                    size: Size::X,
+                    rd: Hw::FP,
+                    rn: Hw::SP,
+                    imm12: fp_off as u16,
+                    shift12: false,
+                })?;
+                self.mark(Cfi::DefCfa {
+                    register: DWARF_FP,
+                    offset: 16,
+                });
             }
             return Ok(());
         }
@@ -1830,101 +1698,56 @@ impl Emitter<'_> {
         let frame = self.frame;
         if frame.preindex_frame {
             let total = frame.preindex_total;
+            let mut offset = total as i16;
             if !frame.leaf_frameless {
-                let mut offset = 16i16 * (1 + frame.int_pairs.len() as i16 + frame.float_pairs.len() as i16);
-                for &(first, second) in frame.float_pairs.iter().rev() {
-                    offset -= 16;
-                    self.put(Inst::Pair {
-                        op: PairOp::Ldp,
-                        class: PairClass::D,
-                        rt: Hw::v(second),
-                        rt2: Hw::v(first),
-                        base: Hw::SP,
-                        offset,
-                        mode: PairMode::Offset,
-                    })?;
-                }
-                for &(first, second) in frame.int_pairs.iter().rev() {
-                    offset -= 16;
-                    self.put(Inst::Pair {
-                        op: PairOp::Ldp,
-                        class: PairClass::X,
-                        rt: Hw::x(second),
-                        rt2: Hw::x(first),
-                        base: Hw::SP,
-                        offset,
-                        mode: PairMode::Offset,
-                    })?;
-                }
-                return self.put(Inst::Pair {
+                offset -= 16;
+                let last_load = offset == 0;
+                self.put(Inst::Pair {
                     op: PairOp::Ldp,
                     class: PairClass::X,
                     rt: Hw::FP,
                     rt2: Hw::LR,
                     base: Hw::SP,
-                    offset: total as i16,
-                    mode: PairMode::PostIndex,
-                });
+                    offset: if last_load { total as i16 } else { offset },
+                    mode: if last_load { PairMode::PostIndex } else { PairMode::Offset },
+                })?;
+                if last_load {
+                    return Ok(());
+                }
             }
-            let mut offset = 16i16 * (frame.int_pairs.len() as i16 + frame.float_pairs.len() as i16);
-            if !frame.int_pairs.is_empty() {
-                for &(first, second) in frame.float_pairs.iter().rev() {
-                    offset -= 16;
-                    self.put(Inst::Pair {
-                        op: PairOp::Ldp,
-                        class: PairClass::D,
-                        rt: Hw::v(second),
-                        rt2: Hw::v(first),
-                        base: Hw::SP,
-                        offset,
-                        mode: PairMode::Offset,
-                    })?;
-                }
-                for &(first, second) in frame.int_pairs[1..].iter().rev() {
-                    offset -= 16;
-                    self.put(Inst::Pair {
-                        op: PairOp::Ldp,
-                        class: PairClass::X,
-                        rt: Hw::x(second),
-                        rt2: Hw::x(first),
-                        base: Hw::SP,
-                        offset,
-                        mode: PairMode::Offset,
-                    })?;
-                }
-                let (first0, second0) = frame.int_pairs[0];
-                return self.put(Inst::Pair {
+            for &(first, second) in &frame.int_pairs {
+                offset -= 16;
+                let last_load = offset == 0;
+                self.put(Inst::Pair {
                     op: PairOp::Ldp,
                     class: PairClass::X,
-                    rt: Hw::x(second0),
-                    rt2: Hw::x(first0),
+                    rt: Hw::x(second),
+                    rt2: Hw::x(first),
                     base: Hw::SP,
-                    offset: total as i16,
-                    mode: PairMode::PostIndex,
-                });
+                    offset: if last_load { total as i16 } else { offset },
+                    mode: if last_load { PairMode::PostIndex } else { PairMode::Offset },
+                })?;
+                if last_load {
+                    return Ok(());
+                }
             }
-            for &(first, second) in frame.float_pairs[1..].iter().rev() {
+            for &(first, second) in &frame.float_pairs {
                 offset -= 16;
+                let last_load = offset == 0;
                 self.put(Inst::Pair {
                     op: PairOp::Ldp,
                     class: PairClass::D,
                     rt: Hw::v(second),
                     rt2: Hw::v(first),
                     base: Hw::SP,
-                    offset,
-                    mode: PairMode::Offset,
+                    offset: if last_load { total as i16 } else { offset },
+                    mode: if last_load { PairMode::PostIndex } else { PairMode::Offset },
                 })?;
+                if last_load {
+                    return Ok(());
+                }
             }
-            let (first0, second0) = frame.float_pairs[0];
-            return self.put(Inst::Pair {
-                op: PairOp::Ldp,
-                class: PairClass::D,
-                rt: Hw::v(second0),
-                rt2: Hw::v(first0),
-                base: Hw::SP,
-                offset: total as i16,
-                mode: PairMode::PostIndex,
-            });
+            return Ok(());
         }
         if frame.leaf_frameless {
             let total = frame.leaf_frame_bytes();
@@ -2536,6 +2359,18 @@ impl Emitter<'_> {
     }
 
     pub fn inst(&mut self, inst: &MInst, pregs: &[PReg], labels: &[Label], next_block: Option<u32>) -> Result<(), EncodeError> {
+        self.emit_inst(inst, pregs, labels, &[], &[], next_block)
+    }
+
+    fn emit_inst(
+        &mut self,
+        inst: &MInst,
+        pregs: &[PReg],
+        labels: &[Label],
+        redirect: &[u32],
+        bare_ret: &[bool],
+        next_block: Option<u32>,
+    ) -> Result<(), EncodeError> {
         match *inst {
             MInst::Op { inst, ops } => {
                 debug_assert!(pregs.len() == ops.len as usize);
@@ -2677,12 +2512,27 @@ impl Emitter<'_> {
                 self.tls_address(symbol, darwin)
             }
             MInst::Jump { target } => {
+                let target = resolve_target(target, redirect);
                 if next_block == Some(target) || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64ColdBlockFallthrough) {
                     return Ok(());
+                }
+                if is_bare_ret(target, bare_ret) {
+                    return self.epilogue();
                 }
                 self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[target as usize])
             }
             MInst::CondJump { cond, taken, not_taken } => {
+                let taken = resolve_target(taken, redirect);
+                let not_taken = resolve_target(not_taken, redirect);
+                if taken == not_taken {
+                    if next_block == Some(taken) {
+                        return Ok(());
+                    }
+                    if is_bare_ret(taken, bare_ret) {
+                        return self.epilogue();
+                    }
+                    return self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[taken as usize]);
+                }
                 if next_block == Some(taken) {
                     return self.encoder.emit_to_label(
                         &Inst::BCond {
@@ -2695,6 +2545,9 @@ impl Emitter<'_> {
                 self.encoder
                     .emit_to_label(&Inst::BCond { cond, offset: 0 }, labels[taken as usize])?;
                 if next_block != Some(not_taken) {
+                    if is_bare_ret(not_taken, bare_ret) {
+                        return self.epilogue();
+                    }
                     self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[not_taken as usize])?;
                 }
                 Ok(())
@@ -2706,6 +2559,17 @@ impl Emitter<'_> {
                 not_taken,
                 ..
             } => {
+                let taken = resolve_target(taken, redirect);
+                let not_taken = resolve_target(not_taken, redirect);
+                if taken == not_taken {
+                    if next_block == Some(taken) {
+                        return Ok(());
+                    }
+                    if is_bare_ret(taken, bare_ret) {
+                        return self.epilogue();
+                    }
+                    return self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[taken as usize]);
+                }
                 let rt = hw(pregs[0]);
                 if next_block == Some(taken) {
                     return self.encoder.emit_to_label(
@@ -2728,6 +2592,9 @@ impl Emitter<'_> {
                     labels[taken as usize],
                 )?;
                 if next_block != Some(not_taken) {
+                    if is_bare_ret(not_taken, bare_ret) {
+                        return self.epilogue();
+                    }
                     self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[not_taken as usize])?;
                 }
                 Ok(())
@@ -2739,6 +2606,17 @@ impl Emitter<'_> {
                 not_taken,
                 ..
             } => {
+                let taken = resolve_target(taken, redirect);
+                let not_taken = resolve_target(not_taken, redirect);
+                if taken == not_taken {
+                    if next_block == Some(taken) {
+                        return Ok(());
+                    }
+                    if is_bare_ret(taken, bare_ret) {
+                        return self.epilogue();
+                    }
+                    return self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[taken as usize]);
+                }
                 let rt = hw(pregs[0]);
                 if next_block == Some(taken) {
                     return self.encoder.emit_to_label(
@@ -2761,6 +2639,9 @@ impl Emitter<'_> {
                     labels[taken as usize],
                 )?;
                 if next_block != Some(not_taken) {
+                    if is_bare_ret(not_taken, bare_ret) {
+                        return self.epilogue();
+                    }
                     self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[not_taken as usize])?;
                 }
                 Ok(())
@@ -2783,27 +2664,51 @@ impl Emitter<'_> {
     }
 }
 
+#[inline(always)]
+fn resolve_target(target: u32, redirect: &[u32]) -> u32 {
+    redirect.get(target as usize).copied().unwrap_or(target)
+}
+
+#[inline(always)]
+fn is_bare_ret(target: u32, bare_ret: &[bool]) -> bool {
+    bare_ret.get(target as usize).copied().unwrap_or(false)
+}
+
 #[derive(Default)]
 pub struct Emitted {
     pub labels: Vec<Label>,
     pub cfi: Vec<(u32, Cfi)>,
     pub calls: Vec<(u32, u32, u32)>,
     cold: Vec<bool>,
-    loop_header: Vec<bool>,
+    landing_pad: Vec<bool>,
+    raw_jump: Vec<Option<u32>>,
+    redirect: Vec<u32>,
+    skip: Vec<bool>,
+    bare_ret: Vec<bool>,
     placed: Vec<bool>,
     order: Vec<u32>,
 }
 
-fn fill_block_order(func: &MachFunction<MInst>, has_landing_pads: bool, out: &mut Emitted) {
+fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, frameless: bool, has_landing_pads: bool, out: &mut Emitted) {
+    let all_edits = allocation.edits.as_slice();
     let count = func.blocks.len();
     out.cold.clear();
-    out.loop_header.clear();
+    out.landing_pad.clear();
+    out.raw_jump.clear();
+    out.redirect.clear();
+    out.skip.clear();
+    out.bare_ret.clear();
     out.placed.clear();
     out.order.clear();
     if count == 0 {
         return;
     }
     out.cold.resize(count, false);
+    out.landing_pad.resize(count, false);
+    out.raw_jump.resize(count, None);
+    out.redirect.resize(count, 0);
+    out.skip.resize(count, false);
+    out.bare_ret.resize(count, false);
     let mut any_cold = false;
     for (index, &flag) in func.cold.iter().enumerate() {
         if index < count && flag {
@@ -2819,22 +2724,89 @@ fn fill_block_order(func: &MachFunction<MInst>, has_landing_pads: bool, out: &mu
                     && (landing_pad as usize) < count
                 {
                     out.cold[landing_pad as usize] = true;
+                    out.landing_pad[landing_pad as usize] = true;
                     any_cold = true;
                 }
             }
         }
     }
     for (index, block) in func.blocks.iter().enumerate() {
+        if block.insts_start < block.insts_end {
+            let last = block.insts_end - 1;
+            let candidate = match func.insts[last as usize] {
+                MInst::Jump { target } if (target as usize) < count => Some(Some(target)),
+                MInst::Ret { .. } if frameless => Some(None),
+                _ => None,
+            };
+            if let Some(kind) = candidate {
+                let mut trivial = true;
+                for inst_idx in block.insts_start..last {
+                    if !matches!(func.insts[inst_idx as usize], MInst::Copy { .. }) {
+                        trivial = false;
+                        break;
+                    }
+                    let pregs = allocation.inst_pregs(inst_idx);
+                    if pregs[0] != pregs[1] {
+                        trivial = false;
+                        break;
+                    }
+                }
+                if trivial {
+                    let mut edit_idx = all_edits.partition_point(|e| e.inst < block.insts_start);
+                    while edit_idx < all_edits.len() && all_edits[edit_idx].inst < block.insts_end {
+                        if all_edits[edit_idx].from != all_edits[edit_idx].to {
+                            trivial = false;
+                            break;
+                        }
+                        edit_idx += 1;
+                    }
+                }
+                if trivial {
+                    match kind {
+                        Some(target) => out.raw_jump[index] = Some(target),
+                        None => out.bare_ret[index] = true,
+                    }
+                }
+            }
+        }
         if block.insts_start < block.insts_end && matches!(func.insts[(block.insts_end - 1) as usize], MInst::Trap) {
             out.cold[index] = true;
             any_cold = true;
         }
     }
+    for index in 0..count {
+        let mut cur = index as u32;
+        let mut steps = 0usize;
+        while steps < count {
+            let Some(next) = out.raw_jump[cur as usize] else {
+                break;
+            };
+            if next == cur {
+                break;
+            }
+            cur = next;
+            steps += 1;
+        }
+        if steps == count {
+            let start = cur;
+            let mut rep = start;
+            let mut walk = out.raw_jump[start as usize].unwrap_or(start);
+            while walk != start {
+                if walk < rep {
+                    rep = walk;
+                }
+                walk = out.raw_jump[walk as usize].unwrap_or(start);
+            }
+            cur = rep;
+        }
+        out.redirect[index] = cur;
+        out.skip[index] = index != 0 && !out.landing_pad[index] && cur != index as u32;
+    }
     if any_cold {
         for _ in 0..count {
             let mut changed = false;
             for index in (1..count).rev() {
-                if out.cold[index] {
+                if out.cold[index] || out.skip[index] {
                     continue;
                 }
                 let block = func.blocks[index];
@@ -2842,10 +2814,12 @@ fn fill_block_order(func: &MachFunction<MInst>, has_landing_pads: bool, out: &mu
                     continue;
                 }
                 let all_cold = match func.insts[(block.insts_end - 1) as usize] {
-                    MInst::Jump { target } => out.cold[target as usize],
+                    MInst::Jump { target } => out.cold[out.redirect[target as usize] as usize],
                     MInst::CondJump { taken, not_taken, .. }
                     | MInst::CbzJump { taken, not_taken, .. }
-                    | MInst::TbzJump { taken, not_taken, .. } => out.cold[taken as usize] && out.cold[not_taken as usize],
+                    | MInst::TbzJump { taken, not_taken, .. } => {
+                        out.cold[out.redirect[taken as usize] as usize] && out.cold[out.redirect[not_taken as usize] as usize]
+                    }
                     _ => false,
                 };
                 if all_cold {
@@ -2859,29 +2833,12 @@ fn fill_block_order(func: &MachFunction<MInst>, has_landing_pads: bool, out: &mu
         }
     }
     out.cold[0] = false;
-    out.loop_header.resize(count, false);
-    for (block_index, block) in func.blocks.iter().enumerate() {
-        if block.insts_start < block.insts_end {
-            let last = &func.insts[(block.insts_end - 1) as usize];
-            let mut mark = |target: u32| {
-                let t = target as usize;
-                if t > 0 && t <= block_index && t < count && !out.cold[t] {
-                    out.loop_header[t] = true;
-                }
-            };
-            match *last {
-                MInst::Jump { target } => mark(target),
-                MInst::CondJump { taken, not_taken, .. }
-                | MInst::CbzJump { taken, not_taken, .. }
-                | MInst::TbzJump { taken, not_taken, .. } => {
-                    mark(taken);
-                    mark(not_taken);
-                }
-                _ => {}
-            }
+    out.placed.resize(count, false);
+    for index in 0..count {
+        if out.skip[index] {
+            out.placed[index] = true;
         }
     }
-    out.placed.resize(count, false);
     if out.order.capacity() < count {
         out.order.reserve(count - out.order.len());
     }
@@ -2900,10 +2857,12 @@ fn fill_block_order(func: &MachFunction<MInst>, has_landing_pads: bool, out: &mu
                     break;
                 }
                 let next = match func.insts[(block.insts_end - 1) as usize] {
-                    MInst::Jump { target } => Some(target),
+                    MInst::Jump { target } => Some(out.redirect[target as usize]),
                     MInst::CondJump { taken, not_taken, .. }
                     | MInst::CbzJump { taken, not_taken, .. }
                     | MInst::TbzJump { taken, not_taken, .. } => {
+                        let taken = out.redirect[taken as usize];
+                        let not_taken = out.redirect[not_taken as usize];
                         let ok = |t: u32| !out.placed[t as usize] && out.cold[t as usize] == cold_pass;
                         if ok(not_taken) {
                             Some(not_taken)
@@ -2939,14 +2898,16 @@ pub fn emit_function(
     for _ in 0..func.blocks.len() {
         out.labels.push(encoder.label());
     }
-    fill_block_order(func, has_landing_pads, out);
+    let all_edits = allocation.edits.as_slice();
+    fill_block_order(func, allocation, frame.frameless, has_landing_pads, out);
     let mut cfi = std::mem::take(&mut out.cfi);
     cfi.clear();
     let mut calls = std::mem::take(&mut out.calls);
     calls.clear();
     let labels = &out.labels;
     let order = &out.order;
-    let loop_header = &out.loop_header;
+    let redirect = &out.redirect;
+    let bare_ret = &out.bare_ret;
     let mut emitter = Emitter {
         encoder,
         frame,
@@ -2957,17 +2918,11 @@ pub fn emit_function(
         zext8: 0,
         zext1: 0,
     };
-    let all_edits = allocation.edits.as_slice();
     let pair_alias_canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PairWindowAlias);
     emitter.prologue()?;
     for (pos, &block_id) in order.iter().enumerate() {
         let block_index = block_id as usize;
         let block = func.blocks[block_index];
-        if loop_header[block_index] {
-            while !emitter.encoder.offset().is_multiple_of(16) {
-                emitter.encoder.word(0xd503_201f);
-            }
-        }
         emitter.encoder.bind(labels[block_index]);
         emitter.reset_zext();
         let next_block = order.get(pos + 1).copied();
@@ -3115,7 +3070,7 @@ pub fn emit_function(
                             }
                             let mid_raw = &func.insts[mid_idx as usize];
                             let mid_pregs = allocation.inst_pregs(mid_idx);
-                            emitter.inst(mid_raw, mid_pregs, labels, next_block)?;
+                            emitter.emit_inst(mid_raw, mid_pregs, labels, redirect, bare_ret, next_block)?;
                         }
                         emitter.put(pair_inst)?;
                         advance = delta + 1;
@@ -3125,7 +3080,7 @@ pub fn emit_function(
                 }
             }
             if !paired {
-                emitter.inst(raw_inst, pregs, labels, next_block)?;
+                emitter.emit_inst(raw_inst, pregs, labels, redirect, bare_ret, next_block)?;
             }
             if advance == 1 {
                 if has_after_edit {

@@ -179,6 +179,35 @@ pub enum Fused {
         immr: u8,
         imms: u8,
     },
+    WideCopyLoad {
+        addr: Value,
+        offset: i32,
+    },
+    WideCopyStore {
+        val: Value,
+        addr: Value,
+        offset: i32,
+    },
+    WideMul {
+        a: Value,
+        b: Value,
+        a_narrow: Option<Value>,
+        b_narrow: Option<Value>,
+        a_zero_hi: bool,
+        b_zero_hi: bool,
+    },
+    WideShiftTrunc {
+        op: nanorust_ir::BinaryOp,
+        src: Value,
+        amount: u8,
+    },
+    CondCmp {
+        is_or: bool,
+        cc1: nanorust_ir::IntCC,
+        a1: [Value; 2],
+        cc2: nanorust_ir::IntCC,
+        a2: [Value; 2],
+    },
 }
 
 #[derive(Default)]
@@ -504,10 +533,105 @@ impl<'a> Lower<'a> {
             if !lower.reachable[block.index()] {
                 continue;
             }
+            let insts = &body.blocks[block.index()].insts;
+            let mut pos = 0usize;
+            while pos + 1 < insts.len() {
+                let l0 = insts[pos];
+                let l1 = insts[pos + 1];
+                if !lower.absorbed[l0.index()]
+                    && !lower.has_fused[l0.index()]
+                    && !lower.absorbed[l1.index()]
+                    && !lower.has_fused[l1.index()]
+                    && let (
+                        InstData::Load {
+                            ty: t0,
+                            offset: o0,
+                            addr: a0,
+                            flags: f0,
+                        },
+                        InstData::Load {
+                            ty: t1,
+                            offset: o1,
+                            addr: a1,
+                            flags: f1,
+                        },
+                    ) = (body.insts[l0.index()], body.insts[l1.index()])
+                    && matches!(t0, Type::I64 | Type::Ptr)
+                    && matches!(t1, Type::I64 | Type::Ptr)
+                    && !f0.volatile
+                    && !f1.volatile
+                    && o0.checked_add(8) == Some(o1)
+                    && lower.resolve(a0) == lower.resolve(a1)
+                {
+                    let v0 = lower.resolve(body.inst_results(l0)[0]);
+                    let v1 = lower.resolve(body.inst_results(l1)[0]);
+                    if lower.use_counts[v0.index()] == 1 && lower.use_counts[v1.index()] == 1 {
+                        let scan_end = insts.len().min(pos + 66);
+                        let mut matched_store = None;
+                        let mut j = pos + 2;
+                        while j + 1 < scan_end {
+                            let s0 = insts[j];
+                            let s1 = insts[j + 1];
+                            if !lower.absorbed[s0.index()]
+                                && !lower.has_fused[s0.index()]
+                                && !lower.absorbed[s1.index()]
+                                && !lower.has_fused[s1.index()]
+                                && let (
+                                    InstData::Store {
+                                        offset: do0,
+                                        args: sa0,
+                                        flags: sf0,
+                                    },
+                                    InstData::Store {
+                                        offset: do1,
+                                        args: sa1,
+                                        flags: sf1,
+                                    },
+                                ) = (body.insts[s0.index()], body.insts[s1.index()])
+                                && !sf0.volatile
+                                && !sf1.volatile
+                                && do0.checked_add(8) == Some(do1)
+                                && lower.resolve(sa0[0]) == v0
+                                && lower.resolve(sa1[0]) == v1
+                                && lower.resolve(sa0[1]) == lower.resolve(sa1[1])
+                            {
+                                matched_store = Some((s0, s1, sa0[1], do0));
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if let Some((s0, s1, da0, do0)) = matched_store {
+                            lower.set_fused(&l0, Fused::WideCopyLoad { addr: a0, offset: o0 });
+                            lower.absorbed[l1.index()] = true;
+                            lower.set_fused(
+                                &s0,
+                                Fused::WideCopyStore {
+                                    val: v0,
+                                    addr: da0,
+                                    offset: do0,
+                                },
+                            );
+                            lower.absorbed[s1.index()] = true;
+                            lower.vector = true;
+                            pos += 2;
+                            continue;
+                        }
+                    }
+                }
+                pos += 1;
+            }
+        }
+        for block in &body.layout {
+            if !lower.reachable[block.index()] {
+                continue;
+            }
             let bid = block.index() as u32;
             for inst in &body.blocks[block.index()].insts {
                 let idx = inst.index();
                 def_block[idx] = bid;
+                if lower.absorbed[idx] || lower.has_fused[idx] {
+                    continue;
+                }
                 let (addr, offset, ty) = match body.insts[idx] {
                     InstData::Load { ty, offset, addr, .. } => (addr, offset, ty),
                     InstData::Store { offset, args, .. } => (args[1], offset, lower.value_type(args[0])),
@@ -590,6 +714,76 @@ impl<'a> Lower<'a> {
                     {
                         lower.absorbed[prod.index()] = true;
                         lower.set_fused(inst, Fused::Mneg { a: margs[0], b: margs[1] });
+                    }
+                    continue;
+                }
+                if let InstData::Brif { cond, .. } = body.insts[inst.index()] {
+                    if let Some(comb) = can_absorb(&lower, cond)
+                        && let InstData::Binary {
+                            op: op @ (nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Band),
+                            args: bargs,
+                        } = body.insts[comb.index()]
+                        && let Some(c1) = can_absorb(&lower, bargs[0])
+                        && let Some(c2) = can_absorb(&lower, bargs[1])
+                        && c1 != c2
+                        && let (InstData::Icmp { cond: cc1, args: a1 }, InstData::Icmp { cond: cc2, args: a2 }) =
+                            (body.insts[c1.index()], body.insts[c2.index()])
+                        && matches!(lower.value_type(a1[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
+                        && matches!(lower.value_type(a2[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
+                        && !lower.is_absorbed_value(a1[0])
+                        && !lower.is_absorbed_value(a1[1])
+                        && !lower.is_absorbed_value(a2[0])
+                        && !lower.is_absorbed_value(a2[1])
+                    {
+                        lower.absorbed[comb.index()] = true;
+                        lower.absorbed[c1.index()] = true;
+                        lower.absorbed[c2.index()] = true;
+                        for val in [a1[0], a1[1], a2[0], a2[1]] {
+                            let resolved = if has_aliases { body.resolve(val) } else { val };
+                            if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
+                                pinned[def.index()] = true;
+                            }
+                        }
+                        lower.set_fused(
+                            &comb,
+                            Fused::CondCmp {
+                                is_or: op == nanorust_ir::BinaryOp::Bor,
+                                cc1,
+                                a1,
+                                cc2,
+                                a2,
+                            },
+                        );
+                    }
+                    continue;
+                }
+                if let InstData::Cast {
+                    op: nanorust_ir::CastOp::Trunc,
+                    arg,
+                    ..
+                } = body.insts[inst.index()]
+                {
+                    if lower.value_type(arg) == Type::I128
+                        && let Some(prod) = can_absorb(&lower, arg)
+                        && let InstData::Binary {
+                            op:
+                                op @ (nanorust_ir::BinaryOp::Ushr
+                                | nanorust_ir::BinaryOp::Sshr
+                                | nanorust_ir::BinaryOp::Rotr
+                                | nanorust_ir::BinaryOp::Rotl),
+                            args: sargs,
+                        } = body.insts[prod.index()]
+                        && let Some(imm) = lower.const_of(sargs[1])
+                    {
+                        lower.absorbed[prod.index()] = true;
+                        lower.set_fused(
+                            inst,
+                            Fused::WideShiftTrunc {
+                                op,
+                                src: sargs[0],
+                                amount: (imm & 127) as u8,
+                            },
+                        );
                     }
                     continue;
                 }
@@ -705,6 +899,43 @@ impl<'a> Lower<'a> {
                             lower.set_fused(inst, fused);
                         }
                     }
+                    if let Some(comb) = can_absorb(&lower, args[0])
+                        && let InstData::Binary {
+                            op: op @ (nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Band),
+                            args: bargs,
+                        } = body.insts[comb.index()]
+                        && let Some(c1) = can_absorb(&lower, bargs[0])
+                        && let Some(c2) = can_absorb(&lower, bargs[1])
+                        && c1 != c2
+                        && let (InstData::Icmp { cond: cc1, args: a1 }, InstData::Icmp { cond: cc2, args: a2 }) =
+                            (body.insts[c1.index()], body.insts[c2.index()])
+                        && matches!(lower.value_type(a1[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
+                        && matches!(lower.value_type(a2[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
+                        && !lower.is_absorbed_value(a1[0])
+                        && !lower.is_absorbed_value(a1[1])
+                        && !lower.is_absorbed_value(a2[0])
+                        && !lower.is_absorbed_value(a2[1])
+                    {
+                        lower.absorbed[comb.index()] = true;
+                        lower.absorbed[c1.index()] = true;
+                        lower.absorbed[c2.index()] = true;
+                        for val in [a1[0], a1[1], a2[0], a2[1]] {
+                            let resolved = if has_aliases { body.resolve(val) } else { val };
+                            if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
+                                pinned[def.index()] = true;
+                            }
+                        }
+                        lower.set_fused(
+                            &comb,
+                            Fused::CondCmp {
+                                is_or: op == nanorust_ir::BinaryOp::Bor,
+                                cc1,
+                                a1,
+                                cc2,
+                                a2,
+                            },
+                        );
+                    }
                     continue;
                 }
                 if let InstData::Icmp { cond: cc, args } = body.insts[inst.index()]
@@ -779,6 +1010,48 @@ impl<'a> Lower<'a> {
                     continue;
                 };
                 let ty = lower.value_type(args[0]);
+                if ty == Type::I128 && op == nanorust_ir::BinaryOp::Imul {
+                    let a_narrow = if let Some(prod) = can_absorb(&lower, args[0])
+                        && let InstData::Cast {
+                            op: nanorust_ir::CastOp::Zext,
+                            arg,
+                            ..
+                        } = body.insts[prod.index()]
+                    {
+                        lower.absorbed[prod.index()] = true;
+                        Some(arg)
+                    } else {
+                        None
+                    };
+                    let b_narrow = if let Some(prod) = can_absorb(&lower, args[1])
+                        && let InstData::Cast {
+                            op: nanorust_ir::CastOp::Zext,
+                            arg,
+                            ..
+                        } = body.insts[prod.index()]
+                    {
+                        lower.absorbed[prod.index()] = true;
+                        Some(arg)
+                    } else {
+                        None
+                    };
+                    let a_zero_hi = a_narrow.is_some() || lower.wide_high_is_zero(args[0], 0);
+                    let b_zero_hi = b_narrow.is_some() || lower.wide_high_is_zero(args[1], 0);
+                    if a_zero_hi || b_zero_hi {
+                        lower.set_fused(
+                            inst,
+                            Fused::WideMul {
+                                a: args[0],
+                                b: args[1],
+                                a_narrow,
+                                b_narrow,
+                                a_zero_hi,
+                                b_zero_hi,
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if !ty.is_int() || ty == Type::I128 {
                     continue;
                 }
@@ -1496,6 +1769,35 @@ impl<'a> Lower<'a> {
         }
     }
 
+    pub fn set_val(&mut self, value: Value, vals: Vals) {
+        let resolved = self.resolve(value);
+        self.vals[resolved.index()] = Some(vals);
+    }
+
+    pub fn wide_high_is_zero(&self, value: Value, depth: u8) -> bool {
+        if depth >= 4 {
+            return false;
+        }
+        if let Some(imm) = self.const_of(value) {
+            return (imm >> 64) == 0;
+        }
+        match self.defining(value) {
+            Some(InstData::Cast {
+                op: nanorust_ir::CastOp::Zext,
+                ..
+            }) => true,
+            Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Band,
+                args,
+            }) => self.wide_high_is_zero(args[0], depth + 1) || self.wide_high_is_zero(args[1], depth + 1),
+            Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Ushr,
+                args,
+            }) => self.const_of(args[1]).is_some_and(|shift| (shift & 127) >= 64),
+            _ => false,
+        }
+    }
+
     pub fn is_remat(&self, value: Value) -> bool {
         matches!(
             self.defining(value),
@@ -1920,7 +2222,7 @@ impl<'a> Lower<'a> {
     }
 
     fn uses_machine_params(&self, block: Block) -> bool {
-        self.incoming[block.index()] > 1
+        self.incoming[block.index()] > 1 && !self.body.block_params(block).is_empty()
     }
 
     fn lower_block(&mut self, id: u32, block: Block) -> Lowered<()> {

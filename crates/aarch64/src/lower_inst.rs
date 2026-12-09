@@ -111,6 +111,16 @@ fn ordering_releases(order: AtomicOrdering) -> bool {
     matches!(order, AtomicOrdering::Release | AtomicOrdering::AcqRel | AtomicOrdering::SeqCst)
 }
 
+fn nzcv_for_cond(cond: Cond) -> u8 {
+    match cond {
+        Cond::Eq | Cond::Le => 0b0100,
+        Cond::Hs | Cond::Hi => 0b0010,
+        Cond::Mi | Cond::Lt => 0b1000,
+        Cond::Vs => 0b0001,
+        Cond::Ne | Cond::Lo | Cond::Pl | Cond::Vc | Cond::Ls | Cond::Ge | Cond::Gt | Cond::Al => 0b0000,
+    }
+}
+
 impl Lower<'_> {
     fn cset(&mut self, dst: VReg, cond: Cond) {
         if self.capture_flag == Some(dst) {
@@ -543,8 +553,112 @@ impl Lower<'_> {
         self.recent_compare = Some((value, test, self.inst_index));
     }
 
+    fn ccmp_imm_of(&self, value: Value, ty: Type, signed: bool) -> Option<(bool, u8)> {
+        let imm = self.const_of(value)?;
+        let val = if signed {
+            ty.sign_extend(imm) as i64 as u64
+        } else {
+            imm as u64 & bits_mask(ty)
+        };
+        let size = size_of(ty);
+        let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
+        let val = val & width_mask;
+        if val <= 31 {
+            return Some((false, val as u8));
+        }
+        if matches!(ty, Type::I32 | Type::I64 | Type::Ptr) || signed {
+            let neg = val.wrapping_neg() & width_mask;
+            if neg != 0 && neg <= 31 {
+                return Some((true, neg as u8));
+            }
+        }
+        None
+    }
+
+    fn emit_cond_cmp(&mut self, is_or: bool, mut cc1: IntCC, mut a1: [Value; 2], mut cc2: IntCC, mut a2: [Value; 2]) -> Lowered<Cond> {
+        let t1 = self.value_type(a1[0]);
+        let t2 = self.value_type(a2[0]);
+        let s1 = signed_cc(cc1);
+        let s2 = signed_cc(cc2);
+        let fits1 = self.ccmp_imm_of(a1[1], t1, s1).is_some() || self.ccmp_imm_of(a1[0], t1, s1).is_some();
+        let fits2 = self.ccmp_imm_of(a2[1], t2, s2).is_some() || self.ccmp_imm_of(a2[0], t2, s2).is_some();
+        if fits1 && !fits2 {
+            std::mem::swap(&mut cc1, &mut cc2);
+            std::mem::swap(&mut a1, &mut a2);
+        }
+        let ty2 = self.value_type(a2[0]);
+        let signed2 = signed_cc(cc2);
+        let (cc2, l2, r2) = if self.ccmp_imm_of(a2[1], ty2, signed2).is_none() && self.ccmp_imm_of(a2[0], ty2, signed2).is_some() {
+            (swap_cc(cc2), a2[1], a2[0])
+        } else {
+            (cc2, a2[0], a2[1])
+        };
+        let size2 = size_of(ty2);
+        let narrow2 = matches!(ty2, Type::I8 | Type::I16);
+        let lhs2_raw = self.get_one(l2)?;
+        let lhs2 = if narrow2 {
+            self.extended(lhs2_raw, ty2, signed2, Size::W)
+        } else {
+            lhs2_raw
+        };
+        let (negate, rhs2_imm, rhs2_reg) = if let Some((neg, imm5)) = self.ccmp_imm_of(r2, ty2, signed2) {
+            (neg, Some(imm5), None)
+        } else {
+            let rhs2_raw = self.get_one(r2)?;
+            let rhs2 = if narrow2 {
+                self.extended(rhs2_raw, ty2, signed2, Size::W)
+            } else {
+                rhs2_raw
+            };
+            (false, None, Some(rhs2))
+        };
+        let cond1 = self.compare(cc1, a1[0], a1[1])?;
+        let cond2 = int_cond(cc2);
+        let ccmp_cond = if is_or { cond1.invert() } else { cond1 };
+        let nzcv = if is_or {
+            nzcv_for_cond(cond2)
+        } else {
+            nzcv_for_cond(cond2.invert())
+        };
+        match (rhs2_imm, rhs2_reg) {
+            (Some(imm5), None) => {
+                self.op(
+                    Inst::CondCmp {
+                        negate,
+                        size: size2,
+                        rn: x(0),
+                        operand: crate::inst::CcmpOperand::Imm(imm5),
+                        nzcv,
+                        cond: ccmp_cond,
+                    },
+                    &[use_(lhs2)],
+                );
+            }
+            (None, Some(rhs2)) => {
+                self.op(
+                    Inst::CondCmp {
+                        negate: false,
+                        size: size2,
+                        rn: x(0),
+                        operand: crate::inst::CcmpOperand::Reg(x(1)),
+                        nzcv,
+                        cond: ccmp_cond,
+                    },
+                    &[use_(lhs2), use_(rhs2)],
+                );
+            }
+            _ => unreachable!("ccmp has either an immediate or a register operand"),
+        }
+        Ok(cond2)
+    }
+
     fn deferred_condition(&mut self, cond: Value) -> Lowered<Option<Cond>> {
         let resolved = self.resolve(cond);
+        if let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[resolved.index()].def
+            && let Some(Fused::CondCmp { is_or, cc1, a1, cc2, a2 }) = self.fused_of(def_inst)
+        {
+            return Ok(Some(self.emit_cond_cmp(is_or, cc1, a1, cc2, a2)?));
+        }
         if let Some(flag) = self.flag_conds[resolved.index()].take() {
             return Ok(Some(flag));
         }
@@ -676,6 +790,13 @@ impl Lower<'_> {
             InstData::Select { args } => self.lower_select(inst, args),
             InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
             InstData::Load { ty, offset, addr, .. } => {
+                if let Some(Fused::WideCopyLoad { addr, offset }) = self.fused_of(inst) {
+                    let address = self.mem_addr(addr, i64::from(offset))?;
+                    let dst = self.float();
+                    self.mem(MemOp::LdrQ, dst, address);
+                    self.set_val(self.body.inst_results(inst)[0], Vals::One(dst));
+                    return Ok(());
+                }
                 let address = self.access_addr(addr, i64::from(offset), ty)?;
                 match self.result(inst, 0) {
                     Vals::One(dst) => self.mem(load_op(ty), dst, address),
@@ -687,6 +808,12 @@ impl Lower<'_> {
                 Ok(())
             }
             InstData::Store { offset, args, .. } => {
+                if let Some(Fused::WideCopyStore { val, addr, offset }) = self.fused_of(inst) {
+                    let src = self.get_one(val)?;
+                    let address = self.mem_addr(addr, i64::from(offset))?;
+                    self.mem(MemOp::StrQ, src, address);
+                    return Ok(());
+                }
                 let ty = self.value_type(args[0]);
                 let address = self.access_addr(args[1], i64::from(offset), ty)?;
                 if ty.is_int()
@@ -1713,7 +1840,12 @@ impl Lower<'_> {
                     );
                     return Ok(());
                 }
-                Fused::CondSelOp { .. } => unreachable!("CondSelOp only fuses onto Select"),
+                Fused::CondSelOp { .. }
+                | Fused::WideCopyLoad { .. }
+                | Fused::WideCopyStore { .. }
+                | Fused::WideMul { .. }
+                | Fused::WideShiftTrunc { .. }
+                | Fused::CondCmp { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(
@@ -2277,8 +2409,185 @@ impl Lower<'_> {
         }
     }
 
+    fn extr_x(&mut self, dst: VReg, hi: VReg, lo: VReg, lsb: u8) {
+        self.op(
+            Inst::Extr {
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                rm: x(2),
+                lsb,
+            },
+            &[def(dst), use_(hi), use_(lo)],
+        );
+    }
+
+    fn lower_wide_shift_const(&mut self, op: BinaryOp, alo: VReg, ahi: VReg, amount: u8, dlo: VReg, dhi: VReg) {
+        let n = amount & 127;
+        match op {
+            BinaryOp::Ishl => match n {
+                0 => {
+                    self.copy(RegClass::Int, dlo, alo);
+                    self.copy(RegClass::Int, dhi, ahi);
+                }
+                1..=63 => {
+                    self.extr_x(dhi, ahi, alo, 64 - n);
+                    self.lsl_imm(Size::X, dlo, alo, n);
+                }
+                64 => {
+                    self.copy(RegClass::Int, dhi, alo);
+                    self.mov_imm(dlo, 0, Size::X);
+                }
+                _ => {
+                    self.lsl_imm(Size::X, dhi, alo, n - 64);
+                    self.mov_imm(dlo, 0, Size::X);
+                }
+            },
+            BinaryOp::Ushr => match n {
+                0 => {
+                    self.copy(RegClass::Int, dlo, alo);
+                    self.copy(RegClass::Int, dhi, ahi);
+                }
+                1..=63 => {
+                    self.extr_x(dlo, ahi, alo, n);
+                    self.lsr_imm(Size::X, dhi, ahi, n);
+                }
+                64 => {
+                    self.copy(RegClass::Int, dlo, ahi);
+                    self.mov_imm(dhi, 0, Size::X);
+                }
+                _ => {
+                    self.lsr_imm(Size::X, dlo, ahi, n - 64);
+                    self.mov_imm(dhi, 0, Size::X);
+                }
+            },
+            BinaryOp::Sshr => match n {
+                0 => {
+                    self.copy(RegClass::Int, dlo, alo);
+                    self.copy(RegClass::Int, dhi, ahi);
+                }
+                1..=63 => {
+                    self.extr_x(dlo, ahi, alo, n);
+                    self.asr_imm(Size::X, dhi, ahi, n);
+                }
+                64 => {
+                    self.copy(RegClass::Int, dlo, ahi);
+                    self.asr_imm(Size::X, dhi, ahi, 63);
+                }
+                _ => {
+                    self.asr_imm(Size::X, dlo, ahi, n - 64);
+                    self.asr_imm(Size::X, dhi, ahi, 63);
+                }
+            },
+            BinaryOp::Rotr | BinaryOp::Rotl => {
+                let r = if op == BinaryOp::Rotr { n } else { (128 - n) & 127 };
+                match r {
+                    0 => {
+                        self.copy(RegClass::Int, dlo, alo);
+                        self.copy(RegClass::Int, dhi, ahi);
+                    }
+                    1..=63 => {
+                        self.extr_x(dlo, ahi, alo, r);
+                        self.extr_x(dhi, alo, ahi, r);
+                    }
+                    64 => {
+                        self.copy(RegClass::Int, dlo, ahi);
+                        self.copy(RegClass::Int, dhi, alo);
+                    }
+                    _ => {
+                        self.extr_x(dlo, alo, ahi, r - 64);
+                        self.extr_x(dhi, ahi, alo, r - 64);
+                    }
+                }
+            }
+            _ => unreachable!("non-shift in lower_wide_shift_const"),
+        }
+    }
+
+    fn lower_wide_mul_parts(&mut self, alo: VReg, ahi: Option<VReg>, blo: VReg, bhi: Option<VReg>, dlo: VReg, dhi: VReg) {
+        let mut high = if ahi.is_none() && bhi.is_none() { dhi } else { self.int() };
+        self.op(
+            Inst::MulAdd {
+                op: MulOp::Umulh,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                rm: x(2),
+                ra: Hw::ZR,
+            },
+            &[def(high), use_(alo), use_(blo)],
+        );
+        if let Some(bhi) = bhi {
+            let next = if ahi.is_none() { dhi } else { self.int() };
+            self.op(
+                Inst::MulAdd {
+                    op: MulOp::Madd,
+                    size: Size::X,
+                    rd: x(0),
+                    rn: x(1),
+                    rm: x(2),
+                    ra: x(3),
+                },
+                &[def(next), use_(alo), use_(bhi), use_(high)],
+            );
+            high = next;
+        }
+        if let Some(ahi) = ahi {
+            self.op(
+                Inst::MulAdd {
+                    op: MulOp::Madd,
+                    size: Size::X,
+                    rd: x(0),
+                    rn: x(1),
+                    rm: x(2),
+                    ra: x(3),
+                },
+                &[def(dhi), use_(ahi), use_(blo), use_(high)],
+            );
+        }
+        self.op(
+            Inst::MulAdd {
+                op: MulOp::Madd,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                rm: x(2),
+                ra: Hw::ZR,
+            },
+            &[def(dlo), use_(alo), use_(blo)],
+        );
+    }
+
     fn lower_wide_binary(&mut self, inst: IrInst, op: BinaryOp, args: [Value; 2]) -> Lowered<()> {
         let (dlo, dhi) = self.result(inst, 0).two();
+        if let Some(Fused::WideMul {
+            a,
+            b,
+            a_narrow,
+            b_narrow,
+            a_zero_hi,
+            b_zero_hi,
+        }) = self.fused_of(inst)
+        {
+            let (alo, ahi) = if let Some(src) = a_narrow {
+                let raw = self.get_one(src)?;
+                let ty = self.value_type(src);
+                (self.extended(raw, ty, false, Size::X), None)
+            } else {
+                let (lo, hi) = self.get_two(a)?;
+                (lo, (!a_zero_hi).then_some(hi))
+            };
+            let (blo, bhi) = if let Some(src) = b_narrow {
+                let raw = self.get_one(src)?;
+                let ty = self.value_type(src);
+                (self.extended(raw, ty, false, Size::X), None)
+            } else {
+                let (lo, hi) = self.get_two(b)?;
+                (lo, (!b_zero_hi).then_some(hi))
+            };
+            self.lower_wide_mul_parts(alo, ahi, blo, bhi, dlo, dhi);
+            return Ok(());
+        }
         if matches!(op, BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem) {
             let name = match op {
                 BinaryOp::Udiv => "__udivti3",
@@ -2314,6 +2623,10 @@ impl Lower<'_> {
         }
         let (alo, ahi) = self.get_two(args[0])?;
         if op.is_shift() {
+            if let Some(imm) = self.const_of(args[1]) {
+                self.lower_wide_shift_const(op, alo, ahi, (imm & 127) as u8, dlo, dhi);
+                return Ok(());
+            }
             let amount = match self.get(args[1])? {
                 Vals::One(reg) => reg,
                 Vals::Two(lo, _) => lo,
@@ -2362,52 +2675,9 @@ impl Lower<'_> {
                 self.carry3(AddOp::Sub, false, dhi, ahi, bhi);
             }
             BinaryOp::Imul => {
-                let high = self.int();
-                self.op(
-                    Inst::MulAdd {
-                        op: MulOp::Umulh,
-                        size: Size::X,
-                        rd: x(0),
-                        rn: x(1),
-                        rm: x(2),
-                        ra: Hw::ZR,
-                    },
-                    &[def(high), use_(alo), use_(blo)],
-                );
-                let partial = self.int();
-                self.op(
-                    Inst::MulAdd {
-                        op: MulOp::Madd,
-                        size: Size::X,
-                        rd: x(0),
-                        rn: x(1),
-                        rm: x(2),
-                        ra: x(3),
-                    },
-                    &[def(partial), use_(alo), use_(bhi), use_(high)],
-                );
-                self.op(
-                    Inst::MulAdd {
-                        op: MulOp::Madd,
-                        size: Size::X,
-                        rd: x(0),
-                        rn: x(1),
-                        rm: x(2),
-                        ra: x(3),
-                    },
-                    &[def(dhi), use_(ahi), use_(blo), use_(partial)],
-                );
-                self.op(
-                    Inst::MulAdd {
-                        op: MulOp::Madd,
-                        size: Size::X,
-                        rd: x(0),
-                        rn: x(1),
-                        rm: x(2),
-                        ra: Hw::ZR,
-                    },
-                    &[def(dlo), use_(alo), use_(blo)],
-                );
+                let a_zero_hi = self.wide_high_is_zero(args[0], 0);
+                let b_zero_hi = self.wide_high_is_zero(args[1], 0);
+                self.lower_wide_mul_parts(alo, (!a_zero_hi).then_some(ahi), blo, (!b_zero_hi).then_some(bhi), dlo, dhi);
             }
             BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
                 let logic = match op {
@@ -2901,6 +3171,31 @@ impl Lower<'_> {
     }
 
     fn lower_cast(&mut self, inst: IrInst, op: CastOp, to: Type, arg: Value) -> Lowered<()> {
+        if let Some(Fused::WideShiftTrunc { op: sop, src, amount }) = self.fused_of(inst) {
+            let (alo, ahi) = self.get_two(src)?;
+            let dst = self.result(inst, 0).one();
+            let n = amount & 127;
+            match sop {
+                BinaryOp::Ushr | BinaryOp::Sshr => match n {
+                    0 => self.copy(RegClass::Int, dst, alo),
+                    1..=63 => self.extr_x(dst, ahi, alo, n),
+                    64 => self.copy(RegClass::Int, dst, ahi),
+                    _ if sop == BinaryOp::Ushr => self.lsr_imm(Size::X, dst, ahi, n - 64),
+                    _ => self.asr_imm(Size::X, dst, ahi, n - 64),
+                },
+                BinaryOp::Rotr | BinaryOp::Rotl => {
+                    let r = if sop == BinaryOp::Rotr { n } else { (128 - n) & 127 };
+                    match r {
+                        0 => self.copy(RegClass::Int, dst, alo),
+                        1..=63 => self.extr_x(dst, ahi, alo, r),
+                        64 => self.copy(RegClass::Int, dst, ahi),
+                        _ => self.extr_x(dst, alo, ahi, r - 64),
+                    }
+                }
+                _ => unreachable!("non-shift in WideShiftTrunc"),
+            }
+            return Ok(());
+        }
         let from = self.value_type(arg);
         match op {
             CastOp::Zext | CastOp::Sext => {
