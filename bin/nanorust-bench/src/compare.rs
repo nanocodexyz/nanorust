@@ -82,6 +82,7 @@ struct Metrics {
     runtime_case: BTreeMap<String, f64>,
     fallbacks: BTreeMap<String, f64>,
     compile_cpu_ratio: BTreeMap<String, f64>,
+    text_bytes: BTreeMap<String, f64>,
 }
 
 fn metrics(lines: &[(String, Fields)]) -> Metrics {
@@ -117,8 +118,22 @@ fn metrics(lines: &[(String, Fields)]) -> Metrics {
                 if let Some(value) = number(get(fields, "fallbacks")) {
                     out.fallbacks.insert(format!("{cell} {compiler}"), value);
                 }
+                if let Some(value) = number(get(fields, "text_bytes")) {
+                    out.text_bytes.insert(format!("{cell} {compiler}"), value);
+                }
                 if let Some(value) = number(get(fields, "cpu_ms")) {
                     cpu.insert((cell, compiler.to_string()), value);
+                }
+            }
+            "runtime" => {
+                if let Some(value) = number(get(fields, "text_bytes")) {
+                    let key = format!(
+                        "{} {} {} {compiler}",
+                        get(fields, "repo"),
+                        get(fields, "profile"),
+                        get(fields, "spec")
+                    );
+                    out.text_bytes.insert(key, value);
                 }
             }
             "result" if get(fields, "ok") != "0" => {
@@ -252,6 +267,14 @@ pub fn run(args: &[String]) -> Fallible<bool> {
         "runtime_case",
         &base.runtime_case,
         &new.runtime_case,
+        runtime_percent,
+        false,
+        CASES_LISTED_MAX,
+    );
+    check(
+        "text_bytes",
+        &base.text_bytes,
+        &new.text_bytes,
         runtime_percent,
         false,
         CASES_LISTED_MAX,

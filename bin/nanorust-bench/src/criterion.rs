@@ -13,6 +13,14 @@ use std::process::Command;
 pub const FALLBACKS_LISTED_MAX: usize = 20;
 pub const EXECUTABLE_SEARCH_DEPTH_MAX: usize = 4;
 
+#[derive(Clone, Copy)]
+struct Site<'a> {
+    options: &'a Options,
+    repo: &'a Repo,
+    source: &'a Path,
+    profile: Profile,
+}
+
 pub struct BenchRow {
     pub repo: String,
     pub spec: String,
@@ -91,15 +99,13 @@ fn last_lines(log: &Path, count: usize) -> String {
     tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
 }
 
-fn build(
-    options: &Options,
-    repo: &Repo,
-    source: &Path,
-    profile: Profile,
-    compiler: Compiler,
-    cargo_args: &[String],
-    name: &str,
-) -> Fallible<PathBuf> {
+fn build(site: Site, compiler: Compiler, cargo_args: &[String], name: &str) -> Fallible<PathBuf> {
+    let Site {
+        options,
+        repo,
+        source,
+        profile,
+    } = site;
     let base = cell_dir(options, repo, compiler, profile);
     let target = base.join("target");
     let store = base.join("store");
@@ -122,14 +128,20 @@ fn build(
     let command = compiler::command(&options.tools, compiler, profile, Verb::Build, &dirs, &args);
     let sample = measure::run(command, &log, options.timeout)?;
     let fallbacks = fallback_lines(&log, compiler);
+    let exe = if sample.exit.ok() {
+        find_executable(&target.join(profile.name()), name).ok()
+    } else {
+        None
+    };
     println!(
-        "bench_build repo={} profile={} compiler={} wall_ms={:.1} cpu_ms={:.1} fallbacks={} exit={}",
+        "bench_build repo={} profile={} compiler={} wall_ms={:.1} cpu_ms={:.1} fallbacks={} text_bytes={} exit={}",
         repo.name,
         profile.name(),
         compiler.name(),
         sample.wall_us as f64 / 1000.0,
         sample.cpu_us as f64 / 1000.0,
         fallbacks.len(),
+        exe.as_deref().map_or("-".to_string(), measure::text_field),
         sample.exit.text(),
     );
     let distinct: BTreeSet<&String> = fallbacks.iter().collect();
@@ -139,7 +151,7 @@ fn build(
     if !sample.exit.ok() {
         return Err(format!("build {}: {}", sample.exit.text(), last_lines(&log, 6)));
     }
-    find_executable(&target.join(profile.name()), name)
+    exe.ok_or_else(|| format!("no bench executable for {name} under {}", target.display()))
 }
 
 fn json_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -188,16 +200,13 @@ fn read_estimates(home: &Path) -> Fallible<BTreeMap<String, f64>> {
     Ok(cases)
 }
 
-fn run_once(
-    options: &Options,
-    repo: &Repo,
-    source: &Path,
-    profile: Profile,
-    compiler: Compiler,
-    exe: &Path,
-    filter: &[String],
-    round: u64,
-) -> Fallible<BTreeMap<String, f64>> {
+fn run_once(site: Site, compiler: Compiler, exe: &Path, filter: &[String], round: u64) -> Fallible<BTreeMap<String, f64>> {
+    let Site {
+        options,
+        repo,
+        source,
+        profile,
+    } = site;
     let base = cell_dir(options, repo, compiler, profile);
     let home = base.join(format!("criterion-{round}"));
     if home.exists() {
@@ -226,7 +235,7 @@ fn run_once(
 fn ratio(ns: &BTreeMap<Compiler, f64>, compiler: Compiler) -> Option<f64> {
     let base = *ns.get(&Compiler::Llvm)?;
     let value = *ns.get(&compiler)?;
-    (base > 0.0).then(|| value / base)
+    (base > 0.0).then_some(value / base)
 }
 
 fn within_target(ratio: f64) -> bool {
@@ -234,6 +243,12 @@ fn within_target(ratio: f64) -> bool {
 }
 
 pub fn run(options: &Options, repo: &Repo, source: &Path, profile: Profile, compilers: &[Compiler], rows: &mut Vec<BenchRow>) -> usize {
+    let site = Site {
+        options,
+        repo,
+        source,
+        profile,
+    };
     let mut failures = 0;
     for spec in &repo.benches {
         let split = spec.iter().position(|arg| arg == "--").unwrap_or(spec.len());
@@ -251,7 +266,7 @@ pub fn run(options: &Options, repo: &Repo, source: &Path, profile: Profile, comp
                 println!("skip repo={} compiler={} reason={reason:?}", repo.name, compiler.name());
                 continue;
             }
-            match build(options, repo, source, profile, compiler, cargo_args, &name) {
+            match build(site, compiler, cargo_args, &name) {
                 Ok(exe) => {
                     built.insert(compiler, exe);
                 }
@@ -275,7 +290,7 @@ pub fn run(options: &Options, repo: &Repo, source: &Path, profile: Profile, comp
                 ordered.rotate_left(round as usize % count);
             }
             for compiler in ordered {
-                match run_once(options, repo, source, profile, compiler, &built[&compiler], filter, round) {
+                match run_once(site, compiler, &built[&compiler], filter, round) {
                     Ok(cases) => {
                         for (case, ns) in cases {
                             let slot = best.entry(case).or_default().entry(compiler).or_insert(f64::INFINITY);

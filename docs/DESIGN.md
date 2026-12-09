@@ -47,6 +47,8 @@ The simulator checks the frame codec (round trip, truncation, bounds, trailing b
 
 `bin/nanorust-bench` builds the nanocodexyz repositories with LLVM, Forge and nanorust, cold and warm, and reports wall time, CPU time and binary size as interleaved medians.
 
+`runtime` mode also runs criterion benches (evm2 in both dispatch modes, alloy), and `compare` gates a change on two saved outputs: no new fallback, runtime geomean within 1% and compile CPU against LLVM within 2%. `scripts/measure OUT_DIR` runs all of it in one go.
+
 ## Single flight
 
 Agents sharing a store compile each action once. A miss takes a lease, a flock on `leases/aa/<key>` under the store root, keyed for rustc by the pre-key and the token hashes of the workspace sources the crate reads and for a build-script run by its pre-key; the lease is held through the detached record and dropped once the manifest is stored. Another agent missing the same key polls the lease (2 ms backoff up to 50 ms) and restores the stored result when it frees, logging `coalesced`; if it finds no matching manifest it takes the lease itself. The kernel drops a flock when its holder dies, so crashes free a lease at once; a lease held past 30 minutes is treated as hung and its file is unlinked, and no agent waits more than 10 minutes in all. Compiles and build scripts run under a held lease never wait on another, so holders cannot deadlock, and a waiter holds its cargo job slot, so it never asks cargo for more. `NANORUST_SINGLE_FLIGHT=0` turns it off. The decisions are `nanorust::flight`, which `nanorust-sim --check keys` drives with crashes, hangs, clock jumps and nested builds.

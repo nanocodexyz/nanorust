@@ -576,7 +576,7 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
                         _ => ("-".to_string(), "-"),
                     };
                     println!(
-                        "runtime repo={} profile={} spec={:?} compiler={} build_ms={:.1} median_ms={:.1} min_ms={:.1} hash={hash:016x} hash_match={hash_match} vs_llvm={vs_llvm} target_1_10x={target_status}",
+                        "runtime repo={} profile={} spec={:?} compiler={} build_ms={:.1} median_ms={:.1} min_ms={:.1} hash={hash:016x} hash_match={hash_match} vs_llvm={vs_llvm} target_1_10x={target_status} text_bytes={}",
                         repo.name,
                         profile.name(),
                         spec_label,
@@ -584,6 +584,7 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
                         build_us as f64 / 1000.0,
                         med_us as f64 / 1000.0,
                         min_us as f64 / 1000.0,
+                        measure::text_field(&binary),
                     );
                 }
                 rows.push(row);
