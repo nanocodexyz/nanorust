@@ -26,7 +26,7 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
-fn unique_local(taken: &FastMap<String, SymbolRef>, name: &str, module: usize) -> String {
+fn unique_local(taken: &FastMap<String, ()>, name: &str, module: usize) -> String {
     if !taken.contains_key(name) {
         return name.to_string();
     }
@@ -86,6 +86,19 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     let mut out = Module::new();
     let symbol_count: usize = modules.iter().map(|module| module.funcs.len() + module.datas.len()).sum();
     let mut names: FastMap<String, SymbolRef> = FastMap::with_capacity_and_hasher(symbol_count / 2, Default::default());
+    let mut taken: FastMap<String, ()> = FastMap::with_capacity_and_hasher(symbol_count, Default::default());
+    for module in &modules {
+        for function in &module.funcs {
+            if function.linkage != Linkage::Local {
+                taken.insert(function.name.clone(), ());
+            }
+        }
+        for data in &module.datas {
+            if data.linkage != Linkage::Local {
+                taken.insert(data.name.clone(), ());
+            }
+        }
+    }
     let func_total: usize = modules.iter().map(|m| m.funcs.len()).sum();
     let data_total: usize = modules.iter().map(|m| m.datas.len()).sum();
     let sig_total: usize = modules.iter().map(|m| m.sigs.len()).sum();
@@ -102,10 +115,10 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     for (module_index, module) in modules.iter_mut().enumerate() {
         for (index, function) in module.funcs.iter_mut().enumerate() {
             if function.linkage == Linkage::Local {
-                let name = if !names.contains_key(&function.name) {
+                let name = if !taken.contains_key(&function.name) {
                     std::mem::take(&mut function.name)
                 } else {
-                    unique_local(&names, &function.name, module_index)
+                    unique_local(&taken, &function.name, module_index)
                 };
                 let id = FuncId::new(out.funcs.len());
                 out.funcs.push(Function {
@@ -118,7 +131,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     cold: function.cold,
                     body: None,
                 });
-                names.insert(name, SymbolRef::Func(id));
+                taken.insert(name, ());
                 func_source.push(Some((module_index, index)));
                 func_map.push(id);
                 continue;
@@ -174,10 +187,10 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
         func_off.push(func_map.len());
         for (index, data) in module.datas.iter_mut().enumerate() {
             if data.linkage == Linkage::Local {
-                let name = if !names.contains_key(&data.name) {
+                let name = if !taken.contains_key(&data.name) {
                     std::mem::take(&mut data.name)
                 } else {
-                    unique_local(&names, &data.name, module_index)
+                    unique_local(&taken, &data.name, module_index)
                 };
                 let id = DataId::new(out.datas.len());
                 out.datas.push(Data {
@@ -190,7 +203,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     section: data.section.take(),
                     init: None,
                 });
-                names.insert(name, SymbolRef::Data(id));
+                taken.insert(name, ());
                 data_source.push(Some((module_index, index)));
                 data_map.push(id);
                 continue;
