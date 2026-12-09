@@ -1,7 +1,7 @@
 use crate::inst::{AluOp, BitCountOp, ShiftOp, UnaryOp as XUnary};
 use crate::lower::{
-    ArgLoc, Lower, Lowered, Vals, call_clobbers, classify_params_into, classify_returns, int_arg_regs_for, int_cond, int_width, op_width,
-    precision, swap_int_cond, unsupported,
+    ArgLoc, Lower, Lowered, Vals, call_clobbers, classify_params_into, classify_returns, int_cond, int_width, op_width, precision,
+    swap_int_cond, unsupported,
 };
 use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Width};
@@ -1159,7 +1159,7 @@ impl Lower<'_> {
             return unsupported("variadic preserve_none call");
         }
         let mut arg_locs = std::mem::take(&mut self.s.arg_locs);
-        let stack_bytes = match classify_params_into(int_arg_regs_for(sig.call_conv), &sig.params, &mut arg_locs) {
+        let stack_bytes = match classify_params_into(sig.call_conv, &sig.params, &mut arg_locs) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.s.arg_locs = arg_locs;
@@ -1442,7 +1442,7 @@ impl Lower<'_> {
             return Ok(false);
         }
         let mut arg_locs = std::mem::take(&mut self.s.arg_locs);
-        let stack_bytes = match classify_params_into(int_arg_regs_for(callee_sig.call_conv), &callee_sig.params, &mut arg_locs) {
+        let stack_bytes = match classify_params_into(callee_sig.call_conv, &callee_sig.params, &mut arg_locs) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.s.arg_locs = arg_locs;
@@ -1561,7 +1561,7 @@ impl Lower<'_> {
             return unsupported("tail call with mismatched return signature");
         }
         let mut arg_locs = std::mem::take(&mut self.s.arg_locs);
-        let callee_stack_bytes = match classify_params_into(int_arg_regs_for(callee_sig.call_conv), &callee_sig.params, &mut arg_locs) {
+        let callee_stack_bytes = match classify_params_into(callee_sig.call_conv, &callee_sig.params, &mut arg_locs) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.s.arg_locs = arg_locs;
@@ -1570,7 +1570,7 @@ impl Lower<'_> {
         };
         if callee_stack_bytes > 0 {
             let mut caller_locs = Vec::new();
-            let caller_stack_bytes = classify_params_into(int_arg_regs_for(self.sig.call_conv), &self.sig.params, &mut caller_locs)?;
+            let caller_stack_bytes = classify_params_into(self.sig.call_conv, &self.sig.params, &mut caller_locs)?;
             if callee_stack_bytes > caller_stack_bytes {
                 self.s.arg_locs = arg_locs;
                 return unsupported("tail call with more stack arguments than caller");

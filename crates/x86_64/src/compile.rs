@@ -3,7 +3,7 @@ use crate::encode::{Encoder, RelocKind};
 use crate::inst::Label;
 use crate::lower::{
     ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, callee_saved_for, classify_params, classify_returns,
-    int_arg_regs_for, unsupported,
+    unsupported,
 };
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
@@ -101,7 +101,7 @@ pub struct StencilRewire {
 
 fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, rewire: &StencilRewire) -> Lowered<()> {
     let sig = &module.func(id).sig;
-    let params = classify_params(int_arg_regs_for(sig.call_conv), &sig.params)?;
+    let params = classify_params(sig.call_conv, &sig.params)?;
     let mut map: Vec<(PReg, PReg)> = Vec::new();
     for (loc, pin) in params.locs.iter().zip(&rewire.inputs) {
         match *loc {

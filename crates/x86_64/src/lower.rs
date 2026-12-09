@@ -2,14 +2,18 @@ use crate::inst::{AluOp, Scale, ShiftOp, Symbol, SymbolAccess, UnaryOp as XUnary
 use crate::lower_inst::INLINE_UNROLL_BYTES_MAX;
 use crate::minst::{Amode, CallTarget, Extend, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Precision, Width};
+use nanorust_abi::x86_64 as abi;
 use nanorust_codegen::{MachFunction, PRegSet, Reg, RegClass, SmallList, VReg};
 use nanorust_ir::{
-    AbiParam, Block, Body, Callee, DataId, FuncId, Inst, InstData, IntCC, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value,
+    AbiParam, Block, Body, CallConv, Callee, DataId, FuncId, Inst, InstData, IntCC, Linkage, Module, Signature, SymbolRef, Type, Value,
     ValueDef, Visibility,
 };
 use nanorust_sim_core::{Canary, armed};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+
+pub use nanorust_abi::x86_64::XMM_COUNT;
+pub use nanorust_abi::{Lowered, Unsupported, unsupported};
 
 struct ScaledAddMatch {
     base: Value,
@@ -72,36 +76,6 @@ impl Hasher for FxHasher {
     }
 }
 
-pub const INT_ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
-pub const FLOAT_ARG_REGS: u8 = 8;
-pub const INT_RET_REGS: [Gpr; 2] = [Gpr::Rax, Gpr::Rdx];
-pub const FLOAT_RET_REGS: u8 = 2;
-pub const PRESERVE_NONE_INT_ARG_REGS: [Gpr; 12] = [
-    Gpr::R12,
-    Gpr::R13,
-    Gpr::R14,
-    Gpr::R15,
-    Gpr::Rdi,
-    Gpr::Rsi,
-    Gpr::Rdx,
-    Gpr::Rcx,
-    Gpr::R8,
-    Gpr::R9,
-    Gpr::R11,
-    Gpr::Rax,
-];
-pub const CALLER_SAVED_GPRS: [Gpr; 9] = [
-    Gpr::Rax,
-    Gpr::Rcx,
-    Gpr::Rdx,
-    Gpr::Rsi,
-    Gpr::Rdi,
-    Gpr::R8,
-    Gpr::R9,
-    Gpr::R10,
-    Gpr::R11,
-];
-pub const XMM_COUNT: u8 = 16;
 pub const BLOCK_NONE: u32 = u32::MAX;
 const INST_ABSORBED: u8 = 1 << 0;
 const INST_FOLDED_LOAD: u8 = 1 << 1;
@@ -109,7 +83,7 @@ const INST_SCALED_ADD: u8 = 1 << 2;
 const VAL_PLAN_OPERAND: u8 = 1 << 0;
 const VAL_ADDR_OVERFLOW: u8 = 1 << 1;
 pub(crate) const VAL_HOISTED: u8 = 1 << 2;
-pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 20;
+pub const FRAME_ALIGN_BYTES_MAX: u32 = nanorust_abi::FRAME_ALIGN_MAX_BYTES;
 pub const ADDRESS_FOLD_DEPTH_MAX: u32 = 4;
 pub const LOAD_FOLD_DISTANCE_MAX: usize = 16;
 pub const BLOCK_FORWARD_STEPS_MAX: u32 = 64;
@@ -122,17 +96,6 @@ pub struct AddressPlan {
     pub disp: i32,
     pub absorbed: [Option<Inst>; ADDRESS_ABSORBED_MAX],
     pub overflowed: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Unsupported {
-    pub what: String,
-}
-
-pub type Lowered<T> = Result<T, Unsupported>;
-
-pub fn unsupported<T>(what: impl Into<String>) -> Lowered<T> {
-    Err(Unsupported { what: what.into() })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -173,17 +136,7 @@ impl Vals {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ArgLoc {
-    Int(Gpr),
-    IntPair(Gpr, Gpr),
-    Float(u8),
-    Stack { offset: u32 },
-    StackPair { offset: u32 },
-    ByVal { offset: u32, size: u32 },
-    Vector(u8),
-    StackVector { offset: u32 },
-}
+pub type ArgLoc = nanorust_abi::x86_64::ArgLoc<Gpr>;
 
 pub const ABI_LOCS_INLINE: usize = 16;
 pub type ArgLocs = SmallList<ArgLoc, ABI_LOCS_INLINE>;
@@ -193,123 +146,20 @@ pub struct AbiLayout {
     pub stack_bytes: u32,
 }
 
-fn classify_params_with(int_regs: &[Gpr], params: &[AbiParam], mut push: impl FnMut(ArgLoc)) -> Lowered<u32> {
-    let mut next_int = 0usize;
-    let mut next_float = 0u8;
-    let mut stack: u32 = 0;
-    for param in params {
-        if let ParamKind::ByVal { size, align } = param.kind {
-            if align > FRAME_ALIGN_BYTES_MAX {
-                return unsupported(format!("byval parameter aligned to {align} bytes"));
-            }
-            stack = stack.next_multiple_of(align.max(8));
-            push(ArgLoc::ByVal { offset: stack, size });
-            stack += size.next_multiple_of(8);
-            continue;
-        }
-        if (param.kind == ParamKind::Vector || param.ty == Type::V128) && next_float >= FLOAT_ARG_REGS {
-            if param.ty == Type::V128 {
-                stack = stack.next_multiple_of(16);
-                push(ArgLoc::StackVector { offset: stack });
-                stack += 16;
-            } else if param.ty == Type::I128 {
-                stack = stack.next_multiple_of(16);
-                push(ArgLoc::StackPair { offset: stack });
-                stack += 16;
-            } else {
-                push(ArgLoc::Stack { offset: stack });
-                stack += 8;
-            }
-            continue;
-        }
-        if (param.kind == ParamKind::Vector || param.ty == Type::V128) && next_float < FLOAT_ARG_REGS {
-            next_float += 1;
-            push(ArgLoc::Vector(next_float - 1));
-            continue;
-        }
-        let loc = match param.ty {
-            Type::F32 | Type::F64 => {
-                if next_float < FLOAT_ARG_REGS {
-                    next_float += 1;
-                    ArgLoc::Float(next_float - 1)
-                } else {
-                    stack += 8;
-                    ArgLoc::Stack { offset: stack - 8 }
-                }
-            }
-            Type::I128 => {
-                if next_int + 2 <= int_regs.len() {
-                    next_int += 2;
-                    ArgLoc::IntPair(int_regs[next_int - 2], int_regs[next_int - 1])
-                } else {
-                    stack = stack.next_multiple_of(16) + 16;
-                    ArgLoc::StackPair { offset: stack - 16 }
-                }
-            }
-            _ => {
-                if next_int < int_regs.len() {
-                    next_int += 1;
-                    ArgLoc::Int(int_regs[next_int - 1])
-                } else {
-                    stack += 8;
-                    ArgLoc::Stack { offset: stack - 8 }
-                }
-            }
-        };
-        push(loc);
-    }
-    Ok(stack.next_multiple_of(16))
-}
-
-pub fn classify_params_into(int_regs: &[Gpr], params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
+pub fn classify_params_into(call_conv: CallConv, params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
     locs.clear();
-    classify_params_with(int_regs, params, |loc| locs.push(loc))
+    abi::classify_params(call_conv, params, Gpr::from_number, |loc| locs.push(loc))
 }
 
-pub fn classify_params(int_regs: &[Gpr], params: &[AbiParam]) -> Lowered<AbiLayout> {
+pub fn classify_params(call_conv: CallConv, params: &[AbiParam]) -> Lowered<AbiLayout> {
     let mut locs = ArgLocs::new(ArgLoc::Stack { offset: 0 });
-    let stack_bytes = classify_params_with(int_regs, params, |loc| locs.push(loc))?;
+    let stack_bytes = abi::classify_params(call_conv, params, Gpr::from_number, |loc| locs.push(loc))?;
     Ok(AbiLayout { locs, stack_bytes })
 }
 
 pub fn classify_returns(returns: &[AbiParam]) -> Lowered<ArgLocs> {
-    let mut next_int = 0usize;
-    let mut next_float = 0u8;
     let mut locs = ArgLocs::new(ArgLoc::Stack { offset: 0 });
-    for ret in returns {
-        if ret.kind == ParamKind::Vector || ret.ty == Type::V128 {
-            if next_float >= FLOAT_RET_REGS {
-                return unsupported("more than two vector or float return values");
-            }
-            next_float += 1;
-            locs.push(ArgLoc::Vector(next_float - 1));
-            continue;
-        }
-        let loc = match ret.ty {
-            Type::F32 | Type::F64 => {
-                if next_float >= FLOAT_RET_REGS {
-                    return unsupported("more than two float return values");
-                }
-                next_float += 1;
-                ArgLoc::Float(next_float - 1)
-            }
-            Type::I128 => {
-                if next_int != 0 {
-                    return unsupported("128-bit return after other integer returns");
-                }
-                next_int = 2;
-                ArgLoc::IntPair(Gpr::Rax, Gpr::Rdx)
-            }
-            _ => {
-                if next_int >= INT_RET_REGS.len() {
-                    return unsupported("more than two integer return values");
-                }
-                next_int += 1;
-                ArgLoc::Int(INT_RET_REGS[next_int - 1])
-            }
-        };
-        locs.push(loc);
-    }
+    abi::classify_returns(returns, Gpr::from_number, |loc| locs.push(loc))?;
     Ok(locs)
 }
 
@@ -369,9 +219,13 @@ pub fn swap_int_cond(cond: IntCC) -> IntCC {
 }
 
 pub fn caller_saved() -> PRegSet {
+    call_clobbers(CallConv::C)
+}
+
+pub fn call_clobbers(call_conv: CallConv) -> PRegSet {
     let mut set = PRegSet::EMPTY;
-    for gpr in CALLER_SAVED_GPRS {
-        set.insert(gpr_preg(gpr));
+    for number in abi::clobbered_gprs(call_conv) {
+        set.insert(gpr_preg(Gpr::from_number(number)));
     }
     for number in 0..XMM_COUNT {
         set.insert(xmm_preg(number));
@@ -379,36 +233,8 @@ pub fn caller_saved() -> PRegSet {
     set
 }
 
-pub fn int_arg_regs_for(call_conv: nanorust_ir::CallConv) -> &'static [Gpr] {
-    match call_conv {
-        nanorust_ir::CallConv::PreserveNone => &PRESERVE_NONE_INT_ARG_REGS,
-        _ => &INT_ARG_REGS,
-    }
-}
-
-pub fn call_clobbers(call_conv: nanorust_ir::CallConv) -> PRegSet {
-    match call_conv {
-        nanorust_ir::CallConv::PreserveNone => {
-            let mut set = caller_saved();
-            for &gpr in &crate::emit::CALLEE_SAVED {
-                if gpr != Gpr::Rbp {
-                    set.insert(gpr_preg(gpr));
-                }
-            }
-            set
-        }
-        _ => caller_saved(),
-    }
-}
-
-pub fn callee_saved_for(call_conv: nanorust_ir::CallConv) -> &'static [Gpr] {
-    match call_conv {
-        nanorust_ir::CallConv::PreserveNone => {
-            const PRESERVE_NONE_SAVED: [Gpr; 1] = [Gpr::Rbp];
-            &PRESERVE_NONE_SAVED
-        }
-        _ => &crate::emit::CALLEE_SAVED,
-    }
+pub fn callee_saved_for(call_conv: CallConv) -> &'static [u8] {
+    abi::callee_saved_gprs(call_conv)
 }
 
 #[derive(Clone, Copy)]
@@ -3355,7 +3181,7 @@ impl<'a> Lower<'a> {
     }
     fn lower_entry_params(&mut self, block: Block) -> Lowered<()> {
         let mut locs = std::mem::take(&mut self.s.arg_locs);
-        let result = classify_params_into(int_arg_regs_for(self.sig.call_conv), &self.sig.params, &mut locs);
+        let result = classify_params_into(self.sig.call_conv, &self.sig.params, &mut locs);
         if let Err(err) = result {
             self.s.arg_locs = locs;
             return Err(err);

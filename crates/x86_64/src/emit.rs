@@ -8,7 +8,6 @@ use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind
 use nanorust_object::unwind::{Cfi, X86_64_RBP};
 use nanorust_sim_core::{Canary, armed};
 
-pub const CALLEE_SAVED: [Gpr; 6] = [Gpr::Rbx, Gpr::Rbp, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 pub const SPILL_SLOT_BYTES: u32 = 16;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
@@ -5342,7 +5341,7 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
-        callee_saved: &[Gpr],
+        callee_saved: &[u8],
     ) -> Option<Frame> {
         let mut frame = Frame::default();
         let mut wide_slot = Vec::new();
@@ -5373,7 +5372,7 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
-        callee_saved: &[Gpr],
+        callee_saved: &[u8],
         scratch: &mut EmitScratch,
     ) -> bool {
         let mut wide_slot = std::mem::take(&mut scratch.wide_slot);
@@ -5402,11 +5401,11 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
-        callee_saved: &[Gpr],
+        callee_saved: &[u8],
         wide_slot: &mut Vec<bool>,
     ) -> bool {
         self.saved.clear();
-        for &gpr in callee_saved {
+        for gpr in callee_saved.iter().map(|&number| Gpr::from_number(number)) {
             if used.contains(crate::minst::gpr_preg(gpr)) {
                 self.saved.push(gpr);
             }
@@ -5500,11 +5499,11 @@ impl Frame {
         leaf: bool,
         stencil: bool,
         fast: bool,
-        callee_saved: &[Gpr],
+        callee_saved: &[u8],
         scratch: &mut EmitScratch,
     ) -> bool {
         self.saved.clear();
-        for &gpr in callee_saved {
+        for gpr in callee_saved.iter().map(|&number| Gpr::from_number(number)) {
             if used.contains(crate::minst::gpr_preg(gpr)) {
                 self.saved.push(gpr);
             }
@@ -5705,7 +5704,11 @@ impl Frame {
                     CALLEE_CANDS
                         .iter()
                         .copied()
-                        .find(|reg| callee_saved.contains(reg) && !used.contains(crate::minst::gpr_preg(*reg)) && !self.saved.contains(reg))
+                        .find(|reg| {
+                            callee_saved.contains(&reg.number())
+                                && !used.contains(crate::minst::gpr_preg(*reg))
+                                && !self.saved.contains(reg)
+                        })
                         .map(|reg| (reg, true))
                 }
             } else {
@@ -5821,7 +5824,7 @@ impl Frame {
                                     .iter()
                                     .copied()
                                     .find(|reg| {
-                                        callee_saved.contains(reg)
+                                        callee_saved.contains(&reg.number())
                                             && !used.contains(crate::minst::gpr_preg(*reg))
                                             && !self.saved.contains(reg)
                                     })
@@ -5896,7 +5899,7 @@ impl Frame {
                                                         .iter()
                                                         .copied()
                                                         .find(|reg| {
-                                                            callee_saved.contains(reg)
+                                                            callee_saved.contains(&reg.number())
                                                                 && !used.contains(crate::minst::gpr_preg(*reg))
                                                                 && !self.saved.contains(reg)
                                                         })

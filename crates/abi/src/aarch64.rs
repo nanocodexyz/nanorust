@@ -1,5 +1,4 @@
-use crate::emit::STACK_ALIGN_BYTES;
-use crate::lower::{Lowered, SLOT_ALIGN_MAX_BYTES, unsupported};
+use crate::{FRAME_ALIGN_MAX_BYTES, Lowered, STACK_ALIGN_BYTES, unsupported};
 use nanorust_ir::{AbiParam, CallConv, ParamKind, Type};
 
 pub const INT_ARG_REGS: u8 = 8;
@@ -9,6 +8,11 @@ pub const PRESERVE_NONE_INT_REGS: [u8; 24] = [
     20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 9, 15,
 ];
 pub const PRESERVE_NONE_NARROW_INT_REGS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+pub const CALLER_SAVED_INTS: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30];
+pub const CALLER_SAVED_FLOATS: [u8; 24] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+];
+pub const CALLEE_SAVED_FLOAT_LOW_HALVES: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Abi {
@@ -104,7 +108,7 @@ pub fn classify_params_for(
             continue;
         }
         if let ParamKind::ByVal { size, align } = param.kind {
-            if align > SLOT_ALIGN_MAX_BYTES {
+            if align > FRAME_ALIGN_MAX_BYTES {
                 return unsupported(format!("byval aligned to {align} bytes"));
             }
             let align = align.max(8);
@@ -186,7 +190,7 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
     let mut stack = 0u32;
     for param in params {
         if let ParamKind::ByVal { size, align } = param.kind {
-            if align > SLOT_ALIGN_MAX_BYTES {
+            if align > FRAME_ALIGN_MAX_BYTES {
                 return unsupported(format!("byval aligned to {align} bytes"));
             }
             let align = align.max(8);

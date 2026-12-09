@@ -1,33 +1,22 @@
-use crate::abi::{Abi, ArgLoc, classify_params_for, classify_returns_for};
+use crate::abi::{
+    Abi, ArgLoc, CALLEE_SAVED_FLOAT_LOW_HALVES, CALLER_SAVED_FLOATS, CALLER_SAVED_INTS, classify_params_for, classify_returns_for,
+};
 use crate::encode::{Sym, logical_immediate};
 use crate::inst::{AddOp, Addr, BitfieldOp, Extend, FpUnOp, IndexExtend, Inst, LogicImmOp, LogicOp, MemOp, MovOp, MulOp, Shift};
 use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, Ops, def, float_preg, float_reg, int_preg, int_reg, use_, v, x};
 use crate::regs::{Fp, Reg as Hw, Size};
+use nanorust_abi::FRAME_ALIGN_MAX_BYTES;
 use nanorust_codegen::{MachFunction, Operand, PRegSet, Reg, RegClass, VReg};
 use nanorust_ir::{
     Block, Body, CallConv, Callee, DataId, FuncId, Inst as IrInst, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value,
     ValueDef, Visibility,
 };
+
+pub use nanorust_abi::{Lowered, Unsupported, unsupported};
+
 type SymbolIds = nanorust_ir::FastMap<RelocTarget, u32>;
 
 pub const BLOCK_NONE: u32 = u32::MAX;
-pub const SLOT_ALIGN_MAX_BYTES: u32 = 1 << 20;
-pub const CALLER_SAVED_INTS: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30];
-pub const CALLER_SAVED_FLOATS: [u8; 24] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-];
-pub const CALLEE_SAVED_FLOAT_LOW_HALVES: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Unsupported {
-    pub what: String,
-}
-
-pub type Lowered<T> = Result<T, Unsupported>;
-
-pub fn unsupported<T>(what: impl Into<String>) -> Lowered<T> {
-    Err(Unsupported { what: what.into() })
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum RelocTarget {
@@ -387,7 +376,7 @@ impl<'a> Lower<'a> {
             }
         }
         for slot in &body.slots {
-            if slot.align > SLOT_ALIGN_MAX_BYTES {
+            if slot.align > FRAME_ALIGN_MAX_BYTES {
                 return unsupported(format!("stack slot aligned to {} bytes", slot.align));
             }
         }

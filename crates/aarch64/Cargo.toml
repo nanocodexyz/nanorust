@@ -12,3 +12,4 @@ nanorust-sim-core = { path = "../sim-core" }
 nanorust-object = { path = "../object" }
 nanorust-codegen = { path = "../codegen" }
 nanorust-ir = { path = "../ir" }
+nanorust-abi = { path = "../abi" }

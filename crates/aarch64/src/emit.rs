@@ -7,13 +7,13 @@ use crate::inst::{
 use crate::minst::{CallTarget, MInst, PAIR_LOOP_REGS, PairLoopOp, RmwKind};
 use crate::regmap::map_regs;
 use crate::regs::{Cond, Reg as Hw, Size};
+use nanorust_abi::STACK_ALIGN_BYTES;
 use nanorust_codegen::{Allocation, Edit, Location, MachFunction, PReg, PRegSet, RegClass};
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::Cfi;
 
 pub const SPILL_SLOT_BYTES: u32 = 8;
 pub const VECTOR_SPILL_SLOT_BYTES: u32 = 16;
-pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 24;
 pub const SPILL_AREA_MAX_BYTES: u32 = 32760;
 pub const EMIT_SCRATCH: u8 = 16;

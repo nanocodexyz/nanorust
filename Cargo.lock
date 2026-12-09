@@ -17,9 +17,18 @@ dependencies = [
 name = "nanorust-aarch64"
 version = "0.1.0"
 dependencies = [
+ "nanorust-abi",
  "nanorust-codegen",
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-sim-core",
+]
+
+[[package]]
+name = "nanorust-abi"
+version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
  "nanorust-sim-core",
 ]
 
@@ -272,6 +281,7 @@ dependencies = [
 name = "nanorust-x86-64"
 version = "0.1.0"
 dependencies = [
+ "nanorust-abi",
  "nanorust-codegen",
  "nanorust-ir",
  "nanorust-object",
