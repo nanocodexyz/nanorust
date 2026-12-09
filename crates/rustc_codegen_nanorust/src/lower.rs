@@ -2205,8 +2205,8 @@ pub struct StackSlotPlan {
     pub shared: Vec<(u64, u64)>,
 }
 
-const SLOT_COALESCE_MIN_BYTES: u64 = 64;
-const SLOT_COLOR_MIN_BYTES: u64 = 1024;
+const SLOT_COALESCE_MIN_BYTES: u64 = 16;
+const SLOT_COLOR_MIN_BYTES: u64 = 16;
 const SLOT_CANDIDATES_MAX: usize = 256;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

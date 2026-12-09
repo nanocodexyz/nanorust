@@ -12,6 +12,7 @@ mod inline;
 mod ipcp;
 mod licm;
 mod memcmp;
+mod slotcolor;
 mod sroa;
 mod unroll;
 mod util;
@@ -297,6 +298,11 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
+    if sroa::forward_slot_copies(module, body, noalias) {
+        dirty = true;
+        step(module, body, Pass::Gvn, observer, noalias);
+        step(module, body, Pass::Fold, observer, noalias);
+    }
     dirty |= dse::run(module, body, noalias, nounwind);
     let dce1 = step(module, body, Pass::Dce, observer, noalias);
     dirty |= dce1;
@@ -408,7 +414,21 @@ fn late(
     readonly: &[bool],
     nocapture: &[u64],
 ) {
-    if inline::is_stub(body) || !branchy(body) {
+    if inline::is_stub(body) {
+        return;
+    }
+    if !branchy(body) {
+        let mut single_changed = sroa::forward_slot_copies(module, body, noalias);
+        if single_changed {
+            dse::run(module, body, noalias, nounwind);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+        }
+        if slotcolor::run(body, nocapture) {
+            single_changed = true;
+        }
+        if single_changed {
+            step_ro(module, body, Pass::Compact, observer, noalias, readonly);
+        }
         return;
     }
     let mut changed = step_ro(module, body, Pass::Cond, observer, noalias, readonly);
@@ -471,13 +491,18 @@ fn late(
             }
         }
     }
-    if changed {
+    let fwd_changed = if !changed && !body.slots.is_empty() {
+        sroa::forward_slot_copies(module, body, noalias) | sroa::elide_slot_sret_copies(module, func, body)
+    } else {
+        false
+    };
+    if changed || fwd_changed {
         step_ro(module, body, Pass::Fold, observer, noalias, readonly);
         if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
         }
-        if sroa::forward_slot_copies(body) | sroa::elide_slot_sret_copies(module, func, body) {
-            sroa::forward_slot_copies(body);
+        if sroa::forward_slot_copies(module, body, noalias) | sroa::elide_slot_sret_copies(module, func, body) {
+            sroa::forward_slot_copies(module, body, noalias);
         }
         dse::run(module, body, noalias, nounwind);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
@@ -504,7 +529,14 @@ fn late(
         cfgopt::repair_invoke_normal_edges(body);
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
+    let mut post_changed = false;
+    if slotcolor::run(body, nocapture) {
+        post_changed = true;
+    }
     if branchy(body) && cfgopt::sink_constants(body) {
+        post_changed = true;
+    }
+    if post_changed {
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
 }

@@ -491,7 +491,7 @@ fn escapes_with_owners(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, Block))
     escapes_with_owners_nc(body, cfg, &[], seen, &mut |_, _| {})
 }
 
-fn escapes_with_owners_nc(
+pub(crate) fn escapes_with_owners_nc(
     body: &Body,
     cfg: &Cfg,
     nocapture: &[u64],

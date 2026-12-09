@@ -1,0 +1,77 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%t.nir" "%t.x86.o"
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%t.nir" "%t.a64.o"
+
+func f0 "opaque_use" import default c (ptr) -> (i64)
+func f1 "local_nocapture" local default c (ptr) -> (i64) inline_never {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    return v1
+}
+
+; CHECK-LABEL: func f2 "disjoint_branches_share_escaped_slots"
+; CHECK: ss0 = slot 131072 align 16
+; CHECK-NOT: ss1 = slot
+func f2 "disjoint_branches_share_escaped_slots" export default c (i8) -> (i64) {
+    ss0 = slot 131072 align 8
+    ss1 = slot 131072 align 16
+block0(v0: i8):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    brif v0, block1, block2
+block1:
+    v3 = call f0(v1)
+    return v3
+block2:
+    v4 = call f0(v2)
+    return v4
+}
+
+; CHECK-LABEL: func f3 "sequential_nocapture_slots_share"
+; CHECK: ss0 = slot 131072 align 16
+; CHECK-NOT: ss1 = slot
+func f3 "sequential_nocapture_slots_share" export default c (i64) -> (i64) {
+    ss0 = slot 131072 align 8
+    ss1 = slot 65536 align 16
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    store v0, [v1 + 0] align 8
+    v3 = call f1(v1)
+    store v3, [v2 + 0] align 8
+    v4 = call f1(v2)
+    return v4
+}
+
+; CHECK-LABEL: func f4 "overlapping_slots_stay_separate"
+; CHECK: ss0 = slot 131072 align 8
+; CHECK: ss1 = slot 131072 align 8
+func f4 "overlapping_slots_stay_separate" export default c (i64, i64) -> (i64) {
+    ss0 = slot 131072 align 8
+    ss1 = slot 131072 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = stack_addr ss1 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v3 + 0] align 8
+    v4 = call f1(v2)
+    v5 = call f1(v3)
+    v6 = iadd.i64 v4, v5
+    return v6
+}
+
+; CHECK-LABEL: func f5 "sequential_escaped_slots_stay_separate"
+; CHECK: ss0 = slot 131072 align 8
+; CHECK: ss1 = slot 131072 align 8
+func f5 "sequential_escaped_slots_stay_separate" export default c () -> (i64) {
+    ss0 = slot 131072 align 8
+    ss1 = slot 131072 align 8
+block0:
+    v0 = stack_addr ss0 + 0
+    v1 = stack_addr ss1 + 0
+    v2 = call f0(v0)
+    v3 = call f0(v1)
+    v4 = iadd.i64 v2, v3
+    return v4
+}
