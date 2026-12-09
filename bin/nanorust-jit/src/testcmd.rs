@@ -158,10 +158,13 @@ fn is_shared_lib_path(path: &Path) -> bool {
     if path.is_dir() {
         return false;
     }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && (name.ends_with(".so") || name.contains(".so."))
-    {
-        return true;
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name.ends_with(".so") || name.contains(".so.") {
+            return true;
+        }
+        if name.ends_with(".o") || name.ends_with(".rlib") || name.ends_with(".a") || name.ends_with(".nir") || name.ends_with(".nirb") {
+            return false;
+        }
     }
     let mut header = [0u8; 20];
     if let Ok(mut file) = File::open(path)
@@ -356,11 +359,7 @@ fn run_labeled_slices_with_index(
             let case = &suite.tests()[idx];
             cache.record(case, outcome.passed);
             if !cache.has_reach(&case.name) {
-                cache.record_reach(
-                    &case.name,
-                    suite.reached_symbols_for(idx).to_vec(),
-                    suite.reached_inputs_for(idx).to_vec(),
-                );
+                cache.record_reach_sorted(&case.name, suite.reached_symbols_for(idx), suite.reached_inputs_for(idx));
             }
             outcomes.push(outcome);
         }
@@ -690,7 +689,11 @@ fn cmd_test_inner(args: &[String], cargo_mode: bool) -> Result<(), String> {
         emit_report(&report, &options);
         return Ok(());
     }
-    let mut cache = cache_path.as_deref().map(HashCache::load).unwrap_or_default();
+    let need_reach = !options.changed_inputs.is_empty() || !options.changed_symbols.is_empty();
+    let mut cache = cache_path
+        .as_deref()
+        .map(|p| HashCache::load_for_run(p, need_reach))
+        .unwrap_or_default();
     if !options.run_all
         && !options.list_only
         && !options.ignored_only

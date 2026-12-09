@@ -191,7 +191,7 @@ impl<'a> ParsedRef<'a> {
                 } else {
                     let start = s.name_off as usize;
                     let end = start + s.name_len as usize;
-                    strtab.get(start..end).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("")
+                    unsafe { std::str::from_utf8_unchecked(strtab.get_unchecked(start..end)) }
                 };
                 Some(ParsedSymbol {
                     name,

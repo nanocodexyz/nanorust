@@ -1,4 +1,5 @@
 pub mod a64;
+mod fast_x86;
 mod stencil;
 mod stencil_vec;
 
@@ -479,6 +480,7 @@ struct Emitter {
     edge_arg_param: Vec<(Value, Value)>,
     zf_slot: Option<(i32, u8)>,
     rcx_imm: Option<u64>,
+    fast_leaf: fast_x86::FastLeafState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -599,6 +601,7 @@ impl Emitter {
             edge_arg_param: Vec::new(),
             zf_slot: None,
             rcx_imm: None,
+            fast_leaf: fast_x86::FastLeafState::new(),
         }
     }
 
@@ -1199,7 +1202,23 @@ impl Emitter {
         } else if matches!(shape, Shape::HomeLoadSibBin0 | Shape::HomeLoadSibBin) {
             self.zf_slot = Some((home_disp(a / 5), 3));
         }
-        let baked = stencil::shared_get(self.frameless && !self.rbp_slots, shape, a, b, variant);
+        let use_rsp = self.frameless && !self.rbp_slots;
+        if fast_x86::try_emit_hot_shape(
+            &mut self.code,
+            &mut self.relocs,
+            use_rsp,
+            shape,
+            a,
+            b,
+            variant,
+            disps,
+            imm,
+            target,
+            extra,
+        ) {
+            return;
+        }
+        let baked = stencil::shared_get(use_rsp, shape, a, b, variant);
         let base = self.code.len();
         self.code.extend_from_slice(baked.bytes());
         let holes = baked.holes();
@@ -3774,17 +3793,29 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     let Some(body) = &function.body else {
         return unsupported("function without a body");
     };
+    let canary = nanorust_sim_core::armed_canary();
+    if canary == nanorust_sim_core::Canary::None && fast_x86::try_compile_fast_leaf(&mut e.fast_leaf, &mut e.code, body, &function.sig) {
+        e.frameless = true;
+        e.relocs.clear();
+        e.calls.clear();
+        e.pads.clear();
+        return Ok(());
+    }
     signature_supported(&function.sig)?;
     let mut has_alias = false;
+    let mut has_wide = false;
     for value in &body.values {
         if !value_supported(value.ty) {
             return unsupported("a value wider than 64 bits");
+        }
+        if is_wide(value.ty) {
+            has_wide = true;
         }
         if matches!(value.def, ValueDef::Alias(_)) {
             has_alias = true;
         }
     }
-    e.const_canary = i64::from(nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateConstOffByOne));
+    e.const_canary = i64::from(canary == nanorust_sim_core::Canary::TemplateConstOffByOne);
     e.serial = e.serial.wrapping_add(1).max(1);
     if e.defs.len() < body.values.len() {
         e.defs.resize(body.values.len(), Def::None);
@@ -4371,7 +4402,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     if e.dies.len() < pos as usize + 2 {
         e.dies.resize(pos as usize + 2, 0);
     }
-    let careless = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateKeepIgnoresUses);
+    let careless = canary == nanorust_sim_core::Canary::TemplateKeepIgnoresUses;
     e.careless = careless;
     let mut hoisted_insts: [(Inst, Value); 4] = [(Inst(0), Value(0)); 4];
     let mut hoisted_count = 0usize;
@@ -4384,7 +4415,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         && !careless
         && body.layout.len() >= 2
         && e.block_has_pred_stamps[entry_block.index()] != serial
-        && body.values.iter().all(|v| !is_wide(v.ty))
+        && !has_wide
     {
         if e.block_pos.len() < body.blocks.len() {
             e.block_pos.resize(body.blocks.len(), u32::MAX);
@@ -4517,7 +4548,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
         }
     }
-    let early = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateSlotEarlyReuse);
+    let early = canary == nanorust_sim_core::Canary::TemplateSlotEarlyReuse;
     let mut locals_max = 0i32;
     let mut globals = 0i32;
     for window in 0..e.starts.len() - 1 {
@@ -4562,16 +4593,20 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.dies[cursor as usize..stop as usize].fill(0);
         locals_max = locals_max.max(locals);
     }
-    for value in &e.order {
-        if e.shared[value.index()] == serial && e.def_stamps[value.index()] == serial {
-            globals += 1;
-            slots[value.index()] = globals;
+    if body.layout.len() > 1 {
+        for value in &e.order {
+            if e.shared[value.index()] == serial && e.def_stamps[value.index()] == serial {
+                globals += 1;
+                slots[value.index()] = globals;
+            }
         }
     }
-    for value in &e.order {
-        let slot = &mut slots[value.index()];
-        if *slot > 0 {
-            *slot = -8 * (locals_max + *slot);
+    if globals > 0 {
+        for value in &e.order {
+            let slot = &mut slots[value.index()];
+            if *slot > 0 {
+                *slot = -8 * (locals_max + *slot);
+            }
         }
     }
     let count = locals_max + globals;
@@ -4583,7 +4618,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             return Err(err);
         }
     };
-    e.rbp_slots = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateRedZoneRbpSlots);
+    e.rbp_slots = canary == nanorust_sim_core::Canary::TemplateRedZoneRbpSlots;
     e.frameless = !calls && frame.bytes <= RED_ZONE_BYTES && body.slots.iter().all(|slot| slot.align <= 8);
     for &(value, stack, offset) in &e.stacks {
         e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
@@ -4893,13 +4928,12 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         slots,
     };
     e.code.clear();
-    e.code.reserve(inst_count.saturating_mul(16));
+    e.code.reserve(inst_count.saturating_mul(16).max(128));
     e.relocs.clear();
     e.fixups.clear();
     e.calls.clear();
     e.pads.clear();
     e.pad_offsets.clear();
-    e.code.reserve(body.insts.len().saturating_mul(16).max(128));
     e.block_offsets.clear();
     e.block_offsets.resize(body.blocks.len(), u32::MAX);
     e.outgoing = 0;
@@ -4928,7 +4962,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     let incoming = if e.frameless { 8 } else { 16 };
     let mut locs = std::mem::take(&mut e.locs);
     classify(&function.sig.params, INT_ARG_REGS, FLOAT_ARG_REGS, &mut locs);
-    let can_pin_params = clean_leaf && !calls && sret.is_none() && !e.rbp_slots && body.values.iter().all(|v| !is_wide(v.ty));
+    let can_pin_params = clean_leaf && !calls && sret.is_none() && !e.rbp_slots && !has_wide;
     for (param, loc) in params.iter().zip(&locs) {
         let dst = f.slot(*param);
         match *loc {
@@ -5006,7 +5040,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 index += 1;
                 continue;
             }
-            if index + 1 < insts.len()
+            if e.home_count > 0
+                && index + 1 < insts.len()
                 && !(hoisted_count > 0 && e.hoisted_stamps[insts[index + 1].index()] == serial)
                 && f.try_fuse_load_bin(e, *inst, insts[index + 1], serial)
             {

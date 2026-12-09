@@ -1887,9 +1887,6 @@ impl Engine {
             }
             state.arena.commit_code(stubs_res)?;
         }
-        if config.auto_tier_up_threshold.is_some_and(|v| v > 0) {
-            let _ = global_tier_worker();
-        }
         Ok(engine)
     }
 

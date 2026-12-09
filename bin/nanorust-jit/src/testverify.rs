@@ -1358,8 +1358,234 @@ QUIT
         },
     )?;
 
+    let ws_core_dir = dir.join("ws_core_objs");
+    let ws_app_dir = dir.join("ws_app_objs");
+    fs::create_dir_all(&ws_core_dir).map_err(|e| format!("mkdir ws_core: {e}"))?;
+    fs::create_dir_all(&ws_app_dir).map_err(|e| format!("mkdir ws_app: {e}"))?;
+    let ws_core_rs = dir.join("ws_core.rs");
+    let ws_core_src = r#"
+pub fn core_compute(x: i64) -> i64 {
+    x.wrapping_mul(3).wrapping_add(7)
+}
+
+pub fn core_boom() -> ! {
+    panic!("ws_core_boom_payload");
+}
+
+#[test]
+fn smoke() {
+    assert_eq!(core_compute(5), 22);
+}
+
+#[test]
+#[should_panic(expected = "ws_core_boom_payload")]
+fn core_panic_expected() {
+    core_boom();
+}
+
+#[test]
+#[ignore = "ws_core_deferred"]
+fn core_ignored() {
+    panic!("must not run");
+}
+"#;
+    fs::write(&ws_core_rs, ws_core_src).map_err(|e| format!("write ws_core.rs: {e}"))?;
+    let ws_core_rlib = dir.join("libws_core.rlib");
+    let build_core_lib = Command::new(&toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "ws_core",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "prefer-dynamic",
+            "-C",
+            "debuginfo=0",
+            "-o",
+        ])
+        .arg(&ws_core_rlib)
+        .arg(&ws_core_rs)
+        .output()
+        .map_err(|e| format!("rustc ws_core rlib: {e}"))?;
+    if !build_core_lib.status.success() {
+        return Err(format!(
+            "rustc ws_core rlib failed: {}",
+            String::from_utf8_lossy(&build_core_lib.stderr)
+        ));
+    }
+    let build_core_tests = Command::new(&toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "ws_core",
+            "--test",
+            "-C",
+            "prefer-dynamic",
+            "--emit=obj",
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=2",
+            "--out-dir",
+        ])
+        .arg(&ws_core_dir)
+        .arg(&ws_core_rs)
+        .output()
+        .map_err(|e| format!("rustc ws_core test objs: {e}"))?;
+    if !build_core_tests.status.success() {
+        return Err(format!(
+            "rustc ws_core test objs failed: {}",
+            String::from_utf8_lossy(&build_core_tests.stderr)
+        ));
+    }
+    let ws_app_rs = dir.join("ws_app.rs");
+    let ws_app_src = r#"
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct DropFlag<'a>(&'a AtomicUsize);
+impl Drop for DropFlag<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn smoke() {
+    assert_eq!(ws_core::core_compute(10), 37);
+}
+
+#[test]
+fn app_calls_core() -> Result<(), String> {
+    if ws_core::core_compute(11) == 40 {
+        Ok(())
+    } else {
+        Err("mismatch".to_string())
+    }
+}
+
+#[test]
+#[should_panic(expected = "ws_core_boom_payload")]
+fn app_cross_crate_panic_drop() {
+    let hits = AtomicUsize::new(0);
+    let _guard = DropFlag(&hits);
+    ws_core::core_boom();
+}
+
+#[test]
+#[ignore]
+fn app_ignored() {
+    panic!("must not run");
+}
+"#;
+    fs::write(&ws_app_rs, ws_app_src).map_err(|e| format!("write ws_app.rs: {e}"))?;
+    let build_app_tests = Command::new(&toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "ws_app",
+            "--test",
+            "-C",
+            "prefer-dynamic",
+            "--emit=obj",
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=2",
+            "--extern",
+            &format!("ws_core={}", ws_core_rlib.display()),
+            "--out-dir",
+        ])
+        .arg(&ws_app_dir)
+        .arg(&ws_app_rs)
+        .output()
+        .map_err(|e| format!("rustc ws_app test objs: {e}"))?;
+    if !build_app_tests.status.success() {
+        return Err(format!(
+            "rustc ws_app test objs failed: {}",
+            String::from_utf8_lossy(&build_app_tests.stderr)
+        ));
+    }
+    let ws_cache = dir.join("ws.cache");
+    let ws_idx = dir.join("ws.idx");
+    let ws_run1 = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&ws_core_dir)
+        .arg(&ws_app_dir)
+        .arg(&ws_core_rlib)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--cache"])
+        .arg(&ws_cache)
+        .args(["--index-cache"])
+        .arg(&ws_idx)
+        .output()
+        .map_err(|e| format!("run-tests workspace 1: {e}"))?;
+    if !ws_run1.status.success() {
+        return Err(format!(
+            "run-tests workspace 1 failed:
+stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&ws_run1.stdout),
+            String::from_utf8_lossy(&ws_run1.stderr)
+        ));
+    }
+    let ws_out1 = String::from_utf8_lossy(&ws_run1.stdout);
+    expect(ws_out1.contains("running 7 tests"), || {
+        format!(
+            "workspace missing running 7 tests:
+{ws_out1}"
+        )
+    })?;
+    expect(
+        ws_out1.contains("test ws_core::smoke ... ok")
+            && ws_out1.contains("test ws_app::smoke ... ok")
+            && ws_out1.contains("test app_calls_core ... ok")
+            && ws_out1.contains("test app_cross_crate_panic_drop ... ok")
+            && ws_out1.contains("test core_panic_expected ... ok")
+            && ws_out1.contains("test core_ignored ... ignored")
+            && ws_out1.contains("test app_ignored ... ignored")
+            && ws_out1.contains("test result: ok. 5 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out;"),
+        || {
+            format!(
+                "unexpected workspace run-tests output:
+{ws_out1}"
+            )
+        },
+    )?;
+    let ws_run2 = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&ws_core_dir)
+        .arg(&ws_app_dir)
+        .arg(&ws_core_rlib)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--cache"])
+        .arg(&ws_cache)
+        .args(["--index-cache"])
+        .arg(&ws_idx)
+        .args(["--json"])
+        .output()
+        .map_err(|e| format!("run-tests workspace 2: {e}"))?;
+    if !ws_run2.status.success() {
+        return Err(format!(
+            "run-tests workspace 2 failed: {}",
+            String::from_utf8_lossy(&ws_run2.stderr)
+        ));
+    }
+    let ws_out2 = String::from_utf8_lossy(&ws_run2.stdout);
+    expect(ws_out2.contains(r#""selected":0"#) && ws_out2.contains(r#""skipped":5"#), || {
+        format!("workspace warm run did not skip cached tests: {ws_out2}")
+    })?;
+
     Ok(format!(
-        "JIT_REAL_CRATE_OK mcgu_tests=7 warm_cli_ms={warm_ms:.2} dep_idx_syms={} dep_idx_cold_ms={idx_cold_ms:.2} dep_idx_warm_ms={idx_warm_ms:.3} worker=ok strict_mode=ok",
+        "JIT_REAL_CRATE_OK mcgu_tests=7 ws_tests=7 warm_cli_ms={warm_ms:.2} dep_idx_syms={} dep_idx_cold_ms={idx_cold_ms:.2} dep_idx_warm_ms={idx_warm_ms:.3} worker=ok strict_mode=ok",
         idx_warm.stats().indexed_symbols
     ))
 }

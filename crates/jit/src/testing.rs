@@ -108,6 +108,7 @@ pub struct HashCache {
     inputs: BTreeMap<String, (u64, u64)>,
     reach_symbols: BTreeMap<String, Vec<String>>,
     reach_inputs: BTreeMap<String, Vec<String>>,
+    raw_reach: String,
 }
 
 impl HashCache {
@@ -130,6 +131,7 @@ impl HashCache {
                 inputs: BTreeMap::new(),
                 reach_symbols: BTreeMap::new(),
                 reach_inputs: BTreeMap::new(),
+                raw_reach: String::new(),
             };
         }
         if header != CACHE_HEADER_V2 {
@@ -169,12 +171,83 @@ impl HashCache {
             inputs,
             reach_symbols,
             reach_inputs,
+            raw_reach: String::new(),
+        }
+    }
+
+    fn parse_with_reach_mode(text: &str, parse_reach: bool) -> HashCache {
+        if parse_reach {
+            return HashCache::parse(text);
+        }
+        let Some(first_nl) = text.find('\n') else {
+            return HashCache::default();
+        };
+        let header = text[..first_nl].trim_end_matches('\r');
+        if header == CACHE_HEADER {
+            return HashCache::parse(text);
+        }
+        if header != CACHE_HEADER_V2 {
+            return HashCache::default();
+        }
+        let mut entries = BTreeMap::new();
+        let mut inputs = BTreeMap::new();
+        let mut raw_reach = String::new();
+        let mut pos = first_nl + 1;
+        while pos < text.len() {
+            let rest_all = &text[pos..];
+            if rest_all.starts_with("R ") || rest_all.starts_with("U ") {
+                raw_reach.push_str(rest_all);
+                break;
+            }
+            let line_end = rest_all.find('\n').map_or(text.len(), |n| pos + n);
+            let line = text[pos..line_end].trim_end_matches('\r');
+            if let Some(rest) = line.strip_prefix("T ") {
+                let mut parts = rest.splitn(3, ' ');
+                if let (Some(hash), Some(verdict), Some(name)) = (parts.next(), parts.next(), parts.next()) {
+                    entries.insert(name.to_string(), (hash.to_string(), verdict == "pass"));
+                }
+            } else if let Some(rest) = line.strip_prefix("I ") {
+                let mut parts = rest.splitn(3, ' ');
+                if let (Some(size_s), Some(mtime_s), Some(path)) = (parts.next(), parts.next(), parts.next())
+                    && let (Ok(size), Ok(mtime)) = (size_s.parse::<u64>(), mtime_s.parse::<u64>())
+                {
+                    inputs.insert(path.to_string(), (size, mtime));
+                }
+            }
+            pos = if line_end < text.len() { line_end + 1 } else { text.len() };
+        }
+        HashCache {
+            entries,
+            inputs,
+            reach_symbols: BTreeMap::new(),
+            reach_inputs: BTreeMap::new(),
+            raw_reach,
+        }
+    }
+
+    fn materialize_raw_reach(&mut self) {
+        if self.raw_reach.is_empty() {
+            return;
+        }
+        let raw = std::mem::take(&mut self.raw_reach);
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("R ") {
+                if let Some((name, list)) = rest.split_once('\t') {
+                    let syms: Vec<String> = list.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+                    self.reach_symbols.entry(name.to_string()).or_insert(syms);
+                }
+            } else if let Some(rest) = line.strip_prefix("U ")
+                && let Some((name, list)) = rest.split_once('\t')
+            {
+                let ins: Vec<String> = list.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+                self.reach_inputs.entry(name.to_string()).or_insert(ins);
+            }
         }
     }
 
     pub fn render(&self) -> String {
         use std::fmt::Write as _;
-        let mut out = String::with_capacity(128 + self.entries.len() * 160);
+        let mut out = String::with_capacity(128 + self.entries.len() * 160 + self.raw_reach.len());
         out.push_str(CACHE_HEADER_V2);
         out.push('\n');
         for (path, &(size, mtime)) in &self.inputs {
@@ -211,14 +284,33 @@ impl HashCache {
             }
             out.push('\n');
         }
+        if !self.raw_reach.is_empty() {
+            out.push_str(&self.raw_reach);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
         out
     }
 
     pub fn check_unchanged_file(path: &Path, stamps: &BTreeMap<String, (u64, u64)>, filter: Option<&str>) -> Option<(usize, usize)> {
+        use std::io::Read as _;
         if stamps.is_empty() {
             return None;
         }
-        let text = std::fs::read_to_string(path).ok()?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut stack_buf = [0u8; 16384];
+        let n = file.read(&mut stack_buf).ok()?;
+        let owned;
+        let text = if n < stack_buf.len() || stack_buf[..n].windows(3).any(|w| w == b"\nR " || w == b"\nU ") {
+            std::str::from_utf8(&stack_buf[..n]).ok()?
+        } else {
+            let mut full = Vec::with_capacity(n * 2);
+            full.extend_from_slice(&stack_buf[..n]);
+            file.read_to_end(&mut full).ok()?;
+            owned = String::from_utf8(full).ok()?;
+            owned.as_str()
+        };
         let mut lines = text.lines();
         if lines.next()? != CACHE_HEADER_V2 {
             return None;
@@ -269,6 +361,12 @@ impl HashCache {
             .unwrap_or_default()
     }
 
+    pub fn load_for_run(path: &Path, parse_reach: bool) -> HashCache {
+        std::fs::read_to_string(path)
+            .map(|text| HashCache::parse_with_reach_mode(&text, parse_reach))
+            .unwrap_or_default()
+    }
+
     pub fn store(&self, path: &Path) -> io::Result<()> {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
@@ -304,7 +402,8 @@ impl HashCache {
     }
 
     pub fn has_reach(&self, name: &str) -> bool {
-        self.reach_symbols.contains_key(name) && self.reach_inputs.contains_key(name)
+        (!self.raw_reach.is_empty() && self.entries.contains_key(name))
+            || (self.reach_symbols.contains_key(name) && self.reach_inputs.contains_key(name))
     }
 
     pub fn retain_tests(&mut self, cases: &[TestCase]) {
@@ -315,6 +414,7 @@ impl HashCache {
         {
             return;
         }
+        self.materialize_raw_reach();
         let names: BTreeSet<&str> = cases.iter().map(|case| case.name.as_str()).collect();
         self.entries.retain(|name, _| names.contains(name.as_str()));
         self.reach_symbols.retain(|name, _| names.contains(name.as_str()));
@@ -1533,6 +1633,76 @@ pub struct ElfTestSuite<'a> {
     reached_inputs: OnceCell<Vec<Vec<String>>>,
 }
 
+fn extract_rust_crate_prefix(sym: &str) -> Option<&str> {
+    if let Some(rest) = sym.strip_prefix("_ZN") {
+        let bytes = rest.as_bytes();
+        let mut len = 0usize;
+        let mut digits = 0usize;
+        while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+            len = len.saturating_mul(10).saturating_add((bytes[digits] - b'0') as usize);
+            digits += 1;
+        }
+        if digits > 0 && len > 0 && digits + len <= bytes.len() {
+            return std::str::from_utf8(&bytes[digits..digits + len]).ok();
+        }
+    }
+    if let Some(rest) = sym.strip_prefix("_R") {
+        let bytes = rest.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if bytes[pos] == b'C' {
+                pos += 1;
+                if pos < bytes.len() && bytes[pos] == b's' {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != b'_' {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() {
+                        pos += 1;
+                    }
+                }
+                let mut len = 0usize;
+                let mut digits = 0usize;
+                while pos + digits < bytes.len() && bytes[pos + digits].is_ascii_digit() {
+                    len = len.saturating_mul(10).saturating_add((bytes[pos + digits] - b'0') as usize);
+                    digits += 1;
+                }
+                if digits > 0 && len > 0 && pos + digits + len <= bytes.len() {
+                    return std::str::from_utf8(&bytes[pos + digits..pos + digits + len]).ok();
+                }
+            }
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn disambiguate_rustc_test_names(tests: &mut [DiscoveredRustcTest], unit_labels: &[String]) {
+    let mut i = 0usize;
+    while i < tests.len() {
+        let mut j = i + 1;
+        while j < tests.len() && tests[j].name == tests[i].name {
+            j += 1;
+        }
+        if j - i > 1 {
+            for item in &mut tests[i..j] {
+                let prefix = extract_rust_crate_prefix(&item.sym_name)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        unit_labels
+                            .get(item.node.0 as usize)
+                            .and_then(|l| Path::new(l).file_stem().and_then(|s| s.to_str()))
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| format!("unit{}", item.node.0));
+                item.name = format!("{prefix}::{}", item.name);
+            }
+        }
+        i = j;
+    }
+}
+
 fn demangle_rust_leaf(sym: &str) -> String {
     if let Some(rest) = sym.strip_prefix("_ZN") {
         let mut bytes = rest.as_bytes();
@@ -1956,7 +2126,9 @@ impl<'a> ElfTestSuite<'a> {
 
         if !rustc_tests.is_empty() {
             rustc_tests.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sym_name.cmp(&b.sym_name)));
-            rustc_tests.dedup_by(|a, b| a.name == b.name);
+            rustc_tests.dedup_by(|a, b| a.name == b.name && a.sym_name == b.sym_name);
+            disambiguate_rustc_test_names(&mut rustc_tests, &builder.unit_labels);
+            rustc_tests.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.sym_name.cmp(&b.sym_name)));
             builder.tests.reserve(rustc_tests.len());
             builder.test_symbols.reserve(rustc_tests.len());
             builder.test_abis.reserve(rustc_tests.len());
@@ -2863,19 +3035,37 @@ impl<'a> ElfTestSuite<'a> {
         let tests = &self.tests;
         let test_symbols = &self.test_symbols;
         let test_abis = &self.test_abis;
+        let mut inline_out: Vec<TestOutcome> = Vec::with_capacity(selected.len());
+        let mut inline_pos = 0usize;
+        while inline_pos < selected.len() {
+            let batch_end = (inline_pos + 8).min(selected.len());
+            let batch_started = Instant::now();
+            for &idx in &selected[inline_pos..batch_end] {
+                inline_out.push(Self::run_one(module, &tests[idx], &test_symbols[idx], test_abis[idx]));
+            }
+            inline_pos = batch_end;
+            if inline_pos >= selected.len() {
+                return inline_out;
+            }
+            if batch_started.elapsed().as_micros() >= 250 {
+                break;
+            }
+        }
+        let rem = &selected[inline_pos..];
+        let spawn_workers = (worker_count - 1).min(rem.len());
         let cursor = AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<TestOutcome>>> = (0..selected.len()).map(|_| Mutex::new(None)).collect();
+        let slots: Vec<Mutex<Option<TestOutcome>>> = (0..rem.len()).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
-            for _ in 0..worker_count {
+            for _ in 0..spawn_workers {
                 let cursor = &cursor;
                 let slots = &slots;
                 scope.spawn(move || {
                     loop {
                         let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                        if pos >= selected.len() {
+                        if pos >= rem.len() {
                             break;
                         }
-                        let idx = selected[pos];
+                        let idx = rem[pos];
                         let outcome = Self::run_one(module, &tests[idx], &test_symbols[idx], test_abis[idx]);
                         if let Ok(mut guard) = slots[pos].lock() {
                             *guard = Some(outcome);
@@ -2883,11 +3073,22 @@ impl<'a> ElfTestSuite<'a> {
                     }
                 });
             }
+            loop {
+                let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                if pos >= rem.len() {
+                    break;
+                }
+                let idx = rem[pos];
+                let outcome = Self::run_one(module, &tests[idx], &test_symbols[idx], test_abis[idx]);
+                if let Ok(mut guard) = slots[pos].lock() {
+                    *guard = Some(outcome);
+                }
+            }
         });
-        slots
-            .into_iter()
-            .map(|m| m.into_inner().expect("worker slot").expect("outcome populated"))
-            .collect()
+        for slot in slots {
+            inline_out.push(slot.into_inner().expect("worker slot").expect("outcome populated"));
+        }
+        inline_out
     }
 }
 
