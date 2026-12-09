@@ -1,0 +1,29 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f2 "caller"
+; CHECK: [[DST:v[0-9]+]] = stack_addr ss0 + 0
+; CHECK: [[TMP:v[0-9]+]] = stack_addr ss1 + 0
+; CHECK: invoke f0([[TMP]]), block1, block2
+func f0 "callee" import default c (ptr sret) -> ()
+func f1 "use_i64" import default c (i64) -> ()
+func f2 "caller" export default c (ptr, i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: ptr, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = stack_addr ss1 + 0
+    v4 = iconst.ptr 32
+    memcpy v2, v0, v4
+    invoke f0(v3), block1, block2
+block1:
+    memcpy v2, v3, v4
+    v5 = load.i64 [v2 + 0] align 8
+    return v5
+block2(v6: ptr) cold:
+    v7 = bitcast.ptr v1
+    v8 = iadd.ptr v2, v7
+    v9 = load.i64 [v8 + 0] align 1
+    call f1(v9)
+    trap
+}

@@ -1093,13 +1093,21 @@ pub fn lower_call<'tcx>(
         call_args.push(pointer);
     }
     let mut ret_temp = None;
-    let dest_in_args = args.iter().any(|arg| match &arg.node {
-        Operand::Move(place) | Operand::Copy(place) => place.local == destination.local,
-        Operand::Constant(_) | Operand::RuntimeChecks(_) => false,
-    });
+    let dest_in_args = (destination.is_indirect() && !args.is_empty())
+        || args.iter().any(|arg| match &arg.node {
+            Operand::Move(place) | Operand::Copy(place) => place.local == destination.local,
+            Operand::Constant(_) | Operand::RuntimeChecks(_) => false,
+        });
     if let PassMode::Indirect { .. } = ret_abi.mode {
         let ptr = match dest.inner {
-            CPlaceInner::Addr(ptr, None) if !dest_in_args => ptr,
+            CPlaceInner::Addr(ptr, None)
+                if !dest_in_args
+                    && !values
+                        .iter()
+                        .any(|&(v, _)| matches!(v.inner, CValueInner::Ref(arg_ptr, _) if arg_ptr == ptr)) =>
+            {
+                ptr
+            }
             _ => {
                 let temp = match CPlace::new_stack_slot(fx, ret_abi.layout) {
                     Ok(t) => t,

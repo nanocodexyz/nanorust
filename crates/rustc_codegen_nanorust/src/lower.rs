@@ -2245,43 +2245,348 @@ impl BitSet256 {
     fn intersects(&self, other: BitSet256) -> bool {
         ((self.0[0] & other.0[0]) | (self.0[1] & other.0[1]) | (self.0[2] & other.0[2]) | (self.0[3] & other.0[3])) != 0
     }
-}
 
-fn mark_place_uses<'tcx>(
-    place: Place<'tcx>,
-    cand_of: &[u16],
-    bb: usize,
-    stmt_idx: usize,
-    uses: &mut [Vec<(usize, usize)>],
-    bb_uses: &mut [BitSet256],
-) {
-    let c = cand_of[place.local.index()];
-    if c != u16::MAX {
-        uses[usize::from(c)].push((bb, stmt_idx));
-        bb_uses[bb].set(usize::from(c));
+    #[inline]
+    fn union(self, other: BitSet256) -> BitSet256 {
+        BitSet256([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
     }
-    for elem in place.projection {
-        if let PlaceElem::Index(idx_local) = elem {
-            let ic = cand_of[idx_local.index()];
-            if ic != u16::MAX {
-                uses[usize::from(ic)].push((bb, stmt_idx));
-                bb_uses[bb].set(usize::from(ic));
+
+    #[inline]
+    fn for_each_bit(self, mut f: impl FnMut(usize)) {
+        for (w, &word) in self.0.iter().enumerate() {
+            let mut mask = word;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                f((w << 6) + bit);
             }
         }
     }
 }
 
-fn mark_operand_uses<'tcx>(
-    operand: &Operand<'tcx>,
-    cand_of: &[u16],
-    bb: usize,
-    stmt_idx: usize,
-    uses: &mut [Vec<(usize, usize)>],
-    bb_uses: &mut [BitSet256],
-) {
-    if let Operand::Copy(place) | Operand::Move(place) = operand {
-        mark_place_uses(*place, cand_of, bb, stmt_idx, uses, bb_uses);
+#[inline]
+fn place_is_deref(place: Place<'_>) -> bool {
+    place.projection.first() == Some(&PlaceElem::Deref)
+}
+
+fn add_place_index_reads(place: Place<'_>, cand_of: &[u16], bits: &mut BitSet256) {
+    for elem in place.projection {
+        if let PlaceElem::Index(idx_local) = elem {
+            let ic = cand_of[idx_local.index()];
+            if ic != u16::MAX {
+                bits.set(usize::from(ic));
+            }
+        }
     }
+}
+
+fn add_place_reads(place: Place<'_>, cand_of: &[u16], bits: &mut BitSet256) {
+    let c = cand_of[place.local.index()];
+    if c != u16::MAX {
+        bits.set(usize::from(c));
+    }
+    add_place_index_reads(place, cand_of, bits);
+}
+
+fn add_operand_reads(operand: &Operand<'_>, cand_of: &[u16], bits: &mut BitSet256) {
+    if let Operand::Copy(place) | Operand::Move(place) = operand {
+        add_place_reads(*place, cand_of, bits);
+    }
+}
+
+fn add_rvalue_reads(rvalue: &Rvalue<'_>, cand_of: &[u16], bits: &mut BitSet256) {
+    match rvalue {
+        Rvalue::Use(op, _) | Rvalue::Repeat(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) | Rvalue::WrapUnsafeBinder(op, _) => {
+            add_operand_reads(op, cand_of, bits)
+        }
+        Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) | Rvalue::Reborrow(_, _, p) | Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => {
+            add_place_reads(*p, cand_of, bits)
+        }
+        Rvalue::BinaryOp(_, ops) => {
+            add_operand_reads(&ops.0, cand_of, bits);
+            add_operand_reads(&ops.1, cand_of, bits);
+        }
+        Rvalue::Aggregate(_, ops) => {
+            for op in ops {
+                add_operand_reads(op, cand_of, bits);
+            }
+        }
+        Rvalue::ThreadLocalRef(_) => {}
+    }
+}
+
+fn classify_whole_copy(place: Place<'_>, rvalue: &Rvalue<'_>, cand_of: &[u16]) -> Option<(usize, usize)> {
+    if !place.projection.is_empty() {
+        return None;
+    }
+    let dc = cand_of[place.local.index()];
+    if dc == u16::MAX {
+        return None;
+    }
+    let op = match rvalue {
+        Rvalue::Use(op, _) => op,
+        Rvalue::Cast(CastKind::Transmute | CastKind::Subtype, op, _) => op,
+        _ => return None,
+    };
+    let (Operand::Copy(src) | Operand::Move(src)) = op else {
+        return None;
+    };
+    if !src.projection.is_empty() || place.local == src.local {
+        return None;
+    }
+    let sc = cand_of[src.local.index()];
+    if sc == u16::MAX {
+        return None;
+    }
+    Some((usize::from(dc), usize::from(sc)))
+}
+
+struct TermEffects {
+    reads: BitSet256,
+    defs: BitSet256,
+    call_norm_kill: Option<usize>,
+    is_noop_cfg: bool,
+}
+
+fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
+    let mut reads = BitSet256::default();
+    let mut defs = BitSet256::default();
+    let mut call_norm_kill = None;
+    let mut is_noop_cfg = false;
+    match &term.kind {
+        TerminatorKind::Goto { .. }
+        | TerminatorKind::Unreachable
+        | TerminatorKind::UnwindResume
+        | TerminatorKind::UnwindTerminate(_)
+        | TerminatorKind::FalseEdge { .. }
+        | TerminatorKind::FalseUnwind { .. } => {
+            is_noop_cfg = true;
+        }
+        TerminatorKind::Return => {
+            let c = cand_of[RETURN_PLACE.index()];
+            if c != u16::MAX {
+                reads.set(usize::from(c));
+            }
+        }
+        TerminatorKind::SwitchInt { discr, .. } => {
+            add_operand_reads(discr, cand_of, &mut reads);
+        }
+        TerminatorKind::Drop { place, .. } => {
+            add_place_reads(*place, cand_of, &mut reads);
+            if !place_is_deref(*place) {
+                let c = cand_of[place.local.index()];
+                if c != u16::MAX {
+                    defs.set(usize::from(c));
+                }
+            }
+        }
+        TerminatorKind::Call {
+            func, args, destination, ..
+        } => {
+            add_operand_reads(func, cand_of, &mut reads);
+            for arg in args {
+                add_operand_reads(&arg.node, cand_of, &mut reads);
+                if let Operand::Move(p) = &arg.node
+                    && !place_is_deref(*p)
+                {
+                    let c = cand_of[p.local.index()];
+                    if c != u16::MAX {
+                        defs.set(usize::from(c));
+                    }
+                }
+            }
+            add_place_index_reads(*destination, cand_of, &mut reads);
+            if destination.projection.is_empty() {
+                let dc = cand_of[destination.local.index()];
+                if dc != u16::MAX {
+                    let d = usize::from(dc);
+                    defs.set(d);
+                    call_norm_kill = Some(d);
+                }
+            } else if place_is_deref(*destination) {
+                add_place_reads(*destination, cand_of, &mut reads);
+            } else {
+                add_place_reads(*destination, cand_of, &mut reads);
+                let dc = cand_of[destination.local.index()];
+                if dc != u16::MAX {
+                    defs.set(usize::from(dc));
+                }
+            }
+        }
+        TerminatorKind::TailCall { func, args, .. } => {
+            add_operand_reads(func, cand_of, &mut reads);
+            for arg in args {
+                add_operand_reads(&arg.node, cand_of, &mut reads);
+                if let Operand::Move(p) = &arg.node
+                    && !place_is_deref(*p)
+                {
+                    let c = cand_of[p.local.index()];
+                    if c != u16::MAX {
+                        defs.set(usize::from(c));
+                    }
+                }
+            }
+            let rc = cand_of[RETURN_PLACE.index()];
+            if rc != u16::MAX {
+                defs.set(usize::from(rc));
+            }
+        }
+        TerminatorKind::Assert { cond, .. } => {
+            add_operand_reads(cond, cand_of, &mut reads);
+        }
+        TerminatorKind::InlineAsm { operands, .. } => {
+            for op in operands {
+                match op {
+                    mir::InlineAsmOperand::In { value, .. } => {
+                        add_operand_reads(value, cand_of, &mut reads);
+                    }
+                    mir::InlineAsmOperand::Out { place: Some(place), .. } => {
+                        add_place_reads(*place, cand_of, &mut reads);
+                        if !place_is_deref(*place) {
+                            let c = cand_of[place.local.index()];
+                            if c != u16::MAX {
+                                defs.set(usize::from(c));
+                            }
+                        }
+                    }
+                    mir::InlineAsmOperand::InOut { in_value, out_place, .. } => {
+                        add_operand_reads(in_value, cand_of, &mut reads);
+                        if let Some(place) = out_place {
+                            add_place_reads(*place, cand_of, &mut reads);
+                            if !place_is_deref(*place) {
+                                let c = cand_of[place.local.index()];
+                                if c != u16::MAX {
+                                    defs.set(usize::from(c));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        TerminatorKind::Yield { value, resume_arg, .. } => {
+            add_operand_reads(value, cand_of, &mut reads);
+            add_place_reads(*resume_arg, cand_of, &mut reads);
+            if !place_is_deref(*resume_arg) {
+                let c = cand_of[resume_arg.local.index()];
+                if c != u16::MAX {
+                    defs.set(usize::from(c));
+                }
+            }
+        }
+        TerminatorKind::CoroutineDrop => {}
+    }
+    TermEffects {
+        reads,
+        defs,
+        call_norm_kill,
+        is_noop_cfg,
+    }
+}
+
+fn stmt_effects(stmt: &Statement<'_>, cand_of: &[u16]) -> (BitSet256, BitSet256, Option<usize>, Option<(usize, usize)>, bool) {
+    let mut reads = BitSet256::default();
+    let mut defs = BitSet256::default();
+    match &stmt.kind {
+        StatementKind::StorageLive(l) | StatementKind::StorageDead(l) => {
+            let c = cand_of[l.index()];
+            let kill = if c != u16::MAX { Some(usize::from(c)) } else { None };
+            (reads, defs, kill, None, true)
+        }
+        StatementKind::ConstEvalCounter
+        | StatementKind::Nop
+        | StatementKind::FakeRead(..)
+        | StatementKind::PlaceMention(..)
+        | StatementKind::BackwardIncompatibleDropHint { .. }
+        | StatementKind::AscribeUserType(..)
+        | StatementKind::Coverage(..) => (reads, defs, None, None, true),
+        StatementKind::Assign(assign) => {
+            let (place, rvalue) = &**assign;
+            if let Some((dc, sc)) = classify_whole_copy(*place, rvalue, cand_of) {
+                reads.set(sc);
+                defs.set(dc);
+                return (reads, defs, Some(dc), Some((dc, sc)), false);
+            }
+            add_rvalue_reads(rvalue, cand_of, &mut reads);
+            add_place_index_reads(*place, cand_of, &mut reads);
+            let mut full_def = None;
+            if place.projection.is_empty() {
+                let dc = cand_of[place.local.index()];
+                if dc != u16::MAX {
+                    let d = usize::from(dc);
+                    defs.set(d);
+                    full_def = Some(d);
+                }
+            } else if place_is_deref(*place) {
+                add_place_reads(*place, cand_of, &mut reads);
+            } else {
+                add_place_reads(*place, cand_of, &mut reads);
+                let dc = cand_of[place.local.index()];
+                if dc != u16::MAX {
+                    defs.set(usize::from(dc));
+                }
+            }
+            (reads, defs, full_def, None, false)
+        }
+        StatementKind::SetDiscriminant { place, .. } => {
+            add_place_reads(**place, cand_of, &mut reads);
+            if !place_is_deref(**place) {
+                let c = cand_of[place.local.index()];
+                if c != u16::MAX {
+                    defs.set(usize::from(c));
+                }
+            }
+            (reads, defs, None, None, false)
+        }
+        StatementKind::Intrinsic(intr) => {
+            if let NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) = &**intr {
+                add_operand_reads(src, cand_of, &mut reads);
+                add_operand_reads(dst, cand_of, &mut reads);
+                add_operand_reads(count, cand_of, &mut reads);
+            }
+            (reads, defs, None, None, false)
+        }
+    }
+}
+
+fn stmt_borrow_change(stmt: &Statement<'_>, cand_of: &[u16], has_storage_live: &[bool]) -> (Option<usize>, Option<usize>) {
+    match &stmt.kind {
+        StatementKind::StorageDead(l) => {
+            let c = cand_of[l.index()];
+            if c != u16::MAX && has_storage_live[usize::from(c)] {
+                (None, Some(usize::from(c)))
+            } else {
+                (None, None)
+            }
+        }
+        StatementKind::Assign(assign) => match &assign.1 {
+            Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) | Rvalue::Reborrow(_, _, p) if !place_is_deref(*p) => {
+                let c = cand_of[p.local.index()];
+                if c != u16::MAX {
+                    (Some(usize::from(c)), None)
+                } else {
+                    (None, None)
+                }
+            }
+            _ => (None, None),
+        },
+        _ => (None, None),
+    }
+}
+
+fn add_interference_edges(interfere: &mut [BitSet256], u: usize, mask: BitSet256) {
+    mask.for_each_bit(|v| {
+        if v != u {
+            interfere[u].set(v);
+            interfere[v].set(u);
+        }
+    });
 }
 
 fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
@@ -2347,172 +2652,40 @@ fn plan_stack_slots<'tcx>(
         cand_of[local.index()] = idx as u16;
     }
     let block_count = fx.mir.basic_blocks.len();
-    let mut uses: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     let mut bb_uses: Vec<BitSet256> = vec![BitSet256::default(); block_count];
-    let mut borrowed = vec![false; n];
     let mut has_storage_live = vec![false; n];
-    let mut copies: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+    let mut copies: Vec<(usize, usize)> = Vec::new();
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); block_count];
     for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
         let bi = bb.index();
         if !reachable[bi] {
             continue;
         }
-        for (si, stmt) in data.statements.iter().enumerate() {
-            match &stmt.kind {
-                StatementKind::StorageLive(local) => {
-                    let c = cand_of[local.index()];
-                    if c != u16::MAX {
-                        has_storage_live[usize::from(c)] = true;
-                    }
+        for stmt in &data.statements {
+            if let StatementKind::StorageLive(local) = stmt.kind {
+                let c = cand_of[local.index()];
+                if c != u16::MAX {
+                    has_storage_live[usize::from(c)] = true;
                 }
-                StatementKind::StorageDead(_)
-                | StatementKind::ConstEvalCounter
-                | StatementKind::Nop
-                | StatementKind::FakeRead(..)
-                | StatementKind::PlaceMention(..)
-                | StatementKind::BackwardIncompatibleDropHint { .. }
-                | StatementKind::AscribeUserType(..)
-                | StatementKind::Coverage(..) => {}
-                StatementKind::Assign(assign) => {
-                    let (place, rvalue) = &**assign;
-                    mark_place_uses(*place, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                    match rvalue {
-                        Rvalue::Use(op, _) => {
-                            if let Operand::Copy(src) | Operand::Move(src) = op
-                                && place.projection.is_empty()
-                                && src.projection.is_empty()
-                                && place.local != src.local
-                            {
-                                let dc = cand_of[place.local.index()];
-                                let sc = cand_of[src.local.index()];
-                                if dc != u16::MAX && sc != u16::MAX {
-                                    copies.push((bi, si, usize::from(dc), usize::from(sc)));
-                                }
-                            }
-                            mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                        }
-                        Rvalue::Repeat(op, _) => mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses),
-                        Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) | Rvalue::Reborrow(_, _, p) => {
-                            let c = cand_of[p.local.index()];
-                            if c != u16::MAX {
-                                borrowed[usize::from(c)] = true;
-                            }
-                            mark_place_uses(*p, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                        }
-                        Rvalue::ThreadLocalRef(_) => {}
-                        Rvalue::Cast(kind, op, _) => {
-                            if matches!(kind, CastKind::Transmute | CastKind::Subtype)
-                                && let Operand::Copy(src) | Operand::Move(src) = op
-                                && place.projection.is_empty()
-                                && src.projection.is_empty()
-                                && place.local != src.local
-                            {
-                                let dc = cand_of[place.local.index()];
-                                let sc = cand_of[src.local.index()];
-                                if dc != u16::MAX && sc != u16::MAX {
-                                    copies.push((bi, si, usize::from(dc), usize::from(sc)));
-                                }
-                            }
-                            mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                        }
-                        Rvalue::BinaryOp(_, ops) => {
-                            mark_operand_uses(&ops.0, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                            mark_operand_uses(&ops.1, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                        }
-                        Rvalue::UnaryOp(_, op) => mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses),
-                        Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => {
-                            mark_place_uses(*p, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                        }
-                        Rvalue::Aggregate(_, ops) => {
-                            for op in ops {
-                                mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                            }
-                        }
-                        Rvalue::WrapUnsafeBinder(op, _) => {
-                            mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                        }
-                    }
-                }
-                StatementKind::SetDiscriminant { place, .. } => {
-                    mark_place_uses(**place, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                }
-                StatementKind::Intrinsic(intr) => {
-                    if let NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) = &**intr {
-                        mark_operand_uses(src, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                        mark_operand_uses(dst, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                        mark_operand_uses(count, &cand_of, bi, si, &mut uses, &mut bb_uses);
-                    }
-                }
+                continue;
+            }
+            let (reads, defs, _, copy_pair, is_noop) = stmt_effects(stmt, &cand_of);
+            if !is_noop {
+                bb_uses[bi].or_assign(reads);
+                bb_uses[bi].or_assign(defs);
+            }
+            if let Some((dc, sc)) = copy_pair {
+                copies.push((dc, sc));
             }
         }
         let term = data.terminator();
-        let ti = data.statements.len();
-        match &term.kind {
-            TerminatorKind::Return => {
-                let c = cand_of[RETURN_PLACE.index()];
-                if c != u16::MAX {
-                    uses[usize::from(c)].push((bi, ti));
-                    bb_uses[bi].set(usize::from(c));
-                }
-            }
-            TerminatorKind::SwitchInt { discr, .. } => {
-                mark_operand_uses(discr, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-            }
-            TerminatorKind::Drop { place, .. } => {
-                let c = cand_of[place.local.index()];
-                if c != u16::MAX {
-                    borrowed[usize::from(c)] = true;
-                }
-                mark_place_uses(*place, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-            }
-            TerminatorKind::Call {
-                func, args, destination, ..
-            } => {
-                mark_operand_uses(func, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-                for arg in args {
-                    mark_operand_uses(&arg.node, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-                }
-                mark_place_uses(*destination, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-            }
-            TerminatorKind::Assert { cond, .. } => {
-                mark_operand_uses(cond, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-            }
-            TerminatorKind::InlineAsm { operands, .. } => {
-                for op in operands {
-                    match op {
-                        mir::InlineAsmOperand::In { value, .. } => {
-                            mark_operand_uses(value, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-                        }
-                        mir::InlineAsmOperand::Out { place: Some(place), .. } => {
-                            let c = cand_of[place.local.index()];
-                            if c != u16::MAX {
-                                borrowed[usize::from(c)] = true;
-                            }
-                            mark_place_uses(*place, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-                        }
-                        mir::InlineAsmOperand::InOut { in_value, out_place, .. } => {
-                            mark_operand_uses(in_value, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-                            if let Some(place) = out_place {
-                                let c = cand_of[place.local.index()];
-                                if c != u16::MAX {
-                                    borrowed[usize::from(c)] = true;
-                                }
-                                mark_place_uses(*place, &cand_of, bi, ti, &mut uses, &mut bb_uses);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
+        let te = term_effects(term, &cand_of);
+        bb_uses[bi].or_assign(te.reads);
+        bb_uses[bi].or_assign(te.defs);
         for succ in term.successors() {
             let si_bb = succ.index();
             if reachable[si_bb] {
                 succs[bi].push(si_bb);
-                preds[si_bb].push(bi);
             }
         }
     }
@@ -2521,171 +2694,229 @@ fn plan_stack_slots<'tcx>(
     let class_size: Vec<u64> = cands.iter().map(|&l| layouts[l].size.bytes()).collect();
     let mut class_align: Vec<u64> = cands.iter().map(|&l| layouts[l].align.bytes()).collect();
     let class_is_ret: Vec<bool> = cands.iter().map(|&l| l == RETURN_PLACE).collect();
-    let mut killed_borrow = vec![false; n];
-    let mut elided_sites: Vec<(usize, usize)> = Vec::new();
-    let mut bfs_stamp = vec![0u32; block_count];
-    let mut target_stamp = vec![0u32; block_count];
-    let mut cur_stamp = 0u32;
-    let mut bfs_q: Vec<usize> = Vec::with_capacity(block_count);
-    for &(bi, si, dc, sc) in &copies {
-        let rd = uf_find(&mut parent, dc);
-        let rs = uf_find(&mut parent, sc);
-        if rd == rs || class_size[rd] != class_size[rs] {
-            continue;
-        }
-        if class_is_ret[rs] || (class_is_ret[rd] && class_align[rs] > class_align[rd]) {
-            continue;
-        }
-        let mut borrow_ok = true;
-        let stmts = &fx.mir.basic_blocks[BasicBlock::from_usize(bi)].statements;
-        for &m in &members[rs] {
-            if !borrowed[m] || killed_borrow[m] {
+    if !copies.is_empty() {
+        let mut borrow_gen = vec![BitSet256::default(); block_count];
+        let mut borrow_kill = vec![BitSet256::default(); block_count];
+        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+            let bi = bb.index();
+            if !reachable[bi] {
                 continue;
             }
-            let local_m = cands[m];
-            let mut found_dead = false;
-            for stmt in &stmts[si + 1..] {
-                match stmt.kind {
-                    StatementKind::StorageDead(l) if l == local_m => {
-                        found_dead = true;
-                        break;
-                    }
-                    StatementKind::StorageDead(_) | StatementKind::StorageLive(_) | StatementKind::Nop => {}
-                    _ => break,
+            let mut bgen = BitSet256::default();
+            let mut bkill = BitSet256::default();
+            for stmt in &data.statements {
+                let (gen_c, kill_c) = stmt_borrow_change(stmt, &cand_of, &has_storage_live);
+                if let Some(c) = gen_c {
+                    bgen.set(c);
+                    bkill.clear(c);
+                }
+                if let Some(c) = kill_c {
+                    bgen.clear(c);
+                    bkill.set(c);
                 }
             }
-            if !found_dead {
-                borrow_ok = false;
-                break;
+            if let TerminatorKind::InlineAsm { operands, .. } = &data.terminator().kind {
+                for op in operands {
+                    let place = match op {
+                        mir::InlineAsmOperand::Out { place: Some(p), .. } | mir::InlineAsmOperand::InOut { out_place: Some(p), .. } => {
+                            Some(*p)
+                        }
+                        _ => None,
+                    };
+                    if let Some(p) = place
+                        && !place_is_deref(p)
+                    {
+                        let c = cand_of[p.local.index()];
+                        if c != u16::MAX {
+                            bgen.set(usize::from(c));
+                            bkill.clear(usize::from(c));
+                        }
+                    }
+                }
             }
+            borrow_gen[bi] = bgen;
+            borrow_kill[bi] = bkill;
         }
-        if !borrow_ok {
-            continue;
-        }
-        cur_stamp = cur_stamp.wrapping_add(1);
-        if cur_stamp == 0 {
-            bfs_stamp.fill(0);
-            target_stamp.fill(0);
-            cur_stamp = 1;
-        }
-        let mut dst_before = false;
-        let mut has_other_dst = false;
-        'check_dst_local: for &m in &members[rd] {
-            for &(ub, us) in &uses[m] {
-                if elided_sites.contains(&(ub, us)) {
+        let mut borrow_in = vec![BitSet256::default(); block_count];
+        let mut borrow_out = vec![BitSet256::default(); block_count];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bi in 0..block_count {
+                if !reachable[bi] {
                     continue;
                 }
-                if ub == bi && us < si {
-                    dst_before = true;
-                    break 'check_dst_local;
-                }
-                if ub != bi {
-                    target_stamp[ub] = cur_stamp;
-                    has_other_dst = true;
-                }
-            }
-        }
-        if dst_before {
-            continue;
-        }
-        if has_other_dst {
-            bfs_q.clear();
-            for &p in &preds[bi] {
-                if target_stamp[p] == cur_stamp {
-                    dst_before = true;
-                    break;
-                }
-                if bfs_stamp[p] != cur_stamp {
-                    bfs_stamp[p] = cur_stamp;
-                    bfs_q.push(p);
-                }
-            }
-            let mut head = 0;
-            while !dst_before && head < bfs_q.len() {
-                let cur = bfs_q[head];
-                head += 1;
-                for &p in &preds[cur] {
-                    if target_stamp[p] == cur_stamp {
-                        dst_before = true;
-                        break;
-                    }
-                    if bfs_stamp[p] != cur_stamp {
-                        bfs_stamp[p] = cur_stamp;
-                        bfs_q.push(p);
+                let bin = borrow_in[bi];
+                let bgen = borrow_gen[bi];
+                let bkill = borrow_kill[bi];
+                let cur = BitSet256([
+                    (bin.0[0] & !bkill.0[0]) | bgen.0[0],
+                    (bin.0[1] & !bkill.0[1]) | bgen.0[1],
+                    (bin.0[2] & !bkill.0[2]) | bgen.0[2],
+                    (bin.0[3] & !bkill.0[3]) | bgen.0[3],
+                ]);
+                if cur != borrow_out[bi] {
+                    borrow_out[bi] = cur;
+                    for &s in &succs[bi] {
+                        if borrow_in[s].or_assign(cur) {
+                            changed = true;
+                        }
                     }
                 }
             }
-            if dst_before {
-                continue;
-            }
         }
-        cur_stamp = cur_stamp.wrapping_add(1);
-        if cur_stamp == 0 {
-            bfs_stamp.fill(0);
-            target_stamp.fill(0);
-            cur_stamp = 1;
-        }
-        let mut src_after = false;
-        let mut has_other_src = false;
-        'check_src_local: for &m in &members[rs] {
-            for &(ub, us) in &uses[m] {
-                if elided_sites.contains(&(ub, us)) {
+        let mut val_live_in = vec![BitSet256::default(); block_count];
+        let mut val_live_out = vec![BitSet256::default(); block_count];
+        let mut val_changed = true;
+        while val_changed {
+            val_changed = false;
+            for bi in (0..block_count).rev() {
+                if !reachable[bi] {
                     continue;
                 }
-                if ub == bi && us > si {
-                    src_after = true;
-                    break 'check_src_local;
+                let data = &fx.mir.basic_blocks[BasicBlock::from_usize(bi)];
+                let term = data.terminator();
+                let te = term_effects(term, &cand_of);
+                let mut out = BitSet256::default();
+                for &s in &succs[bi] {
+                    out.or_assign(val_live_in[s]);
                 }
-                if ub != bi {
-                    target_stamp[ub] = cur_stamp;
-                    has_other_src = true;
+                val_live_out[bi] = out;
+                let mut cur = if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
+                    let mut live_before = BitSet256::default();
+                    if let Some(nb) = target
+                        && reachable[nb.index()]
+                    {
+                        let mut norm = val_live_in[nb.index()];
+                        norm.clear(kill_d);
+                        live_before.or_assign(norm);
+                    }
+                    if let UnwindAction::Cleanup(cb) = unwind
+                        && reachable[cb.index()]
+                    {
+                        live_before.or_assign(val_live_in[cb.index()]);
+                    }
+                    live_before
+                } else {
+                    out
+                };
+                cur.or_assign(te.reads);
+                for stmt in data.statements.iter().rev() {
+                    let (reads, _, full_kill, _, _) = stmt_effects(stmt, &cand_of);
+                    if let Some(d) = full_kill {
+                        cur.clear(d);
+                    }
+                    cur.or_assign(reads);
+                }
+                if cur != val_live_in[bi] {
+                    val_live_in[bi] = cur;
+                    val_changed = true;
                 }
             }
         }
-        if src_after {
-            continue;
-        }
-        if has_other_src {
-            bfs_q.clear();
-            for &s in &succs[bi] {
-                if target_stamp[s] == cur_stamp {
-                    src_after = true;
-                    break;
-                }
-                if bfs_stamp[s] != cur_stamp {
-                    bfs_stamp[s] = cur_stamp;
-                    bfs_q.push(s);
-                }
-            }
-            let mut head = 0;
-            while !src_after && head < bfs_q.len() {
-                let cur = bfs_q[head];
-                head += 1;
-                for &s in &succs[cur] {
-                    if target_stamp[s] == cur_stamp {
-                        src_after = true;
-                        break;
-                    }
-                    if bfs_stamp[s] != cur_stamp {
-                        bfs_stamp[s] = cur_stamp;
-                        bfs_q.push(s);
-                    }
-                }
-            }
-            if src_after {
+        let mut copy_interfere = vec![BitSet256::default(); n];
+        let mut borrow_before: Vec<BitSet256> = Vec::new();
+        let mut borrow_after: Vec<BitSet256> = Vec::new();
+        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+            let bi = bb.index();
+            if !reachable[bi] {
                 continue;
             }
-        }
-        for &m in &members[rs] {
-            if borrowed[m] {
-                killed_borrow[m] = true;
+            let stmt_count = data.statements.len();
+            borrow_before.clear();
+            borrow_after.clear();
+            borrow_before.reserve(stmt_count);
+            borrow_after.reserve(stmt_count);
+            let mut cur_borrow = borrow_in[bi];
+            for stmt in &data.statements {
+                borrow_before.push(cur_borrow);
+                let (gen_c, kill_c) = stmt_borrow_change(stmt, &cand_of, &has_storage_live);
+                if let Some(c) = gen_c {
+                    cur_borrow.set(c);
+                }
+                if let Some(c) = kill_c {
+                    cur_borrow.clear(c);
+                }
+                borrow_after.push(cur_borrow);
+            }
+            let borrow_at_term = cur_borrow;
+            let term = data.terminator();
+            let te = term_effects(term, &cand_of);
+            let out = val_live_out[bi];
+            if !te.is_noop_cfg {
+                let all_live = out.union(te.reads).union(te.defs).union(borrow_at_term);
+                te.defs.for_each_bit(|d| add_interference_edges(&mut copy_interfere, d, all_live));
+                borrow_at_term.for_each_bit(|b| add_interference_edges(&mut copy_interfere, b, all_live));
+            }
+            let mut cur_val = if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
+                let mut live_before = BitSet256::default();
+                if let Some(nb) = target
+                    && reachable[nb.index()]
+                {
+                    let mut norm = val_live_in[nb.index()];
+                    norm.clear(kill_d);
+                    live_before.or_assign(norm);
+                }
+                if let UnwindAction::Cleanup(cb) = unwind
+                    && reachable[cb.index()]
+                {
+                    live_before.or_assign(val_live_in[cb.index()]);
+                }
+                live_before
+            } else {
+                out
+            };
+            cur_val.or_assign(te.reads);
+            for (si, stmt) in data.statements.iter().enumerate().rev() {
+                let (reads, defs, full_kill, copy_pair, is_noop) = stmt_effects(stmt, &cand_of);
+                if !is_noop {
+                    if let Some((dc, sc)) = copy_pair {
+                        let mut other_live = cur_val.union(borrow_after[si]);
+                        other_live.clear(dc);
+                        other_live.clear(sc);
+                        add_interference_edges(&mut copy_interfere, dc, other_live);
+                    } else {
+                        let all_borrow = borrow_before[si].union(borrow_after[si]);
+                        let all_live = cur_val.union(reads).union(defs).union(all_borrow);
+                        defs.for_each_bit(|d| add_interference_edges(&mut copy_interfere, d, all_live));
+                        all_borrow.for_each_bit(|b| add_interference_edges(&mut copy_interfere, b, all_live));
+                    }
+                }
+                if let Some(d) = full_kill {
+                    cur_val.clear(d);
+                }
+                cur_val.or_assign(reads);
             }
         }
-        let src_members = std::mem::take(&mut members[rs]);
-        members[rd].extend(src_members);
-        class_align[rd] = class_align[rd].max(class_align[rs]);
-        parent[rs] = rd;
-        elided_sites.push((bi, si));
+        let mut class_members_bits: Vec<BitSet256> = (0..n)
+            .map(|i| {
+                let mut bits = BitSet256::default();
+                bits.set(i);
+                bits
+            })
+            .collect();
+        let mut class_interfere = copy_interfere;
+        for &(dc, sc) in &copies {
+            let rd = uf_find(&mut parent, dc);
+            let rs = uf_find(&mut parent, sc);
+            if rd == rs || class_size[rd] != class_size[rs] {
+                continue;
+            }
+            if class_is_ret[rs] || (class_is_ret[rd] && class_align[rs] > class_align[rd]) {
+                continue;
+            }
+            if class_interfere[rd].intersects(class_members_bits[rs]) {
+                continue;
+            }
+            let src_members = std::mem::take(&mut members[rs]);
+            members[rd].extend(src_members);
+            let src_bits = class_members_bits[rs];
+            let src_interfere = class_interfere[rs];
+            class_members_bits[rd].or_assign(src_bits);
+            class_interfere[rd].or_assign(src_interfere);
+            class_align[rd] = class_align[rd].max(class_align[rs]);
+            parent[rs] = rd;
+        }
     }
     let mut always_live = BitSet256::default();
     for (i, &has_live) in has_storage_live.iter().enumerate() {

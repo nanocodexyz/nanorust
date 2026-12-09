@@ -1195,6 +1195,35 @@ fn cleanup_reaches_return(body: &Body, start: Block) -> bool {
     false
 }
 
+fn cleanup_touches_slot(body: &Body, start: Block, slot: u32) -> bool {
+    let mut seen = vec![false; body.blocks.len()];
+    let mut stack = vec![start];
+    seen[start.index()] = true;
+    while let Some(b) = stack.pop() {
+        for &inst in &body.blocks[b.index()].insts {
+            let mut touches = false;
+            body.for_each_arg(inst, |val| {
+                if root_of(body, val, 0).0 == Root::Slot(slot) {
+                    touches = true;
+                }
+            });
+            if touches {
+                return true;
+            }
+        }
+        if let Some(term) = body.terminator(b) {
+            crate::cfg::for_each_successor(body, term, |call| {
+                let target = body.block_call(call).block;
+                if !seen[target.index()] {
+                    seen[target.index()] = true;
+                    stack.push(target);
+                }
+            });
+        }
+    }
+    false
+}
+
 pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Value>) -> bool {
     let Some(sret) = sret_param else {
         return false;
@@ -1618,9 +1647,8 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                             break 'scan_sret;
                         }
                     }
-                    InstData::Return { .. } | InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {}
                     InstData::Binary {
-                        op: BinaryOp::Iadd | BinaryOp::Isub,
+                        op: BinaryOp::Iadd,
                         args: [a, b],
                     } if (root_of(body, a, 0).0 == Root::Value(sret_val) && iconst_of(body, b).is_some())
                         || (root_of(body, b, 0).0 == Root::Value(sret_val) && iconst_of(body, a).is_some()) => {}
@@ -1888,6 +1916,11 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                     if !skipped_sret_stores.is_empty() || dst_slot == tmp_slot || escaped[dst_slot as usize] {
                         continue;
                     }
+                    if let Some((_, cleanup)) = invoke_info
+                        && cleanup_touches_slot(body, body.block_call(cleanup).block, dst_slot)
+                    {
+                        continue;
+                    }
                     let dst_info = body.slots[dst_slot as usize];
                     if dst_off < 0
                         || dst_info.align < tmp_info.align
@@ -1941,6 +1974,11 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                     if dst_off < 0
                         || !(dst_off as u64).is_multiple_of(u64::from(tmp_info.align.max(1)))
                         || arg_list[1..].iter().any(|&v| root_of(body, v, 0).0 == Root::Value(sret_val))
+                    {
+                        continue;
+                    }
+                    if let Some((_, cleanup)) = invoke_info
+                        && cleanup_reaches_return(body, body.block_call(cleanup).block)
                     {
                         continue;
                     }
