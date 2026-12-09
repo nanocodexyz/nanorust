@@ -28,6 +28,18 @@ enum StoreKind {
     Vec128,
 }
 
+impl StoreKind {
+    fn bytes(self) -> i32 {
+        match self {
+            StoreKind::Gpr(Width::W8) => 1,
+            StoreKind::Gpr(Width::W16) => 2,
+            StoreKind::Gpr(Width::W32) | StoreKind::Float(Precision::F32) => 4,
+            StoreKind::Gpr(Width::W64) | StoreKind::Float(Precision::F64) => 8,
+            StoreKind::Vec128 => 16,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CmpFlags {
     Imm(PReg, Width, i32),
@@ -53,7 +65,8 @@ pub struct Mirrors {
     flags: Option<(PReg, Width, bool)>,
     cmp_flags: Option<CmpFlags>,
     setcc_flags: Option<(PReg, Cond)>,
-    last_store: Option<(u32, i32, PReg, StoreKind)>,
+    slot_stores_len: u8,
+    slot_stores: [(u32, i32, PReg, StoreKind); 4],
 }
 
 impl Default for Mirrors {
@@ -82,8 +95,51 @@ impl Mirrors {
             flags: None,
             cmp_flags: None,
             setcc_flags: None,
-            last_store: None,
+            slot_stores_len: 0,
+            slot_stores: [(0, 0, PReg::from_index(0), StoreKind::Vec128); 4],
         }
+    }
+
+    fn clear_slot_stores(&mut self) {
+        self.slot_stores_len = 0;
+    }
+
+    fn evict_slot_store_range(&mut self, slot: u32, offset: i32, bytes: i32) {
+        let end = offset.saturating_add(bytes);
+        let mut i = 0usize;
+        while i < self.slot_stores_len as usize {
+            let (s, o, _, k) = self.slot_stores[i];
+            if s == slot && o < end && o.saturating_add(k.bytes()) > offset {
+                self.slot_stores_len -= 1;
+                self.slot_stores[i] = self.slot_stores[self.slot_stores_len as usize];
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn record_slot_store(&mut self, slot: u32, offset: i32, held: PReg, kind: StoreKind) {
+        self.evict_slot_store_range(slot, offset, kind.bytes());
+        let len = self.slot_stores_len as usize;
+        if len < self.slot_stores.len() {
+            self.slot_stores[len] = (slot, offset, held, kind);
+            self.slot_stores_len += 1;
+        } else {
+            self.slot_stores[0] = self.slot_stores[1];
+            self.slot_stores[1] = self.slot_stores[2];
+            self.slot_stores[2] = self.slot_stores[3];
+            self.slot_stores[3] = (slot, offset, held, kind);
+        }
+    }
+
+    fn find_slot_store(&self, slot: u32, offset: i32, kind: StoreKind) -> Option<PReg> {
+        for i in (0..self.slot_stores_len as usize).rev() {
+            let (s, o, held, k) = self.slot_stores[i];
+            if s == slot && o == offset && k == kind {
+                return Some(held);
+            }
+        }
+        None
     }
 
     fn clear(&mut self) {
@@ -106,7 +162,7 @@ impl Mirrors {
         self.flags = None;
         self.cmp_flags = None;
         self.setcc_flags = None;
-        self.last_store = None;
+        self.slot_stores_len = 0;
     }
 
     fn set_stack_addr(&mut self, preg: PReg, offset: i32) {
@@ -411,10 +467,14 @@ impl Mirrors {
         {
             self.setcc_flags = None;
         }
-        if let Some((_, _, held, _)) = self.last_store
-            && held == preg
-        {
-            self.last_store = None;
+        let mut i = 0usize;
+        while i < self.slot_stores_len as usize {
+            if self.slot_stores[i].2 == preg {
+                self.slot_stores_len -= 1;
+                self.slot_stores[i] = self.slot_stores[self.slot_stores_len as usize];
+            } else {
+                i += 1;
+            }
         }
         if !self.aliased.is_empty() {
             let idx = preg.index() as u8;
@@ -475,10 +535,14 @@ impl Mirrors {
         {
             self.setcc_flags = None;
         }
-        if let Some((_, _, held, _)) = self.last_store
-            && (mask & (1u64 << held.index())) != 0
-        {
-            self.last_store = None;
+        let mut i = 0usize;
+        while i < self.slot_stores_len as usize {
+            if (mask & (1u64 << self.slot_stores[i].2.index())) != 0 {
+                self.slot_stores_len -= 1;
+                self.slot_stores[i] = self.slot_stores[self.slot_stores_len as usize];
+            } else {
+                i += 1;
+            }
         }
         if !self.aliased.is_empty() {
             let mut clear = self.aliased.0 & mask;
@@ -528,23 +592,30 @@ impl Mirrors {
                 src: Reg::Physical(s),
                 dst: Amode::Slot { slot, offset },
             } => {
-                self.last_store = Some((slot, offset, s, StoreKind::Gpr(width)));
+                self.record_slot_store(slot, offset, s, StoreKind::Gpr(width));
             }
             MInst::FloatStore {
                 precision,
                 src: Reg::Physical(s),
                 dst: Amode::Slot { slot, offset },
             } => {
-                self.last_store = Some((slot, offset, s, StoreKind::Float(precision)));
+                self.record_slot_store(slot, offset, s, StoreKind::Float(precision));
             }
             MInst::VectorStore {
                 src: Reg::Physical(s),
                 dst: Amode::Slot { slot, offset },
             } => {
-                self.last_store = Some((slot, offset, s, StoreKind::Vec128));
+                self.record_slot_store(slot, offset, s, StoreKind::Vec128);
+            }
+            MInst::StoreImm {
+                width,
+                dst: Amode::Slot { slot, offset },
+                ..
+            } => {
+                self.evict_slot_store_range(slot, offset, StoreKind::Gpr(width).bytes());
             }
             MInst::Store { .. } | MInst::StoreImm { .. } | MInst::FloatStore { .. } | MInst::VectorStore { .. } | MInst::Mfence => {
-                self.last_store = None;
+                self.clear_slot_stores();
             }
             MInst::MovImm {
                 width,
@@ -652,7 +723,7 @@ impl Mirrors {
                 self.setcc_flags = None;
             }
             MInst::AluMemImm { .. } | MInst::AluMemReg { .. } => {
-                self.last_store = None;
+                self.clear_slot_stores();
                 self.flags = None;
                 self.cmp_flags = None;
                 self.setcc_flags = None;
@@ -999,14 +1070,14 @@ impl Mirrors {
                 self.setcc_flags = None;
             }
             MInst::Call { clobbers, defs, .. } => {
-                self.last_store = None;
+                self.clear_slot_stores();
                 self.flags = None;
                 self.cmp_flags = None;
                 self.setcc_flags = None;
                 self.forget_mask(clobbers.0 | defs.0);
             }
             MInst::TlsGetAddr { clobbers, .. } => {
-                self.last_store = None;
+                self.clear_slot_stores();
                 self.flags = None;
                 self.cmp_flags = None;
                 self.setcc_flags = None;
@@ -1016,7 +1087,7 @@ impl Mirrors {
                 self.flags = None;
                 self.cmp_flags = None;
                 self.setcc_flags = None;
-                self.last_store = None;
+                self.clear_slot_stores();
                 let mut copy = *inst;
                 let mut mask = inst.clobbers().0;
                 copy.visit(&mut |reg, kind| {
@@ -4576,8 +4647,8 @@ fn emit_insts(
             MInst::VectorLoad {
                 dst: Reg::Physical(dst_p),
                 src: Amode::Slot { slot, offset },
-            } if matches!(mirrors.last_store, Some((s, o, _, StoreKind::Vec128)) if s == slot && o == offset) => {
-                let held = mirrors.last_store.expect("matched").2;
+            } if mirrors.find_slot_store(slot, offset, StoreKind::Vec128).is_some() => {
+                let held = mirrors.find_slot_store(slot, offset, StoreKind::Vec128).expect("matched");
                 if dst_p != held && !mirrors.is_alias(dst_p, held) {
                     emitter.put(Inst::MovapsRR {
                         dst: preg_xmm(dst_p),
@@ -4592,8 +4663,8 @@ fn emit_insts(
                 precision,
                 dst: Reg::Physical(dst_p),
                 src: Amode::Slot { slot, offset },
-            } if matches!(mirrors.last_store, Some((s, o, _, StoreKind::Float(p))) if s == slot && o == offset && p == precision) => {
-                let held = mirrors.last_store.expect("matched").2;
+            } if mirrors.find_slot_store(slot, offset, StoreKind::Float(precision)).is_some() => {
+                let held = mirrors.find_slot_store(slot, offset, StoreKind::Float(precision)).expect("matched");
                 if dst_p != held && !mirrors.is_alias(dst_p, held) {
                     emitter.put(Inst::MovapsRR {
                         dst: preg_xmm(dst_p),
@@ -4609,8 +4680,8 @@ fn emit_insts(
                 extend,
                 dst: Reg::Physical(dst_p),
                 src: Amode::Slot { slot, offset },
-            } if matches!(mirrors.last_store, Some((s, o, _, StoreKind::Gpr(sw))) if s == slot && o == offset && sw == width) => {
-                let held = mirrors.last_store.expect("matched").2;
+            } if mirrors.find_slot_store(slot, offset, StoreKind::Gpr(width)).is_some() => {
+                let held = mirrors.find_slot_store(slot, offset, StoreKind::Gpr(width)).expect("matched");
                 match (width, extend) {
                     (Width::W64, _) => {
                         if dst_p != held && !mirrors.is_alias(dst_p, held) {

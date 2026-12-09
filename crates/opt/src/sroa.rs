@@ -1648,6 +1648,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
     let caller_sret = if sret_write_only { caller_sret } else { None };
     let mut slot_of: Vec<Option<u32>> = vec![None; body.values.len()];
     let mut slot_uses: Vec<u32> = vec![0; body.slots.len()];
+    let mut val_uses: Vec<u32> = vec![0; body.values.len()];
     let mut bad_slot: Vec<bool> = vec![false; body.slots.len()];
     let mut escaped: Vec<bool> = vec![false; body.slots.len()];
     for &block in &body.layout {
@@ -1665,6 +1666,10 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
     for &block in &body.layout {
         for &inst in &body.blocks[block.index()].insts {
             body.for_each_arg(inst, |val| {
+                let resolved = body.resolve(val);
+                if let Some(cnt) = val_uses.get_mut(resolved.index()) {
+                    *cnt = cnt.saturating_add(1);
+                }
                 if let Some(slot) = slot_of.get(val.index()).copied().flatten() {
                     slot_uses[slot as usize] = slot_uses[slot as usize].saturating_add(1);
                 }
@@ -1738,7 +1743,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
             let Some(tmp_slot) = slot_of.get(arg_list[0].index()).copied().flatten() else {
                 continue;
             };
-            if bad_slot[tmp_slot as usize] || slot_uses[tmp_slot as usize] != 2 {
+            if bad_slot[tmp_slot as usize] || slot_uses[tmp_slot as usize] < 2 {
                 continue;
             }
             if arg_list[1..]
@@ -1760,36 +1765,125 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
             } else {
                 (block, insts[pos + 1..].to_vec())
             };
-            let mut found_memcpy: Option<(Inst, Value)> = None;
+            let mut copy_insts: Vec<Inst> = Vec::new();
+            let mut target_root: Option<(Root, i64)> = None;
             let mut skipped_sret_stores: Vec<(i64, u32)> = Vec::new();
-            for &later in &scan_slice {
-                let ldata = body.insts[later.index()];
-                if let InstData::Memcpy { args: margs } = ldata
-                    && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
-                    && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
-                {
-                    found_memcpy = Some((later, margs[0]));
+            if slot_uses[tmp_slot as usize] == 2 {
+                for &later in &scan_slice {
+                    let ldata = body.insts[later.index()];
+                    if let InstData::Memcpy { args: margs } = ldata
+                        && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
+                        && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
+                    {
+                        target_root = Some(root_of(body, margs[0], 0));
+                        copy_insts.push(later);
+                        break;
+                    }
+                    if is_pure(&ldata) {
+                        continue;
+                    }
+                    if let Some(sret_val) = caller_sret
+                        && let InstData::Store { offset, args: sargs, .. } = ldata
+                        && root_of(body, sargs[1], i64::from(offset)).0 == Root::Value(sret_val)
+                        && root_of(body, sargs[0], 0).0 != Root::Slot(tmp_slot)
+                    {
+                        let soff = root_of(body, sargs[1], i64::from(offset)).1;
+                        let ssize = body.value_type(sargs[0]).bytes();
+                        skipped_sret_stores.push((soff, ssize));
+                        continue;
+                    }
                     break;
                 }
-                if is_pure(&ldata) {
-                    continue;
+            } else if tmp_info.size <= 64 {
+                let mut loaded: Vec<(Value, Inst, i64, u32)> = Vec::new();
+                let mut ranges: Vec<(i64, u32)> = Vec::new();
+                let mut matched_loads: u32 = 0;
+                let mut valid = true;
+                for &later in &scan_slice {
+                    let ldata = body.insts[later.index()];
+                    match ldata {
+                        InstData::Load { ty, addr, offset, flags } => {
+                            if flags.volatile || slot_of.get(addr.index()).copied().flatten() != Some(tmp_slot) {
+                                break;
+                            }
+                            let src_off = i64::from(offset);
+                            let bytes = ty.bytes();
+                            if bytes == 0 || src_off < 0 || (src_off as u64) + u64::from(bytes) > u64::from(tmp_info.size) {
+                                valid = false;
+                                break;
+                            }
+                            let res = body.inst_results(later)[0];
+                            if val_uses.get(res.index()).copied().unwrap_or(0) != 1 {
+                                valid = false;
+                                break;
+                            }
+                            loaded.push((res, later, src_off, bytes));
+                            matched_loads += 1;
+                        }
+                        InstData::Store {
+                            offset,
+                            args: sargs,
+                            flags,
+                        } => {
+                            if flags.volatile {
+                                break;
+                            }
+                            let sval = body.resolve(sargs[0]);
+                            if let Some(lpos) = loaded.iter().position(|&(v, _, _, _)| v == sval) {
+                                let (_, load_inst, src_off, bytes) = loaded.swap_remove(lpos);
+                                let (droot, doff) = root_of(body, sargs[1], i64::from(offset));
+                                let base_off = doff - src_off;
+                                if base_off < 0 {
+                                    valid = false;
+                                    break;
+                                }
+                                if let Some(prev) = target_root {
+                                    if prev != (droot, base_off) {
+                                        valid = false;
+                                        break;
+                                    }
+                                } else {
+                                    target_root = Some((droot, base_off));
+                                }
+                                copy_insts.push(load_inst);
+                                copy_insts.push(later);
+                                ranges.push((src_off, bytes));
+                            } else if let Some(sret_val) = caller_sret
+                                && root_of(body, sargs[1], i64::from(offset)).0 == Root::Value(sret_val)
+                                && root_of(body, sargs[0], 0).0 != Root::Slot(tmp_slot)
+                            {
+                                let soff = root_of(body, sargs[1], i64::from(offset)).1;
+                                let ssize = body.value_type(sargs[0]).bytes();
+                                skipped_sret_stores.push((soff, ssize));
+                            } else {
+                                break;
+                            }
+                        }
+                        _ if is_pure(&ldata) => {}
+                        _ => break,
+                    }
                 }
-                if let Some(sret_val) = caller_sret
-                    && let InstData::Store { offset, args: sargs, .. } = ldata
-                    && root_of(body, sargs[1], i64::from(offset)).0 == Root::Value(sret_val)
-                    && root_of(body, sargs[0], 0).0 != Root::Slot(tmp_slot)
-                {
-                    let soff = root_of(body, sargs[1], i64::from(offset)).1;
-                    let ssize = body.value_type(sargs[0]).bytes();
-                    skipped_sret_stores.push((soff, ssize));
-                    continue;
+                if valid && loaded.is_empty() && !ranges.is_empty() && matched_loads + 1 == slot_uses[tmp_slot as usize] {
+                    ranges.sort_unstable_by_key(|&(off, _)| off);
+                    let mut cursor = 0i64;
+                    for (off, bytes) in ranges {
+                        if off != cursor {
+                            target_root = None;
+                            break;
+                        }
+                        cursor += i64::from(bytes);
+                    }
+                    if cursor != i64::from(tmp_info.size) {
+                        target_root = None;
+                    }
+                } else {
+                    target_root = None;
                 }
-                break;
             }
-            let Some((memcpy_inst, dst)) = found_memcpy else {
+            let Some((dst_root, dst_off)) = target_root else {
                 continue;
             };
-            match root_of(body, dst, 0) {
+            match (dst_root, dst_off) {
                 (Root::Slot(dst_slot), dst_off) => {
                     if !skipped_sret_stores.is_empty() || dst_slot == tmp_slot || escaped[dst_slot as usize] {
                         continue;
@@ -1836,7 +1930,9 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                             args: new_list,
                         },
                     };
-                    global_remove.push((scan_block, memcpy_inst));
+                    for ci in copy_insts {
+                        global_remove.push((scan_block, ci));
+                    }
                     bad_slot[tmp_slot as usize] = true;
                     escaped[dst_slot as usize] = true;
                     changed = true;
@@ -1896,7 +1992,9 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                             args: new_list,
                         },
                     };
-                    global_remove.push((scan_block, memcpy_inst));
+                    for ci in copy_insts {
+                        global_remove.push((scan_block, ci));
+                    }
                     bad_slot[tmp_slot as usize] = true;
                     changed = true;
                 }

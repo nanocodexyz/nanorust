@@ -304,6 +304,11 @@ fn early(
         dirty = true;
         step(module, body, Pass::Dce, observer, noalias);
     }
+    if !body.slots.is_empty() && sroa::elide_slot_sret_copies(module, func, body) {
+        dirty = true;
+        step(module, body, Pass::Fold, observer, noalias);
+        step(module, body, Pass::Dce, observer, noalias);
+    }
     if dirty && branchy(body) {
         cfgopt::mark_cold(module, body);
         step(module, body, Pass::Cfg, observer, noalias);
@@ -433,11 +438,16 @@ fn late(
             loop_xformed = true;
             changed = true;
         }
-        if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-            early(module, func, body, observer, noalias, resume, nounwind);
-            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
-            loop_xformed = true;
-            changed = true;
+        if !loop_xformed {
+            for _ in 0..3 {
+                if !has_cycle(body) || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                    break;
+                }
+                early(module, func, body, observer, noalias, resume, nounwind);
+                step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+                loop_xformed = true;
+                changed = true;
+            }
         }
         let hoisted = step_facts(module, body, Pass::Licm, observer, noalias, readonly, nocapture);
         changed |= hoisted;

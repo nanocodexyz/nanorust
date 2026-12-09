@@ -1,6 +1,6 @@
 use crate::util::{Repl, def_data, iconst, iconst_of};
 use nanorust_ir::{
-    BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value,
+    BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value, VectorOp,
 };
 use nanorust_sim_core::{Canary, armed};
 
@@ -752,6 +752,19 @@ fn is_pure_no_mem(data: &InstData) -> bool {
     )
 }
 
+fn is_zero_vector(body: &Body, value: Value) -> bool {
+    match def_data(body, value) {
+        Some(InstData::Iconst { imm: 0, .. }) => true,
+        Some(InstData::Splat { arg, .. }) => iconst_of(body, arg) == Some(0),
+        Some(InstData::Vector {
+            op: VectorOp::Xor,
+            args: [a, b],
+            ..
+        }) => body.resolve(a) == body.resolve(b),
+        _ => false,
+    }
+}
+
 fn is_no_mem_write(data: &InstData) -> bool {
     is_pure_no_mem(data) || matches!(data, InstData::Load { flags, .. } if !flags.volatile)
 }
@@ -949,6 +962,19 @@ impl Folder<'_> {
                             addr: base,
                         },
                     );
+                }
+                Action::Keep
+            }
+            InstData::Movemask { lanes, arg } => {
+                if let Some(InstData::Vector {
+                    op: VectorOp::CmpGtS,
+                    lanes: cmp_lanes,
+                    args: [lhs, rhs],
+                }) = def_data(body, arg)
+                    && cmp_lanes == lanes
+                    && is_zero_vector(body, lhs)
+                {
+                    return self.mutate(body, inst, InstData::Movemask { lanes, arg: rhs });
                 }
                 Action::Keep
             }

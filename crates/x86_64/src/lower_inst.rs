@@ -2772,19 +2772,22 @@ impl Lower<'_> {
                     return Ok(());
                 }
                 let scan = self.int();
-                let fallback = self.imm_reg(if width == Width::W64 { 127 } else { 63 });
+                let nonzero = self.arg_proven_nonzero(inst, arg);
                 self.push(MInst::BitScan {
                     op: BitCountOp::Bsr,
                     width,
                     dst: virt(scan),
                     src: virt(wide),
                 });
-                self.push(MInst::Cmov {
-                    cond: Cond::E,
-                    width,
-                    dst: virt(scan),
-                    src: virt(fallback),
-                });
+                if !nonzero {
+                    let fallback = self.imm_reg(if width == Width::W64 { 127 } else { 63 });
+                    self.push(MInst::Cmov {
+                        cond: Cond::E,
+                        width,
+                        dst: virt(scan),
+                        src: virt(fallback),
+                    });
+                }
                 let top = if width == Width::W64 { 63 } else { 31 };
                 self.push(MInst::AluImm {
                     op: AluOp::Xor,
@@ -2804,15 +2807,21 @@ impl Lower<'_> {
             }
             UnaryOp::Ctz => {
                 let width = op_width(ty);
+                let nonzero = self.arg_proven_nonzero(inst, arg);
                 if bits < 32 {
-                    let wide = self.int();
-                    self.copy(RegClass::Int, wide, src);
-                    self.push(MInst::AluImm {
-                        op: AluOp::Or,
-                        width: Width::W32,
-                        dst: virt(wide),
-                        imm: 1 << bits,
-                    });
+                    let wide = if nonzero {
+                        self.widen32(false, ty, src)
+                    } else {
+                        let w = self.int();
+                        self.copy(RegClass::Int, w, src);
+                        self.push(MInst::AluImm {
+                            op: AluOp::Or,
+                            width: Width::W32,
+                            dst: virt(w),
+                            imm: 1 << bits,
+                        });
+                        w
+                    };
                     self.push(MInst::BitScan {
                         op: BitCountOp::Bsf,
                         width: Width::W32,
@@ -2829,19 +2838,21 @@ impl Lower<'_> {
                         });
                         return Ok(());
                     }
-                    let fallback = self.imm_reg(bits as i64);
                     self.push(MInst::BitScan {
                         op: BitCountOp::Bsf,
                         width,
                         dst: virt(dst),
                         src: virt(src),
                     });
-                    self.push(MInst::Cmov {
-                        cond: Cond::E,
-                        width,
-                        dst: virt(dst),
-                        src: virt(fallback),
-                    });
+                    if !nonzero {
+                        let fallback = self.imm_reg(bits as i64);
+                        self.push(MInst::Cmov {
+                            cond: Cond::E,
+                            width,
+                            dst: virt(dst),
+                            src: virt(fallback),
+                        });
+                    }
                 }
             }
             UnaryOp::Popcnt => {
@@ -2978,8 +2989,105 @@ impl Lower<'_> {
         self.copy(RegClass::Int, dst, x);
     }
 
+    fn arg_proven_nonzero(&self, inst: Inst, arg: Value) -> bool {
+        let Some(&cur_b) = self
+            .body
+            .layout
+            .iter()
+            .find(|&&b| self.body.blocks[b.index()].insts.contains(&inst))
+        else {
+            return false;
+        };
+        let mut pred: Option<nanorust_ir::Block> = None;
+        for &b in &self.body.layout {
+            let Some(term) = self.body.terminator(b) else {
+                continue;
+            };
+            let mut reaches = false;
+            match self.body.insts[term.index()] {
+                InstData::Jump { dest } => {
+                    reaches = self.body.block_call(dest).block == cur_b;
+                }
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    reaches = self.body.block_call(then_dest).block == cur_b || self.body.block_call(else_dest).block == cur_b;
+                }
+                InstData::Switch { table, .. } => {
+                    let sw = &self.body.jump_tables[table.index()];
+                    reaches = self.body.block_call(sw.default).block == cur_b
+                        || sw.cases.iter().any(|&(_, d)| self.body.block_call(d).block == cur_b);
+                }
+                InstData::Invoke { normal, cleanup, .. } => {
+                    reaches = self.body.block_call(normal).block == cur_b || self.body.block_call(cleanup).block == cur_b;
+                }
+                _ => {}
+            }
+            if reaches {
+                if pred.is_some() {
+                    return false;
+                }
+                pred = Some(b);
+            }
+        }
+        let Some(pred_b) = pred else {
+            return false;
+        };
+        if pred_b == cur_b {
+            return false;
+        }
+        let Some(term) = self.body.terminator(pred_b) else {
+            return false;
+        };
+        let InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } = self.body.insts[term.index()]
+        else {
+            return false;
+        };
+        let tb = self.body.block_call(then_dest).block;
+        let eb = self.body.block_call(else_dest).block;
+        if tb == eb {
+            return false;
+        }
+        let target = self.body.resolve(arg);
+        let cval = self.body.resolve(cond);
+        if tb == cur_b {
+            if cval == target {
+                return true;
+            }
+            if let nanorust_ir::ValueDef::Result(ci, 0) = self.body.values[cval.index()].def
+                && let InstData::Icmp { cond: cc, args: [a, b] } = self.body.insts[ci.index()]
+            {
+                let ra = self.body.resolve(a);
+                let rb = self.body.resolve(b);
+                let a0 = matches!(self.body.values[ra.index()].def, nanorust_ir::ValueDef::Result(k, 0) if matches!(self.body.insts[k.index()], InstData::Iconst { imm: 0, .. }));
+                let b0 = matches!(self.body.values[rb.index()].def, nanorust_ir::ValueDef::Result(k, 0) if matches!(self.body.insts[k.index()], InstData::Iconst { imm: 0, .. }));
+                return match cc {
+                    IntCC::Ne => (ra == target && b0) || (rb == target && a0),
+                    IntCC::Ugt => ra == target && b0,
+                    IntCC::Ult => rb == target && a0,
+                    _ => false,
+                };
+            }
+        } else if eb == cur_b
+            && let nanorust_ir::ValueDef::Result(ci, 0) = self.body.values[cval.index()].def
+            && let InstData::Icmp {
+                cond: IntCC::Eq,
+                args: [a, b],
+            } = self.body.insts[ci.index()]
+        {
+            let ra = self.body.resolve(a);
+            let rb = self.body.resolve(b);
+            let a0 = matches!(self.body.values[ra.index()].def, nanorust_ir::ValueDef::Result(k, 0) if matches!(self.body.insts[k.index()], InstData::Iconst { imm: 0, .. }));
+            let b0 = matches!(self.body.values[rb.index()].def, nanorust_ir::ValueDef::Result(k, 0) if matches!(self.body.insts[k.index()], InstData::Iconst { imm: 0, .. }));
+            return (ra == target && b0) || (rb == target && a0);
+        }
+        false
+    }
+
     pub fn bit_reverse32(&mut self, dst: VReg, src: VReg, bits: u32) {
-        let x = self.int();
+        let mut x = self.int();
         self.copy(RegClass::Int, x, src);
         let steps: [(u8, i32); 3] = match bits {
             8 => [(1, 0x55), (2, 0x33), (4, 0x0f)],
@@ -3007,18 +3115,38 @@ impl Lower<'_> {
                 dst: virt(x),
                 imm: mask,
             });
-            self.push(MInst::Shift {
-                op: ShiftOp::Shl,
-                width: Width::W32,
-                dst: virt(x),
-                amount: shift,
-            });
-            self.push(MInst::Alu {
-                op: AluOp::Or,
-                width: Width::W32,
-                dst: virt(x),
-                src: virt(high),
-            });
+            if shift == 1 || shift == 2 {
+                let next = self.int();
+                self.push(MInst::Lea32 {
+                    dst: virt(next),
+                    src: Amode::Base {
+                        base: virt(high),
+                        index: Some((
+                            virt(x),
+                            if shift == 1 {
+                                crate::inst::Scale::S2
+                            } else {
+                                crate::inst::Scale::S4
+                            },
+                        )),
+                        disp: 0,
+                    },
+                });
+                x = next;
+            } else {
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shl,
+                    width: Width::W32,
+                    dst: virt(x),
+                    amount: shift,
+                });
+                self.push(MInst::Alu {
+                    op: AluOp::Or,
+                    width: Width::W32,
+                    dst: virt(x),
+                    src: virt(high),
+                });
+            }
         }
         match bits {
             8 => {}

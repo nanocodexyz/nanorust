@@ -568,8 +568,12 @@ fn split_shared_tail(body: &mut Body) -> bool {
         p_inner: Block,
         inner_entry: Block,
         inner_on_then: bool,
+        h1_stay_true: bool,
+        exit_blk: Block,
         forwarded: Vec<Value>,
         inner_blocks: Vec<Block>,
+        exit_forwarded: Vec<Value>,
+        exit_blocks: Vec<Block>,
     }
     let mut candidate: Option<SplitPlan> = None;
     'outer: for &h1 in &body.layout {
@@ -721,26 +725,45 @@ fn split_shared_tail(body: &mut Body) -> bool {
         if total_insts > 48 {
             continue;
         }
+        let exit_call = if h1_stay_true { h1_else } else { h1_then };
+        let exit_blk = body.block_call(exit_call).block;
+        let can_forward_exit = exit_blk != h1
+            && exit_blk != h2
+            && !cfg.dominates(inner_entry, exit_blk)
+            && !body.blocks[exit_blk.index()].catch
+            && cfg.preds(exit_blk) == [h1];
+        let mut defined_in_h1 = vec![false; body.values.len()];
         let mut defined_in_chain = vec![false; body.values.len()];
         for &b in &chain {
             for &p in &body.blocks[b.index()].params {
                 defined_in_chain[p.index()] = true;
+                if b == h1 {
+                    defined_in_h1[p.index()] = true;
+                }
             }
             for &i in &body.blocks[b.index()].insts {
                 for &r in body.inst_results(i) {
                     defined_in_chain[r.index()] = true;
+                    if b == h1 {
+                        defined_in_h1[r.index()] = true;
+                    }
                 }
             }
         }
         let mut inner_blocks: Vec<Block> = Vec::new();
         let mut forwarded: Vec<Value> = Vec::new();
+        let mut exit_blocks: Vec<Block> = Vec::new();
+        let mut exit_forwarded: Vec<Value> = Vec::new();
         for &b in &body.layout {
             if b == h1 || b == h2 {
                 continue;
             }
             let in_inner = cfg.dominates(inner_entry, b);
+            let in_exit = !in_inner && can_forward_exit && cfg.dominates(exit_blk, b);
             if in_inner {
                 inner_blocks.push(b);
+            } else if in_exit {
+                exit_blocks.push(b);
             }
             for &i in &body.blocks[b.index()].insts {
                 let mut bad_leak = false;
@@ -749,6 +772,10 @@ fn split_shared_tail(body: &mut Body) -> bool {
                         if in_inner {
                             if !forwarded.contains(&v) {
                                 forwarded.push(v);
+                            }
+                        } else if in_exit && defined_in_h1.get(v.index()).copied().unwrap_or(false) {
+                            if !exit_forwarded.contains(&v) {
+                                exit_forwarded.push(v);
                             }
                         } else {
                             bad_leak = true;
@@ -767,8 +794,12 @@ fn split_shared_tail(body: &mut Body) -> bool {
             p_inner,
             inner_entry,
             inner_on_then,
+            h1_stay_true,
+            exit_blk,
             forwarded,
             inner_blocks,
+            exit_forwarded,
+            exit_blocks,
         });
         break;
     }
@@ -777,7 +808,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
         return false;
     };
     let mut inserted: Vec<Block> = Vec::new();
-    let (h1_clone, _, _, value_map) = clone_loop(body, &plan.chain, plan.h1, None, &mut inserted);
+    let (h1_clone, _, _, value_map) = clone_loop(body, &plan.chain, plan.h1, Some(plan.h2), &mut inserted);
     let h2_clone = inserted[1];
     let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(plan.forwarded.len());
     let mut orig_extra: Vec<Value> = Vec::with_capacity(plan.forwarded.len());
@@ -798,6 +829,43 @@ fn split_shared_tail(body: &mut Body) -> bool {
             for inst in body.blocks[b.index()].insts.clone() {
                 repl.rewrite_inst(body, inst);
             }
+        }
+    }
+    if !plan.exit_forwarded.is_empty() {
+        let mut exit_pairs: Vec<(Value, Value)> = Vec::with_capacity(plan.exit_forwarded.len());
+        let mut orig_exit_extra: Vec<Value> = Vec::with_capacity(plan.exit_forwarded.len());
+        let mut clone_exit_extra: Vec<Value> = Vec::with_capacity(plan.exit_forwarded.len());
+        for &v in &plan.exit_forwarded {
+            let ty = body.value_type(v);
+            let fresh = body.append_block_param(plan.exit_blk, ty);
+            exit_pairs.push((v, fresh));
+            orig_exit_extra.push(v);
+            clone_exit_extra.push(value_map.get(v.index()).copied().flatten().unwrap_or(v));
+        }
+        let mut exit_repl = crate::util::Repl::new(body);
+        for (old, fresh) in exit_pairs {
+            exit_repl.set(old, fresh);
+        }
+        for &b in &plan.exit_blocks {
+            for inst in body.blocks[b.index()].insts.clone() {
+                exit_repl.rewrite_inst(body, inst);
+            }
+        }
+        if let Some(h1_term) = body.terminator(plan.h1)
+            && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h1_term.index()]
+        {
+            let call = if plan.h1_stay_true { else_dest } else { then_dest };
+            let mut args = body.block_call_args(call).to_vec();
+            args.extend_from_slice(&orig_exit_extra);
+            set_call(body, call, plan.exit_blk, &args);
+        }
+        if let Some(h1c_term) = body.terminator(h1_clone)
+            && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h1c_term.index()]
+        {
+            let call = if plan.h1_stay_true { else_dest } else { then_dest };
+            let mut args = body.block_call_args(call).to_vec();
+            args.extend_from_slice(&clone_exit_extra);
+            set_call(body, call, plan.exit_blk, &args);
         }
     }
     if let Some(h2_term) = body.terminator(plan.h2)

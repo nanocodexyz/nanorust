@@ -5,10 +5,11 @@ use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
 
 pub const INLINE_COST_MAX: u32 = 60;
-pub const INLINE_HINT_COST_MAX: u32 = 88;
+pub const INLINE_HINT_COST_MAX: u32 = 120;
 pub const INLINE_ALWAYS_COST_MAX: u32 = 4_000;
 pub const INLINE_SITE_COST_FACTOR: u32 = 2;
 pub const INLINE_SLOT_ARG_BONUS: u32 = 16;
+pub const INLINE_SRET_SLOT_BONUS: u32 = 48;
 pub const INLINE_CONST_ARG_BONUS: u32 = 8;
 pub const INLINE_FUNC_ARG_BONUS: u32 = 32;
 pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 260;
@@ -16,7 +17,7 @@ pub const INLINE_SINGLE_SITE_SLOT_COST_MAX: u32 = 380;
 pub const INLINE_SINGLE_SITE_LOOP_COST_MAX: u32 = 520;
 pub const INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX: u32 = 760;
 pub const INLINE_MULTI_SITE_INSTS_MAX: usize = 96;
-pub const INLINE_MULTI_SITE_HINT_INSTS_MAX: usize = 144;
+pub const INLINE_MULTI_SITE_HINT_INSTS_MAX: usize = 200;
 pub const INLINE_INVOKE_CALL_PENALTY: u32 = 14;
 pub const INLINE_SCC_COST_MAX: u32 = 64;
 pub const INLINE_SCC_LOOP_COST_MAX: u32 = 100;
@@ -850,11 +851,15 @@ impl Tarjan<'_> {
 trait Source {
     fn body(&self, func: FuncId) -> Option<&Body>;
     fn cost(&self, func: FuncId) -> u32;
+    fn was_devirt(&self, _func: FuncId) -> bool {
+        false
+    }
 }
 
 struct InModule<'a> {
     module: &'a Module,
     costs: &'a [u32],
+    devirt: &'a [bool],
 }
 
 impl Source for InModule<'_> {
@@ -865,10 +870,15 @@ impl Source for InModule<'_> {
     fn cost(&self, func: FuncId) -> u32 {
         self.costs[func.index()]
     }
+
+    fn was_devirt(&self, func: FuncId) -> bool {
+        self.devirt.get(func.index()).copied().unwrap_or(false)
+    }
 }
 
 struct Finished<'a> {
     done: &'a [std::sync::OnceLock<(Body, u32)>],
+    devirt: &'a [std::sync::atomic::AtomicBool],
 }
 
 impl Source for Finished<'_> {
@@ -878,6 +888,12 @@ impl Source for Finished<'_> {
 
     fn cost(&self, func: FuncId) -> u32 {
         self.done[func.index()].get().map_or(u32::MAX, |(_, cost)| *cost)
+    }
+
+    fn was_devirt(&self, func: FuncId) -> bool {
+        self.devirt
+            .get(func.index())
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -897,6 +913,10 @@ impl<S: Source> Source for WithScc<'_, S> {
         } else {
             self.base.cost(func)
         }
+    }
+
+    fn was_devirt(&self, func: FuncId) -> bool {
+        self.base.was_devirt(func)
     }
 }
 
@@ -1000,6 +1020,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
         .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
         .collect();
     let mut devirt: Vec<FuncId> = Vec::new();
+    let mut devirt_flags: Vec<bool> = vec![false; module.funcs.len()];
     for scc in graph.order.clone() {
         let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
         if scc.len() > 1 && scc.len() <= INLINE_SCC_MEMBERS_MAX {
@@ -1016,15 +1037,20 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
             let Some(mut body) = module.funcs[func.index()].body.take() else {
                 continue;
             };
-            let base = InModule { module, costs: &costs };
+            let base = InModule {
+                module,
+                costs: &costs,
+                devirt: &devirt_flags,
+            };
             let wrapped = WithScc {
                 base: &base,
                 scc: &scc_snap,
             };
-            inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind);
+            let (_, inlined_devirt) = inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind);
             let ind_before = indirect_calls(&body);
             early(module, func, &mut body, &nounwind);
-            if ind_before > 0 && indirect_calls(&body) < ind_before {
+            if inlined_devirt || (ind_before > 0 && indirect_calls(&body) < ind_before) {
+                devirt_flags[func.index()] = true;
                 devirt.push(func);
             }
             costs[func.index()] = cost(&body);
@@ -1042,8 +1068,13 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
             let Some(mut body) = module.funcs[func.index()].body.clone() else {
                 continue;
             };
-            let base = InModule { module, costs: &costs };
-            if inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind) {
+            let base = InModule {
+                module,
+                costs: &costs,
+                devirt: &devirt_flags,
+            };
+            let (changed, _) = inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind);
+            if changed {
                 let ind_before = indirect_calls(&body);
                 early(module, func, &mut body, &nounwind);
                 let more = ind_before > 0 && indirect_calls(&body) < ind_before;
@@ -1111,7 +1142,10 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
     let remaining = AtomicUsize::new(scc_count);
     {
         let shared: &Module = module;
-        let source = Finished { done: &done };
+        let source = Finished {
+            done: &done,
+            devirt: &devirt_flags,
+        };
         let graph_ref = &graph;
         let run = || loop {
             let scc = {
@@ -1152,10 +1186,10 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 let Some(body) = body else {
                     continue;
                 };
-                inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind);
+                let (_, inlined_devirt) = inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind);
                 let ind_before = indirect_calls(body);
                 early(shared, *func, body, &nounwind);
-                if ind_before > 0 && indirect_calls(body) < ind_before {
+                if inlined_devirt || (ind_before > 0 && indirect_calls(body) < ind_before) {
                     devirt_flags[func.index()].store(true, Ordering::Release);
                 }
             }
@@ -1220,6 +1254,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
             let source = InModule {
                 module: shared,
                 costs: &costs,
+                devirt: &[],
             };
             let work = || loop {
                 let pos = next.fetch_add(1, Ordering::Relaxed);
@@ -1229,7 +1264,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 let Some(mut body) = shared.funcs[func.index()].body.clone() else {
                     continue;
                 };
-                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind) {
+                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind).0 {
                     let ind_before = indirect_calls(&body);
                     early(shared, func, &mut body, &nounwind);
                     let more = ind_before > 0 && indirect_calls(&body) < ind_before;
@@ -1269,13 +1304,14 @@ fn inline_into(
     body: &mut Body,
     resume: Option<FuncId>,
     nounwind: &[bool],
-) -> bool {
+) -> (bool, bool) {
     simplify_invokes(body, resume, nounwind);
     if !has_direct_call(body) {
-        return false;
+        return (false, false);
     }
     crate::cfgopt::mark_cold(module, body);
     let mut did_inline = false;
+    let mut inlined_devirt = false;
     let original = crate::util::placed_insts(body);
     let budget = (original * CALLER_GROWTH_FACTOR)
         .max(original + CALLER_GROWTH_SLACK)
@@ -1366,6 +1402,9 @@ fn inline_into(
                 scc_inlined += 1;
             }
             did_inline = true;
+            if source.was_devirt(callee) {
+                inlined_devirt = true;
+            }
             let (cont, cont_reachable, inserted) = inline_site(body, block, position, callee_body, resume, nounwind);
             if block.index() >= layout_after.len() {
                 layout_after.resize_with(block.index() + 1, Vec::new);
@@ -1430,7 +1469,7 @@ fn inline_into(
         }
         body.layout = new_layout;
     }
-    did_inline
+    (did_inline, inlined_devirt)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1537,16 +1576,21 @@ fn should_inline(
                     if matches!(crate::util::def_data(caller_body, inner[0]), Some(InstData::StackAddr { .. }))
             )
     });
+    let has_sret_slot_arg = callee_function.sig.params.first().is_some_and(|p| p.kind == ParamKind::Sret)
+        && args
+            .first()
+            .is_some_and(|&a| matches!(crate::alias::root_of(caller_body, a, 0).0, crate::alias::Root::Slot(_)));
     if !single && !in_loop {
         let inst_cap = match callee_function.inline {
             nanorust_ir::InlineHint::None => Some(if sites >= 6 { 64 } else { INLINE_MULTI_SITE_INSTS_MAX }),
             nanorust_ir::InlineHint::Hint => Some(if sites >= 8 { 96 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
             nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
         };
-        if let Some(cap) = inst_cap
-            && total_insts > cap
-        {
-            return false;
+        if let Some(cap) = inst_cap {
+            let eff_cap = if has_sret_slot_arg && sites < 6 { cap + 64 } else { cap };
+            if total_insts > eff_cap {
+                return false;
+            }
         }
         if callee_slots >= 128 && (graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller)) {
             return false;
@@ -1580,8 +1624,12 @@ fn should_inline(
     if single && cost <= single_limit {
         return true;
     }
-    cost <= limit.saturating_mul(INLINE_SITE_COST_FACTOR)
-        && site_cost(callee_body, caller_body, args).saturating_add(invoke_penalty) <= limit
+    let sret_bonus = if has_sret_slot_arg { INLINE_SRET_SLOT_BONUS } else { 0 };
+    cost <= limit.saturating_mul(INLINE_SITE_COST_FACTOR).saturating_add(sret_bonus)
+        && site_cost(callee_body, caller_body, args)
+            .saturating_add(invoke_penalty)
+            .saturating_sub(sret_bonus)
+            <= limit
 }
 
 struct Cloner<'a> {

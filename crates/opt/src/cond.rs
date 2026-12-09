@@ -2052,6 +2052,45 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
     }
 }
 
+fn simplify_brif_select_args(body: &mut Body, repl: &Repl, cond: Value, dest: BlockCall, truth: bool) -> bool {
+    let target_cond = repl.get(cond);
+    let data = body.block_call(dest);
+    let args = body.list(data.args).to_vec();
+    let mut updated = false;
+    let mut new_args = args.clone();
+    for (i, &arg) in args.iter().enumerate() {
+        let cur = repl.get(arg);
+        let Some(InstData::Select { args: [sc, t, f] }) = def_data(body, cur) else {
+            continue;
+        };
+        let sc_res = repl.get(sc);
+        let known = if sc_res == target_cond {
+            Some(truth)
+        } else if let Some(InstData::Icmp { cond: cc, args: [a, b] }) = def_data(body, sc_res) {
+            let ra = repl.get(a);
+            let rb = repl.get(b);
+            let a0 = iconst_of(body, ra) == Some(0);
+            let b0 = iconst_of(body, rb) == Some(0);
+            match cc {
+                IntCC::Ne if (ra == target_cond && b0) || (rb == target_cond && a0) => Some(truth),
+                IntCC::Eq if (ra == target_cond && b0) || (rb == target_cond && a0) => Some(!truth),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(take_true) = known {
+            new_args[i] = if take_true { repl.get(t) } else { repl.get(f) };
+            updated = true;
+        }
+    }
+    if updated {
+        let block = body.block_call(dest).block;
+        crate::util::set_call(body, dest, block, &new_args);
+    }
+    updated
+}
+
 fn learn_merge_facts(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, block: Block) {
     if block == body.entry() || cfg.edges_in[block.index()] != 2 {
         return;
@@ -2233,6 +2272,23 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
                 Range {
                     lo: init_r.lo,
                     hi: hi_bound,
+                },
+            );
+            if init_r.lo > 0 {
+                facts.mark_nonzero(iv);
+            }
+            continue;
+        }
+        if let Some((Some(hi_iv), _)) = branch_upper_bound(body, cfg, facts, latch, block, iv)
+            && hi_iv <= mask - step
+            && init_r.hi <= hi_iv + step
+        {
+            facts.narrow(
+                body,
+                iv,
+                Range {
+                    lo: init_r.lo,
+                    hi: hi_iv + step,
                 },
             );
             if init_r.lo > 0 {
@@ -2482,10 +2538,60 @@ pub fn run(body: &mut Body) -> bool {
                 let cond = repl.get(cond);
                 learn(body, facts, cond, truth);
             } else if let Some((arg, key)) = switch_edge_fact(body, &cfg, block) {
-                let arg = repl.get(arg);
-                facts.narrow(body, arg, Range { lo: key, hi: key });
-                if key != 0 {
-                    facts.mark_nonzero(arg);
+                let mut cur = repl.get(arg);
+                let mut cur_key = key;
+                loop {
+                    facts.narrow(body, cur, Range { lo: cur_key, hi: cur_key });
+                    if cur_key != 0 {
+                        facts.mark_nonzero(cur);
+                    }
+                    let mut eq_peers: Vec<Value> = Vec::new();
+                    for fact in &facts.list {
+                        if fact.cond == IntCC::Eq {
+                            if fact.a == cur && fact.b != cur {
+                                eq_peers.push(fact.b);
+                            } else if fact.b == cur && fact.a != cur {
+                                eq_peers.push(fact.a);
+                            }
+                        }
+                    }
+                    for peer in eq_peers {
+                        if body.value_type(peer) == body.value_type(cur) {
+                            facts.narrow(body, peer, Range { lo: cur_key, hi: cur_key });
+                            if cur_key != 0 {
+                                facts.mark_nonzero(peer);
+                            }
+                        }
+                    }
+                    match def_data(body, cur) {
+                        Some(InstData::Cast {
+                            op: CastOp::Zext,
+                            arg: inner,
+                            ..
+                        }) => {
+                            let inner = repl.get(inner);
+                            let inner_mask = body.value_type(inner).mask();
+                            if cur_key > inner_mask {
+                                break;
+                            }
+                            cur = inner;
+                        }
+                        Some(InstData::Cast {
+                            op: CastOp::Sext,
+                            arg: inner,
+                            ..
+                        }) => {
+                            let inner = repl.get(inner);
+                            let inner_ty = body.value_type(inner);
+                            let masked = cur_key & inner_ty.mask();
+                            if (inner_ty.sign_extend(masked) as u128 & body.value_type(cur).mask()) != cur_key {
+                                break;
+                            }
+                            cur = inner;
+                            cur_key = masked;
+                        }
+                        _ => break,
+                    }
                 }
             } else if let Some((arg, table)) = switch_default_edge(body, &cfg, block) {
                 let arg = repl.get(arg);
@@ -2789,6 +2895,13 @@ pub fn run(body: &mut Body) -> bool {
                             let dest = if truth { then_dest } else { else_dest };
                             body.insts[inst.index()] = InstData::Jump { dest };
                             changed = true;
+                        } else {
+                            if simplify_brif_select_args(body, &repl, cond, then_dest, true) {
+                                changed = true;
+                            }
+                            if simplify_brif_select_args(body, &repl, cond, else_dest, false) {
+                                changed = true;
+                            }
                         }
                     }
                     InstData::Cast { op, to, arg } => {

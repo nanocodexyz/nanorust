@@ -398,7 +398,19 @@ fn value_of(body: &mut Body, block: Block, data: InstData, ty: Type) -> Value {
     body.inst_results(inst)[0]
 }
 
-fn apply_memset(body: &mut Body, fill: &Fill) {
+fn uniform_fill_byte(body: &Body, value: Value, stride: u32) -> Option<u8> {
+    let imm = iconst_of(body, value)?;
+    let byte = (imm & 0xff) as u8;
+    for i in 1..stride {
+        if ((imm >> (i * 8)) & 0xff) as u8 != byte {
+            return None;
+        }
+    }
+    Some(byte)
+}
+
+fn apply_memset(body: &mut Body, fill: &Fill, fill_byte: Option<u8>) {
+    let shift = fill.stride.trailing_zeros();
     let term = body.blocks[fill.pre.index()].insts.pop().expect("preheader terminator");
     let bound = if let Some(imm) = fill.bound_const {
         value_of(body, fill.pre, InstData::Iconst { ty: Type::I64, imm }, Type::I64)
@@ -422,8 +434,39 @@ fn apply_memset(body: &mut Body, fill: &Fill) {
         },
         Type::I8,
     );
+    let cond = if shift > 0 {
+        let max_elems = value_of(
+            body,
+            guard,
+            InstData::Iconst {
+                ty: Type::I64,
+                imm: u128::from(u64::MAX >> shift),
+            },
+            Type::I64,
+        );
+        let safe_bound = value_of(
+            body,
+            guard,
+            InstData::Icmp {
+                cond: IntCC::Ule,
+                args: [bound, max_elems],
+            },
+            Type::I8,
+        );
+        value_of(
+            body,
+            guard,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [below, safe_bound],
+            },
+            Type::I8,
+        )
+    } else {
+        below
+    };
     let to_set = body.make_block_call(do_set, &[]);
-    let to_skip = if fill.single_exit.is_some() {
+    let to_skip = if shift > 0 || fill.single_exit.is_some() {
         body.make_block_call(fill.header, &[index])
     } else {
         body.make_block_call(exit_block, &exit_args)
@@ -431,13 +474,13 @@ fn apply_memset(body: &mut Body, fill: &Fill) {
     body.append_inst(
         guard,
         InstData::Brif {
-            cond: below,
+            cond,
             then_dest: to_set,
             else_dest: to_skip,
         },
         &[],
     );
-    let raw_len = value_of(
+    let raw_elems = value_of(
         body,
         do_set,
         InstData::Binary {
@@ -446,6 +489,28 @@ fn apply_memset(body: &mut Body, fill: &Fill) {
         },
         Type::I64,
     );
+    let raw_len = if shift > 0 {
+        let sh = value_of(
+            body,
+            do_set,
+            InstData::Iconst {
+                ty: Type::I64,
+                imm: u128::from(shift),
+            },
+            Type::I64,
+        );
+        value_of(
+            body,
+            do_set,
+            InstData::Binary {
+                op: BinaryOp::Ishl,
+                args: [raw_elems, sh],
+            },
+            Type::I64,
+        )
+    } else {
+        raw_elems
+    };
     let len = if armed(Canary::OptFill) {
         let one = value_of(body, do_set, InstData::Iconst { ty: Type::I64, imm: 1 }, Type::I64);
         value_of(
@@ -460,13 +525,35 @@ fn apply_memset(body: &mut Body, fill: &Fill) {
     } else {
         raw_len
     };
+    let idx_bytes = if shift > 0 {
+        let sh = value_of(
+            body,
+            do_set,
+            InstData::Iconst {
+                ty: Type::I64,
+                imm: u128::from(shift),
+            },
+            Type::I64,
+        );
+        value_of(
+            body,
+            do_set,
+            InstData::Binary {
+                op: BinaryOp::Ishl,
+                args: [index, sh],
+            },
+            Type::I64,
+        )
+    } else {
+        index
+    };
     let idx_ptr = value_of(
         body,
         do_set,
         InstData::Cast {
             op: CastOp::Bitcast,
             to: Type::Ptr,
-            arg: index,
+            arg: idx_bytes,
         },
         Type::Ptr,
     );
@@ -501,13 +588,20 @@ fn apply_memset(body: &mut Body, fill: &Fill) {
     } else {
         base_ptr
     };
-    body.append_inst(
-        do_set,
-        InstData::Memset {
-            args: [dst, fill.value, len],
-        },
-        &[],
-    );
+    let set_val = if let Some(byte) = fill_byte {
+        value_of(
+            body,
+            do_set,
+            InstData::Iconst {
+                ty: Type::I8,
+                imm: u128::from(byte),
+            },
+            Type::I8,
+        )
+    } else {
+        fill.value
+    };
+    body.append_inst(do_set, InstData::Memset { args: [dst, set_val, len] }, &[]);
     let to_exit = body.make_block_call(exit_block, &exit_args);
     body.append_inst(do_set, InstData::Jump { dest: to_exit }, &[]);
     let at = body.layout.iter().position(|block| *block == fill.header).expect("header placed");
@@ -516,7 +610,11 @@ fn apply_memset(body: &mut Body, fill: &Fill) {
 
 fn apply(body: &mut Body, fill: &Fill) {
     if fill.stride == 1 {
-        apply_memset(body, fill);
+        apply_memset(body, fill, None);
+        return;
+    }
+    if let Some(byte) = uniform_fill_byte(body, fill.value, fill.stride) {
+        apply_memset(body, fill, Some(byte));
         return;
     }
     let lanes = match fill.stride {
