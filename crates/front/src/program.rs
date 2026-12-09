@@ -308,6 +308,25 @@ pub fn build_crate_with_deps_timed(
     deps: Vec<&'static [u8]>,
     config: ColdConfig,
 ) -> R<(ColdProgram, ColdTimings)> {
+    build_crate_with_deps_impl(root, load, deps, config, false)
+}
+
+pub fn build_crate_with_deps_timed_fail_fast(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    deps: Vec<&'static [u8]>,
+    config: ColdConfig,
+) -> R<(ColdProgram, ColdTimings)> {
+    build_crate_with_deps_impl(root, load, deps, config, true)
+}
+
+fn build_crate_with_deps_impl(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    deps: Vec<&'static [u8]>,
+    config: ColdConfig,
+    fail_fast: bool,
+) -> R<(ColdProgram, ColdTimings)> {
     let strict = ColdConfig::strict_no_fallback();
     let crate_name_for_diag = config.crate_name.clone();
     let dep_records = deps.clone();
@@ -414,6 +433,9 @@ pub fn build_crate_with_deps_timed(
                 err,
             );
         }
+        if fail_fast && signature_errors > 0 {
+            return;
+        }
         let t3 = std::time::Instant::now();
         let local_bodies: Vec<u32> = items.bodies[..local_bodies_end].to_vec();
         bodies = local_bodies.len();
@@ -446,6 +468,9 @@ pub fn build_crate_with_deps_timed(
                         );
                     }
                     refused.push((world.path(def), error));
+                    if fail_fast {
+                        break;
+                    }
                 }
             }
         }
@@ -453,6 +478,27 @@ pub fn build_crate_with_deps_timed(
     });
     if let Some(e) = collect_err {
         return Err(e);
+    }
+    if let Some(e) = sig_err {
+        return Err(e);
+    }
+    if fail_fast && (signature_errors > 0 || !refused.is_empty()) {
+        return Ok((
+            ColdProgram {
+                world,
+                items,
+                module: Module::new(),
+                precompiled: BTreeMap::new(),
+                bodies,
+                checked: checked_count,
+                lowered: 0,
+                monomorphized: 0,
+                unresolved_extern_calls: 0,
+                signature_errors,
+                refused,
+            },
+            timings,
+        ));
     }
     let opaque_owners: Vec<u32> = world.opaque_owner.values().copied().collect();
     for owner in opaque_owners {
@@ -488,7 +534,7 @@ pub fn build_crate_with_deps_timed(
     let mut ctx = Ctx::new(file_names);
     ctx.crate_name = config.crate_name.clone();
     ctx.allow_cold_mono = true;
-    ctx.allow_extern_import = true;
+    ctx.allow_extern_import = !fail_fast;
 
     for def in 0..world.def_kind.len() as u32 {
         if world.ext.def_src.contains_key(&def)
@@ -578,6 +624,94 @@ pub fn build_crate_with_deps_timed(
         concrete_jobs.push(def);
     }
 
+    if fail_fast && !refused.is_empty() {
+        return Ok((
+            ColdProgram {
+                world,
+                items,
+                module,
+                precompiled: ctx.precompiled,
+                bodies,
+                checked,
+                lowered: 0,
+                monomorphized: 0,
+                unresolved_extern_calls: ctx.unresolved_extern_calls,
+                signature_errors,
+                refused,
+            },
+            timings,
+        ));
+    }
+
+    if fail_fast && concrete_jobs.len() >= 150 {
+        let probe_count = concrete_jobs.len().min(4);
+        let probe_jobs: Vec<u32> = concrete_jobs.drain(..probe_count).collect();
+        for def in probe_jobs {
+            let Some(t) = checked_map[def as usize].as_ref() else {
+                continue;
+            };
+            let Some(abi) = ctx.fns.get(&def).cloned() else {
+                continue;
+            };
+            let file = items.def_file[&def];
+            let src = items.files[file as usize].src();
+            let l = Lower::instance_with_scratch(
+                &mut world,
+                src,
+                t,
+                &mut module,
+                &mut ctx,
+                abi.clone(),
+                Vec::new(),
+                &mut lower_scratch,
+            );
+            match l.lower_fn_with_scratch(&mut lower_scratch) {
+                Ok(body) => {
+                    module.funcs[abi.func.index()].body = Some(body);
+                    to_verify.push((abi.func, def, 0));
+                }
+                Err(error) => {
+                    module.funcs[abi.func.index()].linkage = Linkage::Import;
+                    refused.push((world.path(def), error));
+                    return Ok((
+                        ColdProgram {
+                            world,
+                            items,
+                            module,
+                            precompiled: ctx.precompiled,
+                            bodies,
+                            checked,
+                            lowered: 0,
+                            monomorphized: 0,
+                            unresolved_extern_calls: ctx.unresolved_extern_calls,
+                            signature_errors,
+                            refused,
+                        },
+                        timings,
+                    ));
+                }
+            }
+            if ctx.unresolved_extern_calls > 0 {
+                return Ok((
+                    ColdProgram {
+                        world,
+                        items,
+                        module,
+                        precompiled: ctx.precompiled,
+                        bodies,
+                        checked,
+                        lowered: 0,
+                        monomorphized: 0,
+                        unresolved_extern_calls: ctx.unresolved_extern_calls,
+                        signature_errors,
+                        refused,
+                    },
+                    timings,
+                ));
+            }
+        }
+    }
+
     let mut merge_state = ModuleMergeState::from_module(&module);
     let mut merged_closures: FastMap<String, FuncId> = FastMap::default();
     let file_paths: Vec<String> = items.files.iter().map(|file| file.path.clone()).collect();
@@ -610,6 +744,7 @@ pub fn build_crate_with_deps_timed(
                     let mut w_world = snap_ref.materialize();
                     let mut w_module = Module::new();
                     let mut w_ctx = seed_worker_ctx(&mut w_module, decl_ref, paths_ref, crate_name_ref);
+                    w_ctx.allow_extern_import = !fail_fast;
                     let mut w_scratch = LowerScratch::default();
                     let mut prev_sigs = 0usize;
                     let mut prev_funcs = 0usize;
@@ -969,7 +1104,13 @@ pub fn build_crate_with_deps_timed(
                         );
                     }
                     refused.push((world.path(def), error));
+                    if fail_fast {
+                        break;
+                    }
                 }
+            }
+            if fail_fast && ctx.unresolved_extern_calls > 0 {
+                break;
             }
         }
         timings.lower_ns = t5.elapsed().as_nanos() as u64;
@@ -977,7 +1118,7 @@ pub fn build_crate_with_deps_timed(
         let t6 = std::time::Instant::now();
         let mut per_def_instances: FastMap<u32, usize> = FastMap::default();
         let mut cursor = 0usize;
-        while cursor < ctx.mono_queue.len() {
+        while cursor < ctx.mono_queue.len() && (!fail_fast || (refused.is_empty() && ctx.unresolved_extern_calls == 0)) {
             let (def, subst, abi) = ctx.mono_queue[cursor].clone();
             cursor += 1;
             let count = per_def_instances.entry(def).or_insert(0);
@@ -1026,6 +1167,25 @@ pub fn build_crate_with_deps_timed(
             }
         }
         timings.mono_ns = t6.elapsed().as_nanos() as u64;
+    }
+
+    if fail_fast && (!refused.is_empty() || ctx.unresolved_extern_calls > 0) {
+        return Ok((
+            ColdProgram {
+                world,
+                items,
+                module,
+                precompiled: ctx.precompiled,
+                bodies,
+                checked,
+                lowered,
+                monomorphized,
+                unresolved_extern_calls: ctx.unresolved_extern_calls,
+                signature_errors,
+                refused,
+            },
+            timings,
+        ));
     }
 
     let tv_end = std::time::Instant::now();
