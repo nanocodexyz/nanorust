@@ -830,17 +830,53 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
             return exec_real(real, args);
         }
     };
-    if let Some(stored) = lookup(&context) {
+    let mut found = lookup(&context);
+    let mut waited_ms = None;
+    let mut lease = None;
+    let mut flight_detail = String::new();
+    if found.is_none() {
+        match crate::lease::single_flight(&context.store, &context.pre_key, || lookup_local(&context)) {
+            crate::lease::Flown::Coalesced {
+                found: run,
+                waited_ms: waited,
+            } => {
+                found = Some(run);
+                waited_ms = Some(waited);
+            }
+            crate::lease::Flown::Compile {
+                lease: held,
+                waited_ms: waited,
+            } => {
+                lease = held;
+                if waited > 0 {
+                    flight_detail = format!(" waited={waited}ms");
+                }
+            }
+        }
+    }
+    if let Some(stored) = found {
         match restore(&context, &stored) {
             Ok((stdout, stderr)) => {
                 let _ = std::io::stdout().write_all(&stdout);
                 let _ = std::io::stdout().flush();
                 let _ = std::io::stderr().write_all(&stderr);
-                log(&config, Some(&context), "hit", clock.elapsed().as_millis(), "");
+                match waited_ms {
+                    Some(waited) => log(
+                        &config,
+                        Some(&context),
+                        "coalesced",
+                        clock.elapsed().as_millis(),
+                        &format!("waited={waited}ms"),
+                    ),
+                    None => log(&config, Some(&context), "hit", clock.elapsed().as_millis(), ""),
+                }
                 return 0;
             }
             Err(reason) => log(&config, Some(&context), "restore-failed", 0, &reason),
         }
+    }
+    if lease.is_some() {
+        unsafe { std::env::set_var(crate::lease::ENV_LEASE_HELD, "1") };
     }
     let ws_rewrite = context
         .roots
@@ -881,11 +917,19 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
     let detach_large = std::env::var("NANORUST_DETACHED_RECORD").map_or(true, |value| value != "0")
         && out_dir_bytes_at_least(out_path, DETACHED_SCRIPT_BYTES_MIN);
     if pending || detach_large {
-        defer_record(&context, &program, &stdout, &stderr, started, if pending { 0 } else { elapsed });
+        defer_record(
+            &context,
+            &program,
+            &stdout,
+            &stderr,
+            started,
+            if pending { 0 } else { elapsed },
+            lease.as_mut(),
+        );
         return 0;
     }
     match record(&context, &stdout, &stderr, started) {
-        Ok(detail) => log(&config, Some(&context), "miss", elapsed, &detail),
+        Ok(detail) => log(&config, Some(&context), "miss", elapsed, &format!("{detail}{flight_detail}")),
         Err(reason) => log(&config, Some(&context), "unstored", elapsed, &reason),
     }
     0
@@ -942,7 +986,15 @@ fn has_pending(directory: &Path) -> bool {
     false
 }
 
-fn defer_record(context: &Context, program: &Digest, stdout: &[u8], stderr: &[u8], started: SystemTime, elapsed: u128) {
+fn defer_record(
+    context: &Context,
+    program: &Digest,
+    stdout: &[u8],
+    stderr: &[u8],
+    started: SystemTime,
+    elapsed: u128,
+    lease: Option<&mut crate::lease::Lease>,
+) {
     use std::os::unix::process::CommandExt;
     let temporary = context.store.layout.tmp().join(temporary_name("script-output"));
     let mut bytes = (stdout.len() as u64).to_le_bytes().to_vec();
@@ -955,7 +1007,11 @@ fn defer_record(context: &Context, program: &Digest, stdout: &[u8], stderr: &[u8
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let Ok(exe) = std::env::current_exe() else { return };
-    let _ = Command::new(exe)
+    let mut command = Command::new(exe);
+    if let Some(lease) = &lease {
+        lease.pass_to(&mut command);
+    }
+    let spawned = command
         .args([
             "__record-script",
             &program.hex(),
@@ -969,9 +1025,15 @@ fn defer_record(context: &Context, program: &Digest, stdout: &[u8], stderr: &[u8
         .stderr(Stdio::null())
         .process_group(0)
         .spawn();
+    if spawned.is_ok()
+        && let Some(lease) = lease
+    {
+        lease.handed_off();
+    }
 }
 
 pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
+    let _lease = crate::lease::inherited();
     let (Some(program), Ok(nanos), Some(temporary)) = (Digest::from_hex(program), nanos.parse::<u128>(), rest.first()) else {
         return 2;
     };

@@ -1,5 +1,6 @@
 mod corpus_mode;
 mod export;
+mod flightsim;
 mod front;
 mod hostsim;
 mod incr;
@@ -434,6 +435,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 keys::check(seed, &mut stats)?;
                 verdicts::check(seed, &mut stats)?;
                 mirror::check(seed, &mut stats)?;
+                flightsim::check(seed, &mut stats)?;
                 hostsim::check(seed, &mut stats)?;
                 journalsim::check(seed, &mut stats)?;
             }

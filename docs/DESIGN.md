@@ -36,6 +36,10 @@ Upstream crates from the sysroot (core, alloc, std) keep the object code they sh
 
 `bin/nanorust-bench` builds the nanocodexyz repositories with LLVM, Forge and nanorust, cold and warm, and reports wall time, CPU time and binary size as interleaved medians.
 
+## Single flight
+
+Agents sharing a store compile each action once. A miss takes a lease, a flock on `leases/aa/<key>` under the store root, keyed for rustc by the pre-key and the token hashes of the workspace sources the crate reads and for a build-script run by its pre-key; the lease is held through the detached record and dropped once the manifest is stored. Another agent missing the same key polls the lease (2 ms backoff up to 50 ms) and restores the stored result when it frees, logging `coalesced`; if it finds no matching manifest it takes the lease itself. The kernel drops a flock when its holder dies, so crashes free a lease at once; a lease held past 30 minutes is treated as hung and its file is unlinked, and no agent waits more than 10 minutes in all. Compiles and build scripts run under a held lease never wait on another, so holders cannot deadlock, and a waiter holds its cargo job slot, so it never asks cargo for more. `NANORUST_SINGLE_FLIGHT=0` turns it off. The decisions are `nanorust::flight`, which `nanorust-sim --check keys` drives with crashes, hangs, clock jumps and nested builds.
+
 ## Front end
 
 rustc's front end is most of a nanorust compile: in cold debug builds of the corpus it is about 78% of rustc CPU. The split is typeck 17%, trait solving 10%, borrowck 10%, MIR optimization 8%, monomorphization 7%, expansion, resolution and HIR 7%, MIR building 5%. Our backend and lowering are 18% and linking is 3%. nanorust uses rustc's front end unchanged and makes it cheaper in three ways:

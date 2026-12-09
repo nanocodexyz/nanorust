@@ -7,6 +7,7 @@ mod fastpath;
 mod fnstore;
 mod http;
 mod incremental;
+mod lease;
 mod mirror;
 mod native;
 mod neutral;

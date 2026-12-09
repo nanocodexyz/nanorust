@@ -144,6 +144,13 @@ pub enum Canary {
     RegallocRematLiveRangeSplit,
     ArchiveIcfLinkerGc,
     MultiCrateRlibLivePatch,
+    FlightIgnoresBusy,
+    FlightWaitsUnbounded,
+    FlightKeepsStaleLease,
+    FlightNeverBreaks,
+    FlightRecompilesCoalesced,
+    FlightRestoresOtherManifest,
+    FlightNestedWaits,
 }
 
 impl Check {
@@ -313,6 +320,13 @@ impl Canary {
         Canary::RegallocRematLiveRangeSplit,
         Canary::ArchiveIcfLinkerGc,
         Canary::MultiCrateRlibLivePatch,
+        Canary::FlightIgnoresBusy,
+        Canary::FlightWaitsUnbounded,
+        Canary::FlightKeepsStaleLease,
+        Canary::FlightNeverBreaks,
+        Canary::FlightRecompilesCoalesced,
+        Canary::FlightRestoresOtherManifest,
+        Canary::FlightNestedWaits,
     ];
 
     pub fn name(self) -> &'static str {
@@ -441,6 +455,13 @@ impl Canary {
             Canary::RegallocRematLiveRangeSplit => "regalloc-remat-live-range-split",
             Canary::ArchiveIcfLinkerGc => "archive-icf-linker-gc",
             Canary::MultiCrateRlibLivePatch => "multi-crate-rlib-live-patch",
+            Canary::FlightIgnoresBusy => "flight-ignores-busy",
+            Canary::FlightWaitsUnbounded => "flight-waits-unbounded",
+            Canary::FlightKeepsStaleLease => "flight-keeps-stale-lease",
+            Canary::FlightNeverBreaks => "flight-never-breaks",
+            Canary::FlightRecompilesCoalesced => "flight-recompiles-coalesced",
+            Canary::FlightRestoresOtherManifest => "flight-restores-other-manifest",
+            Canary::FlightNestedWaits => "flight-nested-waits",
         }
     }
 
@@ -566,6 +587,13 @@ impl Canary {
             | Canary::RunIgnoresShape
             | Canary::IncrMultiCrateDepGraph => Check::Incremental,
             Canary::AssertIgnoresUnwind => Check::RustPrograms,
+            Canary::FlightIgnoresBusy
+            | Canary::FlightWaitsUnbounded
+            | Canary::FlightKeepsStaleLease
+            | Canary::FlightNeverBreaks
+            | Canary::FlightRecompilesCoalesced
+            | Canary::FlightRestoresOtherManifest
+            | Canary::FlightNestedWaits => Check::StoreKeys,
         }
     }
 

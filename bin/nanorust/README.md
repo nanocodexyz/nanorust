@@ -79,6 +79,19 @@ Layout: `blobs/aa/<sha256>` (read-only outputs), `actions/aa/<key>`, `manifests/
 is tmp + rename; restores copy (copy_file_range, a reflink where the file system has them) so cargo
 sees fresh mtimes and nothing can write through into a blob.
 
+## Single flight
+
+Builds sharing a store compile each action once. A rustc miss takes a lease keyed by its pre-key and the
+token hashes of the workspace sources it reads, a build-script miss one keyed by the run's pre-key: an
+exclusive flock on `leases/aa/<key>` holding `nanorust-lease-v1 <pid> <start ms>`. The holder keeps it
+through the compile and the detached record, and unlinks it once the manifest is stored. Another build that
+misses the same key polls the lease file (2 ms, doubling to 50 ms) while holding its cargo job slot, and when
+the lease frees looks the key up again: a matching manifest is restored and logged `coalesced waited=<ms>`,
+anything else takes the lease and compiles. The kernel drops a dead holder's flock, so a crash frees the
+lease at once; a lease held past 30 minutes is unlinked once as hung; a build waits at most 10 minutes and
+at most 3 times in all, then compiles without a lease. Compiles and build scripts running under a held lease
+(`NANORUST_LEASE_HELD`) never wait, so no holder waits on another. `NANORUST_SINGLE_FLIGHT=0` turns it off.
+
 ## Build-script runs
 
 When the wrapper compiles or restores a build script it leaves a two-line launcher at the script's path
@@ -146,9 +159,13 @@ each trial to the crates whose backend changed.
 
 Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST_BACKEND`, `NANORUST_LLVM_CRATES`,
 `NANORUST_TOOLCHAIN`, `NANORUST_HOST_OPT=0` (host crates unoptimized), `NANORUST_DEBUG=1` (one line per crate),
-`NANORUST_QUIET=1` (no summary).
+`NANORUST_QUIET=1` (no summary), `NANORUST_SINGLE_FLIGHT=0` (no leases).
 
 ## For the simulator
 
-The lib (`nanorust::{sha256, invocation, roots, depinfo, key, layout, policy}`) is pure: no clock,
-environment or disk. Build-log lines are `<hit|miss|uncacheable|unstored|failed> <crate> <backend> <ms> <detail>`.
+The lib (`nanorust::{sha256, invocation, roots, depinfo, key, layout, policy, flight}`) is pure: no clock,
+environment or disk. Build-log lines are `<hit|coalesced|miss|uncacheable|unstored|failed> <crate> <backend> <ms> <detail>`.
+`nanorust::flight` is the lease state machine; `nanorust-sim --check keys` runs it for up to 24 builds of
+3 keys with crashes, hangs, nested builds and wall-clock jumps of up to 2 hours, and checks that a key has
+at most one live holder, no build waits past the bound, a crashed or hung lease is taken over, a build that
+wakes to a matching manifest restores it and one that wakes to another compiles.

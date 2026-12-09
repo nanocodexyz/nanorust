@@ -1,6 +1,7 @@
 pub mod compare;
 pub mod depinfo;
 pub mod derive;
+pub mod flight;
 pub mod hostset;
 pub mod invocation;
 pub mod journal;

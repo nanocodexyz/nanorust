@@ -1823,12 +1823,28 @@ fn plain_file_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\n')
 }
 
+fn flight_key(prepared: &Prepared) -> Digest {
+    let ws = prepared.roots.get(Root::Ws);
+    let sources: Vec<(String, u128)> = match nanorust_syntax::crate_table::Record::parse(&prepared.syntax) {
+        Ok(record) => (0..record.file_count())
+            .map(|at| {
+                let (path, hash, _) = record.file(at);
+                let relative = ws.and_then(|ws| path.strip_prefix(ws)).unwrap_or(path);
+                (relative.to_string(), hash)
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    nanorust::flight::lease_key(&prepared.pre_key, &sources)
+}
+
 fn detach_record(
     store: &Store,
     invocation: &Invocation,
     prepared: &Prepared,
     compiled: &Compiled,
     started: SystemTime,
+    lease: Option<&mut crate::lease::Lease>,
 ) -> Result<(), String> {
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
     let same_device = {
@@ -1910,7 +1926,11 @@ fn detach_record(
         fs::write(job.join("stderr"), &recording.stderr).map_err(|error| error.to_string())?;
         fs::write(job.join("job"), text).map_err(|error| error.to_string())?;
         let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-        Command::new(exe)
+        let mut command = Command::new(exe);
+        if let Some(lease) = &lease {
+            lease.pass_to(&mut command);
+        }
+        command
             .arg("__record")
             .arg(&job)
             .env_remove("NANORUST_WRAPPER")
@@ -1922,6 +1942,11 @@ fn detach_record(
             .map(drop)
             .map_err(|error| error.to_string())
     })();
+    if written.is_ok()
+        && let Some(lease) = lease
+    {
+        lease.handed_off();
+    }
     if written.is_err() {
         let _ = fs::remove_dir_all(&job);
     }
@@ -1929,6 +1954,7 @@ fn detach_record(
 }
 
 pub fn run_record(args: &[String]) -> i32 {
+    let _lease = crate::lease::inherited();
     let [job] = args else { return 2 };
     let job = PathBuf::from(job);
     let named = job
@@ -2398,6 +2424,29 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 found = lookup(store, prepared);
                 remote_hit = found.is_some();
             }
+            let mut waited_ms = None;
+            let mut lease = None;
+            let mut flight_detail = String::new();
+            if found.is_none() && !should_try_cold_front(&config, &invocation) {
+                match crate::lease::single_flight(store, &flight_key(prepared), || lookup(store, prepared)) {
+                    crate::lease::Flown::Coalesced {
+                        found: hit,
+                        waited_ms: waited,
+                    } => {
+                        found = Some(hit);
+                        waited_ms = Some(waited);
+                    }
+                    crate::lease::Flown::Compile {
+                        lease: held,
+                        waited_ms: waited,
+                    } => {
+                        lease = held;
+                        if waited > 0 {
+                            flight_detail = format!(" waited={waited}ms");
+                        }
+                    }
+                }
+            }
             if let Some((action_key, action, program)) = found {
                 if let Some(mirror) = &mirror {
                     let mut blobs: Vec<Digest> = action.outputs.iter().map(|output| output.digest).collect();
@@ -2440,10 +2489,13 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         if remote_hit {
                             detail = format!("remote {detail}");
                         }
+                        if let Some(waited) = waited_ms {
+                            detail = format!("waited={waited}ms {detail}");
+                        }
                         log_event(
                             &config,
                             Some(store),
-                            "hit",
+                            if waited_ms.is_some() { "coalesced" } else { "hit" },
                             &invocation,
                             action.backend,
                             clock.elapsed().as_millis(),
@@ -2492,7 +2544,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     Err(error) => eprintln!("nanorust: fastpath dry run: {}: {error}", invocation.crate_name),
                 }
             }
-            let edit_detail = edit.as_ref().map(|class| format!(" edit={}", class.name())).unwrap_or_default();
+            let edit_detail = edit.as_ref().map(|class| format!(" edit={}", class.name())).unwrap_or_default() + &flight_detail;
             let lineage = crate::incremental::begin(
                 store,
                 choice == Choice::Nanorust,
@@ -2515,6 +2567,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             }
             if !crate::fnstore::identities_supported(invocation.target.as_deref()) {
                 alias_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
+            }
+            if lease.is_some() {
+                alias_env.push((crate::lease::ENV_LEASE_HELD, "1".to_string()));
             }
             let mut compile_extra = extra.clone();
             if let Some((ws, alias)) = &ws_alias {
@@ -2611,7 +2666,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             if !prepared.syntax.is_empty() {
                 let _ = write_atomic(&tables, &prepared.syntax, 0o644);
             }
-            if detachable(&invocation, prepared) && detach_record(store, &invocation, prepared, &compiled, started).is_ok() {
+            if detachable(&invocation, prepared) && detach_record(store, &invocation, prepared, &compiled, started, lease.as_mut()).is_ok()
+            {
                 log_event(
                     &config,
                     Some(store),

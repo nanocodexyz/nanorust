@@ -210,7 +210,7 @@ pub fn summarize(log: &Path) -> Option<String> {
         let detail = parts.next().unwrap_or("");
         if crate_name.starts_with("build_script_run:") {
             summary.script_runs += 1;
-            if event == "hit" {
+            if event == "hit" || event == "coalesced" {
                 summary.script_hits += 1;
             } else {
                 summary.script_ms += ms.parse::<u128>().unwrap_or(0);
@@ -221,7 +221,7 @@ pub fn summarize(log: &Path) -> Option<String> {
         if event == "hit" && detail.starts_with("remote") {
             summary.remote_hits += 1;
         }
-        if event != "hit" {
+        if event != "hit" && event != "coalesced" {
             *summary.backends.entry(backend.to_string()).or_default() += 1;
             summary.compile_ms += ms.parse::<u128>().unwrap_or(0);
         }
@@ -234,14 +234,21 @@ pub fn summarize(log: &Path) -> Option<String> {
         return None;
     }
     let count = |name: &str| summary.events.get(name).copied().unwrap_or(0);
-    let remote = if summary.remote_hits > 0 {
-        format!(" ({} from remote)", summary.remote_hits)
-    } else {
+    let mut sources = Vec::new();
+    if summary.remote_hits > 0 {
+        sources.push(format!("{} from remote", summary.remote_hits));
+    }
+    if count("coalesced") > 0 {
+        sources.push(format!("{} after waiting on another agent's compile", count("coalesced")));
+    }
+    let remote = if sources.is_empty() {
         String::new()
+    } else {
+        format!(" ({})", sources.join(", "))
     };
     let mut line = format!(
         "nanorust: {total} crates: {} restored{remote}, {} compiled and stored, {} not cacheable",
-        count("hit"),
+        count("hit") + count("coalesced"),
         count("miss"),
         count("uncacheable") + count("unstored")
     );
