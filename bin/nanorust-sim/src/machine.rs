@@ -208,8 +208,12 @@ fn check_asm_a64(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Vio
 "
         )
     );
-    let (stdout, stderr, success) = with_input(llvm_mc, &["-triple=aarch64", "-mattr=+neon,+sha3,+aes", "-show-encoding"], &input)
-        .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
+    let (stdout, stderr, success) = with_input(
+        llvm_mc,
+        &["-triple=aarch64", "-mattr=+neon,+sha3,+aes,+fullfp16", "-show-encoding"],
+        &input,
+    )
+    .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
     if !success || stderr.contains("error") {
         return Err(violation(
             Check::Encodings,

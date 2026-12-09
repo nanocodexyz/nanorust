@@ -1708,6 +1708,11 @@ fn scalar_fp(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<
             let Some(src) = fp_type(*bn) else {
                 return Err(unsupported(line));
             };
+            let (src, dst) = if nanorust_sim_core::armed(nanorust_sim_core::Canary::AsmA64FcvtTypes) {
+                (dst, src)
+            } else {
+                (src, dst)
+            };
             asm.word(0x1e22_4000 | src << 22 | dst << 15 | reg(n) << 5 | reg(d));
         }
         ("fcmp" | "fcmpe", [Arg::Fp { num: n, bytes }, Arg::Fp { num: m, bytes: bm }]) if bytes == bm && fp_type(*bytes).is_some() => {
