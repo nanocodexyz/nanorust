@@ -203,6 +203,7 @@ pub fn fat_lto(
             local_crate_suffix: None,
             threads,
             optimized: true,
+            embed_ir: false,
             merged_sections: false,
             shared_compiled: None,
             shared_funcs: Vec::new(),

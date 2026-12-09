@@ -190,7 +190,7 @@ pub fn crate_info<'tcx>(
     shared: Option<&crate::module::SharedQueryCache<'tcx>>,
 ) -> Option<Arc<MonoCrateInfo>> {
     let opt_speed = opt == OptLevel::Speed;
-    let ir_only = !matches!(tcx.sess.lto(), Lto::No | Lto::ThinLocal);
+    let ir_only = !matches!(tcx.sess.lto(), Lto::No | Lto::ThinLocal) || crate::driver::embed_ir_for_session(tcx);
     let ir_enabled = std::env::var("NANORUST_MONO_IR").as_deref() != Ok("0");
     if ir_only && !ir_enabled {
         return None;

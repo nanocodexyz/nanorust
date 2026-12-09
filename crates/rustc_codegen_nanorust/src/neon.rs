@@ -299,6 +299,9 @@ fn arm_op(name: &str) -> Option<ArmOp> {
         "llvm.aarch64.crypto.sha512su0" => ArmOp::Sha512su0,
         "llvm.aarch64.crypto.sha512su1" => ArmOp::Sha512su1,
         "llvm.aarch64.crypto.bcax" => ArmOp::Bcax,
+        "llvm.aarch64.crypto.eor3" => ArmOp::Eor3,
+        "llvm.aarch64.crypto.rax1" => ArmOp::Rax1,
+        "llvm.aarch64.crypto.xar" => ArmOp::Xar,
         "llvm.aarch64.neon.pmull64" => ArmOp::Pmull64,
         "llvm.aarch64.crc32b" => ArmOp::Crc32b,
         "llvm.aarch64.crc32h" => ArmOp::Crc32h,
@@ -309,63 +312,14 @@ fn arm_op(name: &str) -> Option<ArmOp> {
         "llvm.aarch64.crc32cw" => ArmOp::Crc32cw,
         "llvm.aarch64.crc32cx" => ArmOp::Crc32cx,
         _ if name.starts_with("llvm.aarch64.crypto.bcaxu.") || name.starts_with("llvm.aarch64.crypto.bcaxs.") => ArmOp::Bcax,
+        _ if name.starts_with("llvm.aarch64.crypto.eor3u.") || name.starts_with("llvm.aarch64.crypto.eor3s.") => ArmOp::Eor3,
+        _ if name.starts_with("llvm.aarch64.crypto.rax1.") => ArmOp::Rax1,
+        _ if name.starts_with("llvm.aarch64.crypto.xar.") => ArmOp::Xar,
         _ => return None,
     })
 }
 
 pub fn lower_arm_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
-    if name == "llvm.aarch64.crypto.rax1" || name.starts_with("llvm.aarch64.crypto.rax1.") {
-        if values.len() != 2 {
-            return Ok(false);
-        }
-        let a = ptr_of(fx, values[0])?;
-        let b = ptr_of(fx, values[1])?;
-        let (out, temp) = out_ptr(fx, dest)?;
-        let one = imm(fx, Type::I64, 1);
-        for index in 0..2u64 {
-            let x = ld(fx, a, Type::I64, index);
-            let y = ld(fx, b, Type::I64, index);
-            let rot = fx.b.binary(BinaryOp::Rotl, y, one);
-            let xor = fx.b.binary(BinaryOp::Bxor, x, rot);
-            st(fx, out, index, xor);
-        }
-        finish(fx, dest, temp)?;
-        return Ok(true);
-    }
-    if name == "llvm.aarch64.crypto.xar" || name.starts_with("llvm.aarch64.crypto.xar.") {
-        if values.len() != 3 {
-            return Ok(false);
-        }
-        let a = ptr_of(fx, values[0])?;
-        let b = ptr_of(fx, values[1])?;
-        let shift = values[2].load_scalar(fx)?;
-        let shift = fx.convert_int(shift, Type::I64, false)?;
-        let (out, temp) = out_ptr(fx, dest)?;
-        for index in 0..2u64 {
-            let x = ld(fx, a, Type::I64, index);
-            let y = ld(fx, b, Type::I64, index);
-            let xored = fx.b.binary(BinaryOp::Bxor, x, y);
-            let rotated = fx.b.binary(BinaryOp::Rotr, xored, shift);
-            st(fx, out, index, rotated);
-        }
-        finish(fx, dest, temp)?;
-        return Ok(true);
-    }
-    if name == "llvm.aarch64.crypto.eor3"
-        || name.starts_with("llvm.aarch64.crypto.eor3u.")
-        || name.starts_with("llvm.aarch64.crypto.eor3s.")
-    {
-        if values.len() != 3 || !is_simd128(fx.tcx, dest.layout) {
-            return Ok(false);
-        }
-        let a = crate::simd::v128(fx, values[0])?;
-        let b = crate::simd::v128(fx, values[1])?;
-        let c = crate::simd::v128(fx, values[2])?;
-        let ab = fx.b.vector(VectorOp::Xor, Lanes::I8x16, a, b);
-        let abc = fx.b.vector(VectorOp::Xor, Lanes::I8x16, ab, c);
-        dest.write_cvalue(fx, CValue::by_val(abc, dest.layout))?;
-        return Ok(true);
-    }
     let Some(op) = arm_op(name) else {
         return Ok(false);
     };

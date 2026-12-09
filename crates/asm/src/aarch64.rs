@@ -168,6 +168,11 @@ fn arrangement(text: &str) -> Option<Arr> {
 }
 
 fn register(text: &str) -> Option<Arg> {
+    register_with_arr(text, None)
+}
+
+fn register_with_arr(text: &str, default_arr: Option<Arr>) -> Option<Arg> {
+    let text = text.trim();
     match text {
         "xzr" => return Some(Arg::Gpr { num: ZR, wide: true }),
         "wzr" => return Some(Arg::Gpr { num: ZR, wide: false }),
@@ -189,14 +194,19 @@ fn register(text: &str) -> Option<Arg> {
         }
     }
     let rest = text.strip_prefix('v')?;
-    let (num_text, tail) = rest.split_once('.')?;
-    let num = number_suffix(&format!("v{num_text}"), "v", 31)?;
+    let Some((num_text, tail)) = rest.split_once('.') else {
+        let arr = default_arr?;
+        let num = number_suffix(text, "v", 31)?;
+        return Some(Arg::Vec { num, arr });
+    };
+    let num = number_suffix(&format!("v{}", num_text.trim()), "v", 31)?;
+    let tail = tail.trim();
     if let Some(arr) = arrangement(tail) {
         return Some(Arg::Vec { num, arr });
     }
     let (kind, index) = tail.split_once('[')?;
     let index = index.strip_suffix(']')?.trim().parse::<u8>().ok()?;
-    let bits = match kind {
+    let bits = match kind.trim() {
         "b" => 8,
         "h" => 16,
         "s" => 32,
@@ -275,7 +285,16 @@ fn parse_mem(inner: &str, pre: bool) -> Result<Arg, AsmError> {
     })
 }
 
-fn parse_arg(raw: &str) -> Result<Arg, AsmError> {
+fn split_mnemonic_arr(mnemonic: &str) -> (String, Option<Arr>) {
+    if let Some((base, suffix)) = mnemonic.rsplit_once('.')
+        && let Some(arr) = arrangement(suffix)
+    {
+        return (base.to_string(), Some(arr));
+    }
+    (mnemonic.to_string(), None)
+}
+
+fn parse_arg(raw: &str, default_arr: Option<Arr>) -> Result<Arg, AsmError> {
     let lower = raw.trim().to_ascii_lowercase();
     let text = lower.as_str();
     if let Some(rest) = text.strip_prefix('[') {
@@ -313,13 +332,18 @@ fn parse_arg(raw: &str) -> Result<Arg, AsmError> {
         });
     }
     if let Some(inner) = text.strip_prefix('{') {
-        let inner = inner.strip_suffix('}').ok_or_else(|| AsmError::Syntax(format!("operand {raw}")))?;
+        let inner = inner
+            .strip_suffix('}')
+            .ok_or_else(|| AsmError::Syntax(format!("operand {raw}")))?
+            .trim();
         let mut regs = Vec::new();
         for part in inner.split(',') {
             let part = part.trim();
             if let Some((low, high)) = part.split_once('-') {
-                let (Some(Arg::Vec { num: a, arr }), Some(Arg::Vec { num: b, arr: arr2 })) = (register(low.trim()), register(high.trim()))
-                else {
+                let (Some(Arg::Vec { num: a, arr }), Some(Arg::Vec { num: b, arr: arr2 })) = (
+                    register_with_arr(low.trim(), default_arr),
+                    register_with_arr(high.trim(), default_arr),
+                ) else {
                     return Err(AsmError::Syntax(format!("register list {raw}")));
                 };
                 if arr != arr2 {
@@ -335,7 +359,7 @@ fn parse_arg(raw: &str) -> Result<Arg, AsmError> {
                 }
                 continue;
             }
-            match register(part) {
+            match register_with_arr(part, default_arr) {
                 Some(Arg::Vec { num, arr }) => regs.push((num, arr)),
                 _ => return Err(AsmError::Syntax(format!("register list {raw}"))),
             }
@@ -368,7 +392,7 @@ fn parse_arg(raw: &str) -> Result<Arg, AsmError> {
     if text.starts_with('#') {
         return Ok(Arg::Imm(immediate(text)?));
     }
-    if let Some(arg) = register(text) {
+    if let Some(arg) = register_with_arr(text, default_arr) {
         return Ok(arg);
     }
     if let Some((name, amount)) = text.split_once(char::is_whitespace)
@@ -2514,11 +2538,15 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
     if line.starts_with('.') {
         return Err(AsmError::Unsupported(format!("directive {line}")));
     }
-    let (mnemonic, rest) = match line.split_once(char::is_whitespace) {
+    let (raw_mnemonic, rest) = match line.split_once(char::is_whitespace) {
         Some((mnemonic, rest)) => (mnemonic.to_ascii_lowercase(), rest.trim()),
         None => (line.to_ascii_lowercase(), ""),
     };
-    let args: Vec<Arg> = split_args(rest).iter().map(|arg| parse_arg(arg)).collect::<Result<_, _>>()?;
+    let (mnemonic, default_arr) = split_mnemonic_arr(&raw_mnemonic);
+    let args: Vec<Arg> = split_args(rest)
+        .iter()
+        .map(|arg| parse_arg(arg, default_arr))
+        .collect::<Result<_, _>>()?;
     if load_store(asm, &mnemonic, &args, line)?
         || atomic(asm, &mnemonic, &args, line)?
         || scalar_fp(asm, &mnemonic, &args, line)?
@@ -2635,6 +2663,9 @@ pub fn assign(block: &crate::Block) -> Result<Vec<Option<u8>>, AsmError> {
                 }
                 return Err(AsmError::Unsupported(format!("register {name}")));
             };
+            if reg == 18 && operand.clobber_only && !operand.input {
+                continue;
+            }
             if matches!(reg, 18 | 19 | 29 | 31) {
                 return Err(AsmError::Registers(format!("operand in {name}")));
             }

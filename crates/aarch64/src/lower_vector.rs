@@ -681,18 +681,122 @@ impl Lower<'_> {
             );
             return Ok(());
         }
-        if op == ArmOp::Bcax {
+        if matches!(op, ArmOp::Bcax | ArmOp::Eor3) {
             let (a, b, c) = (self.get_one(args[0])?, self.get_one(args[1])?, self.get_one(args[2])?);
             let out = self.float();
-            self.neon(
+            let inst = if op == ArmOp::Bcax {
                 Neon::Bcax {
                     rd: v(0),
                     rn: v(1),
                     rm: v(2),
                     ra: v(3),
+                }
+            } else {
+                Neon::Eor3 {
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
+                    ra: v(3),
+                }
+            };
+            self.neon(inst, &[def(out), use_(a), use_(b), use_(c)]);
+            self.copy(RegClass::Float, dst, out);
+            return Ok(());
+        }
+        if op == ArmOp::Rax1 {
+            let (a, b) = (self.get_one(args[0])?, self.get_one(args[1])?);
+            let out = self.float();
+            self.neon(
+                Neon::Rax1 {
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
                 },
-                &[def(out), use_(a), use_(b), use_(c)],
+                &[def(out), use_(a), use_(b)],
             );
+            self.copy(RegClass::Float, dst, out);
+            return Ok(());
+        }
+        if op == ArmOp::Xar {
+            let (a, b) = (self.get_one(args[0])?, self.get_one(args[1])?);
+            let const_imm = self.const_of(args[2]).or_else(|| {
+                if let Some(nanorust_ir::InstData::Cast { op, arg, .. }) = self.defining(args[2])
+                    && matches!(
+                        op,
+                        nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Sext | nanorust_ir::CastOp::Trunc
+                    )
+                {
+                    self.const_of(*arg)
+                } else {
+                    None
+                }
+            });
+            let out = self.float();
+            if let Some(imm) = const_imm {
+                self.neon(
+                    Neon::Xar {
+                        rd: v(0),
+                        rn: v(1),
+                        rm: v(2),
+                        imm6: (imm & 63) as u8,
+                    },
+                    &[def(out), use_(a), use_(b)],
+                );
+            } else {
+                let shift = self.get_one(args[2])?;
+                let xored = self.float();
+                self.neon(
+                    Neon::Op3 {
+                        op: Op3::Eor,
+                        arr: Arr::B16,
+                        rd: v(0),
+                        rn: v(1),
+                        rm: v(2),
+                    },
+                    &[def(xored), use_(a), use_(b)],
+                );
+                let (lo_raw, hi_raw, lo_rot, hi_rot) = (self.int(), self.int(), self.int(), self.int());
+                self.neon(
+                    Neon::Umov {
+                        elem: Elem::D,
+                        rd: x(0),
+                        rn: v(1),
+                        index: 0,
+                    },
+                    &[def(lo_raw), use_(xored)],
+                );
+                self.neon(
+                    Neon::Umov {
+                        elem: Elem::D,
+                        rd: x(0),
+                        rn: v(1),
+                        index: 1,
+                    },
+                    &[def(hi_raw), use_(xored)],
+                );
+                self.op(
+                    Inst::DataProc2 {
+                        op: crate::inst::Op2::Rorv,
+                        size: Size::X,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: x(2),
+                    },
+                    &[def(lo_rot), use_(lo_raw), use_(shift)],
+                );
+                self.op(
+                    Inst::DataProc2 {
+                        op: crate::inst::Op2::Rorv,
+                        size: Size::X,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: x(2),
+                    },
+                    &[def(hi_rot), use_(hi_raw), use_(shift)],
+                );
+                self.gpr_to_low(out, lo_rot);
+                self.ins_gpr(Elem::D, out, 1, hi_rot);
+            }
             self.copy(RegClass::Float, dst, out);
             return Ok(());
         }

@@ -977,7 +977,7 @@ fn loop_blocks(body: &Body) -> Vec<bool> {
 
 fn signature_inlinable(module: &Module, callee: FuncId) -> bool {
     let function = module.func(callee);
-    matches!(function.linkage, Linkage::Local | Linkage::Export)
+    matches!(function.linkage, Linkage::Local | Linkage::Export | Linkage::Weak)
         && function.sig.variadic.is_none()
         && function.sig.call_conv == nanorust_ir::CallConv::C
         && function
@@ -1357,7 +1357,7 @@ fn inline_into(
             } else {
                 budget
             };
-            if size + added > cap {
+            if added > 1 && size + added > cap {
                 position += 1;
                 continue;
             }
@@ -1520,7 +1520,9 @@ fn should_inline(
     {
         return false;
     }
+    let recursive_caller = graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller);
     if !in_loop
+        && (!single || recursive_caller)
         && callee_function.inline != nanorust_ir::InlineHint::Always
         && callee_slots >= 256
         && slot_bytes(caller_body).saturating_add(callee_slots) > 640
@@ -1850,7 +1852,10 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
     let mut is_noop = vec![false; count];
     let mut any_noop = false;
     for (idx, func) in module.funcs.iter().enumerate() {
-        if !matches!(func.linkage, Linkage::Local | Linkage::Export) || !func.sig.returns.is_empty() {
+        if !matches!(func.linkage, Linkage::Local | Linkage::Export | Linkage::Weak)
+            || func.inline == nanorust_ir::InlineHint::Never
+            || !func.sig.returns.is_empty()
+        {
             continue;
         }
         let Some(body) = &func.body else { continue };

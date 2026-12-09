@@ -1981,7 +1981,10 @@ impl<'tcx> ModuleCx<'tcx> {
         let mut fn_meta: Vec<(usize, FuncId, Linkage, Visibility, FnAttrSummary)> = Vec::with_capacity(items.len());
         for (index, (item, data)) in items.iter().enumerate() {
             if let MonoItem::Fn(instance) = item {
-                let summary = self.fn_attr_summary(instance.def);
+                let mut summary = self.fn_attr_summary(instance.def);
+                if matches!(data.linkage, RLinkage::WeakAny | RLinkage::LinkOnceAny) {
+                    summary.inline = nanorust_ir::InlineHint::Never;
+                }
                 let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
                 if summary.naked {
                     self.declare_instance_with_summary(*instance, Linkage::Import, Visibility::Default, None)?;

@@ -34,6 +34,7 @@ pub struct NanoModule {
     pub local_crate_suffix: Option<String>,
     pub threads: usize,
     pub optimized: bool,
+    pub embed_ir: bool,
     pub merged_sections: bool,
     pub shared_compiled: Option<std::sync::Arc<crate::module::CrateCompiledCache>>,
     pub shared_funcs: Vec<bool>,
@@ -153,6 +154,7 @@ fn new_module(
             )
         })
         .flatten();
+    let embed_ir = embed_ir_for_session(tcx);
     NanoModule {
         module,
         target,
@@ -168,10 +170,19 @@ fn new_module(
         local_crate_suffix,
         threads: 1,
         optimized: false,
+        embed_ir,
         merged_sections: false,
         shared_compiled: None,
         shared_funcs: Vec::new(),
     }
+}
+
+pub fn embed_ir_for_session(tcx: TyCtxt<'_>) -> bool {
+    tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+        && (tcx.sess.opts.cg.linker_plugin_lto.enabled() || tcx.sess.opts.cg.embed_bitcode)
+        && !tcx.crate_types().is_empty()
+        && tcx.crate_types().iter().all(|kind| *kind == rustc_structures::CrateType::Rlib)
+        && std::env::var("NANORUST_EMBED_IR").map_or(true, |value| value != "0")
 }
 
 pub const LOWER_SHARD_SIZE: usize = 16 * 1024;
@@ -655,7 +666,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
         return Err(format!("{UNSUPPORTED_PREFIX} machine code generation is off (NANORUST_CODEGEN=0)"));
     } else {
         let module_optimized = module.optimized;
-        let result = if module.threads > 1 || module_optimized {
+        let result = if module.threads > 1 || module_optimized || module.embed_ir {
             let NanoModule {
                 module: mut ir,
                 target,
@@ -667,6 +678,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 preopt_pending,
                 local_crate_suffix,
                 threads,
+                embed_ir,
                 merged_sections,
                 ..
             } = module;
@@ -695,6 +707,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 if !module_optimized {
                     component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / thread_count);
                 }
+                let ir_payload = embed_ir.then(|| crate::lto::serialize(&ir, &precompiled, &func_aligns, threads));
                 let start = std::time::Instant::now();
                 let mut compiled = crate::fncache::generate_with_preopt(
                     &name,
@@ -714,7 +727,17 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
                 }
                 let start = std::time::Instant::now();
-                let bytes = nanorust_backend::write_object_owned_sections(&ir, target, compiled, &precompiled, merged_sections);
+                let bytes = match ir_payload.as_deref() {
+                    Some(payload) => nanorust_backend::write_object_owned_extra(
+                        &ir,
+                        target,
+                        compiled,
+                        &precompiled,
+                        merged_sections,
+                        &[(crate::lto::IR_SECTION, payload)],
+                    ),
+                    None => nanorust_backend::write_object_owned_sections(&ir, target, compiled, &precompiled, merged_sections),
+                };
                 timing("write object", start);
                 if let Ok(bytes) = &bytes {
                     component("object", start, object_bound_ns(bytes));
@@ -1030,9 +1053,8 @@ pub(crate) fn write_compiled(cgcx: &CodegenContext, bytes: Vec<u8>, kind: Module
     })
 }
 
-fn ir_only(cgcx: &CodegenContext, target: Target) -> bool {
+fn ir_only(cgcx: &CodegenContext, _target: Target) -> bool {
     cgcx.use_linker_plugin_lto
-        && target != Target::Aarch64Darwin
         && !cgcx.crate_types.is_empty()
         && cgcx.crate_types.iter().all(|kind| *kind == rustc_structures::CrateType::Rlib)
         && std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0")
@@ -1514,6 +1536,7 @@ pub(crate) fn merge_for_lto(
             local_crate_suffix,
             threads: cg_threads,
             optimized: true,
+            embed_ir: false,
             merged_sections: false,
             shared_compiled: None,
             shared_funcs: Vec::new(),
@@ -1631,6 +1654,7 @@ pub(crate) fn merge_for_lto(
         local_crate_suffix: None,
         threads,
         optimized: true,
+        embed_ir: false,
         merged_sections: pruned && allow_merged_sections,
         shared_compiled: None,
         shared_funcs: Vec::new(),

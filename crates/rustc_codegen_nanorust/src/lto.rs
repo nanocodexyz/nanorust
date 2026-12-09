@@ -200,6 +200,55 @@ fn elf_section<'a>(object: &'a [u8], wanted: &str) -> Option<&'a [u8]> {
     None
 }
 
+fn macho_cstr(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+fn macho_section<'a>(object: &'a [u8], wanted_seg: &str, wanted_sect: &str) -> Option<&'a [u8]> {
+    if object.len() < 32 {
+        return None;
+    }
+    let magic = u32::from_le_bytes(object[0..4].try_into().ok()?);
+    if magic != 0xfeed_facf {
+        return None;
+    }
+    let ncmds = u32::from_le_bytes(object[16..20].try_into().ok()?) as usize;
+    let mut at = 32usize;
+    for _ in 0..ncmds {
+        if at + 8 > object.len() {
+            return None;
+        }
+        let cmd = u32::from_le_bytes(object[at..at + 4].try_into().ok()?);
+        let cmdsize = u32::from_le_bytes(object[at + 4..at + 8].try_into().ok()?) as usize;
+        if cmdsize < 8 || at.checked_add(cmdsize)? > object.len() {
+            return None;
+        }
+        if cmd == 0x19 && cmdsize >= 72 {
+            let nsects = u32::from_le_bytes(object[at + 64..at + 68].try_into().ok()?) as usize;
+            for index in 0..nsects {
+                let s = at + 72 + index * 80;
+                if s + 80 > at + cmdsize {
+                    break;
+                }
+                let sectname = macho_cstr(&object[s..s + 16]);
+                let segname = macho_cstr(&object[s + 16..s + 32]);
+                if segname == wanted_seg && sectname == wanted_sect {
+                    let size = u64::from_le_bytes(object[s + 40..s + 48].try_into().ok()?) as usize;
+                    let offset = u32::from_le_bytes(object[s + 48..s + 52].try_into().ok()?) as usize;
+                    return object.get(offset..offset.checked_add(size)?);
+                }
+            }
+        }
+        at += cmdsize;
+    }
+    None
+}
+
+fn object_ir_section(member: &[u8]) -> Option<&[u8]> {
+    elf_section(member, IR_SECTION).or_else(|| macho_section(member, "__DATA", "__nr_ir"))
+}
+
 fn archive_members(archive: &[u8]) -> Vec<&[u8]> {
     let mut members = Vec::new();
     if !archive.starts_with(b"!<arch>\n") {
@@ -216,7 +265,16 @@ fn archive_members(archive: &[u8]) -> Vec<&[u8]> {
         let Some(end) = start.checked_add(size).filter(|end| *end <= archive.len()) else {
             break;
         };
-        members.push(&archive[start..end]);
+        let mut payload_start = start;
+        if let Some(len_bytes) = header[..16].strip_prefix(b"#1/")
+            && let Ok(len_text) = std::str::from_utf8(len_bytes)
+            && let Ok(name_len) = len_text.trim().parse::<usize>()
+            && let Some(next) = start.checked_add(name_len)
+            && next <= end
+        {
+            payload_start = next;
+        }
+        members.push(&archive[payload_start..end]);
         at = end + (end & 1);
     }
     members
@@ -228,7 +286,7 @@ pub fn rlib_payloads(path: &Path) -> Vec<Vec<u8>> {
     };
     archive_members(&archive)
         .into_iter()
-        .filter_map(|member| elf_section(member, IR_SECTION).map(<[u8]>::to_vec))
+        .filter_map(|member| object_ir_section(member).map(<[u8]>::to_vec))
         .collect()
 }
 
@@ -238,7 +296,7 @@ pub fn rlib_has_ir(path: &Path) -> bool {
     };
     archive_members(&archive)
         .into_iter()
-        .any(|member| elf_section(member, IR_SECTION).is_some())
+        .any(|member| object_ir_section(member).is_some())
 }
 
 pub struct Upstream {

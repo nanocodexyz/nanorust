@@ -2056,7 +2056,7 @@ fn can_inline_callee(caller_func: &Function, callee_func: &Function, caller_body
     if callee_body.layout.is_empty() {
         return false;
     }
-    if caller_func.target_features != callee_func.target_features {
+    if callee_func.target_features & !caller_func.target_features != 0 {
         return false;
     }
     if callee_func.sig.variadic.is_some() {

@@ -538,6 +538,23 @@ pub enum Neon {
         rm: Reg,
         ra: Reg,
     },
+    Eor3 {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ra: Reg,
+    },
+    Rax1 {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Xar {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        imm6: u8,
+    },
     Pmull {
         high: bool,
         wide: bool,
@@ -708,6 +725,24 @@ impl Neon {
                 | (vr(ra, "third source")? << 10)
                 | (vr(rn, "first source")? << 5)
                 | vr(rd, "destination")?),
+            Neon::Eor3 { rd, rn, rm, ra } => Ok(0xce00_0000
+                | (vr(rm, "second source")? << 16)
+                | (vr(ra, "third source")? << 10)
+                | (vr(rn, "first source")? << 5)
+                | vr(rd, "destination")?),
+            Neon::Rax1 { rd, rn, rm } => {
+                Ok(0xce60_8c00 | (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Xar { rd, rn, rm, imm6 } => {
+                if imm6 >= 64 {
+                    return out_of_range("xar rotate", u32::from(imm6));
+                }
+                Ok(0xce80_0000
+                    | (vr(rm, "second source")? << 16)
+                    | (u32::from(imm6) << 10)
+                    | (vr(rn, "first source")? << 5)
+                    | vr(rd, "destination")?)
+            }
             Neon::Pmull { high, wide, rd, rn, rm } => {
                 let q = u32::from(high) << 30;
                 let size = if wide { 3 << 22 } else { 0 };
@@ -834,6 +869,25 @@ impl Neon {
                 rn.vector_name('v'),
                 rm.vector_name('v'),
                 ra.vector_name('v')
+            ),
+            Neon::Eor3 { rd, rn, rm, ra } => format!(
+                "eor3 {}.16b, {}.16b, {}.16b, {}.16b",
+                rd.vector_name('v'),
+                rn.vector_name('v'),
+                rm.vector_name('v'),
+                ra.vector_name('v')
+            ),
+            Neon::Rax1 { rd, rn, rm } => format!(
+                "rax1 {}.2d, {}.2d, {}.2d",
+                rd.vector_name('v'),
+                rn.vector_name('v'),
+                rm.vector_name('v')
+            ),
+            Neon::Xar { rd, rn, rm, imm6 } => format!(
+                "xar {}.2d, {}.2d, {}.2d, #{imm6}",
+                rd.vector_name('v'),
+                rn.vector_name('v'),
+                rm.vector_name('v')
             ),
             Neon::Pmull { high, wide, rd, rn, rm } => {
                 let name = if high { "pmull2" } else { "pmull" };
@@ -966,6 +1020,23 @@ impl Neon {
                 rm: g(rm),
                 ra: g(ra),
             },
+            Neon::Eor3 { rd, rn, rm, ra } => Neon::Eor3 {
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+                ra: g(ra),
+            },
+            Neon::Rax1 { rd, rn, rm } => Neon::Rax1 {
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
+            Neon::Xar { rd, rn, rm, imm6 } => Neon::Xar {
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+                imm6,
+            },
             Neon::Pmull { high, wide, rd, rn, rm } => Neon::Pmull {
                 high,
                 wide,
@@ -995,7 +1066,7 @@ impl Neon {
         let elem = |rng: &mut Rng| rng.pick(&[Elem::B, Elem::H, Elem::S, Elem::D]);
         let lanes = |rng: &mut Rng, elem: Elem| rng.below(u64::from(elem.lanes())) as u8;
         match rng.below(14) {
-            10 => match rng.below(5) {
+            10 => match rng.below(8) {
                 0 => Neon::Aes {
                     op: rng.pick(&[AesOp::Aese, AesOp::Aesd, AesOp::Aesmc, AesOp::Aesimc]),
                     rd: v(rng),
@@ -1028,6 +1099,23 @@ impl Neon {
                     rn: v(rng),
                     rm: v(rng),
                     ra: v(rng),
+                },
+                4 => Neon::Eor3 {
+                    rd: v(rng),
+                    rn: v(rng),
+                    rm: v(rng),
+                    ra: v(rng),
+                },
+                5 => Neon::Rax1 {
+                    rd: v(rng),
+                    rn: v(rng),
+                    rm: v(rng),
+                },
+                6 => Neon::Xar {
+                    rd: v(rng),
+                    rn: v(rng),
+                    rm: v(rng),
+                    imm6: rng.below(64) as u8,
                 },
                 _ => Neon::Pmull {
                     high: rng.chance(1, 2),

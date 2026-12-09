@@ -296,6 +296,9 @@ named_enum!(ArmOp {
     Sha512su0 = "sha512su0",
     Sha512su1 = "sha512su1",
     Bcax = "bcax",
+    Eor3 = "eor3",
+    Rax1 = "rax1",
+    Xar = "xar",
     Pmull8 = "pmull8",
     Pmull64 = "pmull64",
     Crc32b = "crc32b",
@@ -322,7 +325,9 @@ impl ArmOp {
             | ArmOp::Sha512h
             | ArmOp::Sha512h2
             | ArmOp::Sha512su1
-            | ArmOp::Bcax => 3,
+            | ArmOp::Bcax
+            | ArmOp::Eor3
+            | ArmOp::Xar => 3,
             _ => 2,
         }
     }
@@ -332,6 +337,7 @@ impl ArmOp {
             ArmOp::Pmull8 | ArmOp::Pmull64 => [Type::I64, Type::I64, Type::I64],
             ArmOp::Sha1h => [Type::I32, Type::I32, Type::I32],
             ArmOp::Sha1c | ArmOp::Sha1p | ArmOp::Sha1m => [Type::V128, Type::I32, Type::V128],
+            ArmOp::Xar => [Type::V128, Type::V128, Type::I64],
             ArmOp::Crc32x | ArmOp::Crc32cx => [Type::I32, Type::I64, Type::I32],
             ArmOp::Crc32b | ArmOp::Crc32h | ArmOp::Crc32w | ArmOp::Crc32cb | ArmOp::Crc32ch | ArmOp::Crc32cw => {
                 [Type::I32, Type::I32, Type::I32]
@@ -429,6 +435,18 @@ impl ArmOp {
                 (u128::from(high) << 64) | u128::from(low)
             }
             ArmOp::Bcax => a ^ (b & !args[2]),
+            ArmOp::Eor3 => a ^ b ^ args[2],
+            ArmOp::Rax1 => {
+                let lo = (a as u64) ^ (b as u64).rotate_left(1);
+                let hi = ((a >> 64) as u64) ^ ((b >> 64) as u64).rotate_left(1);
+                u128::from(lo) | (u128::from(hi) << 64)
+            }
+            ArmOp::Xar => {
+                let shift = (args[2] & 63) as u32;
+                let lo = ((a as u64) ^ (b as u64)).rotate_right(shift);
+                let hi = (((a >> 64) as u64) ^ ((b >> 64) as u64)).rotate_right(shift);
+                u128::from(lo) | (u128::from(hi) << 64)
+            }
             ArmOp::Pmull8 => {
                 let (x, y) = (a as u64, b as u64);
                 let mut out = 0u128;
