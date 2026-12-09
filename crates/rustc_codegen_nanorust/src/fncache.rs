@@ -1216,10 +1216,16 @@ pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monop
                 let di = d.index();
                 if di < data_count && !visited_data[di] {
                     visited_data[di] = true;
-                    if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
-                        for reloc in relocs {
-                            queue.push_back(reloc.target);
+                    match &module.datas[di].init {
+                        Some(DataInit::Bytes { relocs, .. }) => {
+                            for reloc in relocs {
+                                queue.push_back(reloc.target);
+                            }
                         }
+                        Some(DataInit::Alias(target)) => {
+                            queue.push_back(SymbolRef::Data(*target));
+                        }
+                        _ => {}
                     }
                 }
             }

@@ -61,10 +61,12 @@ block0(v0: i64, v1: i64):
 }
 
 ; CHECK-LABEL: pn_calls_pn>:
-; CHECK: stp x29, x30, [sp, #-0x{{[0-9a-f]+}}]!
+; CHECK: sub sp, sp, #0x{{[0-9a-f]+}}
+; CHECK-NEXT: stp x29, x30, [sp, #0x{{[0-9a-f]+}}]
 ; CHECK-NOT: stp x20, x19
 ; CHECK: bl {{.*}}
-; CHECK: ldp x29, x30, [sp], #0x{{[0-9a-f]+}}
+; CHECK: ldp x29, x30, [sp, #0x{{[0-9a-f]+}}]
+; CHECK-NEXT: add sp, sp, #0x{{[0-9a-f]+}}
 ; CHECK-NEXT: ret
 
 func f6 "pn_calls_pn" export default preserve_none (i64, i64) -> (i64) {
