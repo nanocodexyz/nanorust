@@ -610,6 +610,8 @@ fn analyze_body_properties(
                 | InstData::AtomicRmw { .. }
                 | InstData::AtomicCas { .. }
                 | InstData::Fence { .. }
+                | InstData::X86 { .. }
+                | InstData::Arm { .. }
                 | InstData::Trap
                 | InstData::Unreachable => {
                     is_pure = false;
@@ -901,7 +903,14 @@ fn analyze_known_values(
                                         let sz = ty.bytes() as u8;
                                         for &(s, off, ssz, kv) in slot_stores.iter().rev() {
                                             if s == slot.0 && off == total && ssz == sz {
-                                                known[r.index()] = kv;
+                                                let ty_ok = match kv {
+                                                    KnownVal::Int(kt, _) => kt == ty,
+                                                    KnownVal::Func(_) | KnownVal::Data(_, _) | KnownVal::Stack(_, _) => ty == Type::Ptr,
+                                                    KnownVal::Unknown => false,
+                                                };
+                                                if ty_ok {
+                                                    known[r.index()] = kv;
+                                                }
                                                 break;
                                             }
                                         }
@@ -1564,6 +1573,7 @@ struct InlineScratch {
     old_results: Vec<Value>,
     res_tys: Vec<Type>,
     invoke_normal_args: Vec<Value>,
+    invoke_cleanup_args: Vec<Value>,
     dest_args: Vec<Value>,
     cloned_inst_ids: Vec<(Block, Inst, Inst)>,
     new_blocks: Vec<Block>,
@@ -2058,6 +2068,21 @@ fn splice_callee(
 
     scratch.old_results.clear();
     scratch.old_results.extend_from_slice(caller.inst_results(call_inst));
+    let mut has_return = false;
+    for &b in &callee.layout {
+        for &ci in &callee.blocks[b.index()].insts {
+            if let InstData::Return { args } = callee.insts[ci.index()] {
+                if callee.list(args).len() != scratch.old_results.len() {
+                    return false;
+                }
+                has_return = true;
+            }
+        }
+    }
+    if invoke_targets.is_some() && !scratch.old_results.is_empty() && !has_return {
+        return false;
+    }
+
     scratch.res_tys.clear();
     for &v in &scratch.old_results {
         scratch.res_tys.push(caller.values[v.index()].ty);
@@ -2091,29 +2116,51 @@ fn splice_callee(
         scratch.block_map[b.index()] = nb;
     }
 
-    let cont_block = if let Some((normal, _)) = invoke_targets {
-        caller.block_call(normal).block
-    } else {
-        let nb = caller.make_block();
-        caller.blocks[nb.index()].cold = caller.blocks[caller_block.index()].cold;
-        nb
-    };
+    let mut invoke_ret_block: Option<Block> = None;
+    let mut invoke_cleanup_block = Block(u32::MAX);
     scratch.invoke_normal_args.clear();
-    if let Some((normal, _)) = invoke_targets {
+    scratch.invoke_cleanup_args.clear();
+    let cont_block = if let Some((normal, cleanup)) = invoke_targets {
+        let norm_block = caller.block_call(normal).block;
         scratch
             .invoke_normal_args
             .extend_from_slice(caller.list(caller.block_call(normal).args));
-    }
-
-    if invoke_targets.is_none() {
+        invoke_cleanup_block = caller.block_call(cleanup).block;
+        scratch
+            .invoke_cleanup_args
+            .extend_from_slice(caller.list(caller.block_call(cleanup).args));
+        if !scratch.res_tys.is_empty() {
+            let rb = caller.make_block();
+            caller.blocks[rb.index()].cold = caller.blocks[caller_block.index()].cold;
+            for i in 0..scratch.res_tys.len() {
+                let ty = scratch.res_tys[i];
+                let p = caller.append_block_param(rb, ty);
+                caller.values[scratch.old_results[i].index()].def = ValueDef::Alias(p);
+            }
+            scratch.dest_args.clear();
+            for &a in &scratch.invoke_normal_args {
+                scratch.dest_args.push(caller.resolve(a));
+            }
+            let dest = caller.make_block_call(norm_block, &scratch.dest_args);
+            let jump_inst = caller.make_inst(InstData::Jump { dest }, &[]);
+            caller.blocks[rb.index()].insts.push(jump_inst);
+            invoke_ret_block = Some(rb);
+            rb
+        } else {
+            norm_block
+        }
+    } else {
+        let nb = caller.make_block();
+        caller.blocks[nb.index()].cold = caller.blocks[caller_block.index()].cold;
         let tail_insts = caller.blocks[caller_block.index()].insts.split_off(call_pos + 1);
-        caller.blocks[cont_block.index()].insts = tail_insts;
+        caller.blocks[nb.index()].insts = tail_insts;
         for i in 0..scratch.res_tys.len() {
             let ty = scratch.res_tys[i];
-            let p = caller.append_block_param(cont_block, ty);
+            let p = caller.append_block_param(nb, ty);
             caller.values[scratch.old_results[i].index()].def = ValueDef::Alias(p);
         }
-    }
+        nb
+    };
 
     scratch.val_map.clear();
     scratch.val_map.resize(callee.values.len(), Value(u32::MAX));
@@ -2198,8 +2245,16 @@ fn splice_callee(
     scratch.table_map.clear();
     scratch.table_map.resize(callee.jump_tables.len(), JumpTable(u32::MAX));
 
+    scratch.new_blocks.clear();
+    let mut prev_nb = Block(u32::MAX);
+    let mut cur_block = Block(u32::MAX);
     for ci_idx in 0..scratch.cloned_inst_ids.len() {
         let (nb, ci, new_inst) = scratch.cloned_inst_ids[ci_idx];
+        if nb != prev_nb {
+            prev_nb = nb;
+            cur_block = nb;
+            scratch.new_blocks.push(nb);
+        }
         let orig = callee.insts[ci.index()];
         let mapped_inst = match orig {
             InstData::Iconst { ty, imm } => InstData::Iconst { ty, imm },
@@ -2275,28 +2330,25 @@ fn splice_callee(
                     Callee::Indirect(s) => Callee::Indirect(if remap_summary_sigs { summary_sig_map[s.index()] } else { s }),
                 };
                 let mapped_args = map_list(args, callee, caller, &scratch.val_map);
-                if let Some((_, cleanup)) = invoke_targets {
+                if invoke_targets.is_some() {
                     let b_after = caller.make_block();
-                    caller.blocks[b_after.index()].cold = caller.blocks[nb.index()].cold;
+                    caller.blocks[b_after.index()].cold = caller.blocks[cur_block.index()].cold;
                     let after_bc = caller.make_block_call(b_after, &[]);
-                    let pos_in_nb = caller.blocks[nb.index()]
+                    let fresh_cleanup = caller.make_block_call(invoke_cleanup_block, &scratch.invoke_cleanup_args);
+                    let pos_in_cur = caller.blocks[cur_block.index()]
                         .insts
                         .iter()
                         .position(|&x| x == new_inst)
                         .expect("inst in block");
-                    let tail = caller.blocks[nb.index()].insts.split_off(pos_in_nb + 1);
+                    let tail = caller.blocks[cur_block.index()].insts.split_off(pos_in_cur + 1);
                     caller.blocks[b_after.index()].insts = tail;
-                    let ins_pos = caller.layout.iter().position(|&b| b == nb);
-                    if let Some(ip) = ins_pos {
-                        caller.layout.insert(ip + 1, b_after);
-                    } else {
-                        caller.layout.push(b_after);
-                    }
+                    scratch.new_blocks.push(b_after);
+                    cur_block = b_after;
                     InstData::Invoke {
                         callee: target,
                         args: mapped_args,
                         normal: after_bc,
-                        cleanup,
+                        cleanup: fresh_cleanup,
                     }
                 } else {
                     InstData::Call {
@@ -2421,19 +2473,8 @@ fn splice_callee(
             }
             InstData::Return { args } => {
                 let ret_vals = map_list(args, callee, caller, &scratch.val_map);
-                if invoke_targets.is_some() {
-                    scratch.dest_args.clear();
-                    scratch.dest_args.extend_from_slice(&scratch.invoke_normal_args);
-                    for (i, &old_r) in scratch.old_results.iter().enumerate() {
-                        if let Some(&rv) = caller.list(ret_vals).get(i) {
-                            for slot in &mut scratch.dest_args {
-                                if caller.resolve(*slot) == old_r {
-                                    *slot = rv;
-                                }
-                            }
-                        }
-                    }
-                    let dest = caller.make_block_call(cont_block, &scratch.dest_args);
+                if invoke_targets.is_some() && invoke_ret_block.is_none() {
+                    let dest = caller.make_block_call(cont_block, &scratch.invoke_normal_args);
                     InstData::Jump { dest }
                 } else {
                     let dest = BlockCall::new(caller.block_calls.len());
@@ -2525,12 +2566,10 @@ fn splice_callee(
     caller.insts[call_inst.index()] = InstData::Jump { dest: jump_to_entry };
     caller.results[call_inst.index()] = ValueList { start: 0, len: 0 };
 
-    scratch.new_blocks.clear();
-    for &b in &callee.layout {
-        scratch.new_blocks.push(scratch.block_map[b.index()]);
-    }
     if invoke_targets.is_none() {
         scratch.new_blocks.push(cont_block);
+    } else if let Some(rb) = invoke_ret_block {
+        scratch.new_blocks.push(rb);
     }
     caller
         .layout
@@ -2641,30 +2680,7 @@ fn inline_into_body(
                 pos += 1;
                 continue;
             }
-            if let Some((normal, _)) = invoke_targets
-                && !body.inst_results(inst).is_empty()
-            {
-                let norm_block = body.block_call(normal).block;
-                let mut used_outside_norm_args = false;
-                for &old_r in body.inst_results(inst) {
-                    for &b in &body.layout {
-                        for &other in &body.blocks[b.index()].insts {
-                            if other == inst {
-                                continue;
-                            }
-                            for_each_inst_val(body, &body.insts[other.index()], |v| {
-                                if body.resolve(v) == old_r {
-                                    used_outside_norm_args = true;
-                                }
-                            });
-                        }
-                    }
-                }
-                if used_outside_norm_args || body.blocks[norm_block.index()].params.is_empty() {
-                    pos += 1;
-                    continue;
-                }
-            }
+
             if splice_callee(
                 body,
                 block,
@@ -3030,7 +3046,7 @@ fn optimize_modified_bodies(
         if let Some(body) = funcs[func.index()].body.as_ref() {
             for &b in &body.layout {
                 for &inst in &body.blocks[b.index()].insts {
-                    if let InstData::DataAddr { data, .. } = body.insts[inst.index()] {
+                    if let InstData::DataAddr { data, .. } | InstData::TlsAddr { data } = body.insts[inst.index()] {
                         let d = data.index();
                         if d < need_data.len() && !need_data[d] {
                             need_data[d] = true;
@@ -3074,9 +3090,14 @@ fn optimize_modified_bodies(
         }
     }
     let mut saved: Vec<Option<Body>> = Vec::with_capacity(funcs.len());
+    let mut saved_linkages: Vec<(usize, Linkage)> = Vec::new();
     for (index, func) in funcs.iter_mut().enumerate() {
         if is_target[index] {
             saved.push(None);
+            if func.linkage == Linkage::Local {
+                saved_linkages.push((index, func.linkage));
+                func.linkage = Linkage::Export;
+            }
         } else {
             saved.push(func.body.take());
         }
@@ -3089,6 +3110,9 @@ fn optimize_modified_bodies(
     optimize_module_unchecked(&mut module, OptLevel::Speed, threads, &mut || {});
     *funcs = module.funcs;
     *sigs = module.sigs;
+    for (index, linkage) in saved_linkages {
+        funcs[index].linkage = linkage;
+    }
     for (index, body) in saved.into_iter().enumerate() {
         if let Some(body) = body {
             funcs[index].body = Some(body);

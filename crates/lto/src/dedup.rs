@@ -524,7 +524,7 @@ fn funcs_equal_canonical(
             (SymbolRef::Func(fa), SymbolRef::Func(fb)) => {
                 let a_is_self = fa.0 == a_self;
                 let b_is_self = fb.0 == b_self;
-                if a_is_self != b_is_self || (!a_is_self && fa != fb) {
+                if a_is_self != b_is_self || (a_is_self && a_info.addr_taken[i]) || (!a_is_self && fa != fb) {
                     return false;
                 }
             }
@@ -780,7 +780,16 @@ pub(crate) fn deduplicate(
 
 fn can_stub_func(func: &Function, info: &FuncDedupInfo<'_>) -> bool {
     let min_insts = if func.cold { STUB_MIN_INSTS } else { STUB_MIN_INSTS * 2 };
-    if info.body_insts < min_insts || func.sig.variadic.is_some() || func.sig.returns.len() > 2 {
+    if info.body_insts < min_insts
+        || func.sig.variadic.is_some()
+        || func.sig.call_conv != nanorust_ir::CallConv::C
+        || func.sig.returns.len() > 2
+        || func
+            .sig
+            .returns
+            .iter()
+            .any(|r| matches!(r.kind, ParamKind::ByVal { .. } | ParamKind::Sret))
+    {
         return false;
     }
     let mut gpr = 0usize;
