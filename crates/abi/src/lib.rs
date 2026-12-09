@@ -14,3 +14,14 @@ pub type Lowered<T> = Result<T, Unsupported>;
 pub fn unsupported<T>(what: impl Into<String>) -> Lowered<T> {
     Err(Unsupported { what: what.into() })
 }
+
+fn take_first_free(regs: &[u8], used: &mut u32) -> Option<u8> {
+    for &reg in regs {
+        let bit = 1u32 << reg;
+        if (*used & bit) == 0 {
+            *used |= bit;
+            return Some(reg);
+        }
+    }
+    None
+}

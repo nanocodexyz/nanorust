@@ -186,6 +186,7 @@ pub enum Canary {
     LocalAllocatorUsedSkipsClobbers,
     DarwinCompactLsdaBit,
     Aarch64DarwinI128EvenPair,
+    X86PreserveNoneNarrowArgs,
 }
 
 impl Check {
@@ -397,6 +398,7 @@ impl Canary {
         Canary::LocalAllocatorUsedSkipsClobbers,
         Canary::DarwinCompactLsdaBit,
         Canary::Aarch64DarwinI128EvenPair,
+        Canary::X86PreserveNoneNarrowArgs,
     ];
 
     pub fn name(self) -> &'static str {
@@ -567,6 +569,7 @@ impl Canary {
             Canary::LocalAllocatorUsedSkipsClobbers => "local-allocator-used-skips-clobbers",
             Canary::DarwinCompactLsdaBit => "darwin-compact-lsda-bit",
             Canary::Aarch64DarwinI128EvenPair => "aarch64-darwin-i128-even-pair",
+            Canary::X86PreserveNoneNarrowArgs => "x86-preserve-none-narrow-args",
         }
     }
 
@@ -730,7 +733,8 @@ impl Canary {
             | Canary::Aarch64PreserveNoneOrder
             | Canary::Aarch64PreserveNoneSaves
             | Canary::LocalAllocatorUsedSkipsClobbers
-            | Canary::Aarch64DarwinI128EvenPair => Check::RustCrates,
+            | Canary::Aarch64DarwinI128EvenPair
+            | Canary::X86PreserveNoneNarrowArgs => Check::RustCrates,
         }
     }
 
@@ -769,7 +773,8 @@ impl Canary {
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide
-            | Canary::MergedBranchSkipsAddend => (!cfg!(all(target_arch = "x86_64", target_os = "linux"))).then_some("x86_64 Linux"),
+            | Canary::MergedBranchSkipsAddend
+            | Canary::X86PreserveNoneNarrowArgs => (!cfg!(all(target_arch = "x86_64", target_os = "linux"))).then_some("x86_64 Linux"),
             Canary::DirectSkipsDependents | Canary::WorktreeKeepsUnits => (!cfg!(target_os = "linux")).then_some("Linux"),
             _ => None,
         }

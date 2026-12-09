@@ -1,4 +1,4 @@
-use crate::{FRAME_ALIGN_MAX_BYTES, Lowered, STACK_ALIGN_BYTES, unsupported};
+use crate::{FRAME_ALIGN_MAX_BYTES, Lowered, STACK_ALIGN_BYTES, take_first_free, unsupported};
 use nanorust_ir::{AbiParam, CallConv, ParamKind, Type};
 
 pub const INT_ARG_REGS: u8 = 8;
@@ -41,17 +41,6 @@ fn stack_slot(abi: Abi, stack: &mut u32, ty: Type) -> u32 {
     let offset = *stack;
     *stack += size;
     offset
-}
-
-fn take_first_free(regs: &[u8], used: &mut u32) -> Option<u8> {
-    for &reg in regs {
-        let bit = 1u32 << reg;
-        if (*used & bit) == 0 {
-            *used |= bit;
-            return Some(reg);
-        }
-    }
-    None
 }
 
 pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>, locs: &mut Vec<ArgLoc>) -> Lowered<u32> {

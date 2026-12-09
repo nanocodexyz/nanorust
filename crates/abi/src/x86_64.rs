@@ -1,4 +1,4 @@
-use crate::{FRAME_ALIGN_MAX_BYTES, Lowered, unsupported};
+use crate::{FRAME_ALIGN_MAX_BYTES, Lowered, take_first_free, unsupported};
 use nanorust_ir::{AbiParam, CallConv, ParamKind, Type};
 
 pub const RAX: u8 = 0;
@@ -65,7 +65,13 @@ pub fn classify_params<R: Copy>(
     mut push: impl FnMut(ArgLoc<R>),
 ) -> Lowered<u32> {
     let int_regs = int_arg_regs(call_conv);
-    let mut next_int = 0usize;
+    let narrow_regs =
+        if call_conv == CallConv::PreserveNone && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86PreserveNoneNarrowArgs) {
+            &INT_ARG_REGS[..]
+        } else {
+            int_regs
+        };
+    let mut used_int = 0u32;
     let mut next_float = 0u8;
     let mut stack: u32 = 0;
     for param in params {
@@ -109,18 +115,24 @@ pub fn classify_params<R: Copy>(
                 }
             }
             Type::I128 => {
-                if next_int + 2 <= int_regs.len() {
-                    next_int += 2;
-                    ArgLoc::IntPair(reg(int_regs[next_int - 2]), reg(int_regs[next_int - 1]))
+                if int_regs.iter().filter(|&&gpr| used_int & 1 << gpr == 0).count() >= 2
+                    && let Some(lo) = take_first_free(int_regs, &mut used_int)
+                    && let Some(hi) = take_first_free(int_regs, &mut used_int)
+                {
+                    ArgLoc::IntPair(reg(lo), reg(hi))
                 } else {
                     stack = stack.next_multiple_of(16) + 16;
                     ArgLoc::StackPair { offset: stack - 16 }
                 }
             }
             _ => {
-                if next_int < int_regs.len() {
-                    next_int += 1;
-                    ArgLoc::Int(reg(int_regs[next_int - 1]))
+                let regs = if matches!(param.ty, Type::I8 | Type::I16) {
+                    narrow_regs
+                } else {
+                    int_regs
+                };
+                if let Some(gpr) = take_first_free(regs, &mut used_int) {
+                    ArgLoc::Int(reg(gpr))
                 } else {
                     stack += 8;
                     ArgLoc::Stack { offset: stack - 8 }
