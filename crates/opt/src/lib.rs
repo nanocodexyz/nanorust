@@ -292,7 +292,7 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    dirty |= dse::run(module, body, noalias);
+    dirty |= dse::run(module, body, noalias, nounwind);
     let dce1 = step(module, body, Pass::Dce, observer, noalias);
     dirty |= dce1;
     if inline::simplify_invokes(body, resume, nounwind) {
@@ -461,7 +461,7 @@ fn late(
         if sroa::forward_slot_copies(body) | sroa::elide_slot_sret_copies(module, func, body) {
             sroa::forward_slot_copies(body);
         }
-        dse::run(module, body, noalias);
+        dse::run(module, body, noalias, nounwind);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         if step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);

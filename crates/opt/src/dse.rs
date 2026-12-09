@@ -1,6 +1,6 @@
 use crate::alias::{Loc, Memory, NO_OWNER, Root, root_of};
 use crate::util::iconst_of;
-use nanorust_ir::{Body, InstData, Module};
+use nanorust_ir::{Body, Callee, InstData, Module};
 use std::cell::RefCell;
 
 struct DseScratch {
@@ -103,7 +103,7 @@ fn slot_range(body: &Body, slot: u32, off: i64, size: usize) -> Option<ByteMask>
     Some(ByteMask::range(start, size))
 }
 
-pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: &[bool]) -> bool {
     if crate::inline::is_stub(body) {
         return false;
     }
@@ -583,8 +583,12 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                             dead_locs.retain(|entry| !memory.may_alias(*entry, loc));
                         }
                     }
-                    InstData::Call { .. } => {
-                        dead_locs.retain(|entry| !memory.call_clobbers(*entry));
+                    InstData::Call { callee, .. } => {
+                        let may_unwind = !matches!(
+                            callee,
+                            Callee::Direct(func) if nounwind.get(func.index()).copied().unwrap_or(false)
+                        );
+                        dead_locs.retain(|entry| !memory.call_observes(*entry, may_unwind));
                     }
                     InstData::AtomicLoad { addr, .. }
                     | InstData::AtomicStore { args: [_, addr], .. }

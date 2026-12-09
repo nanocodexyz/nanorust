@@ -189,6 +189,14 @@ impl Memory {
         }
         true
     }
+
+    pub fn call_observes(&self, loc: Loc, may_unwind: bool) -> bool {
+        if may_unwind {
+            let slot = self.slot_of(loc);
+            return slot == NO_OWNER || self.escaped[slot as usize];
+        }
+        self.call_clobbers(loc)
+    }
 }
 
 const MIXED: u32 = u32::MAX - 1;

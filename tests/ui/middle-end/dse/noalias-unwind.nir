@@ -1,0 +1,80 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+sig0 = c () -> ()
+
+func f0 "may_unwind" import default c () -> ()
+func f1 "memcpy" import default c (ptr, ptr, i64) -> (ptr)
+func f2 "may_unwind_u32" import default c (i32) -> ()
+
+; CHECK-LABEL: func f3 "keep_store_across_direct_unwind"
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 1
+; CHECK: call f0()
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 1
+func f3 "keep_store_across_direct_unwind" export default c (ptr noalias(1)) -> () {
+block0(v0: ptr):
+    v1 = iconst.i8 1
+    store v1, [v0 + 0] align 1
+    call f0()
+    v2 = iconst.i8 0
+    store v2, [v0 + 0] align 1
+    return
+}
+
+; CHECK-LABEL: func f4 "keep_store_across_indirect_unwind"
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 1
+; CHECK: call sig0 v1()
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 1
+func f4 "keep_store_across_indirect_unwind" export default c (ptr noalias(1), ptr) -> () {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.i8 1
+    store v2, [v0 + 0] align 1
+    call sig0 v1()
+    v3 = iconst.i8 0
+    store v3, [v0 + 0] align 1
+    return
+}
+
+; CHECK-LABEL: func f5 "drop_store_across_nounwind"
+; CHECK-NOT: store {{v[0-9]+}}, [v0 + 0] align 1
+; CHECK: call f1(v1, v2, {{v[0-9]+}})
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 1
+func f5 "drop_store_across_nounwind" export default c (ptr noalias(1), ptr, ptr) -> () {
+block0(v0: ptr, v1: ptr, v2: ptr):
+    v3 = iconst.i8 1
+    store v3, [v0 + 0] align 1
+    v4 = iconst.i64 8
+    v5 = call f1(v1, v2, v4)
+    v6 = iconst.i8 0
+    store v6, [v0 + 0] align 1
+    return
+}
+
+; CHECK-LABEL: func f6 "keep_unrolled_loop_stores_across_unwind"
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 4
+; CHECK: call f2(
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 4
+; CHECK: call f2(
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 4
+; CHECK: call f2(
+; CHECK: store {{v[0-9]+}}, [v0 + 0] align 4
+; CHECK: call f2(
+func f6 "keep_unrolled_loop_stores_across_unwind" export default c (ptr noalias(4)) -> () {
+block0(v0: ptr):
+    v1 = iconst.i32 0
+    jump block1(v1)
+block1(v2: i32):
+    v3 = iconst.i32 4
+    v4 = icmp ult v2, v3
+    brif v4, block2, block3
+block2:
+    v5 = load.i32 [v0 + 0] align 4
+    v6 = iconst.i32 1
+    v7 = iadd.i32 v5, v6
+    store v7, [v0 + 0] align 4
+    call f2(v2)
+    v8 = iadd.i32 v2, v6
+    jump block1(v8)
+block3:
+    return
+}
