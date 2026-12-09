@@ -173,6 +173,13 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
     if variadic.is_some() {
         return unsupported("variadic preserve_none call");
     }
+    let int_regs = if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PreserveNoneOrder) {
+        let mut swapped = PRESERVE_NONE_INT_REGS;
+        swapped.swap(0, 1);
+        swapped
+    } else {
+        PRESERVE_NONE_INT_REGS
+    };
     locs.clear();
     let mut used_int = 0u32;
     let mut next_float = 0u8;
@@ -191,7 +198,7 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
         }
         if param.kind == ParamKind::Sret {
             assert!(param.ty == Type::Ptr || param.ty == Type::I64);
-            let loc = if let Some(reg) = take_first_free(&PRESERVE_NONE_INT_REGS, &mut used_int) {
+            let loc = if let Some(reg) = take_first_free(&int_regs, &mut used_int) {
                 ArgLoc::Int(reg)
             } else {
                 ArgLoc::Stack {
@@ -218,8 +225,8 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
                 }
             }
             Type::I128 => {
-                if let Some(lo) = take_first_free(&PRESERVE_NONE_INT_REGS, &mut used_int) {
-                    if let Some(hi) = take_first_free(&PRESERVE_NONE_INT_REGS, &mut used_int) {
+                if let Some(lo) = take_first_free(&int_regs, &mut used_int) {
+                    if let Some(hi) = take_first_free(&int_regs, &mut used_int) {
                         ArgLoc::IntPair(lo, hi)
                     } else {
                         stack = stack.next_multiple_of(8);
@@ -244,7 +251,7 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
                 }
             }
             _ => {
-                if let Some(reg) = take_first_free(&PRESERVE_NONE_INT_REGS, &mut used_int) {
+                if let Some(reg) = take_first_free(&int_regs, &mut used_int) {
                     ArgLoc::Int(reg)
                 } else {
                     ArgLoc::Stack {

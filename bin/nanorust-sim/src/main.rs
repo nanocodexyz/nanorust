@@ -733,7 +733,18 @@ fn canary_weight(check: Check) -> u8 {
 fn run_canaries(options: &Options) -> ExitCode {
     let jobs = options.jobs;
     let executable = std::env::current_exe().expect("current executable");
-    let mut specs: Vec<(&'static str, Check)> = Canary::PLANTED.iter().map(|canary| (canary.name(), canary.check())).collect();
+    for canary in Canary::PLANTED.iter().filter(|canary| canary.needs_host().is_some()) {
+        println!(
+            "canary {} skipped: needs an {} host",
+            canary.name(),
+            canary.needs_host().unwrap_or_default()
+        );
+    }
+    let mut specs: Vec<(&'static str, Check)> = Canary::PLANTED
+        .iter()
+        .filter(|canary| canary.needs_host().is_none())
+        .map(|canary| (canary.name(), canary.check()))
+        .collect();
     specs.push((ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME, Check::Opt));
     specs.push((ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY, Check::FunctionCache));
     specs.push((ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY, Check::FunctionCache));

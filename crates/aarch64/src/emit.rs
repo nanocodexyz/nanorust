@@ -59,7 +59,7 @@ impl Frame {
     ) -> bool {
         self.int_pairs.clear();
         self.float_pairs.clear();
-        if !preserve_none {
+        if !preserve_none || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PreserveNoneSaves) {
             for &(lo, hi) in &INT_PAIRS {
                 if used.contains(PReg::new(RegClass::Int, lo)) || used.contains(PReg::new(RegClass::Int, hi)) {
                     self.int_pairs.push((lo, hi));

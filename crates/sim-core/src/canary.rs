@@ -180,6 +180,9 @@ pub enum Canary {
     TargetConfigDropsFeatures,
     Aarch64XarRotation,
     AsmA64FcvtTypes,
+    Aarch64PreserveNoneOrder,
+    Aarch64PreserveNoneSaves,
+    LocalAllocatorUsedSkipsClobbers,
 }
 
 impl Check {
@@ -385,6 +388,9 @@ impl Canary {
         Canary::TargetConfigDropsFeatures,
         Canary::Aarch64XarRotation,
         Canary::AsmA64FcvtTypes,
+        Canary::Aarch64PreserveNoneOrder,
+        Canary::Aarch64PreserveNoneSaves,
+        Canary::LocalAllocatorUsedSkipsClobbers,
     ];
 
     pub fn name(self) -> &'static str {
@@ -549,6 +555,9 @@ impl Canary {
             Canary::TargetConfigDropsFeatures => "target-config-drops-features",
             Canary::Aarch64XarRotation => "aarch64-xar-rotation",
             Canary::AsmA64FcvtTypes => "asm-a64-fcvt-types",
+            Canary::Aarch64PreserveNoneOrder => "aarch64-preserve-none-order",
+            Canary::Aarch64PreserveNoneSaves => "aarch64-preserve-none-saves",
+            Canary::LocalAllocatorUsedSkipsClobbers => "local-allocator-used-skips-clobbers",
         }
     }
 
@@ -708,7 +717,10 @@ impl Canary {
             Canary::RelocateAcceptsTokenText | Canary::RootsHeldSkipsHome | Canary::ScriptTreeLosesSlash | Canary::ScriptRootsDropHome => {
                 Check::StoreKeys
             }
-            Canary::TargetConfigDropsFeatures => Check::RustCrates,
+            Canary::TargetConfigDropsFeatures
+            | Canary::Aarch64PreserveNoneOrder
+            | Canary::Aarch64PreserveNoneSaves
+            | Canary::LocalAllocatorUsedSkipsClobbers => Check::RustCrates,
         }
     }
 
@@ -717,6 +729,13 @@ impl Canary {
             return Some(Canary::None);
         }
         Canary::PLANTED.iter().copied().find(|canary| canary.name() == name)
+    }
+
+    pub fn needs_host(self) -> Option<&'static str> {
+        match self {
+            Canary::Aarch64PreserveNoneOrder | Canary::Aarch64PreserveNoneSaves => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            _ => None,
+        }
     }
 
     fn index(self) -> u32 {

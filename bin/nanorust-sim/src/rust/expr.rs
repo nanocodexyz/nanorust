@@ -5,6 +5,8 @@ pub const ARRAY_LENGTH_MAX: u64 = 6;
 pub const PLACE_DEPTH_MAX: u32 = 3;
 pub const CONTAINER_LENGTH_MAX: u64 = 64;
 pub const TRIES_MAX: u32 = 12;
+pub const TAIL_SALT: u64 = 0x7a11_ca11_5eed_0001;
+pub const TAIL_PER_MILLE: u64 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -90,6 +92,7 @@ pub struct Gen {
     pub scale: u64,
     pub corpus: bool,
     pub simd: bool,
+    pub tail: bool,
 }
 
 impl Gen {
@@ -108,6 +111,7 @@ impl Gen {
             int_weights[10] = 30;
         }
         let simd = prng.chance(250);
+        let tail = Prng::new(seed ^ TAIL_SALT).chance(TAIL_PER_MILLE);
         Gen {
             prng,
             structs: Vec::new(),
@@ -128,6 +132,7 @@ impl Gen {
             scale,
             corpus,
             simd,
+            tail,
         }
     }
 

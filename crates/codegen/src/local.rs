@@ -191,7 +191,11 @@ impl LocalAllocator {
         }
         std::mem::swap(&mut out.operand_starts, &mut self.starts);
         out.spill_slots = self.next_slot;
-        out.used.0 = self.used_mask | self.touched.0;
+        out.used.0 = if nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalAllocatorUsedSkipsClobbers) {
+            self.used_mask
+        } else {
+            self.used_mask | self.touched.0
+        };
     }
 
     fn allocate_no_vregs<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
@@ -200,7 +204,9 @@ impl LocalAllocator {
         let mut used_mask = 0u64;
         for machine in &func.insts {
             out.operand_starts.push(out.operand_pregs.len() as u32);
-            used_mask |= machine.clobbers().0;
+            if !nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalAllocatorUsedSkipsClobbers) {
+                used_mask |= machine.clobbers().0;
+            }
             self.operands.clear();
             machine.collect_operands(&mut self.operands);
             for &op in &self.operands {
