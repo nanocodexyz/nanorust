@@ -426,12 +426,175 @@ pub const CORPUS_ITEMS: &str = r#"pub mod corpus {
         (0..=depth).map(nested).sum()
     }
 
+    pub fn partition_in_blocks<T, F>(v: &mut [T], pivot: &T, is_less: &F) -> usize
+    where
+        F: Fn(&T, &T) -> bool,
+    {
+        const BLOCK: usize = 128;
+
+        let mut l = v.as_mut_ptr();
+        let mut block_l = BLOCK;
+        let mut start_l = std::ptr::null_mut();
+        let mut end_l = std::ptr::null_mut();
+        let mut offsets_l = [std::mem::MaybeUninit::<u8>::uninit(); BLOCK];
+
+        let mut r = unsafe { l.add(v.len()) };
+        let mut block_r = BLOCK;
+        let mut start_r = std::ptr::null_mut();
+        let mut end_r = std::ptr::null_mut();
+        let mut offsets_r = [std::mem::MaybeUninit::<u8>::uninit(); BLOCK];
+
+        fn width<T>(l: *mut T, r: *mut T) -> usize {
+            assert!(std::mem::size_of::<T>() > 0);
+            (r as usize - l as usize) / std::mem::size_of::<T>()
+        }
+
+        loop {
+            let is_done = width(l, r) <= 2 * BLOCK;
+
+            if is_done {
+                let mut rem = width(l, r);
+                if start_l < end_l || start_r < end_r {
+                    rem -= BLOCK;
+                }
+                if start_l < end_l {
+                    block_r = rem;
+                } else if start_r < end_r {
+                    block_l = rem;
+                } else {
+                    block_l = rem / 2;
+                    block_r = rem - block_l;
+                }
+            }
+
+            if start_l == end_l {
+                start_l = offsets_l.as_mut_ptr() as *mut u8;
+                end_l = start_l;
+                let mut elem = l;
+
+                for i in 0..block_l {
+                    unsafe {
+                        *end_l = i as u8;
+                        end_l = end_l.offset(!is_less(&*elem, pivot) as isize);
+                        elem = elem.offset(1);
+                    }
+                }
+            }
+
+            if start_r == end_r {
+                start_r = offsets_r.as_mut_ptr() as *mut u8;
+                end_r = start_r;
+                let mut elem = r;
+
+                for i in 0..block_r {
+                    unsafe {
+                        elem = elem.offset(-1);
+                        *end_r = i as u8;
+                        end_r = end_r.offset(is_less(&*elem, pivot) as isize);
+                    }
+                }
+            }
+
+            let count = std::cmp::min(width(start_l, end_l), width(start_r, end_r));
+
+            if count > 0 {
+                macro_rules! left {
+                    () => {
+                        l.offset(*start_l as isize)
+                    };
+                }
+                macro_rules! right {
+                    () => {
+                        r.offset(-(*start_r as isize) - 1)
+                    };
+                }
+
+                unsafe {
+                    let tmp = std::ptr::read(left!());
+                    std::ptr::copy_nonoverlapping(right!(), left!(), 1);
+
+                    for _ in 1..count {
+                        start_l = start_l.offset(1);
+                        std::ptr::copy_nonoverlapping(left!(), right!(), 1);
+                        start_r = start_r.offset(1);
+                        std::ptr::copy_nonoverlapping(right!(), left!(), 1);
+                    }
+
+                    std::ptr::copy_nonoverlapping(&tmp, right!(), 1);
+                    std::mem::forget(tmp);
+                    start_l = start_l.offset(1);
+                    start_r = start_r.offset(1);
+                }
+            }
+
+            if start_l == end_l {
+                l = unsafe { l.add(block_l) };
+            }
+
+            if start_r == end_r {
+                r = unsafe { r.sub(block_r) };
+            }
+
+            if is_done {
+                break;
+            }
+        }
+
+        if start_l < end_l {
+            while start_l < end_l {
+                unsafe {
+                    end_l = end_l.offset(-1);
+                    std::ptr::swap(l.offset(*end_l as isize), r.offset(-1));
+                    r = r.offset(-1);
+                }
+            }
+            width(v.as_mut_ptr(), r)
+        } else if start_r < end_r {
+            while start_r < end_r {
+                unsafe {
+                    end_r = end_r.offset(-1);
+                    std::ptr::swap(l, r.offset(-(*end_r as isize) - 1));
+                    l = l.offset(1);
+                }
+            }
+            width(v.as_mut_ptr(), l)
+        } else {
+            width(v.as_mut_ptr(), l)
+        }
+    }
+
+    pub fn check_partition_blocks(seed: u64) -> u64 {
+        let mut acc = seed;
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        for &len in &[256usize, 257, 302, 500] {
+            for &m in &[5i32, 10, 100] {
+                let mut v: Vec<i32> = (0..len)
+                    .map(|_| {
+                        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        ((s >> 33) as i32).rem_euclid(m)
+                    })
+                    .collect();
+                let pv = v[len / 2];
+                let want = v.iter().filter(|&&x| x < pv).count();
+                let got = partition_in_blocks(&mut v, &pv, &|a, b| a < b);
+                assert_eq!(got, want);
+                assert!(v[..got].iter().all(|&x| x < pv));
+                assert!(v[got..].iter().all(|&x| x >= pv));
+                let sum_l: i64 = v[..got].iter().map(|&x| i64::from(x)).sum();
+                let sum_r: i64 = v[got..].iter().map(|&x| i64::from(x)).sum();
+                acc = mix(acc, (len as u64) ^ ((got as u64) << 16) ^ (sum_l as u64) ^ (sum_r as u64).rotate_left(13));
+            }
+        }
+        acc
+    }
+
 }
 "#;
 
 impl Gen {
     pub fn corpus_stmt(&mut self, out: &mut Vec<Stmt>) {
-        match self.prng.weighted(&[3, 2, 3, 3, 2, 3, 3, 3, 3, 5]) {
+        match self.prng.weighted(&[3, 2, 3, 3, 2, 3, 3, 3, 3, 5, 5]) {
+            10 => self.partition_blocks(out),
             9 => self.unwind_dives(out),
             7 => self.errors(out),
             8 => self.associated(out),
@@ -572,5 +735,13 @@ impl Gen {
         ]);
         let template = r#"{ let x: u64 = $0; let log = std::cell::Cell::new(1u64); let depth = (x % 6) as u32 + 1; let at = ((x >> 8) % u64::from(depth + 2)) as u32; let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _outer = corpus::Guard(&log, 7); CALL_HERE })); println!("dive {} {} {}", log.get(), r.is_err(), r.as_ref().map_or(0, |v| *v)); *h = mix(*h, log.get() ^ r.map_or(999, |v| v)); }"#.replace("CALL_HERE", call);
         out.push(Stmt::line(template, vec![x]));
+    }
+
+    fn partition_blocks(&mut self, out: &mut Vec<Stmt>) {
+        let x = self.u64_expr();
+        out.push(Stmt::line(
+            "{ let seed: u64 = $0; *h = mix(*h, corpus::check_partition_blocks(seed)); }".to_string(),
+            vec![x],
+        ));
     }
 }
