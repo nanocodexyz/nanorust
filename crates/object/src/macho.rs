@@ -3,6 +3,24 @@ use crate::{
     align_up,
 };
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) const FNID_SECTION: &str = ".nanorust.fnid";
+pub(crate) const IR_SECTION: &str = ".nanorust.ir";
+pub(crate) const MACHO_META_SEGMENT: &str = "__DATA";
+pub(crate) const MACHO_FNID_SECTION: &str = "__nr_fnid";
+pub(crate) const MACHO_IR_SECTION: &str = "__nr_ir";
+
+static ARM_REJECT_FNID_SECTION: AtomicBool = AtomicBool::new(false);
+static ARM_FNID_NAME_MISMATCH: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn arm_reject_fnid(armed: bool) {
+    ARM_REJECT_FNID_SECTION.store(armed, Ordering::Relaxed);
+}
+
+pub(crate) fn arm_fnid_name_mismatch(armed: bool) {
+    ARM_FNID_NAME_MISMATCH.store(armed, Ordering::Relaxed);
+}
 
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const CPU_TYPE_ARM64: u32 = 0x0100_000c;
@@ -122,20 +140,29 @@ pub(crate) fn segment_section(object: &Object, name: &str, kind: SectionKind) ->
         SectionKind::FiniArray => ("__DATA", "__mod_term_func"),
         SectionKind::EhFrame => ("__TEXT", "__eh_frame"),
         SectionKind::Unallocated => {
-            let Some(rest) = name.strip_prefix(".debug_") else {
+            if name == FNID_SECTION && ARM_REJECT_FNID_SECTION.load(Ordering::Relaxed) {
+                return Err(ObjectError::Unsupported {
+                    target: object.target,
+                    what: format!("unallocated section {name}"),
+                });
+            }
+            if let Some(rest) = name.strip_prefix(".debug_") {
+                let section = format!("__debug_{rest}");
+                if section.len() > 16 {
+                    return Err(ObjectError::Unsupported {
+                        target: object.target,
+                        what: format!("Mach-O section name {section}"),
+                    });
+                }
+                return Ok(("__DWARF".to_string(), section));
+            }
+            let Some(section) = custom_unallocated_section(name) else {
                 return Err(ObjectError::Unsupported {
                     target: object.target,
                     what: format!("unallocated section {name}"),
                 });
             };
-            let section = format!("__debug_{rest}");
-            if section.len() > 16 {
-                return Err(ObjectError::Unsupported {
-                    target: object.target,
-                    what: format!("Mach-O section name {section}"),
-                });
-            }
-            return Ok(("__DWARF".to_string(), section));
+            return Ok((MACHO_META_SEGMENT.to_string(), section));
         }
         SectionKind::Note => {
             return Err(ObjectError::Unsupported {
@@ -147,7 +174,71 @@ pub(crate) fn segment_section(object: &Object, name: &str, kind: SectionKind) ->
     Ok((segment.to_string(), section.to_string()))
 }
 
-pub(crate) fn section_flags(kind: SectionKind, section: &str) -> u32 {
+fn custom_unallocated_section(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    if name == FNID_SECTION {
+        return Some(MACHO_FNID_SECTION.to_string());
+    }
+    if name == IR_SECTION {
+        return Some(MACHO_IR_SECTION.to_string());
+    }
+    let candidate = if let Some(rest) = name.strip_prefix(".nanorust.") {
+        if rest.is_empty() {
+            return None;
+        }
+        format!("__nr_{rest}")
+    } else {
+        let trimmed = name.trim_start_matches('.');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("__") {
+            trimmed.to_string()
+        } else {
+            format!("__{trimmed}")
+        }
+    };
+    let clean: String = candidate
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || byte == b'_' {
+                byte as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.len() <= 16 {
+        return Some(clean);
+    }
+    let mut hash = 0x811c_9dc5u32;
+    for &byte in name.as_bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    Some(format!("{}_{hash:08x}", &clean[..7]))
+}
+
+pub(crate) fn canonical_section_name(segment: &str, section: &str) -> String {
+    if segment == MACHO_META_SEGMENT && section == MACHO_FNID_SECTION {
+        return FNID_SECTION.to_string();
+    }
+    if segment == MACHO_META_SEGMENT && section == MACHO_IR_SECTION {
+        return IR_SECTION.to_string();
+    }
+    format!("{segment},{section}")
+}
+
+pub(crate) fn read_section_name(segment: &str, section: &str) -> String {
+    if segment == MACHO_META_SEGMENT && section == MACHO_FNID_SECTION && ARM_FNID_NAME_MISMATCH.load(Ordering::Relaxed) {
+        return format!("{segment},{section}");
+    }
+    canonical_section_name(segment, section)
+}
+
+pub(crate) fn section_flags(kind: SectionKind, segment: &str, section: &str) -> u32 {
     if section == "__thread_vars" {
         return S_THREAD_LOCAL_VARIABLES;
     }
@@ -164,7 +255,13 @@ pub(crate) fn section_flags(kind: SectionKind, section: &str) -> u32 {
         SectionKind::InitArray => S_MOD_INIT_FUNC_POINTERS,
         SectionKind::FiniArray => S_MOD_TERM_FUNC_POINTERS,
         SectionKind::EhFrame => S_COALESCED | S_ATTR_NO_TOC | S_ATTR_STRIP_STATIC_SYMS | S_ATTR_LIVE_SUPPORT,
-        SectionKind::Unallocated => S_ATTR_DEBUG,
+        SectionKind::Unallocated => {
+            if segment == "__DWARF" {
+                S_ATTR_DEBUG
+            } else {
+                S_REGULAR
+            }
+        }
     }
 }
 
@@ -287,7 +384,7 @@ pub(crate) fn layout(object: &Object) -> Result<Layout, ObjectError> {
         let at = match by_name.get(&key) {
             Some(&at) => at,
             None => {
-                let flags = section_flags(section.kind, &name);
+                let flags = section_flags(section.kind, &segment, &name);
                 merged.push(Merged {
                     segment,
                     section: name,

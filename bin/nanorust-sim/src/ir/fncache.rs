@@ -50,7 +50,7 @@ impl Files for CrossCguFiles {
     }
 }
 
-const TARGETS: [Target; 2] = [Target::X86_64Linux, Target::Aarch64Linux];
+const TARGETS: [Target; 3] = [Target::X86_64Linux, Target::Aarch64Linux, Target::Aarch64Darwin];
 const OPTS: [OptLevel; 2] = [OptLevel::None, OptLevel::Speed];
 
 #[derive(Default)]
@@ -569,10 +569,15 @@ fn check_cross_cgu_preopt_fncache(seed: u64, stats: &mut Stats) -> Result<(), Vi
         let summary_a = nanorust_object::read::read(&cached_a)
             .map_err(|e| violation("CrossCguReadObjA", seed, format!("{target:?}: {e}"), &pruned_a))?;
         for exported in ["preopt_entry_a", "preopt_dup_export"] {
+            let expected_name = if target == Target::Aarch64Darwin {
+                format!("_{exported}")
+            } else {
+                exported.to_string()
+            };
             let exported_global = summary_a
                 .symbols
                 .iter()
-                .any(|sym| sym.name == exported && sym.binding == 'G' && sym.definition != "undefined");
+                .any(|sym| sym.name == expected_name && sym.binding == 'G' && sym.definition != "undefined");
             if !exported_global {
                 return Err(violation(
                     "CrossCguExportStubbedOrLocal",
@@ -905,7 +910,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             }
             stats.keys += u64::from(cold.functions + warm.functions);
             check_threads(seed, module, &context)?;
-            let ids = if opt == OptLevel::None {
+            let ids = if opt == OptLevel::None && target.format() == nanorust_object::Format::Elf {
                 Some(identities(seed, module, &context, &store)?)
             } else {
                 None

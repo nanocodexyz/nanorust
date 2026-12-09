@@ -307,6 +307,10 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     front::FRONT_CLOSURE_DROP_ORDER_DRIFT_CANARY => Some(front::FRONT_CLOSURE_DROP_ORDER_DRIFT_CANARY),
                     link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY => Some(link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY),
                     link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY => Some(link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY),
+                    machine::MACHO_REJECTS_FNID_SECTION_CANARY => Some(machine::MACHO_REJECTS_FNID_SECTION_CANARY),
+                    machine::MACHO_FNID_NAME_MISMATCH_CANARY => Some(machine::MACHO_FNID_NAME_MISMATCH_CANARY),
+                    machine::AARCH64_DARWIN_O0_COMPILE_CANARY => Some(machine::AARCH64_DARWIN_O0_COMPILE_CANARY),
+                    export::EXPORT_NESTED_CONST_MISSING_CANARY => Some(export::EXPORT_NESTED_CONST_MISSING_CANARY),
                     _ => None,
                 } {
                     options.sim_canary = Some(sim_name);
@@ -716,7 +720,8 @@ fn canary_weight(check: Check) -> u8 {
     }
 }
 
-fn run_canaries(jobs: usize) -> ExitCode {
+fn run_canaries(options: &Options) -> ExitCode {
+    let jobs = options.jobs;
     let executable = std::env::current_exe().expect("current executable");
     let mut specs: Vec<(&'static str, Check)> = Canary::PLANTED.iter().map(|canary| (canary.name(), canary.check())).collect();
     specs.push((ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME, Check::Opt));
@@ -727,6 +732,10 @@ fn run_canaries(jobs: usize) -> ExitCode {
     specs.push((front::FRONT_CLOSURE_DROP_ORDER_DRIFT_CANARY, Check::Front));
     specs.push((link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY, Check::Objects));
     specs.push((link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY, Check::Objects));
+    specs.push((machine::MACHO_REJECTS_FNID_SECTION_CANARY, Check::Objects));
+    specs.push((machine::MACHO_FNID_NAME_MISMATCH_CANARY, Check::Objects));
+    specs.push((machine::AARCH64_DARWIN_O0_COMPILE_CANARY, Check::Objects));
+    specs.push((export::EXPORT_NESTED_CONST_MISSING_CANARY, Check::Export));
     let total = specs.len();
     let mut order: Vec<usize> = (0..total).collect();
     order.sort_by_key(|&idx| (canary_weight(specs[idx].1), idx));
@@ -750,7 +759,8 @@ fn run_canaries(jobs: usize) -> ExitCode {
                         Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
                         _ => CANARY_CHEAP_SEEDS_MAX,
                     };
-                    let output = Command::new(&executable)
+                    let mut command = Command::new(&executable);
+                    command
                         .args([
                             "--canary",
                             name,
@@ -761,11 +771,14 @@ fn run_canaries(jobs: usize) -> ExitCode {
                             "--jobs",
                             "1",
                         ])
-                        .args(["--seeds", &format!("0..{seeds}")])
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped())
-                        .output()
-                        .expect("run canary");
+                        .args(["--seeds", &format!("0..{seeds}")]);
+                    if let Some(rustc) = &options.rustc {
+                        command.arg("--rustc").arg(rustc);
+                    }
+                    if let Some(backend) = &options.backend {
+                        command.arg("--backend").arg(backend);
+                    }
+                    let output = command.stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("run canary");
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     let wanted = format!("violation check={check:?} ");
                     let caught = !output.status.success() && stdout.contains(&wanted);
@@ -831,7 +844,7 @@ fn main() -> ExitCode {
         }
     };
     if options.canaries {
-        return run_canaries(options.jobs);
+        return run_canaries(&options);
     }
     arm(options.canary);
     let canary_name = if let Some(name) = options.sim_canary {
@@ -852,6 +865,10 @@ fn main() -> ExitCode {
             }
             link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY => link_gc::arm_gc_drops_live(true),
             link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY => link_gc::arm_icf_merges_distinct_relocs(true),
+            machine::MACHO_REJECTS_FNID_SECTION_CANARY => nanorust_object::arm_macho_reject_fnid(true),
+            machine::MACHO_FNID_NAME_MISMATCH_CANARY => nanorust_object::arm_macho_fnid_name_mismatch(true),
+            machine::AARCH64_DARWIN_O0_COMPILE_CANARY => nanorust_backend::arm_darwin_o0_refuse(true),
+            export::EXPORT_NESTED_CONST_MISSING_CANARY => export::arm_export_nested_const_missing(true),
             _ => {}
         }
         name

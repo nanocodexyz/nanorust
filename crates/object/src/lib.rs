@@ -8,6 +8,14 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub fn arm_macho_reject_fnid(armed: bool) {
+    macho::arm_reject_fnid(armed);
+}
+
+pub fn arm_macho_fnid_name_mismatch(armed: bool) {
+    macho::arm_fnid_name_mismatch(armed);
+}
+
 pub const SECTION_COUNT_MAX: usize = 1 << 24;
 pub const SYMBOL_COUNT_MAX: usize = 1 << 28;
 pub const SECTION_ALIGN_MAX_BYTES: u64 = 1 << 16;

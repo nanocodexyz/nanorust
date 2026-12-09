@@ -7,6 +7,14 @@ use std::process::Command;
 use std::time::Duration;
 
 const EXTERN_EVERY_SEEDS: u64 = 8;
+pub const EXPORT_NESTED_CONST_MISSING_CANARY: &str = "export-nested-const-missing";
+
+static ARM_EXPORT_NESTED_CONST_MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn arm_export_nested_const_missing(armed: bool) {
+    ARM_EXPORT_NESTED_CONST_MISSING.store(armed, std::sync::atomic::Ordering::Relaxed);
+}
+
 const DETERMINISM_EVERY_SEEDS: u64 = 4;
 const SPLIT_EVERY_SEEDS: u64 = 2;
 const DETERMINISM_THREADS: u32 = 8;
@@ -55,11 +63,41 @@ mod export_fixture {
         Box::new(move |other| value.wrapping_mul(other))
     }
     pub static GREETING: &str = "hello";
+    pub const T_NESTED: &[u8] = &{
+        const INNER: [u8; 4] = [1, 2, 3, 4];
+        INNER
+    };
+    pub const T_PROMOTED: &[&[u8]] = &[
+        &[10, 20, 30],
+        &{
+            const INNER_SLICE: [u8; 3] = [40, 50, 60];
+            INNER_SLICE
+        },
+    ];
+    pub fn inline_const_sum() -> u64 {
+        const {
+            let mut sum = 0u64;
+            let mut i = 0usize;
+            while i < T_NESTED.len() {
+                sum += T_NESTED[i] as u64;
+                i += 1;
+            }
+            sum
+        }
+    }
     pub fn touch() -> u64 {
         let squares = [Square(3u32), Square(4)];
         let tree: Tree<'_, u8> = Tree::Leaf;
         let leaves = matches!(tree, Tree::Leaf) as u64;
-        total(&squares) as u64 + evens(10).count() as u64 + boxed(3)(5) + Hash::ZERO.get(0) as u64 + leaves + GREETING.len() as u64
+        total(&squares) as u64
+            + evens(10).count() as u64
+            + boxed(3)(5)
+            + Hash::ZERO.get(0) as u64
+            + leaves
+            + GREETING.len() as u64
+            + T_NESTED[2] as u64
+            + T_PROMOTED[1][1] as u64
+            + inline_const_sum()
     }
 }
 "#;
@@ -188,9 +226,31 @@ fn check_in(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str, st
         ));
     }
     let first_records = records(&first).map_err(|error| violation("ExportSetup", seed, error, source))?;
+    let mut saw_nested_const = false;
+    let mut saw_promoted_const = false;
     for (name, bytes) in &first_records {
-        nanorust_export::Record::parse(bytes)
+        let record = nanorust_export::Record::parse(bytes)
             .map_err(|error| violation("ExportRecordInvalid", seed, format!("{name}: {error}"), source))?;
+        for def in 0..record.defs() {
+            let segment = record.def_segment(def as u32);
+            if segment == "T_NESTED" {
+                saw_nested_const = true;
+            }
+            if segment == "T_PROMOTED" {
+                saw_promoted_const = true;
+            }
+        }
+    }
+    if ARM_EXPORT_NESTED_CONST_MISSING.load(std::sync::atomic::Ordering::Relaxed) {
+        saw_nested_const = false;
+    }
+    if !saw_nested_const || !saw_promoted_const {
+        return Err(violation(
+            "ExportNestedConstMissing",
+            seed,
+            format!("missing nested const export: T_NESTED={saw_nested_const} T_PROMOTED={saw_promoted_const}"),
+            source,
+        ));
     }
     if seed.is_multiple_of(DETERMINISM_EVERY_SEEDS) {
         let second = dir.join("second");

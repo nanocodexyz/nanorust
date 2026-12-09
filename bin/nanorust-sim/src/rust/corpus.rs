@@ -213,12 +213,26 @@ pub const CORPUS_ITEMS: &str = r#"pub mod corpus {
         iter.clone().zip(iter.skip(1))
     }
 
+    pub const T_NESTED: &[u8] = &{
+        const INNER: [u8; 4] = [1, 2, 3, 4];
+        INNER
+    };
+
+    pub const T_PROMOTED: &[&[u8]] = &[
+        &[5, 6, 7],
+        &{
+            const INNER_SLICE: [u8; 3] = [8, 9, 10];
+            INNER_SLICE
+        },
+    ];
+
     pub fn checksum<I>(it: I) -> u64
     where
         I: IntoIterator,
         I::Item: Hsh,
     {
-        it.into_iter().fold(0x77, |a, x| mix(a, x.hsh()))
+        let base = const { (T_NESTED[0] as u64) + (T_PROMOTED[1][2] as u64) + 0x6c };
+        it.into_iter().fold(base, |a, x| mix(a, x.hsh()))
     }
 
     #[derive(Debug, Clone, PartialEq)]

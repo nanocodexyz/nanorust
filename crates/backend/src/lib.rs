@@ -591,12 +591,24 @@ fn visibility(visibility: Visibility) -> nanorust_object::Visibility {
     }
 }
 
+static ARM_DARWIN_O0_REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn arm_darwin_o0_refuse(armed: bool) {
+    ARM_DARWIN_O0_REFUSE.store(armed, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn compile_module_precompiled(
     module: &Module,
     target: Target,
     opt: OptLevel,
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
+    if target == Target::Aarch64Darwin && opt == OptLevel::None && ARM_DARWIN_O0_REFUSE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(BackendError::Unsupported {
+            symbol: String::new(),
+            what: "aarch64 darwin opt=none disabled".to_string(),
+        });
+    }
     let stats = stats_enabled();
     let t0 = stats.then(Instant::now);
     verify_module(module).map_err(BackendError::Verify)?;

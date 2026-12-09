@@ -53,7 +53,18 @@ impl Rng {
 fn section_name(target: Target, kind: SectionKind, index: u64, rng: &mut Rng) -> String {
     if target.format() == Format::MachO {
         if kind == SectionKind::Unallocated {
-            return rng.pick(&[".debug_info", ".debug_line", ".debug_str", ".debug_abbrev"]).to_string();
+            return rng
+                .pick(&[
+                    ".debug_info",
+                    ".debug_line",
+                    ".debug_str",
+                    ".debug_abbrev",
+                    ".nanorust.fnid",
+                    ".nanorust.ir",
+                    ".comment",
+                    ".nanorust.custom_metadata_long_name",
+                ])
+                .to_string();
         }
         if kind == SectionKind::Data && rng.chance(1, 4) {
             return format!("__DATA,__nr{}", rng.below(3));
@@ -423,7 +434,7 @@ fn summarize_macho(object: &Object) -> Result<Summary, ObjectError> {
             vec![0u8; merged.size_bytes as usize]
         };
         summary.sections.push(SummarySection {
-            name: format!("{},{}", merged.segment, merged.section),
+            name: crate::macho::canonical_section_name(&merged.segment, &merged.section),
             attributes: format!("flags={:#x}", merged.flags),
             align_bytes: merged.align_bytes,
             size_bytes: merged.size_bytes,

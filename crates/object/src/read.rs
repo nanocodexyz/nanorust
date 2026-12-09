@@ -505,7 +505,7 @@ fn read_macho(data: &[u8]) -> Result<Summary, ReadError> {
                     nreloc: b.u32(s + 60, "section")?,
                 });
                 sections.push(SummarySection {
-                    name: format!("{segname},{sectname}"),
+                    name: crate::macho::read_section_name(&segname, &sectname),
                     attributes: format!("flags={flags:#x}"),
                     align_bytes: 1u64 << align,
                     size_bytes,

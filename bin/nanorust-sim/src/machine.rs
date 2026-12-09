@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+pub const MACHO_REJECTS_FNID_SECTION_CANARY: &str = "macho-rejects-fnid-section";
+pub const MACHO_FNID_NAME_MISMATCH_CANARY: &str = "macho-fnid-name-mismatch";
+pub const AARCH64_DARWIN_O0_COMPILE_CANARY: &str = "aarch64-darwin-o0-compile";
+
 pub const ENCODED_INSTRUCTIONS: u32 = 50;
 pub const TOOL_TIMEOUT_SECONDS: u64 = 60;
 pub const LLVM_MC_NAMES: [&str; 8] = [
@@ -439,28 +443,224 @@ block3(v8: i64):
         ));
     }
 
+    let empty_text = r#"func f0 "a64_empty_main" export default c () -> () {
+block0:
+    return
+}
+"#;
+    let empty_module =
+        nanorust_ir::parse_module(empty_text).map_err(|error| violation(Check::Objects, "Aarch64EmptyParse", seed, format!("{error}")))?;
+
     for target in [Target::Aarch64Linux, Target::Aarch64Darwin] {
-        let obj = nanorust_backend::compile_module(&module, target, nanorust_backend::OptLevel::Speed)
-            .map_err(|error| violation(Check::Objects, "Aarch64ObjectCompile", seed, format!("{}: {error}", target.name())))?;
-        let path = dir.join(format!("a64-stress-{}.o", target.name()));
-        std::fs::write(&path, &obj).map_err(|error| violation(Check::Objects, "Harness", seed, format!("write: {error}")))?;
-        if let Some(readelf) = &tools.readelf
-            && target == Target::Aarch64Linux
-        {
-            let mut command = Command::new(readelf);
-            command.args(["-a", "-W"]).arg(&path);
-            let outcome = run_command(&mut command, Duration::from_secs(TOOL_TIMEOUT_SECONDS))
-                .map_err(|error| violation(Check::Objects, "Harness", seed, error))?;
-            if outcome.status != "exit 0" {
-                return Err(violation(
-                    Check::Objects,
-                    "Aarch64ReadelfRejects",
-                    seed,
-                    format!("{}: {}", outcome.status, outcome.stderr),
-                ));
+        for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
+            let opt_tag = match opt {
+                nanorust_backend::OptLevel::None => "o0",
+                nanorust_backend::OptLevel::Template => "tmpl",
+                nanorust_backend::OptLevel::Speed => "o2",
+            };
+            for (tag, current) in [("stress", &module), ("empty", &empty_module)] {
+                let obj = nanorust_backend::compile_module(current, target, opt).map_err(|error| {
+                    violation(
+                        Check::Objects,
+                        "Aarch64ObjectCompile",
+                        seed,
+                        format!("{} {opt_tag} {tag}: {error}", target.name()),
+                    )
+                })?;
+                nanorust_object::read::read(&obj).map_err(|error| {
+                    violation(
+                        Check::Objects,
+                        "Aarch64ObjectRead",
+                        seed,
+                        format!("{} {opt_tag} {tag}: {error:?}", target.name()),
+                    )
+                })?;
+                let path = dir.join(format!("a64-{tag}-{opt_tag}-{}.o", target.name()));
+                std::fs::write(&path, &obj).map_err(|error| violation(Check::Objects, "Harness", seed, format!("write: {error}")))?;
+                if let Some(readelf) = &tools.readelf
+                    && target == Target::Aarch64Linux
+                {
+                    let mut command = Command::new(readelf);
+                    command.args(["-a", "-W"]).arg(&path);
+                    let outcome = run_command(&mut command, Duration::from_secs(TOOL_TIMEOUT_SECONDS))
+                        .map_err(|error| violation(Check::Objects, "Harness", seed, error))?;
+                    if outcome.status != "exit 0" {
+                        return Err(violation(
+                            Check::Objects,
+                            "Aarch64ReadelfRejects",
+                            seed,
+                            format!("{}: {}", outcome.status, outcome.stderr),
+                        ));
+                    }
+                }
+                if let Some(readobj) = &tools.llvm_readobj
+                    && target == Target::Aarch64Darwin
+                {
+                    let mut command = Command::new(readobj);
+                    command.arg("--all").arg(&path);
+                    let outcome = run_command(&mut command, Duration::from_secs(TOOL_TIMEOUT_SECONDS))
+                        .map_err(|error| violation(Check::Objects, "Harness", seed, error))?;
+                    let complaint = outcome.stderr.lines().find(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower.contains("warning") || lower.contains("error")
+                    });
+                    if outcome.status != "exit 0" || complaint.is_some() {
+                        return Err(violation(
+                            Check::Objects,
+                            "Aarch64ReadobjRejects",
+                            seed,
+                            format!("{} {opt_tag} {tag}: {} {}", target.name(), outcome.status, complaint.unwrap_or("")),
+                        ));
+                    }
+                }
             }
         }
     }
+    check_macho_fnid_roundtrip(seed, tools, dir, &module)?;
+    Ok(())
+}
+
+fn check_macho_fnid_roundtrip(seed: u64, tools: &Tools, dir: &Path, module: &nanorust_ir::Module) -> Result<(), Violation> {
+    let compiled = nanorust_backend::generate_functions_threads(module, Target::Aarch64Darwin, nanorust_backend::OptLevel::Speed, 1)
+        .map_err(|error| violation(Check::Objects, "MachoFnidCodegen", seed, format!("{error}")))?;
+    let mut fnids: Vec<nanorust_fncache::FnId> = Vec::new();
+    for (index, function) in module.funcs.iter().enumerate() {
+        if function.body.is_none() {
+            continue;
+        }
+        let tag = seed.wrapping_add(index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let code = nanorust_fncache::Key([tag, tag.rotate_left(7)]);
+        let link = nanorust_fncache::Key([tag.rotate_left(13), tag.rotate_left(29)]);
+        fnids.push(nanorust_fncache::FnId { func: index, code, link });
+    }
+    let mut fnid_bytes = Vec::new();
+    nanorust_fncache::encode_fnids(module, &mut fnids, &mut fnid_bytes);
+    let entries: Vec<(String, nanorust_fncache::Key, nanorust_fncache::Key)> = fnids
+        .iter()
+        .map(|id| (module.funcs[id.func].name.clone(), id.code, id.link))
+        .collect();
+    let ir_bytes = format!("nanorust-ir-seed-{seed}").into_bytes();
+    let custom_bytes = format!("custom-meta-seed-{seed}").into_bytes();
+    let extra = [
+        (nanorust_fncache::FNID_SECTION, fnid_bytes.as_slice()),
+        (".nanorust.ir", ir_bytes.as_slice()),
+        (".nanorust.custom.long.metadata.section", custom_bytes.as_slice()),
+    ];
+    let precompiled = std::collections::BTreeMap::new();
+    let obj_first =
+        nanorust_backend::write_object_owned_extra(module, Target::Aarch64Darwin, compiled.clone(), &precompiled, false, &extra)
+            .map_err(|error| violation(Check::Objects, "MachoFnidWrite", seed, format!("{error}")))?;
+    let obj_second = nanorust_backend::write_object_owned_extra(module, Target::Aarch64Darwin, compiled, &precompiled, false, &extra)
+        .map_err(|error| violation(Check::Objects, "MachoFnidWrite", seed, format!("{error}")))?;
+    if obj_first != obj_second {
+        return Err(violation(
+            Check::Objects,
+            "MachoFnidNondeterministic",
+            seed,
+            "two Mach-O writes with .nanorust.fnid produced different bytes".to_string(),
+        ));
+    }
+    let summary =
+        nanorust_object::read::read(&obj_first).map_err(|error| violation(Check::Objects, "MachoFnidRead", seed, format!("{error:?}")))?;
+    let Some(fnid_section) = summary
+        .sections
+        .iter()
+        .find(|section| section.name == nanorust_fncache::FNID_SECTION)
+    else {
+        return Err(violation(
+            Check::Objects,
+            "MachoFnidMissing",
+            seed,
+            format!("Mach-O reader did not map back {}", nanorust_fncache::FNID_SECTION),
+        ));
+    };
+    if fnid_section.bytes != fnid_bytes {
+        return Err(violation(
+            Check::Objects,
+            "MachoFnidBytesMismatch",
+            seed,
+            "Mach-O .nanorust.fnid section bytes differed after round-trip".to_string(),
+        ));
+    }
+    let decoded = nanorust_fncache::decode_fnids(&fnid_section.bytes)
+        .map_err(|error| violation(Check::Objects, "MachoFnidDecode", seed, format!("{error}")))?;
+    if decoded != entries {
+        return Err(violation(
+            Check::Objects,
+            "MachoFnidEntriesMismatch",
+            seed,
+            format!("decoded {} fnid entries, expected {}", decoded.len(), entries.len()),
+        ));
+    }
+    let Some(ir_section) = summary.sections.iter().find(|section| section.name == ".nanorust.ir") else {
+        return Err(violation(
+            Check::Objects,
+            "MachoIrMissing",
+            seed,
+            "Mach-O reader did not map back .nanorust.ir".to_string(),
+        ));
+    };
+    if ir_section.bytes != ir_bytes {
+        return Err(violation(
+            Check::Objects,
+            "MachoIrBytesMismatch",
+            seed,
+            "Mach-O .nanorust.ir section bytes differed after round-trip".to_string(),
+        ));
+    }
+    if !summary.sections.iter().any(|section| section.bytes == custom_bytes) {
+        return Err(violation(
+            Check::Objects,
+            "MachoCustomMetaMissing",
+            seed,
+            "Mach-O reader missed custom long unallocated metadata section".to_string(),
+        ));
+    }
+    let path = dir.join("a64-darwin-fnid.o");
+    std::fs::write(&path, &obj_first).map_err(|error| violation(Check::Objects, "Harness", seed, format!("write: {error}")))?;
+    if let Some(readobj) = &tools.llvm_readobj {
+        let mut command = Command::new(readobj);
+        command.arg("--all").arg(&path);
+        let outcome = run_command(&mut command, Duration::from_secs(TOOL_TIMEOUT_SECONDS))
+            .map_err(|error| violation(Check::Objects, "Harness", seed, error))?;
+        let complaint = outcome.stderr.lines().find(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("warning") || lower.contains("error")
+        });
+        if outcome.status != "exit 0" || complaint.is_some() {
+            return Err(violation(
+                Check::Objects,
+                "MachoFnidReadobjRejects",
+                seed,
+                format!("llvm-readobj: {} {}", outcome.status, complaint.unwrap_or("")),
+            ));
+        }
+    }
+    let mut direct = nanorust_object::Object::new(Target::Aarch64Darwin);
+    let text = direct.add_section("__TEXT,__text", nanorust_object::SectionKind::Text, 4);
+    let text_off = direct.append(text, &[0xc0, 0x03, 0x5f, 0xd6], 4);
+    direct.add_symbol(nanorust_object::Symbol {
+        name: "fnid_stub".to_string(),
+        binding: nanorust_object::Binding::Global,
+        visibility: nanorust_object::Visibility::Default,
+        kind: nanorust_object::SymbolKind::Func,
+        definition: nanorust_object::Definition::Defined {
+            section: text,
+            offset_bytes: text_off,
+            size_bytes: 4,
+        },
+    });
+    for (name, payload) in [
+        (nanorust_fncache::FNID_SECTION, fnid_bytes.as_slice()),
+        (".nanorust.ir", ir_bytes.as_slice()),
+        (".comment", b"nanorust-darwin-meta".as_slice()),
+        (".nanorust.custom.long.metadata.section", custom_bytes.as_slice()),
+    ] {
+        let sec = direct.add_section(name, nanorust_object::SectionKind::Unallocated, 1);
+        direct.append(sec, payload, 1);
+    }
+    nanorust_object::sim::check_object(&direct)
+        .map_err(|error| violation(Check::Objects, "MachoFnidDirectRoundtrip", seed, error.to_string()))?;
     Ok(())
 }
 
