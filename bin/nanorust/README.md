@@ -90,7 +90,23 @@ the lease frees looks the key up again: a matching manifest is restored and logg
 anything else takes the lease and compiles. The kernel drops a dead holder's flock, so a crash frees the
 lease at once; a lease held past 30 minutes is unlinked once as hung; a build waits at most 10 minutes and
 at most 3 times in all, then compiles without a lease. Compiles and build scripts running under a held lease
-(`NANORUST_LEASE_HELD`) never wait, so no holder waits on another. `NANORUST_SINGLE_FLIGHT=0` turns it off.
+(`NANORUST_LEASE_HELD`) never wait, so no holder waits on another.
+
+With a remote store the flight spans machines. After the local lease is won and the remote lookup misses,
+the wrapper claims the same action at the server it would upload to: `POST /v1/lease/<pre-key>/<key>` with
+a body `claim|renew|release <holder> <ttl ms>`, the holder a random id per wrapper. The server grants
+one holder at a time (200), tells the others it is held (409, with a retry hint) and forgets a lease whose
+holder stops renewing: the TTL is 30 s and the holder renews every 10 s from a thread, and the detached
+record and push inherit it through `NANORUST_REMOTE_LEASE`. The push uploads before it releases, so a
+released key is stored. A waiter polls (20 ms, doubling to 250 ms) and on each grant or release looks the
+key up again: a matching manifest is restored and logged `coalesced` with detail `remote waited=<ms>`;
+otherwise the holder's result does not restore here (it pins another checkout) or the holder died, so the
+waiter releases and compiles without the lease, and waiters never queue one behind another. A lease held past 30 minutes is lost to the next claim, and no build
+waits more than 10 minutes. A tier forwards claims, renewals and releases to its upstream server, and a
+release waits until the holder's uploads have been forwarded; with no upstream answering it decides
+locally. A server without the route (404), a read-only server or a refused connection means no remote
+flight, never a wait. Builds under a held lease skip the remote flight too. `NANORUST_SINGLE_FLIGHT=0`
+turns both off.
 
 ## Build-script runs
 
@@ -147,7 +163,8 @@ and forwarded upstream in the background (`NANORUST_UPSTREAM_TOKEN`, else `NANOR
 upstream) over at most 64 pooled keep-alive connections. Each wrapper is its own process and opens one
 connection per compile, so a tier on localhost is how a machine keeps its connections to a distant
 server open. `GET /v1/stats` (same token) prints counters: requests, connections, lookups, hits, misses,
-coalesced, upstream traffic and connects, bytes and the forward queue. Several `serve` processes may share one store
+coalesced, upstream traffic and connects, bytes, the forward queue and lease claims, grants, held, releases,
+lost leases and forwarded claims. Several `serve` processes may share one store
 directory: every write is a temporary file renamed into place; give `--max-size` to one of them. `nanorust doctor` probes each server and
 says whether it answers batches.
 
@@ -181,7 +198,7 @@ each trial to the crates whose backend changed.
 
 Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST_BACKEND`, `NANORUST_LLVM_CRATES`,
 `NANORUST_TOOLCHAIN`, `NANORUST_HOST_OPT=0` (host crates unoptimized), `NANORUST_DEBUG=1` (one line per crate),
-`NANORUST_QUIET=1` (no summary), `NANORUST_SINGLE_FLIGHT=0` (no leases).
+`NANORUST_QUIET=1` (no summary), `NANORUST_SINGLE_FLIGHT=0` (no local or remote leases).
 
 ## For the simulator
 

@@ -2,21 +2,26 @@ use crate::http::{Remote, Response};
 use crate::store::{Store, write_atomic};
 use nanorust::batch::{self, Record, Route, Status};
 use nanorust::key;
+use nanorust::meet::{self, Answer, Ask, Finish, Meet, Seen, Step, Verb};
 use nanorust::remote::{self, Object};
 use nanorust::sha256::Digest;
+use nanorust::sha256::Sha256;
 use nanorust::{shard, tier};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DOWN_BACKOFF: Duration = Duration::from_secs(60);
+pub const ENV_REMOTE_LEASE: &str = "NANORUST_REMOTE_LEASE";
 
 pub struct Shard {
     pub url: String,
     pub remote: Remote,
     batch: AtomicBool,
+    meet: AtomicBool,
 }
 
 pub struct Mirror {
@@ -92,6 +97,7 @@ impl Mirror {
                     url: url.clone(),
                     remote: Remote::parse(url, token.clone())?,
                     batch: AtomicBool::new(true),
+                    meet: AtomicBool::new(true),
                 })
             })
             .collect::<Result<Vec<Shard>, String>>()?;
@@ -146,6 +152,21 @@ impl Mirror {
                 String::from_utf8_lossy(&response.body).trim()
             )),
         }
+    }
+
+    pub fn meet(&self, pre_key: &Digest, key: &Digest, ask: &Ask) -> Result<Option<Answer>, String> {
+        let shard = self.shard(pre_key);
+        if !shard.meet.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let response = self.call(shard, "POST", &meet::path(pre_key, key), ask.encode().as_bytes())?;
+        if response.status == 404 {
+            shard.meet.store(false, Ordering::Relaxed);
+            return Ok(None);
+        }
+        Answer::decode(response.status, &response.body)
+            .map(Some)
+            .ok_or_else(|| format!("remote answered {} to a lease {}", response.status, ask.verb.name()))
     }
 
     fn get(&self, shard: &Shard, object: &Object) -> Result<Option<Vec<u8>>, String> {
@@ -441,7 +462,9 @@ pub fn spawn_push(pre_key: &Digest, manifest: &Digest) {
     }
     let Ok(exe) = std::env::current_exe() else { return };
     use std::os::unix::process::CommandExt;
-    let _ = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(exe);
+    pass_lease(&mut command);
+    let spawned = command
         .args(["__push", &pre_key.hex(), &manifest.hex()])
         .env_remove("NANORUST_WRAPPER")
         .stdin(std::process::Stdio::null())
@@ -449,6 +472,9 @@ pub fn spawn_push(pre_key: &Digest, manifest: &Digest) {
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .spawn();
+    if spawned.is_ok() {
+        lease_handed();
+    }
 }
 
 pub fn run_push(args: &[String]) -> i32 {
@@ -463,11 +489,254 @@ pub fn run_push(args: &[String]) -> i32 {
         return 1;
     };
     let Ok(store) = Store::open(root) else { return 1 };
-    match mirror.push(&store, &pre_key, &manifest) {
-        Ok(_) => 0,
-        Err(error) => {
-            store.append_event(&format!("push-failed {} {error}", pre_key.hex()).replace('\n', " "));
-            1
+    let mut scope = inherit_lease();
+    let mut code = 0;
+    for finish in meet::finishing() {
+        match finish {
+            Finish::Upload => {
+                if let Err(error) = mirror.push(&store, &pre_key, &manifest) {
+                    store.append_event(&format!("push-failed {} {error}", pre_key.hex()).replace('\n', " "));
+                    code = 1;
+                }
+            }
+            Finish::Release => drop(scope.take()),
+        }
+    }
+    code
+}
+
+struct Renewal {
+    stopped: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Renewal {
+    fn stop(&self) {
+        *self.stopped.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        self.wake.notify_all();
+    }
+}
+
+struct RemoteLease {
+    url: String,
+    token: Option<String>,
+    pre_key: Digest,
+    key: Digest,
+    holder: u128,
+    handed: bool,
+    renewal: Arc<Renewal>,
+}
+
+static HELD: Mutex<Option<RemoteLease>> = Mutex::new(None);
+static HOLDERS: AtomicU64 = AtomicU64::new(0);
+
+fn held() -> std::sync::MutexGuard<'static, Option<RemoteLease>> {
+    HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn ask(verb: Verb, holder: u128) -> Ask {
+    Ask {
+        verb,
+        holder,
+        ttl_ms: meet::MEET_TTL_MILLISECONDS_DEFAULT,
+    }
+}
+
+fn holder_id() -> u128 {
+    let mut hasher = Sha256::new();
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos());
+    hasher.field("pid", &std::process::id().to_le_bytes());
+    hasher.field("nanos", &nanos.to_le_bytes());
+    hasher.field("count", &HOLDERS.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hasher.field("host", fs::read("/proc/sys/kernel/random/boot_id").unwrap_or_default().as_slice());
+    hasher.field("name", fs::read("/etc/hostname").unwrap_or_default().as_slice());
+    let digest = hasher.finish();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.0[..16]);
+    u128::from_le_bytes(bytes).max(1)
+}
+
+fn send(url: &str, token: Option<String>, pre_key: &Digest, key: &Digest, ask: &Ask) -> Option<Answer> {
+    let remote = Remote::parse(url, token).ok()?;
+    let response = remote.request("POST", &meet::path(pre_key, key), ask.encode().as_bytes()).ok()?;
+    Answer::decode(response.status, &response.body)
+}
+
+impl RemoteLease {
+    fn start(url: String, token: Option<String>, pre_key: Digest, key: Digest, holder: u128) -> RemoteLease {
+        let renewal = Arc::new(Renewal {
+            stopped: Mutex::new(false),
+            wake: Condvar::new(),
+        });
+        let lease = RemoteLease {
+            url,
+            token,
+            pre_key,
+            key,
+            holder,
+            handed: false,
+            renewal: renewal.clone(),
+        };
+        let (url, token) = (lease.url.clone(), lease.token.clone());
+        std::thread::spawn(move || {
+            let period = Duration::from_millis(meet::MEET_RENEW_MILLISECONDS);
+            loop {
+                let stopped = renewal.stopped.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (stopped, _) = renewal
+                    .wake
+                    .wait_timeout_while(stopped, period, |stopped| !*stopped)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *stopped {
+                    return;
+                }
+                drop(stopped);
+                match send(&url, token.clone(), &pre_key, &key, &ask(Verb::Renew, holder)) {
+                    Some(Answer::Granted { .. }) => {}
+                    _ => return,
+                }
+            }
+        });
+        lease
+    }
+
+    fn encode(&self) -> String {
+        format!("{} {} {:032x}", self.pre_key.hex(), self.key.hex(), self.holder)
+    }
+}
+
+impl Drop for RemoteLease {
+    fn drop(&mut self) {
+        self.renewal.stop();
+        if !self.handed {
+            let _ = send(
+                &self.url,
+                self.token.clone(),
+                &self.pre_key,
+                &self.key,
+                &ask(Verb::Release, self.holder),
+            );
+        }
+    }
+}
+
+pub struct Scope(());
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let lease = held().take();
+        drop(lease);
+    }
+}
+
+fn install(lease: RemoteLease) -> Scope {
+    let previous = held().replace(lease);
+    drop(previous);
+    Scope(())
+}
+
+pub fn pass_lease(command: &mut std::process::Command) -> bool {
+    match held().as_ref() {
+        Some(lease) if !lease.handed => {
+            command.env(ENV_REMOTE_LEASE, lease.encode());
+            true
+        }
+        _ => {
+            command.env_remove(ENV_REMOTE_LEASE);
+            false
+        }
+    }
+}
+
+pub fn lease_handed() {
+    if let Some(lease) = held().as_mut() {
+        lease.handed = true;
+        lease.renewal.stop();
+    }
+}
+
+pub fn inherit_lease() -> Option<Scope> {
+    let text = std::env::var(ENV_REMOTE_LEASE).ok()?;
+    unsafe { std::env::remove_var(ENV_REMOTE_LEASE) };
+    let mut fields = text.split(' ');
+    let pre_key = Digest::from_hex(fields.next()?)?;
+    let key = Digest::from_hex(fields.next()?)?;
+    let holder = fields
+        .next()
+        .and_then(|hex| u128::from_str_radix(hex, 16).ok())
+        .filter(|holder| *holder != 0)?;
+    let config = crate::config::Config::from_env();
+    let url = remote_url(&config.home)?;
+    let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
+    let urls = shard::parse_list(&url);
+    let owner = urls.get(shard::owner(&pre_key, &urls))?.clone();
+    Some(install(RemoteLease::start(owner, token, pre_key, key, holder)))
+}
+
+pub enum Met<T> {
+    Coalesced { found: T, waited_ms: u64 },
+    Compile { scope: Option<Scope>, waited_ms: u64 },
+}
+
+pub fn remote_flight<T>(mirror: &Mirror, pre_key: &Digest, key: &Digest, fresh: bool, mut lookup: impl FnMut() -> Option<T>) -> Met<T> {
+    if !crate::lease::enabled() {
+        return Met::Compile { scope: None, waited_ms: 0 };
+    }
+    let holder = holder_id();
+    let clock = Instant::now();
+    let mono_ms = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut flight = Meet::new(crate::lease::may_wait(), fresh, 0);
+    let claim = || match mirror.meet(pre_key, key, &ask(Verb::Claim, holder)) {
+        Ok(Some(Answer::Granted { .. })) => Seen::Granted,
+        Ok(Some(Answer::Held { retry_ms })) => Seen::Held { retry_ms },
+        _ => Seen::Unavailable,
+    };
+    let shard = mirror.shard(pre_key);
+    let lease = || RemoteLease::start(shard.url.clone(), shard.remote.token.clone(), *pre_key, *key, holder);
+    let release = || {
+        let _ = send(&shard.url, shard.remote.token.clone(), pre_key, key, &ask(Verb::Release, holder));
+    };
+    let mut seen = Seen::Start;
+    let mut found = None;
+    loop {
+        match flight.next(seen, mono_ms()) {
+            Step::Claim => seen = claim(),
+            Step::Wait { millis } => {
+                std::thread::sleep(Duration::from_millis(millis));
+                seen = claim();
+            }
+            Step::Lookup => {
+                found = lookup();
+                seen = if found.is_some() { Seen::Matched } else { Seen::Missed };
+            }
+            Step::Restore => {
+                if flight.granted() {
+                    release();
+                }
+                return match found.take() {
+                    Some(found) => Met::Coalesced {
+                        found,
+                        waited_ms: flight.waited_ms(),
+                    },
+                    None => Met::Compile {
+                        scope: None,
+                        waited_ms: flight.waited_ms(),
+                    },
+                };
+            }
+            Step::Compile { leased } => {
+                let scope = match (leased, flight.granted()) {
+                    (true, true) => Some(install(lease())),
+                    (false, true) => {
+                        release();
+                        None
+                    }
+                    _ => None,
+                };
+                return Met::Compile {
+                    scope,
+                    waited_ms: flight.waited_ms(),
+                };
+            }
         }
     }
 }

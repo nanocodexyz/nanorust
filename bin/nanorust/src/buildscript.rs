@@ -208,6 +208,10 @@ fn lookup(context: &Context) -> Option<ScriptRun> {
         return Some(run);
     }
     let mirror = crate::mirror::from_env(&crate::config::nanorust_home())?;
+    lookup_remote(context, &mirror)
+}
+
+fn lookup_remote(context: &Context, mirror: &crate::mirror::Mirror) -> Option<ScriptRun> {
     let pulled = mirror.pull_manifests(&context.store, &context.pre_key).ok()?;
     let run = if pulled > 0 { lookup_local(context)? } else { return None };
     let blobs: Vec<_> = run.files.iter().map(|file| file.digest).collect();
@@ -819,8 +823,11 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
     let mut found = lookup(&context);
     let mut waited_ms = None;
     let mut lease = None;
+    let mut remote_scope = None;
+    let mut remote_hit = false;
     let mut flight_detail = String::new();
     if found.is_none() {
+        let mut local_waited = 0;
         match crate::lease::single_flight(&context.store, &context.pre_key, || lookup_local(&context)) {
             crate::lease::Flown::Coalesced {
                 found: run,
@@ -834,8 +841,32 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
                 waited_ms: waited,
             } => {
                 lease = held;
+                local_waited = waited;
                 if waited > 0 {
                     flight_detail = format!(" waited={waited}ms");
+                }
+            }
+        }
+        if found.is_none()
+            && let Some(mirror) = crate::mirror::from_env(&config.home)
+        {
+            let fresh = local_waited == 0;
+            match crate::mirror::remote_flight(&mirror, &context.pre_key, &context.pre_key, fresh, || {
+                lookup_remote(&context, &mirror)
+            }) {
+                crate::mirror::Met::Coalesced {
+                    found: run,
+                    waited_ms: waited,
+                } => {
+                    found = Some(run);
+                    waited_ms = Some(local_waited + waited);
+                    remote_hit = true;
+                }
+                crate::mirror::Met::Compile { scope, waited_ms: waited } => {
+                    remote_scope = scope;
+                    if waited > 0 {
+                        flight_detail = format!(" waited={}ms remote-waited={waited}ms", local_waited + waited);
+                    }
                 }
             }
         }
@@ -852,7 +883,7 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
                         Some(&context),
                         "coalesced",
                         clock.elapsed().as_millis(),
-                        &format!("waited={waited}ms"),
+                        &format!("{}waited={waited}ms", if remote_hit { "remote " } else { "" }),
                     ),
                     None => log(&config, Some(&context), "hit", clock.elapsed().as_millis(), ""),
                 }
@@ -861,7 +892,7 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
             Err(reason) => log(&config, Some(&context), "restore-failed", 0, &reason),
         }
     }
-    if lease.is_some() {
+    if lease.is_some() || remote_scope.is_some() {
         unsafe { std::env::set_var(crate::lease::ENV_LEASE_HELD, "1") };
     }
     let ws_rewrite = context
@@ -997,6 +1028,7 @@ fn defer_record(
     if let Some(lease) = &lease {
         lease.pass_to(&mut command);
     }
+    let remote = crate::mirror::pass_lease(&mut command);
     let spawned = command
         .args([
             "__record-script",
@@ -1011,6 +1043,9 @@ fn defer_record(
         .stderr(Stdio::null())
         .process_group(0)
         .spawn();
+    if spawned.is_ok() && remote {
+        crate::mirror::lease_handed();
+    }
     if spawned.is_ok()
         && let Some(lease) = lease
     {
@@ -1020,6 +1055,7 @@ fn defer_record(
 
 pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
     let _lease = crate::lease::inherited();
+    let _remote = crate::mirror::inherit_lease();
     let (Some(program), Ok(nanos), Some(temporary)) = (Digest::from_hex(program), nanos.parse::<u128>(), rest.first()) else {
         return 2;
     };

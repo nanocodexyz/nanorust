@@ -10,6 +10,7 @@ mod journalsim;
 mod keys;
 mod link_gc;
 mod machine;
+mod meetsim;
 mod mirror;
 mod programs;
 mod relocsim;
@@ -438,6 +439,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 verdicts::check(seed, &mut stats)?;
                 mirror::check(seed, &mut stats)?;
                 flightsim::check(seed, &mut stats)?;
+                meetsim::check(seed, &mut stats)?;
                 swarm::check(seed, &mut stats)?;
                 hostsim::check(seed, &mut stats)?;
                 journalsim::check(seed, &mut stats)?;

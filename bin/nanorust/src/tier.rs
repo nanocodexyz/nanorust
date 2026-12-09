@@ -84,4 +84,8 @@ impl Freshness {
         self.refreshed_ms.insert(*pre_key, now_ms);
         assert!(self.refreshed_ms.len() <= FRESH_KEYS_MAX);
     }
+
+    pub fn forget(&mut self, pre_key: &Digest) {
+        self.refreshed_ms.remove(pre_key);
+    }
 }

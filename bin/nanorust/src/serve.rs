@@ -2,17 +2,18 @@ use crate::http::{self, Request};
 use crate::mirror::{Mirror, object_path, store_object};
 use crate::store::Store;
 use nanorust::batch::{self, Record, Route, Slot, Status};
+use nanorust::meet::{self, Answer, Ask, Verb};
 use nanorust::remote::{self, Object};
 use nanorust::sha256::Digest;
 use nanorust::shard;
 use nanorust::tier::{Flights, Freshness, Step};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::BufReader;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 macro_rules! say {
     ($($argument:tt)*) => {{
@@ -29,7 +30,7 @@ pub const FORWARD_QUEUE_MAX: usize = 4096;
 pub const FLIGHT_WAIT_MAX: Duration = http::IO_TIMEOUT;
 pub const UPSTREAM_IDLE_MAX: usize = 64;
 
-const COUNTERS: [&str; 19] = [
+const COUNTERS: [&str; 25] = [
     "requests",
     "connections_total",
     "connections_refused",
@@ -49,6 +50,12 @@ const COUNTERS: [&str; 19] = [
     "forward_queued",
     "forward_sent",
     "forward_dropped",
+    "lease_claims",
+    "lease_granted",
+    "lease_held",
+    "lease_released",
+    "lease_lost",
+    "lease_forwarded",
 ];
 
 #[derive(Default)]
@@ -92,6 +99,8 @@ struct Tier {
     fresh: Mutex<Freshness>,
     queue: Mutex<VecDeque<Forward>>,
     queued: Condvar,
+    pending: Mutex<BTreeMap<Digest, usize>>,
+    drained: Condvar,
     idle: Mutex<Vec<Mirror>>,
 }
 
@@ -101,6 +110,8 @@ struct Server {
     token: Option<String>,
     stats: Stats,
     tier: Option<Tier>,
+    leases: Mutex<meet::Table>,
+    clock: Instant,
 }
 
 struct Reply {
@@ -285,6 +296,7 @@ impl Server {
             return;
         }
         queue.push_back(Forward { family, objects });
+        *tier.pending.lock().expect("pending").entry(family).or_insert(0) += 1;
         drop(queue);
         self.stats.add("forward_queued", 1);
         tier.queued.notify_one();
@@ -317,6 +329,15 @@ impl Server {
                     upstream = None;
                 }
             }
+            let mut pending = tier.pending.lock().expect("pending");
+            if let Some(count) = pending.get_mut(&next.family) {
+                *count -= 1;
+                if *count == 0 {
+                    pending.remove(&next.family);
+                }
+            }
+            drop(pending);
+            tier.drained.notify_all();
         }
     }
 
@@ -434,6 +455,63 @@ impl Server {
         }
     }
 
+    fn drain(&self, tier: &Tier, family: &Digest) {
+        let deadline = Instant::now() + FLIGHT_WAIT_MAX;
+        let mut pending = tier.pending.lock().expect("pending");
+        while pending.contains_key(family) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            pending = tier.drained.wait_timeout(pending, left).expect("pending").0;
+        }
+    }
+
+    fn lease(&self, pre_key: &Digest, key: &Digest, request: &Request) -> Reply {
+        if self.read_only {
+            return reply(404, "no leases on a read-only server\n");
+        }
+        if request.method != "POST" {
+            return reply(405, "");
+        }
+        let ask = match Ask::decode(&request.body) {
+            Ok(ask) => ask,
+            Err(error) => return reply(400, format!("{error}\n")),
+        };
+        if ask.verb == Verb::Claim {
+            self.stats.add("lease_claims", 1);
+        }
+        let mut answer = None;
+        if let Some(tier) = &self.tier {
+            if ask.verb == Verb::Release {
+                self.drain(tier, pre_key);
+            }
+            match self.upstream(tier, |mirror| mirror.meet(pre_key, key, &ask)) {
+                Ok(Some(forwarded)) => {
+                    self.stats.add("lease_forwarded", 1);
+                    if matches!(forwarded, Answer::Granted { .. }) {
+                        tier.fresh.lock().expect("fresh").forget(pre_key);
+                    }
+                    answer = Some(forwarded);
+                }
+                Ok(None) => {}
+                Err(_) => self.stats.add("upstream_errors", 1),
+            }
+        }
+        let answer = answer.unwrap_or_else(|| {
+            let now_ms = u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.leases.lock().expect("leases").decide(key, &ask, now_ms)
+        });
+        match answer {
+            Answer::Granted { .. } => self.stats.add("lease_granted", 1),
+            Answer::Held { .. } => self.stats.add("lease_held", 1),
+            Answer::Released => self.stats.add("lease_released", 1),
+            Answer::Lost => self.stats.add("lease_lost", 1),
+            Answer::Full => {}
+        }
+        reply(answer.status(), answer.encode())
+    }
+
     fn handle(&self, request: &Request) -> Reply {
         if self.token.is_some() && request.token != self.token {
             return reply(401, "token required\n");
@@ -443,6 +521,9 @@ impl Server {
                 "GET" => reply(200, self.stats.render()),
                 _ => reply(405, ""),
             };
+        }
+        if let Some((pre_key, key)) = meet::parse_path(&request.path) {
+            return self.lease(&pre_key, &key, request);
         }
         if let Some((route, family)) = batch::parse_route(&request.path) {
             return self.batch(route, &family, request);
@@ -524,6 +605,8 @@ pub fn serve(store: Store, args: &[String]) -> i32 {
                 fresh: Mutex::new(Freshness::default()),
                 queue: Mutex::new(VecDeque::new()),
                 queued: Condvar::new(),
+                pending: Mutex::new(BTreeMap::new()),
+                drained: Condvar::new(),
                 idle: Mutex::new(Vec::new()),
             })
         }
@@ -548,6 +631,8 @@ pub fn serve(store: Store, args: &[String]) -> i32 {
         token,
         stats: Stats::default(),
         tier,
+        leases: Mutex::new(meet::Table::default()),
+        clock: Instant::now(),
     });
     if let Some(limit) = limit {
         let collected = server.store.clone();

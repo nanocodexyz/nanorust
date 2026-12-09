@@ -164,6 +164,12 @@ pub enum Canary {
     RootsHeldSkipsHome,
     ScriptTreeLosesSlash,
     ScriptRootsDropHome,
+    MeetTwoLiveHolders,
+    MeetLeaseNeverExpires,
+    MeetRecompilesUploaded,
+    MeetReleasesBeforeUpload,
+    MeetWaitsUnbounded,
+    MeetSerializesMisses,
 }
 
 impl Check {
@@ -353,6 +359,12 @@ impl Canary {
         Canary::RootsHeldSkipsHome,
         Canary::ScriptTreeLosesSlash,
         Canary::ScriptRootsDropHome,
+        Canary::MeetTwoLiveHolders,
+        Canary::MeetLeaseNeverExpires,
+        Canary::MeetRecompilesUploaded,
+        Canary::MeetReleasesBeforeUpload,
+        Canary::MeetWaitsUnbounded,
+        Canary::MeetSerializesMisses,
     ];
 
     pub fn name(self) -> &'static str {
@@ -501,6 +513,12 @@ impl Canary {
             Canary::RootsHeldSkipsHome => "roots-held-skips-home",
             Canary::ScriptTreeLosesSlash => "script-tree-loses-slash",
             Canary::ScriptRootsDropHome => "script-roots-drop-home",
+            Canary::MeetTwoLiveHolders => "meet-two-live-holders",
+            Canary::MeetLeaseNeverExpires => "meet-lease-never-expires",
+            Canary::MeetRecompilesUploaded => "meet-recompiles-uploaded",
+            Canary::MeetReleasesBeforeUpload => "meet-releases-before-upload",
+            Canary::MeetWaitsUnbounded => "meet-waits-unbounded",
+            Canary::MeetSerializesMisses => "meet-serializes-misses",
         }
     }
 
@@ -641,7 +659,13 @@ impl Canary {
             | Canary::RemoteShardIgnoresKey
             | Canary::RemoteShardByPosition
             | Canary::TierSkipsCoalescing
-            | Canary::TierStoresUnchecked => Check::StoreKeys,
+            | Canary::TierStoresUnchecked
+            | Canary::MeetTwoLiveHolders
+            | Canary::MeetLeaseNeverExpires
+            | Canary::MeetRecompilesUploaded
+            | Canary::MeetReleasesBeforeUpload
+            | Canary::MeetWaitsUnbounded
+            | Canary::MeetSerializesMisses => Check::StoreKeys,
             Canary::RelocateAcceptsTokenText | Canary::RootsHeldSkipsHome | Canary::ScriptTreeLosesSlash | Canary::ScriptRootsDropHome => {
                 Check::StoreKeys
             }

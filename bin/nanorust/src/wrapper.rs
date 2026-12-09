@@ -1838,6 +1838,25 @@ fn flight_key(prepared: &Prepared) -> Digest {
     nanorust::flight::lease_key(&prepared.pre_key, &sources)
 }
 
+fn remote_flight_key(prepared: &Prepared) -> Digest {
+    let roots = prepared.roots.entries();
+    let sources: Vec<(String, u128)> = match nanorust_syntax::crate_table::Record::parse(&prepared.syntax) {
+        Ok(record) => (0..record.file_count())
+            .map(|at| {
+                let (path, hash, _) = record.file(at);
+                let neutral = roots
+                    .iter()
+                    .filter_map(|(root, prefix)| path.strip_prefix(prefix.as_str()).map(|rest| (prefix.len(), root, rest)))
+                    .max_by_key(|(length, _, _)| *length)
+                    .map_or_else(|| path.to_string(), |(_, root, rest)| format!("{}{rest}", root.placeholder()));
+                (neutral, hash)
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    nanorust::flight::lease_key(&prepared.pre_key, &sources)
+}
+
 fn detach_record(
     store: &Store,
     invocation: &Invocation,
@@ -1930,6 +1949,7 @@ fn detach_record(
         if let Some(lease) = &lease {
             lease.pass_to(&mut command);
         }
+        crate::mirror::pass_lease(&mut command);
         command
             .arg("__record")
             .arg(&job)
@@ -1942,6 +1962,9 @@ fn detach_record(
             .map(drop)
             .map_err(|error| error.to_string())
     })();
+    if written.is_ok() {
+        crate::mirror::lease_handed();
+    }
     if written.is_ok()
         && let Some(lease) = lease
     {
@@ -1955,6 +1978,7 @@ fn detach_record(
 
 pub fn run_record(args: &[String]) -> i32 {
     let _lease = crate::lease::inherited();
+    let _remote = crate::mirror::inherit_lease();
     let [job] = args else { return 2 };
     let job = PathBuf::from(job);
     let named = job
@@ -2426,8 +2450,10 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             }
             let mut waited_ms = None;
             let mut lease = None;
+            let mut remote_scope = None;
             let mut flight_detail = String::new();
             if found.is_none() && !should_try_cold_front(&config, &invocation) {
+                let mut local_waited = 0;
                 match crate::lease::single_flight(store, &flight_key(prepared), || lookup(store, prepared)) {
                     crate::lease::Flown::Coalesced {
                         found: hit,
@@ -2441,8 +2467,34 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         waited_ms: waited,
                     } => {
                         lease = held;
+                        local_waited = waited;
                         if waited > 0 {
                             flight_detail = format!(" waited={waited}ms");
+                        }
+                    }
+                }
+                if found.is_none()
+                    && let Some(mirror) = &mirror
+                {
+                    let fresh = local_waited == 0;
+                    let pulled = || {
+                        let _ = mirror.pull_manifests(store, &prepared.pre_key);
+                        lookup(store, prepared)
+                    };
+                    match crate::mirror::remote_flight(mirror, &prepared.pre_key, &remote_flight_key(prepared), fresh, pulled) {
+                        crate::mirror::Met::Coalesced {
+                            found: hit,
+                            waited_ms: waited,
+                        } => {
+                            found = Some(hit);
+                            waited_ms = Some(local_waited + waited);
+                            remote_hit = true;
+                        }
+                        crate::mirror::Met::Compile { scope, waited_ms: waited } => {
+                            remote_scope = scope;
+                            if waited > 0 {
+                                flight_detail = format!(" waited={}ms remote-waited={waited}ms", local_waited + waited);
+                            }
                         }
                     }
                 }
@@ -2486,11 +2538,11 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                             .as_deref()
                             .map(|reason| format!("{}fallback: {reason}", if invocation.lto { "lto " } else { "" }))
                             .unwrap_or_default();
-                        if remote_hit {
-                            detail = format!("remote {detail}");
-                        }
                         if let Some(waited) = waited_ms {
                             detail = format!("waited={waited}ms {detail}");
+                        }
+                        if remote_hit {
+                            detail = format!("remote {detail}");
                         }
                         log_event(
                             &config,
@@ -2568,7 +2620,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             if !crate::fnstore::identities_supported(invocation.target.as_deref()) {
                 alias_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
             }
-            if lease.is_some() {
+            if lease.is_some() || remote_scope.is_some() {
                 alias_env.push((crate::lease::ENV_LEASE_HELD, "1".to_string()));
             }
             let mut compile_extra = extra.clone();
