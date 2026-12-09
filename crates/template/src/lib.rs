@@ -15,6 +15,7 @@ use nanorust_x86_64::{CodeReloc, CompiledCode, RelocTarget};
 use stencil::HoleKind;
 
 pub const FRAME_BYTES_MAX: u64 = 1 << 30;
+pub const STACK_PROBE_PAGE_BYTES: u64 = 4096;
 const HOME_DISP_FIRST: i32 = -1;
 const HOME_DISP_LAST: i32 = -5;
 
@@ -179,6 +180,66 @@ fn classify(params: &[AbiParam], ints_max: usize, floats_max: usize, out: &mut V
         out.push(loc);
     }
     stack
+}
+
+fn outgoing_stack_words(params: &[AbiParam], ints_max: usize, floats_max: usize) -> usize {
+    let (mut ints, mut floats, mut stack) = (0usize, 0usize, 0usize);
+    for param in params {
+        if let ParamKind::ByVal { size, align } = param.kind {
+            let align_words = (align.max(8) as usize) / 8;
+            stack = stack.next_multiple_of(align_words);
+            stack += (size.next_multiple_of(8) as usize) / 8;
+        } else if param.kind == ParamKind::Vector || param.ty == Type::V128 {
+            if floats < floats_max {
+                floats += 1;
+            } else if matches!(param.ty, Type::V128 | Type::I128) {
+                stack = stack.next_multiple_of(2) + 2;
+            } else {
+                stack += 1;
+            }
+        } else if param.ty.is_float() {
+            if floats < floats_max {
+                floats += 1;
+            } else {
+                stack += 1;
+            }
+        } else if param.ty == Type::I128 {
+            if ints + 2 <= ints_max {
+                ints += 2;
+            } else {
+                stack = stack.next_multiple_of(2) + 2;
+            }
+        } else if ints < ints_max {
+            ints += 1;
+        } else {
+            stack += 1;
+        }
+    }
+    stack
+}
+
+fn emit_probed_prologue(code: &mut Vec<u8>, bytes: u64) {
+    assert!((STACK_PROBE_PAGE_BYTES..=FRAME_BYTES_MAX).contains(&bytes) && bytes % 16 == 0);
+    code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
+    let pages = bytes / STACK_PROBE_PAGE_BYTES;
+    let rem = (bytes % STACK_PROBE_PAGE_BYTES) as u32;
+    if pages == 1 {
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00]);
+    } else {
+        let span = (pages * STACK_PROBE_PAGE_BYTES) as i32;
+        code.extend_from_slice(&[0x4c, 0x8d, 0x9c, 0x24]);
+        code.extend_from_slice(&(-span).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00]);
+        code.extend_from_slice(&[0x48, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00]);
+        code.extend_from_slice(&[0x4c, 0x39, 0xdc]);
+        code.extend_from_slice(&[0x75, (-20i8) as u8]);
+    }
+    if rem > 0 {
+        code.extend_from_slice(&[0x48, 0x81, 0xec]);
+        code.extend_from_slice(&rem.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00]);
+    }
 }
 
 fn width(ty: Type) -> Result<usize> {
@@ -3988,6 +4049,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
 
     let mut calls = false;
     let mut outgoing_align = 16u32;
+    let mut outgoing_words = 0usize;
     let reuse_slots = value_count > 1024;
 
     let count = if reuse_slots {
@@ -4024,6 +4086,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                         Callee::Direct(target) => &module.func(target).sig,
                         Callee::Indirect(sig) => module.sig(sig),
                     };
+                    outgoing_words = outgoing_words.max(outgoing_stack_words(&sig.params, INT_ARG_REGS, FLOAT_ARG_REGS));
                     for param in &sig.params {
                         if let ParamKind::ByVal { align, .. } = param.kind
                             && align > outgoing_align
@@ -4177,6 +4240,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                         Callee::Direct(target) => &module.func(target).sig,
                         Callee::Indirect(sig) => module.sig(sig),
                     };
+                    outgoing_words = outgoing_words.max(outgoing_stack_words(&sig.params, INT_ARG_REGS, FLOAT_ARG_REGS));
                     for param in &sig.params {
                         if let ParamKind::ByVal { align, .. } = param.kind
                             && align > outgoing_align
@@ -4303,14 +4367,30 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     e.pinned_inv_count = 0;
     e.pinned_params = [None; 2];
     e.pinned_params_mask = 0;
-    let frame_hole = (!e.frameless).then(|| {
-        e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
-        let hole = e.code.len() - 4;
-        if outgoing_align > 16 {
-            e.put(Shape::AlignRsp, 0, 0, [0; 4], -i64::from(outgoing_align), None);
-        }
-        hole
-    });
+    let precomputed_bytes = (f.frame.bytes + 8 * outgoing_words as u64).div_ceil(16) * 16;
+    if precomputed_bytes > FRAME_BYTES_MAX {
+        e.slots = f.slots;
+        e.stack_slots = f.frame.slots;
+        return unsupported("frame too large");
+    }
+    let frame_hole = (!e.frameless)
+        .then(|| {
+            let hole = if precomputed_bytes >= STACK_PROBE_PAGE_BYTES {
+                emit_probed_prologue(&mut e.code, precomputed_bytes);
+                None
+            } else {
+                e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
+                Some(e.code.len() - 4)
+            };
+            if outgoing_align > 16 {
+                e.put(Shape::AlignRsp, 0, 0, [0; 4], -i64::from(outgoing_align), None);
+                if precomputed_bytes + u64::from(outgoing_align) >= STACK_PROBE_PAGE_BYTES {
+                    e.code.extend_from_slice(&[0x48, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00]);
+                }
+            }
+            hole
+        })
+        .flatten();
     let incoming = if e.frameless { 8 } else { 16 };
     let mut locs = std::mem::take(&mut e.locs);
     classify(&function.sig.params, INT_ARG_REGS, FLOAT_ARG_REGS, &mut locs);
@@ -4406,11 +4486,13 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     }
     e.slots = std::mem::take(&mut f.slots);
     e.stack_slots = std::mem::take(&mut f.frame.slots);
+    assert!(e.outgoing <= outgoing_words);
     let bytes = (f.frame.bytes + 8 * e.outgoing as u64).div_ceil(16) * 16;
     if bytes > FRAME_BYTES_MAX {
         return unsupported("frame too large");
     }
     if let Some(hole) = frame_hole {
+        assert!(bytes < STACK_PROBE_PAGE_BYTES);
         e.code[hole..hole + 4].copy_from_slice(&(bytes as u32).to_le_bytes());
     }
     for index in 0..e.fixups.len() {
@@ -4594,6 +4676,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     let mut has_invoke = false;
     let mut clean_leaf = true;
     let mut outgoing_align = 16u32;
+    let mut outgoing_words = 0usize;
     for block in &body.layout {
         e.block_serial = e.block_serial.wrapping_add(1).max(1);
         e.starts.push((e.order.len() as u32, pos + 1));
@@ -4702,6 +4785,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     Callee::Direct(target) => &module.func(target).sig,
                     Callee::Indirect(sig) => module.sig(sig),
                 };
+                outgoing_words = outgoing_words.max(outgoing_stack_words(&sig.params, INT_ARG_REGS, FLOAT_ARG_REGS));
                 for param in &sig.params {
                     if let ParamKind::ByVal { align, .. } = param.kind
                         && align > outgoing_align
@@ -5629,14 +5713,30 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.pinned_inv_count = 0;
     e.pinned_params = [None; 2];
     e.pinned_params_mask = 0;
-    let frame_hole = (!e.frameless).then(|| {
-        e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
-        let hole = e.code.len() - 4;
-        if outgoing_align > 16 {
-            e.put(Shape::AlignRsp, 0, 0, [0; 4], -i64::from(outgoing_align), None);
-        }
-        hole
-    });
+    let precomputed_bytes = (f.frame.bytes + 8 * outgoing_words as u64).div_ceil(16) * 16;
+    if precomputed_bytes > FRAME_BYTES_MAX {
+        e.slots = f.slots;
+        e.stack_slots = f.frame.slots;
+        return unsupported("frame too large");
+    }
+    let frame_hole = (!e.frameless)
+        .then(|| {
+            let hole = if precomputed_bytes >= STACK_PROBE_PAGE_BYTES {
+                emit_probed_prologue(&mut e.code, precomputed_bytes);
+                None
+            } else {
+                e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
+                Some(e.code.len() - 4)
+            };
+            if outgoing_align > 16 {
+                e.put(Shape::AlignRsp, 0, 0, [0; 4], -i64::from(outgoing_align), None);
+                if precomputed_bytes + u64::from(outgoing_align) >= STACK_PROBE_PAGE_BYTES {
+                    e.code.extend_from_slice(&[0x48, 0xc7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x00]);
+                }
+            }
+            hole
+        })
+        .flatten();
     for h in 0..e.home_count {
         let save_disp = e.home_save_disps[h];
         e.put(Shape::RegSave, 6 + h, 0, [0, 0, save_disp, 0], 0, None);
@@ -5826,11 +5926,13 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     }
     e.slots = std::mem::take(&mut f.slots);
     e.stack_slots = std::mem::take(&mut f.frame.slots);
+    assert!(e.outgoing <= outgoing_words);
     let bytes = (f.frame.bytes + 8 * e.outgoing as u64).div_ceil(16) * 16;
     if bytes > FRAME_BYTES_MAX {
         return unsupported("frame too large");
     }
     if let Some(hole) = frame_hole {
+        assert!(bytes < STACK_PROBE_PAGE_BYTES);
         e.code[hole..hole + 4].copy_from_slice(&(bytes as u32).to_le_bytes());
     }
     for index in 0..e.fixups.len() {

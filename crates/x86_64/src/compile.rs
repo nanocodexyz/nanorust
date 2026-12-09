@@ -358,6 +358,7 @@ impl Compiler {
             self.scratch.reclaim(lowered);
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
         }
+        self.frame.preserve_none = module.func(func).sig.call_conv == nanorust_ir::CallConv::PreserveNone;
         if let Some(markers) = slot_markers {
             if !lowered.constants.is_empty() {
                 self.scratch.reclaim(lowered);

@@ -12,6 +12,7 @@ pub const CALLEE_SAVED: [Gpr; 6] = [Gpr::Rbx, Gpr::Rbp, Gpr::R12, Gpr::R13, Gpr:
 pub const SPILL_SLOT_BYTES: u32 = 16;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
+pub const STACK_PROBE_PAGE_BYTES: u32 = 4096;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
 pub const LOOP_ALIGN_MAX_PAD: u32 = 7;
 pub const VECTOR_CONSTANT_ALIGN_BYTES: u32 = 16;
@@ -5317,6 +5318,7 @@ pub struct Frame {
     pub base_anchor3: Option<(Gpr, i32)>,
     pub anchor_mask: u16,
     pub has_uncovered_disp32: bool,
+    pub preserve_none: bool,
 }
 
 impl Frame {
@@ -6211,6 +6213,78 @@ impl Emitter<'_> {
         self.encoder.emit(&inst);
     }
 
+    fn sub_rsp_probed(&mut self, bytes: u32) {
+        assert!(bytes > 0 && bytes <= FRAME_BYTES_MAX && bytes % 8 == 0);
+        if bytes < STACK_PROBE_PAGE_BYTES {
+            self.put(Inst::AluRI {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                imm: bytes as i32,
+            });
+            return;
+        }
+        let pages = bytes / STACK_PROBE_PAGE_BYTES;
+        let rem = bytes % STACK_PROBE_PAGE_BYTES;
+        if pages == 1 {
+            self.put(Inst::AluRI {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                imm: STACK_PROBE_PAGE_BYTES as i32,
+            });
+            self.put(Inst::StoreI {
+                width: Width::W64,
+                dst: Mem::base(Gpr::Rsp, 0),
+                imm: 0,
+            });
+        } else {
+            let target = if self.frame.preserve_none { Gpr::R10 } else { Gpr::R11 };
+            let span = (pages * STACK_PROBE_PAGE_BYTES) as i32;
+            self.put(Inst::Lea {
+                width: Width::W64,
+                dst: target,
+                src: Mem::base(Gpr::Rsp, -span),
+            });
+            let loop_label = self.encoder.label();
+            self.encoder.bind(loop_label);
+            self.put(Inst::AluRI {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                imm: STACK_PROBE_PAGE_BYTES as i32,
+            });
+            self.put(Inst::StoreI {
+                width: Width::W64,
+                dst: Mem::base(Gpr::Rsp, 0),
+                imm: 0,
+            });
+            self.put(Inst::AluRR {
+                op: AluOp::Cmp,
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                src: target,
+            });
+            self.put(Inst::Jcc {
+                cond: Cond::Ne,
+                target: loop_label,
+            });
+        }
+        if rem > 0 {
+            self.put(Inst::AluRI {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                imm: rem as i32,
+            });
+            self.put(Inst::StoreI {
+                width: Width::W64,
+                dst: Mem::base(Gpr::Rsp, 0),
+                imm: 0,
+            });
+        }
+    }
+
     pub fn prologue(&mut self, cfi: &mut Vec<(u32, Cfi)>) {
         if !self.frame.frame_pointer {
             for index in 0..self.frame.saved.len() {
@@ -6240,12 +6314,7 @@ impl Emitter<'_> {
                 let total = 8 + i64::from(self.frame.saved_bytes()) + 128;
                 cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(total)));
             } else if self.frame.frame_bytes > 0 {
-                self.put(Inst::AluRI {
-                    op: AluOp::Sub,
-                    width: Width::W64,
-                    dst: Gpr::Rsp,
-                    imm: self.frame.frame_bytes as i32,
-                });
+                self.sub_rsp_probed(self.frame.frame_bytes);
                 let total = 8 + i64::from(self.frame.saved_bytes()) + i64::from(self.frame.frame_bytes);
                 cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(total)));
             }
@@ -6319,12 +6388,7 @@ impl Emitter<'_> {
             ));
         }
         if self.frame.frame_bytes > 0 {
-            self.put(Inst::AluRI {
-                op: AluOp::Sub,
-                width: Width::W64,
-                dst: Gpr::Rsp,
-                imm: self.frame.frame_bytes as i32,
-            });
+            self.sub_rsp_probed(self.frame.frame_bytes);
         }
         if self.frame.align_max > STACK_ALIGN_BYTES && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86FrameRealign) {
             self.put(Inst::AluRI {
@@ -6333,6 +6397,13 @@ impl Emitter<'_> {
                 dst: Gpr::Rsp,
                 imm: -(self.frame.align_max as i32),
             });
+            if u64::from(self.frame.frame_bytes) + u64::from(self.frame.align_max) >= u64::from(STACK_PROBE_PAGE_BYTES) {
+                self.put(Inst::StoreI {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::Rsp, 0),
+                    imm: 0,
+                });
+            }
         }
     }
 
@@ -8419,6 +8490,7 @@ pub fn emit_function(
         && !scratch.stencil
         && !frame.frame_pointer
         && (!frame.saved.is_empty() || frame.frame_bytes > 0)
+        && frame.frame_bytes < STACK_PROBE_PAGE_BYTES
         && !lowered.has_landing_pads
         && !layout_fallthrough
         && tables.is_empty()
