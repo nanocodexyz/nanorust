@@ -443,6 +443,8 @@ block3(v8: i64):
         ));
     }
 
+    check_aarch64_v128_slot_cycle(seed)?;
+
     let empty_text = r#"func f0 "a64_empty_main" export default c () -> () {
 block0:
     return
@@ -517,6 +519,90 @@ block0:
         }
     }
     check_macho_fnid_roundtrip(seed, tools, dir, &module)?;
+    Ok(())
+}
+
+fn check_aarch64_v128_slot_cycle(seed: u64) -> Result<(), Violation> {
+    let text = r#"func f0 "ext_clobber" import default c () -> ()
+func f1 "a64_v128_slot_cycle" export default c (i64, v128, v128) -> (v128) {
+block0(v0: i64, v1: v128, v2: v128):
+    call f0()
+    jump block1(v0, v1, v2)
+block1(v3: i64, v4: v128, v5: v128):
+    call f0()
+    v6 = iconst.i64 0
+    v7 = icmp eq v3, v6
+    brif v7, block3, block2
+block2:
+    call f0()
+    v8 = iconst.i64 1
+    v9 = isub.i64 v3, v8
+    jump block1(v9, v5, v4)
+block3:
+    return v4
+}
+"#;
+    let module =
+        nanorust_ir::parse_module(text).map_err(|error| violation(Check::Objects, "Aarch64V128CycleParse", seed, format!("{error}")))?;
+    nanorust_ir::verify_module(&module).map_err(|error| violation(Check::Objects, "Aarch64V128CycleVerify", seed, format!("{error}")))?;
+    for target in [Target::Aarch64Linux, Target::Aarch64Darwin] {
+        for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
+            let compiled = nanorust_backend::generate_functions_threads(&module, target, opt, 1)
+                .map_err(|error| violation(Check::Objects, "Aarch64V128CycleCodegen", seed, format!("{error}")))?;
+            let code = &compiled[1]
+                .as_ref()
+                .ok_or_else(|| {
+                    violation(
+                        Check::Objects,
+                        "Aarch64V128CycleMissingFn",
+                        seed,
+                        "missing a64_v128_slot_cycle".to_string(),
+                    )
+                })?
+                .code;
+            let mut scratch_live = false;
+            let mut saw_cycle_swap = false;
+            let mut saw_emit_load = false;
+            let mut saw_emit_store = false;
+            for &chunk in code.as_chunks::<4>().0 {
+                let word = u32::from_le_bytes(chunk);
+                let is_ldr_q31_sp = (word & 0xffc0_03ff) == 0x3dc0_03ff;
+                let is_str_q31_sp = (word & 0xffc0_03ff) == 0x3d80_03ff;
+                let is_ldr_q30_sp = (word & 0xffc0_03ff) == 0x3dc0_03fe;
+                let is_str_q30_sp = (word & 0xffc0_03ff) == 0x3d80_03fe;
+                if is_ldr_q31_sp {
+                    if scratch_live {
+                        return Err(violation(
+                            Check::Objects,
+                            "Aarch64V128CycleScratchClobber",
+                            seed,
+                            format!("{} {opt:?}: ldr q31 clobbered live cycle-breaker q31", target.name()),
+                        ));
+                    }
+                    scratch_live = true;
+                    saw_emit_load = false;
+                    saw_emit_store = false;
+                } else if is_ldr_q30_sp && scratch_live {
+                    saw_emit_load = true;
+                } else if is_str_q30_sp && scratch_live {
+                    saw_emit_store = true;
+                } else if is_str_q31_sp && scratch_live {
+                    if saw_emit_load && saw_emit_store {
+                        saw_cycle_swap = true;
+                    }
+                    scratch_live = false;
+                }
+            }
+            if !saw_cycle_swap {
+                return Err(violation(
+                    Check::Objects,
+                    "Aarch64V128CycleMissingSwap",
+                    seed,
+                    format!("{} {opt:?}: expected v128 stack-slot swap cycle using q31/q30", target.name()),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

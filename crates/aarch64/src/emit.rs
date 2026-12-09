@@ -17,6 +17,7 @@ pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 24;
 pub const SPILL_AREA_MAX_BYTES: u32 = 32760;
 pub const EMIT_SCRATCH: u8 = 16;
+pub const EMIT_SCRATCH_FLOAT: u8 = 30;
 const STACK_PROBE_PAGE_BYTES: u64 = 4096;
 const STACK_PROBE_TARGET: u8 = 17;
 pub const WIDE_SCRATCH: u8 = 15;
@@ -2143,7 +2144,7 @@ impl Emitter<'_> {
                 let source = self.frame.spill_offset(from) as i64;
                 let target = self.frame.spill_offset(to) as i64;
                 if class == RegClass::Float && self.frame.vector {
-                    let scratch = Hw::v(crate::compile::SCRATCH_FLOAT);
+                    let scratch = Hw::v(EMIT_SCRATCH_FLOAT);
                     self.base_mem(MemOp::LdrQ, scratch, Hw::SP, source)?;
                     self.base_mem(MemOp::StrQ, scratch, Hw::SP, target)
                 } else {
