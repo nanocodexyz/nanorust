@@ -153,11 +153,51 @@ struct Buffered {
 
 pub const ATTEMPT_SECONDS_DEFAULT: u64 = 120;
 pub const FRONTEND_THREADS_MAX: usize = 8;
+pub const SMALL_CRATE_SOURCE_BYTES_MAX: u64 = 32 * 1024;
+pub const SMALL_CRATE_FILES_MAX: usize = 4;
+pub const SMALL_CRATE_EXTERNS_MAX: usize = 16;
+
+fn is_small_crate(invocation: &Invocation) -> bool {
+    if invocation.is_build_script() {
+        return true;
+    }
+    if invocation.externs.len() >= SMALL_CRATE_EXTERNS_MAX || invocation.source.is_empty() {
+        return false;
+    }
+    let source = Path::new(&invocation.source);
+    let Ok(meta) = fs::metadata(source) else {
+        return false;
+    };
+    if meta.len() >= SMALL_CRATE_SOURCE_BYTES_MAX {
+        return false;
+    }
+    let Some(parent) = source.parent() else {
+        return true;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    let mut rs_files = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            return false;
+        }
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            rs_files += 1;
+            if rs_files > SMALL_CRATE_FILES_MAX {
+                return false;
+            }
+        }
+    }
+    rs_files <= SMALL_CRATE_FILES_MAX
+}
 
 fn frontend_flags(invocation: &Invocation) -> Vec<String> {
     let mut flags = Vec::new();
     let threads = match std::env::var("NANORUST_THREADS").ok().and_then(|text| text.parse::<usize>().ok()) {
         Some(threads) => threads,
+        None if is_small_crate(invocation) => 1,
         None => std::thread::available_parallelism()
             .map_or(1, |cores| cores.get())
             .min(FRONTEND_THREADS_MAX),
@@ -330,13 +370,21 @@ fn error_line(line: &[u8]) -> bool {
     }
 }
 
+fn apply_rewrites(bytes: &[u8], rewrites: &[(&str, &str)]) -> Vec<u8> {
+    let mut current = bytes.to_vec();
+    for (from, to) in rewrites {
+        current = replace_bytes(&current, from.as_bytes(), to.as_bytes());
+    }
+    current
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_streaming_with(
     rustc: &str,
     args: &[String],
     extra: &[String],
     env: &[(&str, String)],
-    rewrite: Option<(&str, &str)>,
+    rewrites: &[(&str, &str)],
     skip: &std::collections::BTreeSet<Vec<u8>>,
     limit: Option<std::time::Duration>,
     hold_errors: bool,
@@ -364,7 +412,10 @@ fn run_streaming_with(
             false
         })
     });
-    let out_rewrite = rewrite.map(|(from, to)| (from.as_bytes().to_vec(), to.as_bytes().to_vec()));
+    let out_rewrites: Vec<(Vec<u8>, Vec<u8>)> = rewrites
+        .iter()
+        .map(|(from, to)| (from.as_bytes().to_vec(), to.as_bytes().to_vec()))
+        .collect();
     let child_out = child.stdout.take().expect("piped stdout");
     let out_thread = std::thread::spawn(move || {
         let mut reader = BufReader::new(child_out);
@@ -376,10 +427,10 @@ fn run_streaming_with(
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            let chunk = match &out_rewrite {
-                Some((from, to)) => replace_bytes(&line, from, to),
-                None => line.clone(),
-            };
+            let mut chunk = line.clone();
+            for (from, to) in &out_rewrites {
+                chunk = replace_bytes(&chunk, from, to);
+            }
             let _ = std::io::stdout().write_all(&chunk);
             all.extend_from_slice(&chunk);
         }
@@ -395,10 +446,7 @@ fn run_streaming_with(
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let rewritten = match rewrite {
-            Some((from, to)) => replace_bytes(&line, from.as_bytes(), to.as_bytes()),
-            None => line.clone(),
-        };
+        let rewritten = apply_rewrites(&line, rewrites);
         if hold_errors && error_line(&rewritten) {
             held.extend_from_slice(&rewritten);
         } else if !skip.contains(&rewritten) {
@@ -456,7 +504,8 @@ fn run_streaming(
     rewrite: Option<(&str, &str)>,
 ) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     wait_native(args);
-    let streamed = run_streaming_with(rustc, args, extra, env, rewrite, &std::collections::BTreeSet::new(), None, false)?;
+    let rewrites: Vec<(&str, &str)> = rewrite.into_iter().collect();
+    let streamed = run_streaming_with(rustc, args, extra, env, &rewrites, &std::collections::BTreeSet::new(), None, false)?;
     Ok((streamed.code, streamed.stdout, streamed.stderr))
 }
 
@@ -558,6 +607,118 @@ fn classify_backend_failure(exit_code: Option<i32>, stderr: &str) -> Failure {
     }
 }
 
+fn metadata_already_emitted(invocation: &Invocation, stderr: &[u8], out_dir: &Path) -> Option<PathBuf> {
+    if !invocation.emits.contains(&Emit::Metadata) || invocation.out_dir.is_empty() {
+        return None;
+    }
+    let marker = br#""emit":"metadata""#;
+    if !stderr.windows(marker.len()).any(|window| window == marker) {
+        return None;
+    }
+    let rmeta = out_dir.join(format!("lib{}.rmeta", invocation.stem()));
+    fs::metadata(&rmeta).is_ok_and(|meta| meta.len() > 0).then_some(rmeta)
+}
+
+fn replace_out_dir(args: &[String], replacement: &str) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut replaced = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        if args[index] == "--out-dir" && index + 1 < args.len() {
+            out.push(args[index].clone());
+            out.push(replacement.to_string());
+            replaced = true;
+            index += 2;
+            continue;
+        }
+        if args[index].starts_with("--out-dir=") {
+            out.push(format!("--out-dir={replacement}"));
+            replaced = true;
+            index += 1;
+            continue;
+        }
+        out.push(args[index].clone());
+        index += 1;
+    }
+    replaced.then_some(out)
+}
+
+fn run_staged_fallback(
+    rustc: &str,
+    args: &[String],
+    extra: &[String],
+    env: &[(&str, String)],
+    rewrites: &[(&str, &str)],
+) -> std::io::Result<Buffered> {
+    let mut command = rustc_command(rustc);
+    command
+        .args(args)
+        .args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_child_process_group(&mut command);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output()?;
+    let stdout = apply_rewrites(&output.stdout, rewrites);
+    let stderr = apply_rewrites(&output.stderr, rewrites);
+    Ok(Buffered {
+        raw: output.status.code(),
+        code: status_code(output.status),
+        stdout,
+        stderr,
+    })
+}
+
+fn emit_unshown(stdout: &[u8], stderr: &[u8], shown: &std::collections::BTreeSet<Vec<u8>>) {
+    let _ = std::io::stdout().write_all(stdout);
+    let _ = std::io::stdout().flush();
+    let mut out = std::io::stderr();
+    for line in stderr.split_inclusive(|byte| *byte == b'\n') {
+        if !shown.contains(line) {
+            let _ = out.write_all(line);
+        }
+    }
+    let _ = out.flush();
+}
+
+fn commit_staged_outputs(staging: &Path, out_dir: &Path, live_rmeta: &Path, rewrites: &[(&str, &str)]) -> std::io::Result<bool> {
+    let mut rmeta_changed = false;
+    let rmeta_name = live_rmeta.file_name();
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src = entry.path();
+        let dst = out_dir.join(&name);
+        if Some(name.as_os_str()) == rmeta_name {
+            let staged_bytes = fs::read(&src)?;
+            let same = fs::read(live_rmeta).is_ok_and(|live_bytes| live_bytes == staged_bytes);
+            if same {
+                let _ = fs::remove_file(&src);
+            } else {
+                fs::rename(&src, live_rmeta)?;
+                rmeta_changed = true;
+            }
+            continue;
+        }
+        if src.extension().is_some_and(|ext| ext == "d") && src.is_file() {
+            let raw = fs::read(&src)?;
+            let cleaned = apply_rewrites(&raw, rewrites);
+            write_atomic(&dst, &cleaned, 0o644).map_err(|error| std::io::Error::other(error.to_string()))?;
+            let _ = fs::remove_file(&src);
+            continue;
+        }
+        if dst.is_dir() && src.is_dir() {
+            let _ = fs::remove_dir_all(&dst);
+        }
+        fs::rename(&src, &dst)?;
+    }
+    let _ = fs::remove_dir_all(staging);
+    Ok(rmeta_changed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_pipelined(
     rustc: &str,
@@ -566,14 +727,26 @@ fn compile_pipelined(
     env: &[(&str, String)],
     rewrite: Option<(&str, &str)>,
     backend: &str,
-    crate_name: &str,
+    invocation: &Invocation,
+    cwd: &str,
     retry: bool,
     no_rustc: bool,
 ) -> Compiled {
+    let crate_name = invocation.crate_name.as_str();
     let mut with_backend = extra.to_vec();
     with_backend.push(format!("-Zcodegen-backend={backend}"));
     let empty = std::collections::BTreeSet::new();
-    let attempt = match run_streaming_with(rustc, args, &with_backend, env, rewrite, &empty, Some(attempt_limit()), true) {
+    let attempt_rewrites: Vec<(&str, &str)> = rewrite.into_iter().collect();
+    let attempt = match run_streaming_with(
+        rustc,
+        args,
+        &with_backend,
+        env,
+        &attempt_rewrites,
+        &empty,
+        Some(attempt_limit()),
+        true,
+    ) {
         Ok(attempt) => attempt,
         Err(error) => {
             eprintln!("nanorust: cannot run {rustc}: {error}");
@@ -649,7 +822,87 @@ fn compile_pipelined(
     wait_native(args);
     let mut fallback_env = env.to_vec();
     fallback_env.push(("NANORUST_DELEGATE_LLVM", "1".to_string()));
-    match run_streaming_with(rustc, args, &with_backend, &fallback_env, rewrite, &shown, None, false) {
+    let abs_out_dir = PathBuf::from(absolute(cwd, &invocation.out_dir));
+    if let Some(live_rmeta) = metadata_already_emitted(invocation, &attempt.stderr, &abs_out_dir) {
+        let staging_name = crate::store::temporary_name("nanorust-fallback");
+        let staging_abs = abs_out_dir.join(&staging_name);
+        let staging_arg = format!("{}/{staging_name}", invocation.out_dir.trim_end_matches('/'));
+        if let Some(staged_args) = replace_out_dir(args, &staging_arg)
+            && fs::create_dir(&staging_abs).is_ok()
+        {
+            let staging_abs_str = staging_abs.to_string_lossy().into_owned();
+            let out_dir_abs_str = abs_out_dir.to_string_lossy().into_owned();
+            let mut stage_rewrites: Vec<(&str, &str)> = vec![(staging_arg.as_str(), invocation.out_dir.as_str())];
+            if staging_abs_str != staging_arg {
+                stage_rewrites.push((staging_abs_str.as_str(), out_dir_abs_str.as_str()));
+            }
+            let mut stream_rewrites = stage_rewrites.clone();
+            if let Some(pair) = rewrite {
+                stream_rewrites.push(pair);
+            }
+            let outcome = run_staged_fallback(rustc, &staged_args, &with_backend, &fallback_env, &stream_rewrites);
+            return match outcome {
+                Ok(rerun) if rerun.code == 0 => match commit_staged_outputs(&staging_abs, &abs_out_dir, &live_rmeta, &stage_rewrites) {
+                    Ok(true) if std::env::var_os("NANORUST_DRIVER_RETRY").is_some() => {
+                        eprintln!(
+                            "nanorust: warning: {crate_name}'s metadata changed under LLVM fallback, so the driver builds again with it on LLVM"
+                        );
+                        Compiled {
+                            code: PIPELINE_RETRY_EXIT,
+                            stdout: rerun.stdout,
+                            stderr: Vec::new(),
+                            backend: Backend::Llvm,
+                            fallback: Some(reason),
+                        }
+                    }
+                    Ok(_) => {
+                        emit_unshown(&rerun.stdout, &rerun.stderr, &shown);
+                        Compiled {
+                            code: 0,
+                            stdout: rerun.stdout,
+                            stderr: rerun.stderr,
+                            backend: Backend::Llvm,
+                            fallback: Some(reason),
+                        }
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_dir_all(&staging_abs);
+                        eprintln!("nanorust: cannot commit fallback outputs for {crate_name}: {error}");
+                        Compiled {
+                            code: 1,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            backend: Backend::Llvm,
+                            fallback: Some(reason),
+                        }
+                    }
+                },
+                Ok(rerun) => {
+                    let _ = fs::remove_dir_all(&staging_abs);
+                    emit_unshown(&rerun.stdout, &rerun.stderr, &shown);
+                    Compiled {
+                        code: rerun.code,
+                        stdout: rerun.stdout,
+                        stderr: rerun.stderr,
+                        backend: Backend::Llvm,
+                        fallback: Some(reason),
+                    }
+                }
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&staging_abs);
+                    eprintln!("nanorust: cannot run {rustc}: {error}");
+                    Compiled {
+                        code: 1,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        backend: Backend::Llvm,
+                        fallback: Some(reason),
+                    }
+                }
+            };
+        }
+    }
+    match run_streaming_with(rustc, args, &with_backend, &fallback_env, &attempt_rewrites, &shown, None, false) {
         Ok(rerun) => Compiled {
             code: rerun.code,
             stdout: rerun.stdout,
@@ -687,11 +940,13 @@ fn compile(
     rewrite: Option<(&str, &str)>,
     choice: &Choice,
     backend: Option<&str>,
-    crate_name: &str,
+    invocation: &Invocation,
+    cwd: &str,
     remembered: Option<&str>,
     pipelined: bool,
     no_rustc: bool,
 ) -> Compiled {
+    let crate_name = invocation.crate_name.as_str();
     if *choice == Choice::Nanorust
         && let Some(reason) = remembered
     {
@@ -699,7 +954,17 @@ fn compile(
             panic!("NANORUST_NO_RUSTC: refused cached LLVM fallback for crate '{crate_name}': {reason}");
         }
         eprintln!("{}", policy::warning_line(crate_name, reason));
-        return match run_streaming(rustc, llvm_args, extra, env, rewrite) {
+        let delegated = args == llvm_args && pipelined && backend.is_some();
+        let (run_args, run_extra, run_env) = if delegated {
+            let mut with_backend = extra.to_vec();
+            with_backend.push(format!("-Zcodegen-backend={}", backend.expect("checked above")));
+            let mut delegated_env = env.to_vec();
+            delegated_env.push(("NANORUST_DELEGATE_LLVM", "1".to_string()));
+            (args, with_backend, delegated_env)
+        } else {
+            (llvm_args, extra.to_vec(), env.to_vec())
+        };
+        return match run_streaming(rustc, run_args, &run_extra, &run_env, rewrite) {
             Ok((code, stdout, stderr)) => Compiled {
                 code,
                 stdout,
@@ -727,7 +992,8 @@ fn compile(
             env,
             rewrite,
             backend.expect("nanorust choice has a backend"),
-            crate_name,
+            invocation,
+            cwd,
             args != llvm_args,
             no_rustc,
         );
@@ -1675,17 +1941,24 @@ fn log_event(
 
 pub const HOST_OPT_LEVEL: &str = "2";
 
+fn retry_llvm_crate(crate_name: &str) -> bool {
+    std::env::var("NANORUST_RETRY_LLVM_CRATES")
+        .ok()
+        .is_some_and(|list| list.split(',').any(|name| name == crate_name))
+}
+
 fn host_speed(args: &[String]) -> Option<Vec<String>> {
     let crates = std::env::var("NANORUST_HOST_CRATES").ok()?;
     let invocation = invocation::parse(args).ok()?;
     let config = Config::from_env();
     let host_unit = invocation.is_build_script() || invocation.is_proc_macro();
     let listed = crates.split(',').any(|name| name == invocation.crate_name) || (host_unit && !config.host_units_llvm);
-    if !listed || invocation.test || (host_unit && config.host_units_llvm) || !invocation.generates_code() {
+    if !listed || invocation.test || invocation.target.is_some() || (host_unit && config.host_units_llvm) || !invocation.generates_code() {
         return None;
     }
     let llvm_listed = config.llvm_crates.iter().any(|name| name == &invocation.crate_name || name == "*");
-    if invocation.codegen_backend.is_some() || config.mode == policy::Mode::Llvm || llvm_listed {
+    if invocation.codegen_backend.is_some() || config.mode == policy::Mode::Llvm || llvm_listed || retry_llvm_crate(&invocation.crate_name)
+    {
         return None;
     }
     let unoptimized = invocation.codegen_option("opt-level").is_none_or(|level| level == "0");
@@ -1911,7 +2184,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         .as_ref()
         .and_then(|path| fs::read_to_string(path).ok())
         .map(|text| text.trim().to_string())
-        .filter(|reason| !reason.is_empty());
+        .filter(|reason| !reason.is_empty())
+        .or_else(|| retry_llvm_crate(&invocation.crate_name).then(|| "failed nanorust in earlier pass".to_string()));
     let remember = |compiled: &Compiled| {
         if remembered.is_none()
             && let (Some(path), Some(reason)) = (&fallback_memo, &compiled.fallback)
@@ -2110,7 +2384,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 rewrite,
                 &choice,
                 backend_argument.as_deref(),
-                &invocation.crate_name,
+                &invocation,
+                &prepared.cwd,
                 remembered.as_deref(),
                 pipelined,
                 config.no_rustc,
@@ -2237,7 +2512,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 None,
                 &choice,
                 backend_argument.as_deref(),
-                &invocation.crate_name,
+                &invocation,
+                cold_cwd,
                 remembered.as_deref(),
                 pipelined,
                 config.no_rustc,

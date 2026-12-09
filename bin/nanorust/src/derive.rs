@@ -9,7 +9,7 @@ pub const NATIVE_FILES_MAX: usize = 4096;
 pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 pub const OUT_DIR_PLACEHOLDER: &str = "<<OUT_DIR>>";
 
-pub const DRIVER_VARIABLES: [&str; 49] = [
+pub const DRIVER_VARIABLES: [&str; 51] = [
     "NANORUST_FNCACHE",
     "NANORUST_FNCACHE_SALT",
     "NANORUST_FNCACHE_STATS",
@@ -59,6 +59,8 @@ pub const DRIVER_VARIABLES: [&str; 49] = [
     "NANORUST_REAL_AR",
     "NANORUST_RUN_RECORD",
     "NANORUST_RECORDS_SYSROOT",
+    "NANORUST_DRIVER_RETRY",
+    "NANORUST_RETRY_LLVM_CRATES",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

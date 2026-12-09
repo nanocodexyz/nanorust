@@ -12,7 +12,7 @@ use std::time::Instant;
 pub const MAGIC: &str = "NRU1";
 const BIN_MAGIC: &[u8; 8] = b"NRU2\0\0\0\0";
 const IDX_MAGIC: &[u8; 8] = b"NRI1\0\0\0\0";
-pub const DROPPED: [&str; 11] = [
+pub const DROPPED: [&str; 13] = [
     "NANORUST_UNITS_DIR",
     "NANORUST_BUILD_LOG",
     "CARGO_MAKEFLAGS",
@@ -24,6 +24,8 @@ pub const DROPPED: [&str; 11] = [
     "NANORUST_CACHED_BACKEND_DIGEST",
     "NANORUST_CACHED_LINKER_KEY",
     "NANORUST_CACHED_LINKER_ID",
+    "NANORUST_DRIVER_RETRY",
+    "NANORUST_RETRY_LLVM_CRATES",
 ];
 pub const JOBS_MAX: usize = 64;
 

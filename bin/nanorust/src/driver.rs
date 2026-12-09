@@ -812,6 +812,7 @@ pub fn cargo(args: &[String]) -> i32 {
             prepared.command.env("NANORUST_UNITS_DIR", directory);
         }
     }
+    prepared.command.env("NANORUST_DRIVER_RETRY", "1");
     let (mut status, mut units) = match run_collecting(&mut prepared.command) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -826,6 +827,8 @@ pub fn cargo(args: &[String]) -> i32 {
         if status.success() || lto_fallback || seen_fallbacks.is_empty() {
             break;
         }
+        let retry_crates: Vec<&str> = seen_fallbacks.iter().map(String::as_str).collect();
+        prepared.command.env("NANORUST_RETRY_LLVM_CRATES", retry_crates.join(","));
         let _ = fs::remove_file(&prepared.log);
         (status, units) = match run_collecting(&mut prepared.command) {
             Ok(outcome) => outcome,
