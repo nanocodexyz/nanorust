@@ -504,7 +504,7 @@ pub fn run(args: &[String], llvm: bool, no_store: bool, jit: bool) -> Option<i32
     if pre.iter().any(|arg| {
         arg.starts_with("--message-format")
             || arg.starts_with("--target")
-            || matches!(arg.as_str(), "-h" | "--help" | "--no-run" | "-v" | "-vv" | "--verbose")
+            || matches!(arg.as_str(), "-h" | "--help" | "--no-run" | "--doc" | "-v" | "-vv" | "--verbose")
     }) {
         return None;
     }
