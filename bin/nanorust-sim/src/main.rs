@@ -890,10 +890,7 @@ fn main() -> ExitCode {
         return emit(&options, dir);
     }
     if let Some(corpus) = &options.export_corpus {
-        let plugin = options
-            .backend
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("target/release/librustc_codegen_nanorust.so"));
+        let plugin = options.backend.clone().unwrap_or_else(toolchain::default_plugin);
         let rustc = options.rustc.clone().unwrap_or_else(|| PathBuf::from("rustc"));
         return export::corpus(corpus, &options.corpus_root, &options.repos, &plugin, &rustc);
     }

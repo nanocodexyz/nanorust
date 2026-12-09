@@ -174,7 +174,7 @@ impl Toolchain {
             default.exists().then_some(default)
         });
         let nanorust = nanorust.or_else(|| {
-            let default = PathBuf::from("target/release/librustc_codegen_nanorust.so");
+            let default = default_plugin();
             default.exists().then(|| std::fs::canonicalize(&default).unwrap_or(default))
         });
         let sysroot = rustc.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
@@ -868,4 +868,8 @@ pub fn verify_jit_hotpatch(verbose: bool) -> Result<(), String> {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub fn verify_jit_hotpatch(_verbose: bool) -> Result<(), String> {
     Ok(())
+}
+
+pub fn default_plugin() -> PathBuf {
+    PathBuf::from(format!("target/release/librustc_codegen_nanorust{}", std::env::consts::DLL_SUFFIX))
 }
