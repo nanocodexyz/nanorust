@@ -47,17 +47,16 @@ mod partition;
 mod place;
 mod shims;
 mod simd;
+mod target_features;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
-use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
 use rustc_session::config::OutputFilenames;
 use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
-use rustc_span::{Symbol, sym};
-use rustc_target::spec::Arch;
+use rustc_span::sym;
 use std::any::Any;
 
 pub const UNSUPPORTED_PREFIX: &str = "nanorust: unsupported:";
@@ -108,19 +107,7 @@ impl CodegenBackend for NanorustBackend {
     }
 
     fn target_config(&self, sess: &EarlySession) -> TargetConfig {
-        let features = match sess.target.arch {
-            Arch::X86_64 => vec![Symbol::intern("x87"), Symbol::intern("fxsr"), Symbol::intern("sse"), sym::sse2],
-            Arch::AArch64 => vec![sym::neon, Symbol::intern("fp-armv8")],
-            _ => vec![],
-        };
-        TargetConfig {
-            internal_target_features: UnordSet::from_iter(features),
-            has_reliable_f16: false,
-            has_reliable_f16_math: false,
-            has_reliable_f16b: false,
-            has_reliable_f128: false,
-            has_reliable_f128_math: false,
-        }
+        target_features::target_config(sess)
     }
 
     fn target_cpu(&self, sess: &Session) -> String {

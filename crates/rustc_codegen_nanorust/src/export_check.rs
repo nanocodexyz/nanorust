@@ -371,7 +371,9 @@ impl<'tcx> Printer<'tcx> {
             };
             let _ = write!(out, "{kind}:{}", param.name);
             match param.kind {
-                ty::GenericParamDefKind::Type { has_default: true, .. } => {
+                ty::GenericParamDefKind::Type { has_default: true, .. }
+                    if tcx.def_kind(param.def_id) == rustc_hir::def::DefKind::TyParam =>
+                {
                     out.push('=');
                     self.ty(out, tcx.type_of(param.def_id).instantiate_identity().skip_normalization());
                 }

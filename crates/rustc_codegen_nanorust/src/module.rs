@@ -1447,8 +1447,8 @@ impl<'tcx> ModuleCx<'tcx> {
             |c| &mut c.static_muts,
             (def_id, alloc_mut),
             || {
-                let nested = matches!(self.tcx.def_kind(def_id), rustc_hir::def::DefKind::Static { nested: true, .. });
-                let freeze = nested
+                let plain_static = matches!(self.tcx.def_kind(def_id), rustc_hir::def::DefKind::Static { nested: false, .. });
+                let freeze = !plain_static
                     || self
                         .tcx
                         .type_of(def_id)

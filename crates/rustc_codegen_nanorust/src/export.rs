@@ -1013,43 +1013,30 @@ impl<'tcx> Cx<'tcx> {
                     self.flag(id, schema::DEF_INTRINSIC);
                 }
             }
-            DefKind::Const | DefKind::AssocConst | DefKind::Static { .. } | DefKind::TyAlias => {
+            DefKind::Const | DefKind::AssocConst | DefKind::Static { nested: false, .. } | DefKind::TyAlias => {
                 if !matches!(kind, DefKind::Static { .. }) {
                     let generics = self.generics(def);
                     self.b.set(S::DefGenerics, id, generics as u128);
                 }
-                let ty = tcx.type_of(def).instantiate_identity().skip_normalization();
-                let ty_id = self.ty(ty);
-                self.b.set(S::DefType, id, ty_id as u128);
-                let has_value = kind != DefKind::AssocConst || self.defaultness(def).0;
-                if matches!(kind, DefKind::Const | DefKind::AssocConst)
-                    && has_value
-                    && tcx.generics_of(def).count() == 0
-                    && let Ok(value) = tcx.const_eval_poly(def)
-                {
-                    let value = self.mir_const(rustc_middle::mir::Const::Val(value, ty));
-                    self.b.set(S::DefExtra, id, value as u128);
+                if def_has_type_of(tcx, def) {
+                    let ty = tcx.type_of(def).instantiate_identity().skip_normalization();
+                    let ty_id = self.ty(ty);
+                    self.b.set(S::DefType, id, ty_id as u128);
+                    let has_value = kind != DefKind::AssocConst || self.defaultness(def).0;
+                    if matches!(kind, DefKind::Const | DefKind::AssocConst)
+                        && has_value
+                        && tcx.generics_of(def).count() == 0
+                        && let Ok(value) = tcx.const_eval_poly(def)
+                    {
+                        let value = self.mir_const(rustc_middle::mir::Const::Val(value, ty));
+                        self.b.set(S::DefExtra, id, value as u128);
+                    }
                 }
             }
             DefKind::AssocTy | DefKind::OpaqueTy => {
                 let generics = self.generics(def);
                 self.b.set(S::DefGenerics, id, generics as u128);
-                let has_type = if kind == DefKind::OpaqueTy {
-                    match tcx.opaque_ty_origin(def) {
-                        rustc_hir::OpaqueTyOrigin::FnReturn {
-                            parent,
-                            in_trait_or_impl: Some(rustc_hir::RpitContext::Trait),
-                        }
-                        | rustc_hir::OpaqueTyOrigin::AsyncFn {
-                            parent,
-                            in_trait_or_impl: Some(rustc_hir::RpitContext::Trait),
-                        } => tcx.defaultness(parent).has_value(),
-                        _ => true,
-                    }
-                } else {
-                    self.defaultness(def).0
-                };
-                if has_type {
+                if def_has_type_of(tcx, def) {
                     let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
                     self.b.set(S::DefType, id, ty as u128);
                 }
@@ -1386,7 +1373,7 @@ impl<'tcx> Cx<'tcx> {
             let name = self.b.str(param.name.as_str());
             let param_def = self.def(param.def_id);
             let default = match param.kind {
-                ty::GenericParamDefKind::Type { has_default: true, .. } => tagged(
+                ty::GenericParamDefKind::Type { has_default: true, .. } if tcx.def_kind(param.def_id) == DefKind::TyParam => tagged(
                     TAG_TY,
                     self.ty(tcx.type_of(param.def_id).instantiate_identity().skip_normalization()),
                 ),
@@ -1478,6 +1465,7 @@ impl<'tcx> Cx<'tcx> {
             for field in &variant.fields {
                 let field_def = self.def(field.did);
                 let field_name = self.b.str(field.name.as_str());
+                assert!(tcx.def_kind(field.did) == DefKind::Field);
                 let ty = self.ty(tcx.type_of(field.did).instantiate_identity().skip_normalization());
                 let public = field.vis.is_public() as u8;
                 fields.push((field_def, field_name, ty, public));
@@ -1632,7 +1620,9 @@ impl<'tcx> Cx<'tcx> {
 
     fn impl_row(&mut self, def: DefId) -> u32 {
         let tcx = self.tcx;
-        let self_ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
+        assert!(matches!(tcx.def_kind(def), DefKind::Impl { .. }));
+        let raw_self = tcx.type_of(def).instantiate_identity().skip_normalization();
+        let self_ty = self.ty(raw_self);
         let mut flags = 0;
         let (trait_def, trait_list) = match tcx.impl_opt_trait_ref(def) {
             Some(trait_ref) => {
@@ -1648,7 +1638,7 @@ impl<'tcx> Cx<'tcx> {
         if trait_def != NONE && tcx.defaultness(def).is_default() {
             flags |= schema::IMPL_DEFAULT;
         }
-        let simple = self.simple(tcx.type_of(def).instantiate_identity().skip_normalization());
+        let simple = self.simple(raw_self);
         let rows = self.assoc_rows(def);
         let id = self.b.rows(S::ImplDef);
         let impl_id = self.def(def);
@@ -1992,7 +1982,7 @@ impl<'tcx> Cx<'tcx> {
                     | DefKind::TyAlias
                     | DefKind::Const
                     | DefKind::AssocConst
-                    | DefKind::Static { .. }
+                    | DefKind::Static { nested: false, .. }
                     | DefKind::Impl { .. }
                     | DefKind::Fn
                     | DefKind::AssocFn
@@ -2009,8 +1999,11 @@ impl<'tcx> Cx<'tcx> {
                 | DefKind::TyAlias
                 | DefKind::Const
                 | DefKind::AssocConst
-                | DefKind::Static { .. }
+                | DefKind::Static { nested: false, .. }
                 | DefKind::Impl { .. } => {
+                    if !def_has_type_of(tcx, def) {
+                        continue;
+                    }
                     let raw = tcx.type_of(def).instantiate_identity();
                     let ty = tcx
                         .try_normalize_erasing_regions(typing_env, raw)
@@ -2247,6 +2240,41 @@ impl<'tcx> Cx<'tcx> {
             );
         }
         let _ = typing_env;
+    }
+}
+
+fn def_has_type_of(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    match tcx.def_kind(def) {
+        DefKind::Struct
+        | DefKind::Union
+        | DefKind::Enum
+        | DefKind::Variant
+        | DefKind::Ctor(..)
+        | DefKind::Field
+        | DefKind::Fn
+        | DefKind::Const
+        | DefKind::Static { nested: false, .. }
+        | DefKind::TyAlias
+        | DefKind::ForeignTy
+        | DefKind::Impl { .. }
+        | DefKind::AssocFn
+        | DefKind::AssocConst => true,
+        DefKind::AssocTy => match tcx.associated_item(def).container {
+            ty::AssocContainer::InherentImpl | ty::AssocContainer::TraitImpl(_) => true,
+            ty::AssocContainer::Trait => tcx.defaultness(def).has_value(),
+        },
+        DefKind::OpaqueTy => match tcx.opaque_ty_origin(def) {
+            rustc_hir::OpaqueTyOrigin::FnReturn {
+                parent,
+                in_trait_or_impl: Some(rustc_hir::RpitContext::Trait),
+            }
+            | rustc_hir::OpaqueTyOrigin::AsyncFn {
+                parent,
+                in_trait_or_impl: Some(rustc_hir::RpitContext::Trait),
+            } => tcx.defaultness(parent).has_value(),
+            _ => true,
+        },
+        _ => false,
     }
 }
 
