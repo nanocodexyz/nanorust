@@ -538,6 +538,9 @@ struct VecLoopPlan {
     iv_ty: Type,
     limit: Value,
     is_ne: bool,
+    post_test: bool,
+    iv_next: Value,
+    acc_next: Value,
     addr: VecAddr,
     load_offset: i32,
     kind: VecKind,
@@ -612,14 +615,19 @@ fn unwrap_zext_iv(body: &Body, val: Value, iv: Value) -> bool {
     if val == iv {
         return true;
     }
-    matches!(
-        def_data(body, val),
+    match def_data(body, val) {
         Some(InstData::Cast {
             op: nanorust_ir::CastOp::Zext,
             arg,
             ..
-        }) if arg == iv
-    )
+        }) => arg == iv,
+        Some(InstData::Cast {
+            op: nanorust_ir::CastOp::Bitcast,
+            arg,
+            ..
+        }) => body.value_type(arg) == Type::I64 && unwrap_zext_iv(body, arg, iv),
+        _ => false,
+    }
 }
 
 fn match_scaled_iv(body: &Body, val: Value, iv: Value, elem_bytes: u32) -> bool {
@@ -862,7 +870,7 @@ fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
         &[Type::I8],
     );
     let c_any = body.inst_results(c_any)[0];
-    let guard_else = if plan.is_ne {
+    let guard_else = if plan.is_ne || plan.post_test {
         body.make_block_call(plan.header, &guard_params)
     } else {
         let subst: Vec<Value> = exit_args
@@ -1053,7 +1061,41 @@ fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
             tail_args[plan.iv_index] = r_iv;
             tail_args[plan.acc_index] = s_acc;
             let to_tail = body.make_block_call(plan.header, &tail_args);
-            body.append_inst(reduce_blk, InstData::Jump { dest: to_tail }, &[]);
+            if plan.post_test {
+                let c_done = body.append_inst(
+                    reduce_blk,
+                    InstData::Icmp {
+                        cond: IntCC::Uge,
+                        args: [r_iv, plan.limit],
+                    },
+                    &[Type::I8],
+                );
+                let c_done = body.inst_results(c_done)[0];
+                let subst: Vec<Value> = exit_args
+                    .iter()
+                    .map(|&v| {
+                        if v == plan.acc_next {
+                            s_acc
+                        } else if v == plan.iv_next {
+                            r_iv
+                        } else {
+                            v
+                        }
+                    })
+                    .collect();
+                let to_exit = body.make_block_call(exit_block, &subst);
+                body.append_inst(
+                    reduce_blk,
+                    InstData::Brif {
+                        cond: c_done,
+                        then_dest: to_exit,
+                        else_dest: to_tail,
+                    },
+                    &[],
+                );
+            } else {
+                body.append_inst(reduce_blk, InstData::Jump { dest: to_tail }, &[]);
+            }
             crate::util::set_call(body, plan.entry_call, guard, &init_args);
             body.layout.insert(at, reduce_blk);
             body.layout.insert(at, vloop);
@@ -1164,23 +1206,79 @@ fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
             );
             let c_more = body.inst_results(c_more)[0];
             let back = body.make_block_call(vloop, &[v_iv_next, v_acc_next]);
-            let mut tail_args = [v_iv_next; 2];
-            tail_args[plan.iv_index] = v_iv_next;
-            tail_args[plan.acc_index] = v_acc_next;
-            let to_tail = body.make_block_call(plan.header, &tail_args);
-            body.append_inst(
-                vloop,
-                InstData::Brif {
-                    cond: c_more,
-                    then_dest: back,
-                    else_dest: to_tail,
-                },
-                &[],
-            );
-            crate::util::set_call(body, plan.entry_call, guard, &init_args);
-            body.layout.insert(at, vloop);
-            body.layout.insert(at, check_v);
-            body.layout.insert(at, guard);
+            if plan.post_test {
+                let after_blk = body.make_block();
+                let a_iv = body.append_block_param(after_blk, plan.iv_ty);
+                let a_acc = body.append_block_param(after_blk, acc_ty);
+                let to_after = body.make_block_call(after_blk, &[v_iv_next, v_acc_next]);
+                body.append_inst(
+                    vloop,
+                    InstData::Brif {
+                        cond: c_more,
+                        then_dest: back,
+                        else_dest: to_after,
+                    },
+                    &[],
+                );
+                let c_done = body.append_inst(
+                    after_blk,
+                    InstData::Icmp {
+                        cond: IntCC::Uge,
+                        args: [a_iv, plan.limit],
+                    },
+                    &[Type::I8],
+                );
+                let c_done = body.inst_results(c_done)[0];
+                let subst: Vec<Value> = exit_args
+                    .iter()
+                    .map(|&v| {
+                        if v == plan.acc_next {
+                            a_acc
+                        } else if v == plan.iv_next {
+                            a_iv
+                        } else {
+                            v
+                        }
+                    })
+                    .collect();
+                let to_exit = body.make_block_call(exit_block, &subst);
+                let mut tail_args = [a_iv; 2];
+                tail_args[plan.iv_index] = a_iv;
+                tail_args[plan.acc_index] = a_acc;
+                let to_tail = body.make_block_call(plan.header, &tail_args);
+                body.append_inst(
+                    after_blk,
+                    InstData::Brif {
+                        cond: c_done,
+                        then_dest: to_exit,
+                        else_dest: to_tail,
+                    },
+                    &[],
+                );
+                crate::util::set_call(body, plan.entry_call, guard, &init_args);
+                body.layout.insert(at, after_blk);
+                body.layout.insert(at, vloop);
+                body.layout.insert(at, check_v);
+                body.layout.insert(at, guard);
+            } else {
+                let mut tail_args = [v_iv_next; 2];
+                tail_args[plan.iv_index] = v_iv_next;
+                tail_args[plan.acc_index] = v_acc_next;
+                let to_tail = body.make_block_call(plan.header, &tail_args);
+                body.append_inst(
+                    vloop,
+                    InstData::Brif {
+                        cond: c_more,
+                        then_dest: back,
+                        else_dest: to_tail,
+                    },
+                    &[],
+                );
+                crate::util::set_call(body, plan.entry_call, guard, &init_args);
+                body.layout.insert(at, vloop);
+                body.layout.insert(at, check_v);
+                body.layout.insert(at, guard);
+            }
         }
     }
 }
@@ -1226,10 +1324,11 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         } else {
             continue;
         };
-        if pre == header || pre == latch || latch == header {
+        if pre == header || pre == latch {
             continue;
         }
-        if cfg.preds(latch).len() != 1 || cfg.preds(latch)[0] != header {
+        let post_test = latch == header;
+        if !post_test && (cfg.preds(latch).len() != 1 || cfg.preds(latch)[0] != header) {
             continue;
         }
         let Some(pre_term) = body.terminator(pre) else {
@@ -1249,15 +1348,6 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         let (Some(entry_call), 1) = (entry_call, entry_count) else {
             continue;
         };
-        let Some(latch_term) = body.terminator(latch) else {
-            continue;
-        };
-        let InstData::Jump { dest: latch_dest } = body.insts[latch_term.index()] else {
-            continue;
-        };
-        if body.block_call(latch_dest).block != header {
-            continue;
-        }
         let Some(hdr_term) = body.terminator(header) else {
             continue;
         };
@@ -1269,45 +1359,93 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         else {
             continue;
         };
-        let (enter_on_true, exit_call) = if body.block_call(then_dest).block == latch && body.block_call(else_dest).block != latch {
-            (true, else_dest)
-        } else if body.block_call(else_dest).block == latch && body.block_call(then_dest).block != latch {
-            (false, then_dest)
+        let (enter_on_true, exit_call, latch_dest) = if post_test {
+            if body.block_call(then_dest).block == header && body.block_call(else_dest).block != header {
+                (true, else_dest, then_dest)
+            } else if body.block_call(else_dest).block == header && body.block_call(then_dest).block != header {
+                (false, then_dest, else_dest)
+            } else {
+                continue;
+            }
         } else {
-            continue;
+            let Some(latch_term) = body.terminator(latch) else {
+                continue;
+            };
+            let InstData::Jump { dest: back } = body.insts[latch_term.index()] else {
+                continue;
+            };
+            if body.block_call(back).block != header {
+                continue;
+            }
+            if body.block_call(then_dest).block == latch && body.block_call(else_dest).block != latch {
+                (true, else_dest, back)
+            } else if body.block_call(else_dest).block == latch && body.block_call(then_dest).block != latch {
+                (false, then_dest, back)
+            } else {
+                continue;
+            }
         };
         let exit_block = body.block_call(exit_call).block;
         if exit_block == header || exit_block == latch {
             continue;
         }
-        let hdr_insts = &body.blocks[header.index()].insts;
-        if !hdr_insts[..hdr_insts.len() - 1]
-            .iter()
-            .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
-        {
+        let latch_args = body.block_call_args(latch_dest);
+        if latch_args.len() != 2 {
             continue;
+        }
+        if !post_test {
+            let hdr_insts = &body.blocks[header.index()].insts;
+            if !hdr_insts[..hdr_insts.len() - 1]
+                .iter()
+                .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
+            {
+                continue;
+            }
         }
         let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
             continue;
         };
         let enter_cc = if enter_on_true { cc } else { invert_vec_cc(cc) };
-        let (iv, limit, is_ne) = match enter_cc {
-            IntCC::Ult => (args[0], args[1], false),
-            IntCC::Ugt => (args[1], args[0], false),
-            IntCC::Ne => {
-                if hdr_params.contains(&args[0]) {
-                    (args[0], args[1], true)
-                } else if hdr_params.contains(&args[1]) {
-                    (args[1], args[0], true)
-                } else {
-                    continue;
+        let (iv_index, limit, is_ne) = if post_test {
+            let (cmp_iv_next, limit, is_ne) = match enter_cc {
+                IntCC::Ult => (args[0], args[1], false),
+                IntCC::Ugt => (args[1], args[0], false),
+                IntCC::Ne => {
+                    if latch_args.contains(&args[0]) {
+                        (args[0], args[1], true)
+                    } else if latch_args.contains(&args[1]) {
+                        (args[1], args[0], true)
+                    } else {
+                        continue;
+                    }
                 }
-            }
-            _ => continue,
+                _ => continue,
+            };
+            let Some(idx) = latch_args.iter().position(|&v| v == cmp_iv_next) else {
+                continue;
+            };
+            (idx, limit, is_ne)
+        } else {
+            let (iv, limit, is_ne) = match enter_cc {
+                IntCC::Ult => (args[0], args[1], false),
+                IntCC::Ugt => (args[1], args[0], false),
+                IntCC::Ne => {
+                    if hdr_params.contains(&args[0]) {
+                        (args[0], args[1], true)
+                    } else if hdr_params.contains(&args[1]) {
+                        (args[1], args[0], true)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let Some(idx) = hdr_params.iter().position(|&p| p == iv) else {
+                continue;
+            };
+            (idx, limit, is_ne)
         };
-        let Some(iv_index) = hdr_params.iter().position(|&p| p == iv) else {
-            continue;
-        };
+        let iv = hdr_params[iv_index];
         let acc_index = 1 - iv_index;
         let acc = hdr_params[acc_index];
         let iv_ty = body.value_type(iv);
@@ -1321,11 +1459,9 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         if limit_blk != u32::MAX && !cfg.dominates(Block(limit_blk), header) {
             continue;
         }
-        let latch_args = body.block_call_args(latch_dest);
-        if latch_args.len() != 2 {
-            continue;
-        }
-        let step = match def_data(body, latch_args[iv_index]) {
+        let iv_next = latch_args[iv_index];
+        let acc_next = latch_args[acc_index];
+        let step = match def_data(body, iv_next) {
             Some(InstData::Binary {
                 op: BinaryOp::Iadd,
                 args: [a, b],
@@ -1372,21 +1508,33 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         if !body_ok {
             continue;
         }
-        let mut hdr_inst_res_used = false;
-        for &inst in latch_insts {
-            body.for_each_arg(inst, |v| {
+        if post_test {
+            let mut bad_exit_arg = false;
+            for &v in body.block_call_args(exit_call) {
+                if defined_in.get(v.index()).copied() == Some(header.0) && v != acc_next && v != iv_next {
+                    bad_exit_arg = true;
+                }
+            }
+            if bad_exit_arg {
+                continue;
+            }
+        } else {
+            let mut hdr_inst_res_used = false;
+            for &inst in latch_insts {
+                body.for_each_arg(inst, |v| {
+                    if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
+                        hdr_inst_res_used = true;
+                    }
+                });
+            }
+            for &v in body.block_call_args(exit_call) {
                 if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
                     hdr_inst_res_used = true;
                 }
-            });
-        }
-        for &v in body.block_call_args(exit_call) {
-            if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
-                hdr_inst_res_used = true;
             }
-        }
-        if hdr_inst_res_used {
-            continue;
+            if hdr_inst_res_used {
+                continue;
+            }
         }
         let mut escapes = false;
         for &other in &body.layout {
@@ -1409,7 +1557,6 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             continue;
         };
         let loaded = body.inst_results(load_inst)[0];
-        let acc_next = latch_args[acc_index];
         let acc_ty = body.value_type(acc);
         let kind = if acc_ty == elem_ty
             && let Some(lanes) = lanes_for_int(elem_ty)
@@ -1448,6 +1595,9 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             iv_ty,
             limit,
             is_ne,
+            post_test,
+            iv_next,
+            acc_next,
             addr: vec_addr,
             load_offset,
             kind,

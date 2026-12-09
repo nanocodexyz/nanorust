@@ -152,6 +152,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     }
     check_sroa_alias_bounds(seed, stats)?;
     check_loop_unroll_vector_thread(seed, stats)?;
+    check_idiom_opts(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -449,6 +450,133 @@ block5:
         }
     }
     compare(seed, "loop-unroll-vector-thread", &module, &optimized, &calls, &expected)?;
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+fn check_idiom_opts(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let mut big_body = String::from(
+        "block0(v0: i64, v1: i64):
+    v2 = iconst.i64 3
+",
+    );
+    let mut prev = String::from("v0");
+    let mut vid = 3u32;
+    for _ in 0..160 {
+        let a = format!("v{vid}");
+        vid += 1;
+        let b = format!("v{vid}");
+        vid += 1;
+        big_body.push_str(&format!(
+            "    {a} = imul.i64 {prev}, v2
+    {b} = bxor.i64 {a}, v1
+"
+        ));
+        prev = b;
+    }
+    big_body.push_str(&format!(
+        "    return {prev}
+"
+    ));
+    let text = format!(
+        r#"func f0 "cold_path" local default c () -> () cold {{
+block0:
+    return
+}}
+func f1 "big_always" local default c (i64, i64) -> (i64) inline_always {{
+{big_body}}}
+func f2 "fill_and_sum" export default c (i64, i8) -> (i64) {{
+    ss0 = slot 128 align 8
+block0(v0: i64, v1: i8):
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.i64 127
+    v4 = band.i64 v0, v3
+    v5 = iconst.i64 0
+    v6 = iconst.i64 1
+    jump block1(v5)
+block1(v7: i64):
+    v8 = icmp ugt v4, v7
+    brif v8, block2, block3
+block2:
+    v9 = bitcast.ptr v7
+    v10 = iadd.ptr v2, v9
+    store v1, [v10 + 0] align 1
+    v11 = iadd.i64 v7, v6
+    jump block1(v11)
+block3:
+    v12 = iconst.i64 0
+    v13 = icmp eq v4, v12
+    brif v13, block4, block5
+block4:
+    call f0()
+    v14 = call f1(v0, v4)
+    return v14
+block5:
+    v15 = iconst.i64 3
+    v16 = ushr.i64 v4, v15
+    v17 = icmp eq v16, v12
+    brif v17, block8(v12), block6
+block6:
+    v18 = iconst.ptr 3
+    jump block7(v12, v12)
+block7(v19: i64, v20: i64):
+    v21 = bitcast.ptr v20
+    v22 = ishl.ptr v21, v18
+    v23 = iadd.ptr v2, v22
+    v24 = load.i64 [v23 + 0] align 8
+    v25 = iadd.i64 v19, v24
+    v26 = iadd.i64 v20, v6
+    v27 = icmp eq v26, v16
+    brif v27, block8(v25), block7(v25, v26)
+block8(v28: i64):
+    v29 = call f1(v28, v4)
+    return v29
+}}
+"#
+    );
+    let module = parse_module(&text).expect("valid idiom opt module");
+    verify_module(&module).expect("idiom opt module verifies");
+    let fill_byte = (seed & 0xff) as u128;
+    let calls = vec![
+        ("fill_and_sum".to_string(), vec![0, fill_byte]),
+        ("fill_and_sum".to_string(), vec![8, fill_byte]),
+        ("fill_and_sum".to_string(), vec![24, fill_byte]),
+        ("fill_and_sum".to_string(), vec![32, fill_byte]),
+        ("fill_and_sum".to_string(), vec![72, fill_byte]),
+    ];
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation("IdiomOptTrap", seed, "idiom opt stress trapped".to_string(), &module));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "idiom-opts", &module, &optimized, &calls, &expected)?;
+    let entry = optimized.funcs[2].body.as_ref().expect("entry body");
+    let mut saw_memset = false;
+    let mut saw_vadd = false;
+    let mut saw_call = false;
+    for &block in &entry.layout {
+        for &inst in &entry.blocks[block.index()].insts {
+            match entry.insts[inst.index()] {
+                InstData::Memset { .. } => saw_memset = true,
+                InstData::Vector {
+                    op: nanorust_ir::VectorOp::Add,
+                    lanes: nanorust_ir::Lanes::I64x2,
+                    ..
+                } => saw_vadd = true,
+                InstData::Call { .. } => saw_call = true,
+                _ => {}
+            }
+        }
+    }
+    if !saw_memset || !saw_vadd || saw_call {
+        return Err(violation(
+            "IdiomOptMissingTransform",
+            seed,
+            format!("expected memset={saw_memset}, vadd={saw_vadd}, no_call={}", !saw_call),
+            &optimized,
+        ));
+    }
     stats.ir_calls += expected.len() as u64;
     Ok(())
 }

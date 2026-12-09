@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub const INLINE_COST_MAX: u32 = 60;
 pub const INLINE_HINT_COST_MAX: u32 = 88;
-pub const INLINE_ALWAYS_COST_MAX: u32 = 260;
+pub const INLINE_ALWAYS_COST_MAX: u32 = 4_000;
 pub const INLINE_SITE_COST_FACTOR: u32 = 2;
 pub const INLINE_SLOT_ARG_BONUS: u32 = 16;
 pub const INLINE_CONST_ARG_BONUS: u32 = 8;
@@ -25,6 +25,7 @@ pub const INLINE_SCC_SITES_MAX: usize = 4;
 pub const INLINE_COLD_INSTS_MAX: usize = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
 pub const CALLER_INSTS_MAX: usize = 3_000;
+pub const CALLER_ALWAYS_INSTS_MAX: usize = 10_000;
 pub const CALLER_GROWTH_FACTOR: usize = 3;
 pub const CALLER_GROWTH_SLACK: usize = 500;
 
@@ -1351,7 +1352,12 @@ fn inline_into(
             }
             let callee_body = source.body(callee).expect("inlinable callee has a body");
             let added = crate::util::placed_insts(callee_body);
-            if size + added > budget {
+            let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always {
+                CALLER_ALWAYS_INSTS_MAX
+            } else {
+                budget
+            };
+            if size + added > cap {
                 position += 1;
                 continue;
             }
@@ -1458,11 +1464,6 @@ fn should_inline(
     if callee_function.target_features & !caller_function.target_features != 0 || callee_function.inline == nanorust_ir::InlineHint::Never {
         return false;
     }
-    if (callee_function.cold || crate::cfgopt::is_cold_symbol(&callee_function.name))
-        && callee_function.inline != nanorust_ir::InlineHint::Always
-    {
-        return false;
-    }
     if callee_function.inline != nanorust_ir::InlineHint::Always && is_diverging(callee_body) {
         return false;
     }
@@ -1470,7 +1471,13 @@ fn should_inline(
         return false;
     }
     let total_insts = crate::util::placed_insts(callee_body);
-    if cold {
+    if (callee_function.cold || crate::cfgopt::is_cold_symbol(&callee_function.name))
+        && callee_function.inline != nanorust_ir::InlineHint::Always
+        && (total_insts > INLINE_COLD_INSTS_MAX || has_any_call(callee_body))
+    {
+        return false;
+    }
+    if cold && callee_function.inline != nanorust_ir::InlineHint::Always {
         return total_insts <= INLINE_COLD_INSTS_MAX && !has_any_call(callee_body);
     }
     let raw_cost = source.cost(callee);

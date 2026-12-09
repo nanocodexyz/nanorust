@@ -1,0 +1,28 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "sum_u64"
+; CHECK: load.v128
+; CHECK: vadd.i64x2
+; CHECK: extract_lane.i64x2
+func f0 "sum_u64" export default c (ptr, i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v1, v2
+    brif v3, block3(v2), block1
+block1:
+    v4 = iconst.ptr 3
+    v5 = iconst.i64 1
+    jump block2(v2, v2)
+block2(v6: i64, v7: i64):
+    v8 = bitcast.ptr v7
+    v9 = ishl.ptr v8, v4
+    v10 = iadd.ptr v0, v9
+    v11 = load.i64 [v10 + 0] align 8
+    v12 = iadd.i64 v6, v11
+    v13 = iadd.i64 v7, v5
+    v14 = icmp eq v13, v1
+    brif v14, block3(v12), block2(v12, v13)
+block3(v15: i64):
+    return v15
+}

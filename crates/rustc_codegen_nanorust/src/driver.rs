@@ -1551,11 +1551,16 @@ pub(crate) fn merge_for_lto(
     }
     let foreign = upstream.without_ir.iter().any(|path| !crate::lto::in_sysroot(path));
     let pruned = merged_upstream && !foreign && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0");
+    let exported: std::collections::BTreeSet<&str> = if pruned {
+        exported_symbols_for_lto.iter().map(String::as_str).collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let mut roots: Vec<String> = Vec::new();
     if pruned {
         let start = std::time::Instant::now();
-        let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
         let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
-        let mut roots: Vec<String> = precompiled
+        roots = precompiled
             .iter()
             .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
             .map(|(name, _)| name.clone())
@@ -1583,6 +1588,33 @@ pub(crate) fn merge_for_lto(
             ),
             start,
         );
+    }
+    if merged_upstream && opt == OptLevel::Speed {
+        let start = std::time::Instant::now();
+        let insts = if components() { instructions(&linked) } else { 0 };
+        if crate::lower::verify_ir_enabled() {
+            nanorust_backend::optimize_module_threads(&mut linked, opt, threads).map_err(|error| error.to_string())?;
+        } else {
+            nanorust_backend::optimize_module_unchecked(&mut linked, opt, threads, &mut || {});
+        }
+        timing(&format!("optimize linked modules ({} functions)", linked.funcs.len()), start);
+        component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
+        if pruned {
+            let start = std::time::Instant::now();
+            let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
+            let insts = if components() { instructions(&linked) } else { 0 };
+            let stats = nanorust_ir::internalize_and_prune(&mut linked, &keep, &roots);
+            component("lto-prune", start, insts * BOUND_NS_PER_INST_LINK);
+            timing(
+                &format!(
+                    "prune after opt: {} functions and {} data removed, {} functions left",
+                    stats.removed_funcs,
+                    stats.removed_datas,
+                    linked.funcs.len()
+                ),
+                start,
+            );
+        }
     }
     Ok(NanoModule {
         module: linked,

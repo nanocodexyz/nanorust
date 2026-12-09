@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const IMAGE_DIRECTORY: &str = "lto";
-pub const IMAGE_SCHEMA: &[u8] = b"nanorust-lto-image-1";
+pub const IMAGE_SCHEMA: &[u8] = b"nanorust-lto-image-2";
 pub const BOUND_NS_PER_IMAGE_BYTE_DIVISOR: u64 = 10;
 pub const BOUND_NS_PER_FUNCTION_INCREMENTAL: u64 = 50;
 
@@ -174,12 +174,20 @@ pub fn fat_lto(
         }
     }
     if units.is_empty() || foreign || !upstream_aligns.is_empty() {
+        let merged_upstream = !units.is_empty();
         let mut precompiled = own_precompiled;
         precompiled.extend(upstream_precompiled);
         let mut ir = Vec::with_capacity(1 + units.len());
         ir.push(own);
         ir.extend(units);
-        let linked = nanorust_ir::link_modules_owned(ir).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
+        let mut linked = nanorust_ir::link_modules_owned(ir).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
+        if merged_upstream && opt == nanorust_backend::OptLevel::Speed {
+            if crate::lower::verify_ir_enabled() {
+                nanorust_backend::optimize_module_threads(&mut linked, opt, threads).map_err(|error| error.to_string())?;
+            } else {
+                nanorust_backend::optimize_module_unchecked(&mut linked, opt, threads, &mut || {});
+            }
+        }
         return Ok(Output::Module(Box::new(NanoModule {
             module: linked,
             target,
@@ -201,9 +209,18 @@ pub fn fat_lto(
         })));
     }
     let start = Instant::now();
-    let upstream_module =
+    let mut upstream_module =
         nanorust_ir::link_modules_owned(units).map_err(|error| format!("nanorust: linking upstream modules for -C lto: {error}"))?;
     timing(&format!("link {} upstream functions", upstream_module.funcs.len()), start);
+    if opt == nanorust_backend::OptLevel::Speed {
+        let opt_start = Instant::now();
+        if crate::lower::verify_ir_enabled() {
+            nanorust_backend::optimize_module_threads(&mut upstream_module, opt, threads).map_err(|error| error.to_string())?;
+        } else {
+            nanorust_backend::optimize_module_unchecked(&mut upstream_module, opt, threads, &mut || {});
+        }
+        timing(&format!("optimize {} upstream functions", upstream_module.funcs.len()), opt_start);
+    }
     component("lto-link", start, 0);
     let start = Instant::now();
     let image = summarize(&upstream_module, &context, &upstream_precompiled, &crate::lto::always_kept, threads);

@@ -404,6 +404,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         }
     }
     check_cross_cgu_icf_spec(seed)?;
+    check_cross_cgu_cold_and_always(seed)?;
     check_archive_icf_linker_gc(seed)?;
     check_multicrate_rlib_live_patch(seed)?;
     Ok(())
@@ -813,6 +814,111 @@ block0(v0: i64, v1: i64):
                 v1_bytes.len()
             ),
             &app,
+        ));
+    }
+    Ok(())
+}
+
+fn check_cross_cgu_cold_and_always(seed: u64) -> Result<(), Violation> {
+    let k = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1) as i64;
+    let mut big_body = format!(
+        "block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k}
+"
+    );
+    let mut prev = String::from("v0");
+    let mut vid = 3u32;
+    for _ in 0..160 {
+        let a = format!("v{vid}");
+        vid += 1;
+        let b = format!("v{vid}");
+        vid += 1;
+        big_body.push_str(&format!(
+            "    {a} = imul.i64 {prev}, v2
+    {b} = bxor.i64 {a}, v1
+"
+        ));
+        prev = b;
+    }
+    big_body.push_str(&format!(
+        "    return {prev}
+"
+    ));
+    let upstream_text = format!(
+        r#"func f0 "cold_path" export default c () -> () cold {{
+block0:
+    return
+}}
+func f1 "big_always" export default c (i64, i64) -> (i64) inline_always {{
+{big_body}}}
+"#
+    );
+    let own_text = r#"func f0 "cold_path" import default c () -> () cold
+func f1 "big_always" import default c (i64, i64) -> (i64) inline_always
+func f2 "own_cold_always" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+block1:
+    call f0()
+    return v1
+block2:
+    v4 = call f1(v0, v1)
+    return v4
+}
+"#;
+    let upstream = nanorust_ir::parse_module(&upstream_text).expect("valid upstream cold/always");
+    let own = nanorust_ir::parse_module(own_text).expect("valid own cold/always");
+    let exported: BTreeSet<&str> = BTreeSet::from(["own_cold_always"]);
+    let always = |_name: &str| false;
+    let keep = |name: &str| exported.contains(name);
+    let none = BTreeMap::new();
+    let context = KeyContext {
+        target: Target::X86_64Linux,
+        opt: OptLevel::Speed,
+        salt: [seed as u8 ^ 0x5a; SALT_BYTES],
+    };
+    let image = summarize(&upstream, &context, &none, &always, THREADS);
+    let decoded = decode_image(&encode_image(&image, 2, THREADS), THREADS)
+        .map_err(|error| violation("LtoColdAlwaysDecode", seed, error, &upstream))?;
+    let store = MemoryStore::default();
+    let (ref_bytes, _) = reference_link_and_generate(ReferenceInput {
+        upstream: upstream.clone(),
+        upstream_precompiled: &none,
+        own: own.clone(),
+        own_precompiled: &none,
+        keep: &keep,
+        context: &context,
+        store: &store,
+        threads: THREADS,
+        identities: true,
+    })
+    .map_err(|error| violation("LtoColdAlwaysRef", seed, format!("{error}"), &own))?;
+    let (fast_bytes, _) = link_and_generate(&LtoInput {
+        image: &decoded,
+        own: &own,
+        own_precompiled: &none,
+        exported: &exported,
+        always_kept: &always,
+        context: &context,
+        store: &store,
+        threads: THREADS,
+        identities: true,
+        pack: None,
+        upstream: Some(&upstream),
+    })
+    .map_err(|error| violation("LtoColdAlwaysFast", seed, format!("{error}"), &own))?;
+    if fast_bytes != ref_bytes {
+        return Err(violation(
+            "LtoColdAlwaysMismatch",
+            seed,
+            format!(
+                "cold/always LTO object ({} bytes) differs from reference ({} bytes)",
+                fast_bytes.len(),
+                ref_bytes.len()
+            ),
+            &own,
         ));
     }
     Ok(())

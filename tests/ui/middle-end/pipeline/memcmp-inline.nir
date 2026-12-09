@@ -1,0 +1,48 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f1 "eq32"
+; CHECK-NOT: call f0
+; CHECK: load.i64
+; CHECK: bxor.i64
+; CHECK: bor.i64
+; CHECK: icmp eq
+; CHECK: return
+func f0 "memcmp" import default c (ptr, ptr, ptr) -> (i32)
+
+func f1 "eq32" export default c (ptr, ptr) -> (i8) {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.ptr 32
+    v3 = call f0(v0, v1, v2)
+    v4 = iconst.i32 0
+    v5 = icmp eq v3, v4
+    return v5
+}
+
+; CHECK-LABEL: func f2 "eq17"
+; CHECK-NOT: call f0
+; CHECK: load.i64
+; CHECK: load.i8
+; CHECK: bxor.i8
+; CHECK: zext.i64
+; CHECK: bor.i64
+; CHECK: icmp ne
+; CHECK: return
+func f2 "eq17" export default c (ptr, ptr) -> (i8) {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.ptr 17
+    v3 = call f0(v0, v1, v2)
+    v4 = iconst.i32 0
+    v5 = icmp ne v3, v4
+    return v5
+}
+
+; CHECK-LABEL: func f3 "cmp32_order"
+; CHECK: call f0
+; CHECK: return
+func f3 "cmp32_order" export default c (ptr, ptr) -> (i32) {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.ptr 32
+    v3 = call f0(v0, v1, v2)
+    return v3
+}

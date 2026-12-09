@@ -11,6 +11,7 @@ mod gvn;
 mod inline;
 mod ipcp;
 mod licm;
+mod memcmp;
 mod sroa;
 mod unroll;
 mod util;
@@ -292,6 +293,10 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
+    if memcmp::run(module, body) {
+        dirty = true;
+        step(module, body, Pass::Fold, observer, noalias);
+    }
     dirty |= dse::run(module, body, noalias, nounwind);
     let dce1 = step(module, body, Pass::Dce, observer, noalias);
     dirty |= dce1;
@@ -402,6 +407,9 @@ fn late(
         return;
     }
     let mut changed = step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+    if has_cycle(body) {
+        changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
+    }
     for _ in 0..3 {
         if !has_cycle(body) || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
             break;

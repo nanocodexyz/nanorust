@@ -1,0 +1,23 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "fill_bytes"
+; CHECK: memset
+; CHECK-NOT: store v1,
+func f0 "fill_bytes" export default c (ptr, i8, i64) -> () {
+block0(v0: ptr, v1: i8, v2: i64):
+    v3 = iconst.i64 0
+    v4 = iconst.i64 1
+    jump block1(v3)
+block1(v5: i64):
+    v6 = icmp ugt v2, v5
+    brif v6, block2, block3
+block2:
+    v7 = bitcast.ptr v5
+    v8 = iadd.ptr v0, v7
+    store v1, [v8 + 0] align 1
+    v9 = iadd.i64 v5, v4
+    jump block1(v9)
+block3:
+    return
+}

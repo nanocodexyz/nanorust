@@ -9,6 +9,7 @@ pub const LOOPS_MAX: usize = 16;
 struct Fill {
     header: Block,
     entry_call: nanorust_ir::BlockCall,
+    exit_call: nanorust_ir::BlockCall,
     pre: Block,
     bound: Value,
     bound_const: Option<u128>,
@@ -83,16 +84,21 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fil
     else {
         return None;
     };
-    if test != body.inst_results(header_insts[0])[0]
-        || body.block_call(then_dest).block != latch
-        || !body.block_call_args(then_dest).is_empty()
-    {
+    if test != body.inst_results(header_insts[0])[0] {
         return None;
     }
-    if body.block_call(else_dest).block == latch || body.block_call(else_dest).block == header {
+    let (enter_cond, exit_call) = if body.block_call(then_dest).block == latch && body.block_call_args(then_dest).is_empty() {
+        (cond, else_dest)
+    } else if body.block_call(else_dest).block == latch && body.block_call_args(else_dest).is_empty() {
+        (crate::fold::invert_cond(cond), then_dest)
+    } else {
+        return None;
+    };
+    let exit_block = body.block_call(exit_call).block;
+    if exit_block == latch || exit_block == header {
         return None;
     }
-    let bound = match (cond, args) {
+    let bound = match (enter_cond, args) {
         (IntCC::Ult, [a, b]) if a == iv => b,
         (IntCC::Ugt, [a, b]) if b == iv => a,
         _ => return None,
@@ -121,7 +127,9 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fil
             InstData::Binary {
                 op: BinaryOp::Iadd,
                 args: [a, b],
-            } if a == iv && iconst_of(body, b) == Some(1) => next = Some(body.inst_results(*inst)[0]),
+            } if (a == iv && iconst_of(body, b) == Some(1)) || (b == iv && iconst_of(body, a) == Some(1)) => {
+                next = Some(body.inst_results(*inst)[0]);
+            }
             InstData::Binary { .. } | InstData::Cast { .. } | InstData::Iconst { .. } => {}
             _ => return None,
         }
@@ -180,9 +188,17 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fil
         }
     }
     let entry_call = entry_call(body, pre, header)?;
+    if !body
+        .block_call_args(exit_call)
+        .iter()
+        .all(|&arg| outside(&blocks, body, inst_block, arg))
+    {
+        return None;
+    }
     Some(Fill {
         header,
         entry_call,
+        exit_call,
         pre,
         bound,
         bound_const: None,
@@ -330,6 +346,7 @@ fn find_single(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Opt
     Some(Fill {
         header,
         entry_call,
+        exit_call: exit_dest,
         pre,
         bound,
         bound_const,
@@ -381,7 +398,127 @@ fn value_of(body: &mut Body, block: Block, data: InstData, ty: Type) -> Value {
     body.inst_results(inst)[0]
 }
 
+fn apply_memset(body: &mut Body, fill: &Fill) {
+    let term = body.blocks[fill.pre.index()].insts.pop().expect("preheader terminator");
+    let bound = if let Some(imm) = fill.bound_const {
+        value_of(body, fill.pre, InstData::Iconst { ty: Type::I64, imm }, Type::I64)
+    } else {
+        fill.bound
+    };
+    body.blocks[fill.pre.index()].insts.push(term);
+    let exit_block = body.block_call(fill.exit_call).block;
+    let exit_args = body.block_call_args(fill.exit_call).to_vec();
+    let guard = body.make_block();
+    let do_set = body.make_block();
+    let index = body.append_block_param(guard, Type::I64);
+    let start = body.block_call_args(fill.entry_call).to_vec();
+    set_call(body, fill.entry_call, guard, &start);
+    let below = value_of(
+        body,
+        guard,
+        InstData::Icmp {
+            cond: IntCC::Ult,
+            args: [index, bound],
+        },
+        Type::I8,
+    );
+    let to_set = body.make_block_call(do_set, &[]);
+    let to_skip = if fill.single_exit.is_some() {
+        body.make_block_call(fill.header, &[index])
+    } else {
+        body.make_block_call(exit_block, &exit_args)
+    };
+    body.append_inst(
+        guard,
+        InstData::Brif {
+            cond: below,
+            then_dest: to_set,
+            else_dest: to_skip,
+        },
+        &[],
+    );
+    let raw_len = value_of(
+        body,
+        do_set,
+        InstData::Binary {
+            op: BinaryOp::Isub,
+            args: [bound, index],
+        },
+        Type::I64,
+    );
+    let len = if armed(Canary::OptFill) {
+        let one = value_of(body, do_set, InstData::Iconst { ty: Type::I64, imm: 1 }, Type::I64);
+        value_of(
+            body,
+            do_set,
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [raw_len, one],
+            },
+            Type::I64,
+        )
+    } else {
+        raw_len
+    };
+    let idx_ptr = value_of(
+        body,
+        do_set,
+        InstData::Cast {
+            op: CastOp::Bitcast,
+            to: Type::Ptr,
+            arg: index,
+        },
+        Type::Ptr,
+    );
+    let base_ptr = value_of(
+        body,
+        do_set,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [fill.base, idx_ptr],
+        },
+        Type::Ptr,
+    );
+    let dst = if fill.offset != 0 {
+        let off = value_of(
+            body,
+            do_set,
+            InstData::Iconst {
+                ty: Type::Ptr,
+                imm: u128::from(fill.offset as i64 as u64),
+            },
+            Type::Ptr,
+        );
+        value_of(
+            body,
+            do_set,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [base_ptr, off],
+            },
+            Type::Ptr,
+        )
+    } else {
+        base_ptr
+    };
+    body.append_inst(
+        do_set,
+        InstData::Memset {
+            args: [dst, fill.value, len],
+        },
+        &[],
+    );
+    let to_exit = body.make_block_call(exit_block, &exit_args);
+    body.append_inst(do_set, InstData::Jump { dest: to_exit }, &[]);
+    let at = body.layout.iter().position(|block| *block == fill.header).expect("header placed");
+    body.layout.splice(at..at, [guard, do_set]);
+}
+
 fn apply(body: &mut Body, fill: &Fill) {
+    if fill.stride == 1 {
+        apply_memset(body, fill);
+        return;
+    }
     let lanes = match fill.stride {
         1 => Lanes::I8x16,
         2 => Lanes::I16x8,

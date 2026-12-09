@@ -21,17 +21,19 @@ pub const THIN_FLAG_HAS_BODY: u8 = 1 << 5;
 pub const THIN_FLAG_IS_LEAF: u8 = 1 << 6;
 pub const THIN_FLAG_IS_WRAPPER: u8 = 1 << 7;
 
-const THIN_COST_NORMAL_MAX: u32 = 96;
-const THIN_COST_HINT_MAX: u32 = 160;
-const THIN_COST_ALWAYS_MAX: u32 = 256;
+const THIN_COST_NORMAL_MAX: u32 = 120;
+const THIN_COST_HINT_MAX: u32 = 200;
+const THIN_COST_ALWAYS_MAX: u32 = 4_000;
 const THIN_COST_SPEC_MAX: u32 = 240;
 const THIN_SMALL_INSTS_MAX: u32 = 24;
 const THIN_WRAPPER_INSTS_MAX: u32 = 18;
 const THIN_COLD_INSTS_MAX: u32 = 8;
-const THIN_SLOTS_BYTES_MAX: u32 = 320;
+const THIN_SLOTS_BYTES_MAX: u32 = 512;
+const THIN_ALWAYS_SLOTS_BYTES_MAX: u32 = 4_096;
 const THIN_CALLER_GROWTH_MAX: u32 = 440;
 const THIN_CALLER_TOTAL_MAX: u32 = 960;
-const THIN_CALLER_ROUNDS_MAX: usize = 4;
+const THIN_CALLER_ALWAYS_TOTAL_MAX: u32 = 10_000;
+const THIN_CALLER_ROUNDS_MAX: usize = 6;
 const THIN_SPEC_CLONES_MAX: usize = 128;
 const THIN_DEVIRT_SPLITS_MAX: usize = 8;
 const THIN_INLINE_CHUNK: usize = 16;
@@ -379,7 +381,7 @@ fn fold_icmp(cond: IntCC, ty: Type, a: u128, b: u128) -> Option<u128> {
 
 fn body_summary_budget(func: &Function) -> u32 {
     if func.cold && func.inline != InlineHint::Always {
-        return 0;
+        return THIN_COLD_INSTS_MAX;
     }
     match func.inline {
         InlineHint::Never => 0,
@@ -629,7 +631,8 @@ fn analyze_body_properties(
     if placed_insts <= THIN_SMALL_INSTS_MAX {
         flags |= THIN_FLAG_IS_SMALL;
     }
-    if func.cold || !has_return {
+    let tiny_cold_leaf = func.cold && has_return && call_count == 0 && placed_insts <= THIN_COLD_INSTS_MAX;
+    if !has_return || (func.cold && !tiny_cold_leaf) {
         flags |= THIN_FLAG_IS_PANIC;
     }
     if is_pure && has_return {
@@ -1134,7 +1137,12 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
         && (flags & THIN_FLAG_IS_PANIC) == 0
         && cost <= THIN_COST_SPEC_MAX
         && ((const_param_mask != 0 && (flags & (THIN_FLAG_HAS_INDIRECT_CALL | THIN_FLAG_HAS_CONST_BRANCH)) != 0) || unused_param_mask != 0);
-    let keep_body = (cost <= budget || spec_eligible) && slot_bytes_total(body) <= THIN_SLOTS_BYTES_MAX;
+    let slots_max = if func.inline == InlineHint::Always {
+        THIN_ALWAYS_SLOTS_BYTES_MAX
+    } else {
+        THIN_SLOTS_BYTES_MAX
+    };
+    let keep_body = (cost <= budget || spec_eligible) && slot_bytes_total(body) <= slots_max;
     if keep_body {
         flags |= THIN_FLAG_HAS_BODY;
         return Some(ThinSummary {
@@ -1433,7 +1441,12 @@ fn extract_one_own_summary(
         && (flags & THIN_FLAG_IS_PANIC) == 0
         && cost <= THIN_COST_SPEC_MAX
         && ((const_param_mask != 0 && (flags & (THIN_FLAG_HAS_INDIRECT_CALL | THIN_FLAG_HAS_CONST_BRANCH)) != 0) || unused_param_mask != 0);
-    let keep_body = need_frozen_body && (cost <= budget || spec_eligible) && slot_bytes_total(body) <= THIN_SLOTS_BYTES_MAX;
+    let slots_max = if func.inline == InlineHint::Always {
+        THIN_ALWAYS_SLOTS_BYTES_MAX
+    } else {
+        THIN_SLOTS_BYTES_MAX
+    };
+    let keep_body = need_frozen_body && (cost <= budget || spec_eligible) && slot_bytes_total(body) <= slots_max;
     if keep_body {
         flags |= THIN_FLAG_HAS_BODY;
         return Some((
@@ -1991,6 +2004,11 @@ fn should_inline_site(
     }
     if (summary.flags & THIN_FLAG_IS_PANIC) != 0 && callee_func.inline != InlineHint::Always {
         return false;
+    }
+    if callee_func.cold && callee_func.inline != InlineHint::Always {
+        return summary.cost <= THIN_COLD_INSTS_MAX
+            && (summary.flags & THIN_FLAG_IS_SMALL) != 0
+            && (summary.flags & THIN_FLAG_IS_LEAF) != 0;
     }
     if cold_block && callee_func.inline != InlineHint::Always {
         return summary.cost <= THIN_COLD_INSTS_MAX && (summary.flags & THIN_FLAG_IS_SMALL) != 0;
@@ -2653,7 +2671,12 @@ fn inline_into_body(
                 continue;
             };
             let callee_func = &funcs[callee_id.index()];
-            if current_insts.saturating_add(summary.cost) > growth_limit && callee_func.inline != InlineHint::Always {
+            let caller_cap = if callee_func.inline == InlineHint::Always {
+                THIN_CALLER_ALWAYS_TOTAL_MAX
+            } else {
+                growth_limit
+            };
+            if current_insts.saturating_add(summary.cost) > caller_cap {
                 pos += 1;
                 continue;
             }
@@ -2678,6 +2701,9 @@ fn inline_into_body(
             ) {
                 pos += 1;
                 continue;
+            }
+            if callee_func.cold {
+                body.blocks[block.index()].cold = true;
             }
             let callee_body: &Body = if remap_sigs {
                 upstream_cache.get(summary_slot)
