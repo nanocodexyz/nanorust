@@ -6,7 +6,7 @@ use nanorust_ir::{
 use nanorust_sim_core::{Canary, armed};
 use std::hash::{Hash, Hasher};
 
-pub const KEY_SCHEMA: u32 = 8;
+pub const KEY_SCHEMA: u32 = 9;
 pub const SALT_BYTES: usize = 32;
 const SECRET: [u64; 5] = [
     0xa076_1d64_78bd_642f,
@@ -112,10 +112,10 @@ impl<'a> Decl<'a> {
                 defined,
                 tls,
                 mutable: _,
-                align: _,
+                align,
             } => {
                 let local = defined && (linkage == Linkage::Local || visibility == Visibility::Hidden);
-                sink.push_u64(1 | (u64::from(local) << 8) | (u64::from(tls) << 16));
+                sink.push_u64(1 | (u64::from(local) << 8) | (u64::from(tls) << 16) | (u64::from(align.min(16)) << 24));
             }
         }
     }

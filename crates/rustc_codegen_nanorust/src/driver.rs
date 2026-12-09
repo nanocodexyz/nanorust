@@ -390,6 +390,7 @@ fn merge_shards(
             data.linkage == nanorust_ir::Linkage::Local
                 && !data.name.starts_with(crate::constant::ALLOC_NAME_PREFIX)
                 && !data.name.starts_with(crate::monoprelower::MONO_LOCAL_PREFIX)
+                && !data.name.starts_with(crate::monoprelower::MONO_IR_LOCAL_PREFIX)
         }) {
             data.linkage = nanorust_ir::Linkage::Export;
             promoted.insert(data.name.clone());
@@ -836,7 +837,8 @@ fn target_to_cached(module: &Module, target: &nanorust_backend::CodeTarget) -> O
         nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Data(id)) => {
             let name = &module.data(*id).name;
             if name.starts_with(crate::monoprelower::MONO_LOCAL_PREFIX)
-                || (name.starts_with(crate::constant::ALLOC_NAME_PREFIX) && name.contains('m'))
+                || name.starts_with(crate::monoprelower::MONO_IR_LOCAL_PREFIX)
+                || (name.starts_with(crate::constant::ALLOC_NAME_PREFIX) && !crate::constant::is_hashed_alloc_name(name))
             {
                 return None;
             }
@@ -1402,7 +1404,7 @@ pub(crate) fn merge_for_lto(
             && let Some((store, salt)) = crate::fncache::open().filter(|_| !crate::gate::active())
         {
             let p_start = std::time::Instant::now();
-            let plan = crate::fncache::preopt_prepare(&store, salt, target, opt, &mut own, preopt_threads);
+            let plan = crate::fncache::preopt_prepare(&store, salt, target, opt, &mut own, &pre_pinned, preopt_threads);
             timing(
                 &format!(
                     "preopt ({} hits / {} eligible / {} cand / {} def)",
@@ -1429,6 +1431,7 @@ pub(crate) fn merge_for_lto(
         } else {
             threads.min(16)
         };
+        crate::fncache::pin_locals(&mut own, &pre_pinned);
         if crate::lower::verify_ir_enabled() {
             nanorust_backend::optimize_module_threads(&mut own, opt, thin_threads).map_err(|error| error.to_string())?;
         } else if defined > 0 {

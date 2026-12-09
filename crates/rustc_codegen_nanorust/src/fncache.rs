@@ -740,11 +740,12 @@ pub fn compile_owned_with_mono(
         let pre_pinned = prepare_prelowered_hits_for_opt(module, &mono_hits);
         if verify {
             nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
+            pin_locals(module, &pre_pinned);
             nanorust_backend::optimize_module_unchecked(module, opt, threads, &mut || {});
             restore_pinned_locals(module, &pre_pinned);
             nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
         } else {
-            let plan = preopt_prepare(store, salt, target, opt, module, threads);
+            let plan = preopt_prepare(store, salt, target, opt, module, &pre_pinned, threads);
             preopt_hits = plan.hits;
             let pinned = plan.pinned_locals;
             if !plan.pending.is_empty() && !store.null {
@@ -755,6 +756,7 @@ pub fn compile_owned_with_mono(
                     }
                 }
             }
+            pin_locals(module, &pre_pinned);
             if module.funcs.iter().any(|function| function.body.is_some()) {
                 nanorust_backend::optimize_module_unchecked(module, opt, threads, &mut || {});
             }
@@ -1155,7 +1157,7 @@ pub fn compile_owned_with_mono(
     result
 }
 
-const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v5";
+const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v6";
 const PREOPT_CALLEES_MAX: usize = 256;
 const PREOPT_DATA_MAX: usize = 256;
 const PREOPT_DATA_BYTES_MAX: usize = 64 * 1024;
@@ -1180,34 +1182,59 @@ pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monop
         return Vec::new();
     }
     let count = module.funcs.len();
-    let mut pinned = Vec::new();
-    let mut seen = vec![false; count];
+    let data_count = module.datas.len();
     for hit in hits {
         let idx = hit.func.index();
         if idx < count {
             module.funcs[idx].body = None;
         }
-        if let Some(nanorust_backend::CodeTarget::Symbol(SymbolRef::Func(g))) = &hit.code.personality {
-            let gi = g.index();
-            if gi < count && !seen[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
-                seen[gi] = true;
-                module.funcs[gi].linkage = Linkage::Export;
-                pinned.push(gi);
-            }
+    }
+    let mut pinned = Vec::new();
+    let mut seen = vec![false; count];
+    let mut visited_data = vec![false; data_count];
+    let mut queue: VecDeque<SymbolRef> = VecDeque::new();
+    for hit in hits {
+        if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+            queue.push_back(sym);
         }
         for reloc in &hit.code.relocs {
-            if let nanorust_backend::CodeTarget::Symbol(SymbolRef::Func(g)) = &reloc.target {
+            if let CodeTarget::Symbol(sym) = reloc.target {
+                queue.push_back(sym);
+            }
+        }
+    }
+    while let Some(sym) = queue.pop_front() {
+        match sym {
+            SymbolRef::Func(g) => {
                 let gi = g.index();
                 if gi < count && !seen[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
                     seen[gi] = true;
-                    module.funcs[gi].linkage = Linkage::Export;
                     pinned.push(gi);
+                }
+            }
+            SymbolRef::Data(d) => {
+                let di = d.index();
+                if di < data_count && !visited_data[di] {
+                    visited_data[di] = true;
+                    if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
+                        for reloc in relocs {
+                            queue.push_back(reloc.target);
+                        }
+                    }
                 }
             }
         }
     }
     pinned.sort_unstable();
     pinned
+}
+
+pub fn pin_locals(module: &mut Module, pinned: &[usize]) {
+    for &idx in pinned {
+        if idx < module.funcs.len() {
+            module.funcs[idx].linkage = Linkage::Export;
+        }
+    }
 }
 
 pub fn restore_pinned_locals(module: &mut Module, pinned: &[usize]) {
@@ -1319,6 +1346,7 @@ pub fn preopt_prepare(
     target: Target,
     opt: OptLevel,
     module: &mut Module,
+    pre_pinned: &[usize],
     threads: usize,
 ) -> PreoptPlan {
     if opt != OptLevel::Speed || !preopt_enabled() || store.null || module.funcs.is_empty() {
@@ -1332,6 +1360,12 @@ pub fn preopt_prepare(
     }
     let count = module.funcs.len();
     let data_count = module.datas.len();
+    let mut pre_pinned_flag = vec![false; count];
+    for &idx in pre_pinned {
+        if idx < count {
+            pre_pinned_flag[idx] = true;
+        }
+    }
     let mut direct_callers = vec![0u32; count];
     let mut address_taken = vec![false; count];
     let mut data_referenced = vec![false; count];
@@ -1389,7 +1423,7 @@ pub fn preopt_prepare(
         if body.blocks.is_empty() || function.linkage == Linkage::Import {
             continue;
         }
-        if function.linkage == Linkage::Local && !(data_referenced[index] && direct_callers[index] == 0) {
+        if pre_pinned_flag[index] || (function.linkage == Linkage::Local && !(data_referenced[index] && direct_callers[index] == 0)) {
             continue;
         }
         candidates.push(index);
@@ -1654,11 +1688,12 @@ pub fn preopt_prepare(
         if function.body.is_none() || function.linkage == Linkage::Import {
             continue;
         }
-        let is_live_root = if function.linkage == Linkage::Local {
-            data_referenced[idx] && raw_hits[idx].is_none()
-        } else {
-            raw_hits[idx].is_none()
-        };
+        let is_live_root = pre_pinned_flag[idx]
+            || if function.linkage == Linkage::Local {
+                data_referenced[idx] && raw_hits[idx].is_none()
+            } else {
+                raw_hits[idx].is_none()
+            };
         if is_live_root {
             needs_body[idx] = true;
             needs_queue.push_back(idx);
@@ -1764,7 +1799,7 @@ pub fn preopt_prepare(
         }
     }
     let mut pinned_locals: Vec<usize> = Vec::new();
-    let mut pinned_flag = vec![false; count];
+    let mut pinned_flag = pre_pinned_flag;
     let mut visited_data = vec![false; data_count];
     let mut pin_queue: VecDeque<SymbolRef> = VecDeque::new();
     for idx in 0..count {

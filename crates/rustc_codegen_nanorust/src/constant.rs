@@ -129,6 +129,13 @@ fn pointer_for_alloc(fx: &mut FunctionCx<'_, '_>, alloc_id: AllocId) -> R<Value>
 pub const ALLOC_NAME_DEPTH_MAX: u32 = 4;
 pub const ALLOC_NAME_PREFIX: &str = "__nanorust_alloc.";
 
+pub fn is_hashed_alloc_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(ALLOC_NAME_PREFIX) else {
+        return false;
+    };
+    !rest.is_empty() && rest.len() <= 32 && rest.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
 fn hash_alloc<'tcx>(
     mcx: &ModuleCx<'tcx>,
     alloc_id: AllocId,
@@ -148,7 +155,9 @@ fn hash_alloc<'tcx>(
             stable.write(&alloc.align.bytes().to_le_bytes());
             stable.write(&(bytes.len() as u64).to_le_bytes());
             stable.write(bytes);
-            for &(offset, provenance) in alloc.provenance().ptrs().iter() {
+            let ptrs = alloc.provenance().ptrs();
+            stable.write(&(ptrs.len() as u64).to_le_bytes());
+            for &(offset, provenance) in ptrs.iter() {
                 stable.write(&offset.bytes().to_le_bytes());
                 if !hash_alloc(mcx, provenance.alloc_id(), depth - 1, stable) {
                     return false;
@@ -176,16 +185,17 @@ fn hash_alloc<'tcx>(
                 .map(|principal| tcx.instantiate_bound_regions_with_erased(principal));
             hash_alloc(mcx, mcx.vtable_allocation(vtable_ty, trait_ref), depth - 1, stable)
         }
-        GlobalAlloc::TypeId { .. } => false,
+        GlobalAlloc::TypeId { ty } => {
+            stable.write(&[4]);
+            stable.write(&tcx.type_id_hash(ty).as_u128().to_le_bytes());
+            true
+        }
     }
 }
 
-fn alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> String {
+fn hashed_alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> Option<String> {
     if let Some(found) = mcx.cached_alloc_name(alloc_id) {
-        return match found {
-            Some(name) => name.to_string(),
-            None => format!("{ALLOC_NAME_PREFIX}{}m{}", mcx.local_prefix, mcx.allocs.len()),
-        };
+        return found.map(|name| name.to_string());
     }
     let mut stable = rustc_data_structures::stable_hash::StableHasher::new();
     let hashed: Option<std::sync::Arc<str>> = if hash_alloc(mcx, alloc_id, ALLOC_NAME_DEPTH_MAX, &mut stable) {
@@ -195,27 +205,28 @@ fn alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> String {
         None
     };
     mcx.store_alloc_name(alloc_id, hashed.clone());
-    match hashed {
-        Some(name) => name.to_string(),
-        None => format!("{ALLOC_NAME_PREFIX}{}m{}", mcx.local_prefix, mcx.allocs.len()),
-    }
+    hashed.map(|name| name.to_string())
 }
 
 pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mutability) -> R<DataId> {
     if let Some(id) = mcx.allocs.get(&alloc_id) {
         return Ok(*id);
     }
-    let name = if mutability.is_mut() {
-        format!("{ALLOC_NAME_PREFIX}{}m{}", mcx.local_prefix, mcx.allocs.len())
+    let hashed = if mutability.is_mut() {
+        None
     } else {
-        alloc_name(mcx, alloc_id)
+        hashed_alloc_name(mcx, alloc_id)
     };
-    if !mutability.is_mut()
-        && let Some(SymbolRef::Data(existing)) = mcx.names.get(name.as_str()).copied()
-    {
-        mcx.allocs.insert(alloc_id, existing);
-        return Ok(existing);
-    }
+    let name = match hashed {
+        Some(name) => {
+            if let Some(SymbolRef::Data(existing)) = mcx.names.get(name.as_str()).copied() {
+                mcx.allocs.insert(alloc_id, existing);
+                return Ok(existing);
+            }
+            name
+        }
+        None => mcx.fresh_anon_alloc_name(),
+    };
     let id = mcx.declare_data(Data {
         name,
         linkage: Linkage::Local,

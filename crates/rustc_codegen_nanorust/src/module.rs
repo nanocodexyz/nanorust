@@ -647,6 +647,7 @@ pub struct ModuleCx<'tcx> {
     pub mono_misses: Vec<(FuncId, nanorust_fncache::Key)>,
     pub mono_prelower: Option<crate::monoprelower::MonoConfig>,
     pub local_prefix: String,
+    pub next_anon_alloc: usize,
     pub verify: nanorust_ir::VerifyScratch,
     pub lower_scratch: LowerScratch<'tcx>,
     pub prim_layouts: [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN],
@@ -778,6 +779,7 @@ impl<'tcx> ModuleCx<'tcx> {
             mono_misses: Vec::new(),
             mono_prelower: None,
             local_prefix: String::new(),
+            next_anon_alloc: 0,
             verify,
             lower_scratch,
             prim_layouts,
@@ -1541,6 +1543,17 @@ impl<'tcx> ModuleCx<'tcx> {
                     .struct_lockstep_tails_for_codegen(source, target, ty::TypingEnv::fully_monomorphized())
             },
         )
+    }
+
+    pub fn fresh_anon_alloc_name(&mut self) -> String {
+        loop {
+            let idx = self.next_anon_alloc;
+            self.next_anon_alloc += 1;
+            let name = format!("{}{}m{}", crate::constant::ALLOC_NAME_PREFIX, self.local_prefix, idx);
+            if !self.names.contains_key(name.as_str()) {
+                return name;
+            }
+        }
     }
 
     pub fn cached_alloc_name(&self, alloc_id: AllocId) -> Option<Option<std::sync::Arc<str>>> {

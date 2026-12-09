@@ -2,7 +2,8 @@ use super::generate::generate;
 use crate::{Stats, Violation};
 use nanorust_backend::{BackendError, OptLevel, Target};
 use nanorust_fncache::{
-    FNID_SECTION, Key, KeyContext, RecordStore, SALT_BYTES, Stats as CacheStats, compile_module, decode_fnids, generate_functions_threads,
+    FNID_SECTION, Key, KeyContext, Keyer, RecordStore, SALT_BYTES, Stats as CacheStats, compile_module, decode_fnids,
+    generate_functions_threads,
 };
 use nanorust_ir::{
     BinaryOp, Data, DataId, DataInit, FuncId, Function, FunctionBuilder, InlineHint, InstData, Linkage, MemFlags, Module, Reloc, Signature,
@@ -875,7 +876,249 @@ fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<()
     Ok(())
 }
 
+fn check_fncache_soundness_regressions(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let mut prng = Prng::new(seed ^ 0x7479_7065_6964_5f31);
+    let lo_a = prng.next_u64() | 1;
+    let hi_a = prng.next_u64() | 1;
+    let lo_b = lo_a ^ 0x00ff_00ff_00ff_00ff;
+    let hi_b = hi_a ^ 0xff00_ff00_ff00_ff00;
+    let tid_a = u128::from(lo_a) | (u128::from(hi_a) << 64);
+    let tid_b = u128::from(lo_b) | (u128::from(hi_a) << 64);
+    let tid_c = u128::from(lo_a) | (u128::from(hi_b) << 64);
+
+    let sig_i128 = Signature::new(&[], &[Type::I128]);
+    let mut mod_i128 = Module::new();
+    for (name, val) in [("tid_a", tid_a), ("tid_b", tid_b), ("tid_c", tid_c)] {
+        let mut b = FunctionBuilder::new(&sig_i128);
+        let entry = b.entry_block();
+        b.switch_to_block(entry);
+        let c = b.iconst(Type::I128, val);
+        b.ret(&[c]);
+        b.seal_all_blocks();
+        mod_i128.funcs.push(Function {
+            name: name.to_string(),
+            sig: sig_i128.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+    verify_module(&mod_i128).map_err(|e| violation("FncacheI128Verify", seed, format!("{e}"), &mod_i128))?;
+
+    let sig_rodata = Signature::new(&[Type::Ptr], &[]);
+    let mut mod_rodata = Module::new();
+    let d0 = DataId::new(0);
+    let d1 = DataId::new(1);
+    mod_rodata.datas.push(Data {
+        name: "rodata_tid_a".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 8,
+        mutable: false,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Bytes {
+            bytes: tid_a.to_le_bytes().to_vec(),
+            relocs: Vec::new(),
+        }),
+    });
+    mod_rodata.datas.push(Data {
+        name: "rodata_tid_b".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 8,
+        mutable: false,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Bytes {
+            bytes: tid_b.to_le_bytes().to_vec(),
+            relocs: Vec::new(),
+        }),
+    });
+    for (name, did) in [("load_tid_a", d0), ("load_tid_b", d1)] {
+        let mut b = FunctionBuilder::new(&sig_rodata);
+        let entry = b.entry_block();
+        let out = b.block_params(entry)[0];
+        b.switch_to_block(entry);
+        let addr = b.data_addr(did, 0);
+        let w0 = b.load(Type::I64, MemFlags::aligned(8), addr, 0);
+        let w1 = b.load(Type::I64, MemFlags::aligned(8), addr, 8);
+        b.store(MemFlags::aligned(8), w0, out, 0);
+        b.store(MemFlags::aligned(8), w1, out, 8);
+        b.ret(&[]);
+        b.seal_all_blocks();
+        mod_rodata.funcs.push(Function {
+            name: name.to_string(),
+            sig: sig_rodata.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+    verify_module(&mod_rodata).map_err(|e| violation("FncacheRodataVerify", seed, format!("{e}"), &mod_rodata))?;
+
+    let sig_load64 = Signature::new(&[], &[Type::I64]);
+    let mut mod_align = Module::new();
+    let da8 = DataId::new(0);
+    let da1 = DataId::new(1);
+    mod_align.datas.push(Data {
+        name: "aligned_data".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 8,
+        mutable: true,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Bytes {
+            bytes: lo_a.to_le_bytes().to_vec(),
+            relocs: Vec::new(),
+        }),
+    });
+    mod_align.datas.push(Data {
+        name: "unaligned_data".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 1,
+        mutable: true,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Bytes {
+            bytes: lo_a.to_le_bytes().to_vec(),
+            relocs: Vec::new(),
+        }),
+    });
+    for (name, did) in [("load_aligned", da8), ("load_unaligned", da1)] {
+        let mut b = FunctionBuilder::new(&sig_load64);
+        let entry = b.entry_block();
+        b.switch_to_block(entry);
+        let addr = b.data_addr(did, 0);
+        let v = b.load(Type::I64, MemFlags::aligned(1), addr, 0);
+        b.ret(&[v]);
+        b.seal_all_blocks();
+        mod_align.funcs.push(Function {
+            name: name.to_string(),
+            sig: sig_load64.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+    verify_module(&mod_align).map_err(|e| violation("FncacheAlignVerify", seed, format!("{e}"), &mod_align))?;
+
+    let sig_u64 = Signature::new(&[Type::I64], &[Type::I64]);
+    let make_callee_mod = |delta: u64| {
+        let mut m = Module::new();
+        let callee_id = FuncId::new(0);
+        let mut bc = FunctionBuilder::new(&sig_u64);
+        let c_entry = bc.entry_block();
+        let cx = bc.block_params(c_entry)[0];
+        bc.switch_to_block(c_entry);
+        let dk = bc.iconst(Type::I64, u128::from(delta));
+        let cres = bc.binary(BinaryOp::Iadd, cx, dk);
+        bc.ret(&[cres]);
+        bc.seal_all_blocks();
+        m.funcs.push(Function {
+            name: "local_helper".to_string(),
+            sig: sig_u64.clone(),
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(bc.finish()),
+        });
+        let mut br = FunctionBuilder::new(&sig_u64);
+        let r_entry = br.entry_block();
+        let rx = br.block_params(r_entry)[0];
+        br.switch_to_block(r_entry);
+        let r = br.call(callee_id, &[rx], &[Type::I64])[0];
+        br.ret(&[r]);
+        br.seal_all_blocks();
+        m.funcs.push(Function {
+            name: "export_wrapper".to_string(),
+            sig: sig_u64.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(br.finish()),
+        });
+        m
+    };
+    let mod_callee_1 = make_callee_mod(lo_a & 0xffff);
+    let mod_callee_2 = make_callee_mod((lo_a & 0xffff) ^ 0x55aa);
+    verify_module(&mod_callee_1).map_err(|e| violation("FncacheCalleeVerify1", seed, format!("{e}"), &mod_callee_1))?;
+    verify_module(&mod_callee_2).map_err(|e| violation("FncacheCalleeVerify2", seed, format!("{e}"), &mod_callee_2))?;
+
+    for target in TARGETS {
+        for opt in [OptLevel::None, OptLevel::Template, OptLevel::Speed] {
+            let context = KeyContext {
+                target,
+                opt,
+                salt: [seed.wrapping_add(0x71) as u8; SALT_BYTES],
+            };
+            let mut keyer = Keyer::default();
+            let k_a = keyer.key(&mod_i128, FuncId::new(0), &context);
+            let k_b = keyer.key(&mod_i128, FuncId::new(1), &context);
+            let k_c = keyer.key(&mod_i128, FuncId::new(2), &context);
+            if k_a == k_b || k_a == k_c || k_b == k_c {
+                return Err(violation(
+                    "FncacheI128KeyCollision",
+                    seed,
+                    format!("{target:?} {opt:?}: distinct 128-bit constants collided"),
+                    &mod_i128,
+                ));
+            }
+            let k_align8 = keyer.key(&mod_align, FuncId::new(0), &context);
+            let k_align1 = keyer.key(&mod_align, FuncId::new(1), &context);
+            if k_align8 == k_align1 {
+                return Err(violation(
+                    "FncacheDataAlignKeyCollision",
+                    seed,
+                    format!("{target:?} {opt:?}: align=8 and align=1 local data produced same key"),
+                    &mod_align,
+                ));
+            }
+
+            let store = MemoryStore::default();
+            for (tag, m) in [
+                ("i128", &mod_i128),
+                ("rodata", &mod_rodata),
+                ("align", &mod_align),
+                ("callee1", &mod_callee_1),
+                ("callee2", &mod_callee_2),
+            ] {
+                let plain = nanorust_backend::compile_module(m, target, opt)
+                    .map_err(|e| violation("FncacheRegPlain", seed, format!("{tag} {target:?} {opt:?}: {e}"), m))?;
+                let cold = compare(seed, tag, m, &context, &store, &plain)?;
+                let warm = compare(seed, tag, m, &context, &store, &plain)?;
+                if warm.rejected != 0 {
+                    return Err(violation(
+                        "FncacheRegRejected",
+                        seed,
+                        format!("{tag} {target:?} {opt:?}: unexpected rejects {warm:?}"),
+                        m,
+                    ));
+                }
+                stats.keys += u64::from(cold.functions + warm.functions);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    check_fncache_soundness_regressions(seed, stats)?;
     check_cross_cgu_preopt_fncache(seed, stats)?;
     check_parallel_worker_swarm_stress(seed, stats)?;
     let generated = generate(seed);
