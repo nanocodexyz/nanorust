@@ -136,7 +136,7 @@ pub fn classify_params_for(
                 }
             }
             Type::I128 => {
-                let aligned = if abi == Abi::Darwin {
+                let aligned = if abi == Abi::Darwin && !nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64DarwinI128EvenPair) {
                     next_int
                 } else {
                     next_int.next_multiple_of(2)

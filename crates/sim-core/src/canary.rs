@@ -185,6 +185,7 @@ pub enum Canary {
     Aarch64PreserveNoneSaves,
     LocalAllocatorUsedSkipsClobbers,
     DarwinCompactLsdaBit,
+    Aarch64DarwinI128EvenPair,
 }
 
 impl Check {
@@ -395,6 +396,7 @@ impl Canary {
         Canary::Aarch64PreserveNoneSaves,
         Canary::LocalAllocatorUsedSkipsClobbers,
         Canary::DarwinCompactLsdaBit,
+        Canary::Aarch64DarwinI128EvenPair,
     ];
 
     pub fn name(self) -> &'static str {
@@ -564,6 +566,7 @@ impl Canary {
             Canary::Aarch64PreserveNoneSaves => "aarch64-preserve-none-saves",
             Canary::LocalAllocatorUsedSkipsClobbers => "local-allocator-used-skips-clobbers",
             Canary::DarwinCompactLsdaBit => "darwin-compact-lsda-bit",
+            Canary::Aarch64DarwinI128EvenPair => "aarch64-darwin-i128-even-pair",
         }
     }
 
@@ -726,7 +729,8 @@ impl Canary {
             Canary::TargetConfigDropsFeatures
             | Canary::Aarch64PreserveNoneOrder
             | Canary::Aarch64PreserveNoneSaves
-            | Canary::LocalAllocatorUsedSkipsClobbers => Check::RustCrates,
+            | Canary::LocalAllocatorUsedSkipsClobbers
+            | Canary::Aarch64DarwinI128EvenPair => Check::RustCrates,
         }
     }
 
@@ -740,7 +744,9 @@ impl Canary {
     pub fn needs_host(self) -> Option<&'static str> {
         match self {
             Canary::Aarch64PreserveNoneOrder | Canary::Aarch64PreserveNoneSaves => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
-            Canary::DarwinCompactLsdaBit => (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS"),
+            Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
+                (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
+            }
             _ => None,
         }
     }

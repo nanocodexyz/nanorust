@@ -95,6 +95,12 @@ pub const TAIL_ITEMS: &str = r#"pub mod pn {
         w ^ r.unwrap_or(17) ^ pad[(n % 64) as usize]
     }
 
+    #[inline(never)]
+    pub fn odd128(a: u64, b: u128, c: u64, d: Option<i128>, e: u64) -> u64 {
+        let folded = d.map_or(e, |v| v as u64 ^ (v >> 64) as u64);
+        mix(mix(a ^ c.rotate_left(9), (b >> 64) as u64 ^ b as u64), mix(folded, e))
+    }
+
     pub struct Spilled(pub u64, pub u64);
 
     impl core::fmt::Display for Spilled {
@@ -123,19 +129,38 @@ const TAIL_CHAIN: &str = "*h = mix(*h, pn::step0(x, y % 2000, x as u8, &pn::TABL
 const TAIL_HOLD: &str = "*h = mix(*h, pn::hold(x, y % 2000));";
 const TAIL_GUARDED: &str = "*h = mix(*h, pn::guarded(x, y % 2000));";
 const TAIL_DEPTH: &str = "*h = mix(*h, pn::depth(1000 + y % 1000));";
+const TAIL_ODD: &str =
+    "*h = mix(*h, pn::odd128(x, (x as u128) << 64 | y as u128, y, if x & 1 == 1 { Some(y as i128 - 5) } else { None }, x ^ y));";
 const TAIL_SHOWN: &str = "let text = format!(\"{}|{}|{}|{}\", pn::Shown(x, y as u8), y, pn::Spilled(x, y), pn::Shown(y, x as u8)); *h = mix(*h, text.bytes().fold(text.len() as u64, |a, b| a.rotate_left(5) ^ b as u64));";
 
 impl Gen {
     pub fn tail_stmt(&mut self, out: &mut Vec<Stmt>) {
-        let body = *self
-            .prng
-            .pick(&[TAIL_WIDE, TAIL_MIXED, TAIL_CHAIN, TAIL_HOLD, TAIL_GUARDED, TAIL_DEPTH, TAIL_SHOWN]);
+        let body = *self.prng.pick(&[
+            TAIL_WIDE,
+            TAIL_MIXED,
+            TAIL_CHAIN,
+            TAIL_HOLD,
+            TAIL_GUARDED,
+            TAIL_DEPTH,
+            TAIL_ODD,
+            TAIL_SHOWN,
+        ]);
         self.tail_line(body.to_string(), out);
     }
 
     pub fn tail_probe(&mut self, out: &mut Vec<Stmt>) {
         self.tail_line(
-            [TAIL_WIDE, TAIL_MIXED, TAIL_CHAIN, TAIL_HOLD, TAIL_GUARDED, TAIL_DEPTH, TAIL_SHOWN].join(" "),
+            [
+                TAIL_WIDE,
+                TAIL_MIXED,
+                TAIL_CHAIN,
+                TAIL_HOLD,
+                TAIL_GUARDED,
+                TAIL_DEPTH,
+                TAIL_ODD,
+                TAIL_SHOWN,
+            ]
+            .join(" "),
             out,
         );
     }
