@@ -442,6 +442,7 @@ struct ModuleScan {
     data_addr_taken: Vec<bool>,
     devirt_reachable: Vec<bool>,
     calls_defined: Vec<bool>,
+    refs_local_defined: Vec<bool>,
     ext_func_refs: Vec<u32>,
     data_refs: Vec<u32>,
 }
@@ -455,6 +456,7 @@ fn scan_module(module: &Module) -> ModuleScan {
     let mut data_addr_taken = vec![false; n_funcs];
     let mut devirt_reachable = vec![false; n_funcs];
     let mut calls_defined = vec![false; n_funcs];
+    let mut refs_local_defined = vec![false; n_funcs];
     let mut ext_func_refs = vec![0u32; n_funcs];
     let mut data_refs = vec![0u32; n_datas];
     let mut data_used_in_code = vec![false; n_datas];
@@ -483,6 +485,9 @@ fn scan_module(module: &Module) -> ModuleScan {
                             self_calls[fidx] = self_calls[fidx].saturating_add(1);
                         } else if module.funcs[t].body.is_some() {
                             calls_defined[fidx] = true;
+                            if module.funcs[t].linkage == Linkage::Local {
+                                refs_local_defined[fidx] = true;
+                            }
                         } else if seen_ext_stamp[t] != stamp {
                             seen_ext_stamp[t] = stamp;
                             ext_func_refs[t] = ext_func_refs[t].saturating_add(1);
@@ -491,9 +496,15 @@ fn scan_module(module: &Module) -> ModuleScan {
                     InstData::FuncAddr { func: target } => {
                         let t = target.index();
                         code_addr_taken[t] = true;
-                        if t != fidx && module.funcs[t].body.is_none() && seen_ext_stamp[t] != stamp {
-                            seen_ext_stamp[t] = stamp;
-                            ext_func_refs[t] = ext_func_refs[t].saturating_add(1);
+                        if t != fidx {
+                            if module.funcs[t].body.is_some() {
+                                if module.funcs[t].linkage == Linkage::Local {
+                                    refs_local_defined[fidx] = true;
+                                }
+                            } else if seen_ext_stamp[t] != stamp {
+                                seen_ext_stamp[t] = stamp;
+                                ext_func_refs[t] = ext_func_refs[t].saturating_add(1);
+                            }
                         }
                     }
                     InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
@@ -531,6 +542,7 @@ fn scan_module(module: &Module) -> ModuleScan {
         data_addr_taken,
         devirt_reachable,
         calls_defined,
+        refs_local_defined,
         ext_func_refs,
         data_refs,
     }
@@ -574,7 +586,8 @@ fn classify_data_sym(
 ) -> SymKind {
     let d = data.index();
     let dd = &module.datas[d];
-    let remap_ok = (dd.init.is_none() || dd.mutable || addr_only) && (!scan.calls_defined[owner] || scan.data_refs[d] == 1);
+    let remap_ok = (dd.init.is_none() || dd.mutable || (addr_only && !scan.calls_defined[owner]))
+        && (!scan.calls_defined[owner] || scan.data_refs[d] == 1);
     if remap_ok {
         let slot = scratch.sym_slot(SymbolRef::Data(data), module.funcs.len());
         SymKind::RemapData(slot)
@@ -1475,8 +1488,9 @@ pub(crate) fn dedup_before_opt(module: &mut Module) -> PreOptDedupPlan {
         }
         let dc = scan.direct_calls[idx];
         let never_inline = func.inline == InlineHint::Never || (func.cold && body.insts.len() > INLINE_COLD_MAX_INSTS);
-        let can_skip = (dc == 0 && ((!scan.code_addr_taken[idx] && !scan.devirt_reachable[idx]) || never_inline))
-            || (never_inline && is_already_impure_and_may_unwind(module, body));
+        let can_skip = !scan.refs_local_defined[idx]
+            && ((dc == 0 && ((!scan.code_addr_taken[idx] && !scan.devirt_reachable[idx]) || never_inline))
+                || (never_inline && is_already_impure_and_may_unwind(module, body)));
         if can_skip {
             skippable.push(idx);
         } else if non_local {
