@@ -747,6 +747,30 @@ impl Canary {
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }
+            Canary::LinkRelativeAddend
+            | Canary::LinkPatchSkipsTrampolines
+            | Canary::LinkPatchKeepsChangedFunction
+            | Canary::LinkPatchKeepsStaleRelocations
+            | Canary::LinkPatchStaleBuildId
+            | Canary::LinkPatchNeutralizesNobits
+            | Canary::TemplateSlotEarlyReuse
+            | Canary::TemplateKeepIgnoresUses
+            | Canary::TemplateRedZoneRbpSlots
+            | Canary::TemplateConstOffByOne
+            | Canary::TemplateDebugBackEdgeLiveness
+            | Canary::X86ForwardWrongTarget
+            | Canary::X86MirrorKeepsDefs
+            | Canary::X86LayoutFallthrough
+            | Canary::X86FramelessIncoming
+            | Canary::X86RbpUnderFramePointer
+            | Canary::X86LoadFoldPastStore
+            | Canary::X86VectorConstantHalves
+            | Canary::X86TailDuplicateFallthrough
+            | Canary::X86ZextAliasesAnyValue
+            | Canary::X86FrameRealign
+            | Canary::X86MagicDivide
+            | Canary::MergedBranchSkipsAddend => (!cfg!(all(target_arch = "x86_64", target_os = "linux"))).then_some("x86_64 Linux"),
+            Canary::DirectSkipsDependents | Canary::WorktreeKeepsUnits => (!cfg!(target_os = "linux")).then_some("Linux"),
             _ => None,
         }
     }
