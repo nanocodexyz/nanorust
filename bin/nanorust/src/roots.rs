@@ -9,10 +9,12 @@ pub enum Root {
     Target,
     CargoHome,
     Sysroot,
+    Home,
 }
 
 impl Root {
-    pub const ALL: [Root; 4] = [Root::Ws, Root::Target, Root::CargoHome, Root::Sysroot];
+    pub const COUNT: usize = 5;
+    pub const ALL: [Root; Root::COUNT] = [Root::Ws, Root::Target, Root::CargoHome, Root::Sysroot, Root::Home];
 
     pub fn placeholder(self) -> &'static str {
         match self {
@@ -20,6 +22,7 @@ impl Root {
             Root::Target => "<<TARGET>>",
             Root::CargoHome => "<<CARGO_HOME>>",
             Root::Sysroot => "<<SYSROOT>>",
+            Root::Home => "<<NANORUST_HOME>>",
         }
     }
 
@@ -29,6 +32,7 @@ impl Root {
             Root::Target => "target",
             Root::CargoHome => "cargo-home",
             Root::Sysroot => "sysroot",
+            Root::Home => "nanorust-home",
         }
     }
 
@@ -85,7 +89,7 @@ pub fn spelled_one_way(path: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
 }
 
-fn path_byte(byte: u8) -> bool {
+pub fn path_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b'@' | b'~')
 }
 
@@ -151,11 +155,15 @@ impl Roots {
         Ok(out)
     }
 
-    pub fn held_in(&self, bytes: &[u8], held: &mut [bool; 4]) {
+    pub fn held_in(&self, bytes: &[u8], held: &mut [bool; Root::COUNT]) {
+        let skip_home = nanorust_sim_core::armed(nanorust_sim_core::Canary::RootsHeldSkipsHome);
         let mut index = 0usize;
         while let Some(offset) = bytes[index..].iter().position(|byte| *byte == b'/') {
             let at = index + offset;
             for (root, path) in &self.entries {
+                if skip_home && *root == Root::Home {
+                    continue;
+                }
                 if bytes[at..].starts_with(path.as_bytes()) {
                     held[*root as usize] = true;
                 }
@@ -165,7 +173,7 @@ impl Roots {
     }
 }
 
-fn at_root(bytes: &[u8], index: usize, path: &str) -> bool {
+pub fn at_root(bytes: &[u8], index: usize, path: &str) -> bool {
     let end = index + path.len();
     if !bytes[index..].starts_with(path.as_bytes()) {
         return false;
@@ -176,6 +184,6 @@ fn at_root(bytes: &[u8], index: usize, path: &str) -> bool {
     end == bytes.len() || !path_byte(bytes[end]) || bytes[end] == b'/'
 }
 
-fn option_prefix(bytes: &[u8], index: usize) -> bool {
+pub fn option_prefix(bytes: &[u8], index: usize) -> bool {
     index >= 2 && bytes[index - 2] == b'-' && bytes[index - 1].is_ascii_alphabetic() && (index == 2 || !path_byte(bytes[index - 3]))
 }

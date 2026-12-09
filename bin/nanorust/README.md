@@ -99,8 +99,12 @@ that runs it through `nanorust __run-build-script`. A run is keyed by the identi
 produced the script (its pre-key and its manifest without pins, the same wherever the checkout is), the
 toolchain and the variables cargo gives build scripts, plus a manifest of what cargo itself watches: the
 `rerun-if-changed` paths (files, trees, or missing), the whole package when the script declares none, and the
-`rerun-if-env-changed` variables. OUT_DIR is stored file by file; UTF-8 files, stdout and stderr are relocated
-between checkouts, binary files that hold a root pin the run. The real script is kept as
+`rerun-if-env-changed` variables. Script runs have one more root, the driver's home (`NANORUST_HOME`, where
+the `nanorust-cc`, `nanorust-c++` and `nanorust-ar` shims that `CC`, `CXX` and `AR` name live), and OUT_DIR
+is its own placeholder, so neither the checkout nor the home reaches the key. A watched directory keeps its
+trailing `/` through path cleanup, so a tree under `~/.cargo` matches its stored digest. OUT_DIR is stored
+file by file; UTF-8 files, stdout and stderr are relocated between checkouts (`nanorust::relocate`, which
+refuses text that already holds a placeholder), binary files that hold a root pin the run. The real script is kept as
 `.nanorust-real/<name>` beside the launcher, and a miss runs it from there with `argv[0]` set to the
 launcher's path, so its file name and arguments are what cargo gives it. The launcher is never swapped
 with the real script, so a run cargo starts at the same moment always reads the launcher.
@@ -181,7 +185,7 @@ Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST
 
 ## For the simulator
 
-The lib (`nanorust::{sha256, invocation, roots, depinfo, key, layout, policy, flight}`) is pure: no clock,
+The lib (`nanorust::{sha256, invocation, roots, relocate, depinfo, key, layout, policy, flight}`) is pure: no clock,
 environment or disk. Build-log lines are `<hit|coalesced|miss|uncacheable|unstored|failed> <crate> <backend> <ms> <detail>`.
 `nanorust::flight` is the lease state machine; `nanorust-sim --check keys` runs it for up to 24 builds of
 3 keys with crashes, hangs, nested builds and wall-clock jumps of up to 2 hours, and checks that a key has

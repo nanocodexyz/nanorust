@@ -4,6 +4,7 @@ use crate::toolchain;
 use crate::wrapper::{Machine, cargo_home, find_upwards, workspace_root};
 use nanorust::derive::{self, Directives};
 use nanorust::key::{self, Manifest, ScriptFile, ScriptRun};
+use nanorust::relocate::{self, Anchors};
 use nanorust::roots::{Root, Roots, plain};
 use nanorust::sha256::Digest;
 use std::fs;
@@ -99,28 +100,6 @@ fn rust_remap_flags(roots: Option<&Roots>) -> Vec<String> {
     flags
 }
 
-fn normalize_out_dir_text(text: &str, out_dir: &str) -> String {
-    let plain_out = plain(out_dir);
-    let mut out = if !out_dir.is_empty() && text.contains(out_dir) {
-        text.replace(out_dir, derive::OUT_DIR_PLACEHOLDER)
-    } else {
-        text.to_string()
-    };
-    if plain_out != out_dir && out.contains(&plain_out) {
-        out = out.replace(&plain_out, derive::OUT_DIR_PLACEHOLDER);
-    }
-    out
-}
-
-fn expand_out_dir_text(roots: &Roots, out_dir: &str, text: &str) -> Result<String, String> {
-    let expanded = roots.expand(text).map_err(|root| format!("names {root}"))?;
-    if expanded.contains(derive::OUT_DIR_PLACEHOLDER) {
-        Ok(expanded.replace(derive::OUT_DIR_PLACEHOLDER, out_dir))
-    } else {
-        Ok(expanded)
-    }
-}
-
 fn run_real(real: &str, args: &[String], roots: Option<&Roots>, rewrite: Option<(&str, &str)>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let real = Path::new(real);
     let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
@@ -151,6 +130,7 @@ fn exec_real(real: &str, args: &[String]) -> i32 {
 struct Context {
     store: Store,
     roots: Roots,
+    anchors: Anchors,
     package: String,
     out_dir: String,
     pre_key: Digest,
@@ -188,13 +168,9 @@ fn prepare_with(config: &Config, program: &Digest, existing_only: bool) -> Resul
     given.push((Root::Target, plain(target.to_str().ok_or("target directory is not UTF-8")?)));
     given.push((Root::CargoHome, cargo_home));
     given.push((Root::Sysroot, plain(&toolchain.sysroot)));
-    let mut unique: Vec<(Root, String)> = Vec::new();
-    for (root, path) in given {
-        if !unique.iter().any(|(_, seen)| *seen == path) {
-            unique.push((root, path));
-        }
-    }
-    let roots = Roots::new(&unique).map_err(|error| error.to_string())?;
+    given.push((Root::Home, plain(config.home.to_str().ok_or("NANORUST_HOME is not UTF-8")?)));
+    let roots = relocate::script_roots(&given).map_err(|error| error.to_string())?;
+    let anchors = Anchors::new(&roots, Some(&out_dir));
 
     let env = derive::script_env(&roots, &Machine::plain(&store));
     let pre_key = key::script_key(&toolchain.version, program, &env);
@@ -220,6 +196,7 @@ fn prepare_with(config: &Config, program: &Digest, existing_only: bool) -> Resul
     Ok(Context {
         store,
         roots,
+        anchors,
         package,
         out_dir,
         pre_key,
@@ -276,7 +253,7 @@ fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), Str
         if file.relocated {
             let text = String::from_utf8(context.store.read_blob(&file.digest).map_err(|error| error.to_string())?)
                 .map_err(|_| "relocated file is not UTF-8")?;
-            let text = expand_out_dir_text(&context.roots, &context.out_dir, &text).map_err(|error| format!("{} {error}", file.path))?;
+            let text = context.anchors.expand(&text).map_err(|error| format!("{} {error}", file.path))?;
             write_atomic(&path, text.as_bytes(), if file.executable { 0o755 } else { 0o644 }).map_err(|error| error.to_string())?;
         } else {
             context
@@ -287,7 +264,9 @@ fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), Str
     }
     let expand = |bytes: &[u8]| -> Result<Vec<u8>, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "stored output is not UTF-8")?;
-        Ok(expand_out_dir_text(&context.roots, &context.out_dir, text)
+        Ok(context
+            .anchors
+            .expand(text)
             .map_err(|error| format!("output {error}"))?
             .into_bytes())
     };
@@ -442,7 +421,7 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
             let (names, next, aborted, first_error, ws_rewrite) = (&names, &next, &aborted, &first_error, &ws_rewrite);
             handles.push(scope.spawn(move || {
                 let mut local_files: Vec<(usize, ScriptFile)> = Vec::new();
-                let mut local_held = [false; 4];
+                let mut local_held = [false; Root::COUNT];
                 loop {
                     if aborted.load(Ordering::Relaxed) || !context.store.root_intact() {
                         break;
@@ -486,8 +465,7 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
                             }
                             _ => text,
                         };
-                        let text = normalize_out_dir_text(text, &context.out_dir);
-                        derive::round_trip(&context.roots, &text).ok()
+                        context.anchors.tokenize(text).ok()
                     });
                     let file = match relocated {
                         Some(text) => match context.store.put_blob(text.as_bytes()) {
@@ -536,11 +514,11 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
             }));
         }
         let mut all = Vec::with_capacity(names.len());
-        let mut merged_held = [false; 4];
+        let mut merged_held = [false; Root::COUNT];
         for handle in handles {
             if let Ok((part, part_held)) = handle.join() {
                 all.extend(part);
-                for slot in 0..4 {
+                for slot in 0..Root::COUNT {
                     merged_held[slot] |= part_held[slot];
                 }
             }
@@ -574,8 +552,16 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
     let run = ScriptRun {
         directories,
         files,
-        stdout: derive::round_trip(&context.roots, &normalize_out_dir_text(stdout_text, &context.out_dir))?.into_bytes(),
-        stderr: derive::round_trip(&context.roots, &normalize_out_dir_text(stderr_text, &context.out_dir))?.into_bytes(),
+        stdout: context
+            .anchors
+            .tokenize(stdout_text)
+            .map_err(|error| format!("stdout {error}"))?
+            .into_bytes(),
+        stderr: context
+            .anchors
+            .tokenize(stderr_text)
+            .map_err(|error| format!("stderr {error}"))?
+            .into_bytes(),
     };
     let manifest_digest = manifest.digest();
     let action = context.store.layout.action(&key::action_key(&context.pre_key, &manifest_digest));

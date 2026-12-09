@@ -473,13 +473,13 @@ fn dep_info(world: &World) -> String {
     text
 }
 
-fn derive_manifest(world: &World, held: &[bool; 4]) -> Result<Manifest, String> {
+fn derive_manifest(world: &World, held: &[bool; Root::COUNT]) -> Result<Manifest, String> {
     manifest(&dep_info(world), &world.roots(), &world.ws(), held, 0, &WorldFacts(world))
 }
 
 fn check_manifest(seed: u64, world: &World, moved: &World, stats: &mut Stats) -> Result<(), Violation> {
     let fail = |kind: &str, detail: String| violation(kind, seed, detail);
-    let original = derive_manifest(world, &[false; 4]).map_err(|error| fail("ManifestError", error))?;
+    let original = derive_manifest(world, &[false; Root::COUNT]).map_err(|error| fail("ManifestError", error))?;
     let decoded = Manifest::decode(&original.encode()).map_err(|error| fail("ManifestCodec", format!("{error:?}")))?;
     if decoded != original {
         return Err(fail("ManifestCodec", "decode(encode(manifest)) differs".to_string()));
@@ -493,7 +493,7 @@ fn check_manifest(seed: u64, world: &World, moved: &World, stats: &mut Stats) ->
             "a fresh manifest does not match its own world".to_string(),
         ));
     }
-    let relocated = derive_manifest(moved, &[false; 4]).map_err(|error| fail("ManifestError", error))?;
+    let relocated = derive_manifest(moved, &[false; Root::COUNT]).map_err(|error| fail("ManifestError", error))?;
     if relocated != original {
         return Err(fail(
             "ManifestUnstable",
@@ -509,7 +509,7 @@ fn check_manifest(seed: u64, world: &World, moved: &World, stats: &mut Stats) ->
             ),
         ));
     }
-    let mut held = [false; 4];
+    let mut held = [false; Root::COUNT];
     held[Root::Ws as usize] = true;
     let pinned = derive_manifest(world, &held).map_err(|error| fail("ManifestError", error))?;
     if matches(&pinned, &moved.roots(), &moved.ws(), &WorldFacts(moved)) {

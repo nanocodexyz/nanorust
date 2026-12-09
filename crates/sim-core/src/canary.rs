@@ -160,6 +160,10 @@ pub enum Canary {
     RemoteShardByPosition,
     TierSkipsCoalescing,
     TierStoresUnchecked,
+    RelocateAcceptsTokenText,
+    RootsHeldSkipsHome,
+    ScriptTreeLosesSlash,
+    ScriptRootsDropHome,
 }
 
 impl Check {
@@ -345,6 +349,10 @@ impl Canary {
         Canary::RemoteShardByPosition,
         Canary::TierSkipsCoalescing,
         Canary::TierStoresUnchecked,
+        Canary::RelocateAcceptsTokenText,
+        Canary::RootsHeldSkipsHome,
+        Canary::ScriptTreeLosesSlash,
+        Canary::ScriptRootsDropHome,
     ];
 
     pub fn name(self) -> &'static str {
@@ -489,6 +497,10 @@ impl Canary {
             Canary::RemoteShardByPosition => "remote-shard-by-position",
             Canary::TierSkipsCoalescing => "tier-skips-coalescing",
             Canary::TierStoresUnchecked => "tier-stores-unchecked",
+            Canary::RelocateAcceptsTokenText => "relocate-accepts-token-text",
+            Canary::RootsHeldSkipsHome => "roots-held-skips-home",
+            Canary::ScriptTreeLosesSlash => "script-tree-loses-slash",
+            Canary::ScriptRootsDropHome => "script-roots-drop-home",
         }
     }
 
@@ -630,6 +642,9 @@ impl Canary {
             | Canary::RemoteShardByPosition
             | Canary::TierSkipsCoalescing
             | Canary::TierStoresUnchecked => Check::StoreKeys,
+            Canary::RelocateAcceptsTokenText | Canary::RootsHeldSkipsHome | Canary::ScriptTreeLosesSlash | Canary::ScriptRootsDropHome => {
+                Check::StoreKeys
+            }
         }
     }
 

@@ -26,7 +26,7 @@ Upstream crates from the sysroot (core, alloc, std) keep the object code they sh
 
 ## Driver
 
-`bin/nanorust` runs the real cargo with nanorust as the codegen backend. Like shippy (github.com/tempoxyz/shippy), each crate's result is stored under a hash of every input the compiler read, so a second checkout, worktree or machine reuses it. A crate the backend refuses is compiled with LLVM, and the driver names it and the construct.
+`bin/nanorust` runs the real cargo with nanorust as the codegen backend. Like shippy (github.com/tempoxyz/shippy), each crate's result is stored under a hash of every input the compiler read, so a second checkout, worktree or machine reuses it. Paths under a root (workspace, target, cargo home, sysroot, and for build-script runs the driver's home and OUT_DIR) are keyed as placeholders; text that already holds a placeholder is keyed whole behind `<<ABSOLUTE>>`, so two texts never share a key. A crate the backend refuses is compiled with LLVM, and the driver names it and the construct.
 
 ## Swarms
 

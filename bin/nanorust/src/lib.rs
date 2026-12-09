@@ -10,6 +10,7 @@ pub mod json;
 pub mod key;
 pub mod layout;
 pub mod policy;
+pub mod relocate;
 pub mod remote;
 pub mod retain;
 pub mod roots;

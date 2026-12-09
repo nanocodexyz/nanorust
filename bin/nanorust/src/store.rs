@@ -1903,7 +1903,7 @@ impl Store {
         &self,
         path: &Path,
         roots: &nanorust::roots::Roots,
-        held: &mut [bool; 4],
+        held: &mut [bool; nanorust::roots::Root::COUNT],
         alias: Option<&str>,
     ) -> Result<(Digest, u64), StoreError> {
         self.ensure_intact(&self.layout.root)?;

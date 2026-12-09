@@ -1,13 +1,14 @@
 use crate::depinfo;
 use crate::invocation::Invocation;
 use crate::key::{self, Manifest, PreKeyInput};
+use crate::relocate::{self, Anchors};
 use crate::roots::{Root, Roots};
 use crate::sha256::Digest;
 use std::collections::BTreeMap;
 
 pub const NATIVE_FILES_MAX: usize = 4096;
 pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
-pub const OUT_DIR_PLACEHOLDER: &str = "<<OUT_DIR>>";
+pub const OUT_DIR_PLACEHOLDER: &str = relocate::OUT_DIR_TOKEN;
 
 pub const DRIVER_VARIABLES: [&str; 51] = [
     "NANORUST_FNCACHE",
@@ -145,17 +146,6 @@ pub fn clean_path(path: &str) -> String {
     } else {
         parts.join("/")
     }
-}
-
-pub fn normalize_with_out_dir(roots: &Roots, out_dir: Option<&str>, text: &str) -> String {
-    if let Some(dir) = out_dir
-        && !dir.is_empty()
-        && text.contains(dir)
-    {
-        let replaced = text.replace(dir, OUT_DIR_PLACEHOLDER);
-        return roots.normalize(&replaced);
-    }
-    roots.normalize(text)
 }
 
 pub struct Identity<'a> {
@@ -310,7 +300,7 @@ pub fn manifest(
     dep_info: &str,
     roots: &Roots,
     cwd: &str,
-    held: &[bool; 4],
+    held: &[bool; Root::COUNT],
     started_nanos: i128,
     facts: &dyn Facts,
 ) -> Result<Manifest, String> {
@@ -330,7 +320,7 @@ pub fn manifest(
     }
     let mut env: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (name, value) in &parsed.env {
-        env.insert(name.clone(), value.as_deref().map(|value| roots.normalize(value)));
+        env.insert(name.clone(), value.as_deref().map(|value| relocate::key_form(roots, value)));
     }
     let pins: Vec<(Root, String)> = Root::ALL
         .into_iter()
@@ -352,7 +342,9 @@ pub fn matches(manifest: &Manifest, roots: &Roots, cwd: &str, facts: &dyn Facts)
     }
     let ignore_env = nanorust_sim_core::armed(nanorust_sim_core::Canary::ManifestIgnoresEnv);
     for (name, value) in &manifest.env {
-        let current = facts.variable(name).map(|value| roots.normalize(&depinfo::escape_env(&value)));
+        let current = facts
+            .variable(name)
+            .map(|value| relocate::key_form(roots, &depinfo::escape_env(&value)));
         if current != *value && !ignore_env {
             return false;
         }
@@ -364,8 +356,14 @@ pub fn matches(manifest: &Manifest, roots: &Roots, cwd: &str, facts: &dyn Facts)
             continue;
         }
         let Ok(real) = roots.expand(path) else { return false };
+        let tree = path.ends_with('/') && !nanorust_sim_core::armed(nanorust_sim_core::Canary::ScriptTreeLosesSlash);
         let real = clean_path(&absolute(cwd, &real));
-        let found = match real.strip_suffix('/') {
+        let directory = if tree {
+            Some(real.strip_suffix('/').unwrap_or(&real))
+        } else {
+            real.strip_suffix('/')
+        };
+        let found = match directory {
             Some(directory) => tree_digest(directory, &skip, facts),
             None if *digest == MISSING => {
                 if facts.kind(&real) != Kind::Missing {
@@ -428,6 +426,7 @@ pub fn script_keyed_variable(name: &str) -> bool {
 
 pub fn script_env(roots: &Roots, facts: &dyn Facts) -> Vec<(String, String)> {
     let out_dir = facts.variable("OUT_DIR").filter(|value| !value.is_empty());
+    let anchors = Anchors::new(roots, out_dir.as_deref());
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in facts.variables() {
         if script_keyed_variable(&name) {
@@ -435,7 +434,7 @@ pub fn script_env(roots: &Roots, facts: &dyn Facts) -> Vec<(String, String)> {
                 "RUSTDOC" => facts.variable("NANORUST_RUSTDOC").unwrap_or(value),
                 _ => value,
             };
-            env.insert(name, normalize_with_out_dir(roots, out_dir.as_deref(), &value));
+            env.insert(name, anchors.key_form(&value));
         }
     }
     env.into_iter().collect()
@@ -478,7 +477,7 @@ pub fn script_manifest(
     found: &Directives,
     roots: &Roots,
     package: &str,
-    held: &[bool; 4],
+    held: &[bool; Root::COUNT],
     started_nanos: i128,
     facts: &dyn Facts,
 ) -> Result<Manifest, String> {
@@ -505,7 +504,9 @@ pub fn script_manifest(
     for name in &found.env {
         env.insert(
             name.clone(),
-            facts.variable(name).map(|value| roots.normalize(&depinfo::escape_env(&value))),
+            facts
+                .variable(name)
+                .map(|value| relocate::key_form(roots, &depinfo::escape_env(&value))),
         );
     }
     let pins: Vec<(Root, String)> = Root::ALL

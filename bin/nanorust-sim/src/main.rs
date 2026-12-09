@@ -12,6 +12,7 @@ mod link_gc;
 mod machine;
 mod mirror;
 mod programs;
+mod relocsim;
 mod rust;
 mod swarm;
 mod syntax;
@@ -440,6 +441,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 swarm::check(seed, &mut stats)?;
                 hostsim::check(seed, &mut stats)?;
                 journalsim::check(seed, &mut stats)?;
+                relocsim::check(seed, &mut stats)?;
             }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
             Check::Incremental => incr::check(seed, settings, &mut stats)?,

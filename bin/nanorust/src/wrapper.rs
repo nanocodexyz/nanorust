@@ -1699,7 +1699,7 @@ fn record(
 ) -> Result<(String, Digest, Digest), String> {
     let clock = Instant::now();
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
-    let mut held = [false; 4];
+    let mut held = [false; Root::COUNT];
     let mut outputs = Vec::new();
     let mut dep_info_text = None;
     let mut produced = invocation.outputs();
@@ -1743,13 +1743,13 @@ fn conclude(
     store: &Store,
     recording: &Recording,
     mut outputs: Vec<Output>,
-    mut held: [bool; 4],
+    mut held: [bool; Root::COUNT],
     dep_info_text: &str,
     clock: Instant,
 ) -> Result<(String, Digest, Digest), String> {
     outputs.sort_by(|left, right| left.name.cmp(&right.name));
     if recording.hold_all {
-        held = [true; 4];
+        held = [true; Root::COUNT];
     }
     let machine = Machine::for_roots(store, &recording.roots);
     let facts = crate::neutral::Neutral::new(&machine, &recording.neutral);
@@ -2023,7 +2023,7 @@ fn recorded_job(job: &Path) -> Result<(), String> {
     let config = Config::from_env();
     let root = config.store.ok_or("store disabled")?;
     let store = Store::open_existing(&root).map_err(|error| error.to_string())?;
-    let mut held = [false; 4];
+    let mut held = [false; Root::COUNT];
     let mut outputs = Vec::with_capacity(pinned.len());
     for (executable, bytes, mtime, name) in pinned {
         let path = job.join(format!("o-{name}"));
