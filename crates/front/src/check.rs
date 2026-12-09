@@ -825,6 +825,10 @@ impl<'a> Cx<'a> {
         res
     }
 
+    pub fn check_fn_nonstrict(&mut self) -> R<()> {
+        self.check_fn_inner()
+    }
+
     fn check_fn_inner(&mut self) -> R<()> {
         let def = self.t.def;
         let sig = self.world.def_ty[def as usize];
@@ -1501,8 +1505,18 @@ impl<'a> Cx<'a> {
         }
         let mut tail = Tys::UNIT;
         let mut has_tail = false;
+        let last_active = stmts
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, stmt)| {
+                let k = self.src.kind(**stmt);
+                !(matches!(k, N::StmtExpr | N::StmtSemi | N::StmtLet | N::StmtMac | N::StmtItem)
+                    && crate::collect::cfg_off(&self.src, self.items.cfg.as_deref(), **stmt))
+            })
+            .map(|(idx, _)| idx);
         for (index, stmt) in stmts.iter().enumerate() {
-            let last = index + 1 == stmts.len();
+            let last = Some(index) == last_active;
             match self.src.kind(*stmt) {
                 N::StmtLet => {
                     if crate::collect::cfg_off(&self.src, self.items.cfg.as_deref(), *stmt) {
@@ -3945,6 +3959,17 @@ impl<'a> Cx<'a> {
                 let array = self.world.tys.array(Tys::U8, bytes.len() as u32);
                 Ok(self.world.tys.reference(array, false))
             }
+            T::CStr | T::RawCStr => {
+                let _ = crate::lower::unescape_bytes(text).ok_or(Error::Unsupported("c-string escape", expr))?;
+                let cstr_def = self
+                    .world
+                    .path_def("core::ffi::c_str::CStr")
+                    .or_else(|| self.world.path_def("core::ffi::CStr"))
+                    .or_else(|| self.world.path_def("std::ffi::CStr"))
+                    .ok_or(Error::Unsupported("CStr type", expr))?;
+                let cstr = self.world.tys.adt(cstr_def, &[]);
+                Ok(self.world.tys.reference(cstr, false))
+            }
             _ => unsupported("literal kind", expr),
         }
     }
@@ -4447,7 +4472,48 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
-                self.check_args_for_def(def, &generic, raw_inputs, args, inputs, expr)?;
+                let is_variadic = self.world.tys.b(sig) & crate::ty::FN_PTR_VARIADIC != 0;
+                if is_variadic {
+                    if args.len() < inputs.len() {
+                        return type_error(format!("expected at least {} arguments, found {}", inputs.len(), args.len()), expr);
+                    }
+                    self.check_args_for_def(def, &generic, raw_inputs, &args[..inputs.len()], inputs, expr)?;
+                    for &extra in &args[inputs.len()..] {
+                        let ety = self.check_expr(extra, Expect::None)?;
+                        let es = self.shallow(ety);
+                        if self.world.tys.kind(es) == K::IntVar {
+                            let _ = self.unify(es, Tys::I32);
+                        } else if self.world.tys.kind(es) == K::FloatVar {
+                            let _ = self.unify(es, Tys::F64);
+                        }
+                    }
+                } else if args.len() > inputs.len()
+                    && (self.world.path(def).starts_with("core::arch::") || self.world.path(def).starts_with("core::core_arch::"))
+                    && let Some(pkinds) = self.world.param_kinds(def)
+                    && pkinds.iter().filter(|&&k| k == 2).count() == args.len() - inputs.len()
+                {
+                    self.check_args_for_def(def, &generic, raw_inputs, &args[..inputs.len()], inputs, expr)?;
+                    let mut cidx = 0usize;
+                    for &extra in &args[inputs.len()..] {
+                        let ety = self.check_expr(extra, Expect::Has(Tys::I32))?;
+                        let _ = self.coerce(extra, ety, Tys::I32);
+                        while cidx < pkinds.len() && pkinds[cidx] != 2 {
+                            cidx += 1;
+                        }
+                        if cidx < generic.len() && self.kind_of(generic[cidx]) == K::Var {
+                            let val = if self.src.kind(extra) == N::ExprLit {
+                                parse_int(self.src.text(self.src.lo(extra))).map(|v| v as u32).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let cty = self.world.tys.const_int(val);
+                            let _ = self.unify(generic[cidx], cty);
+                        }
+                        cidx += 1;
+                    }
+                } else {
+                    self.check_args_for_def(def, &generic, raw_inputs, args, inputs, expr)?;
+                }
                 let parent = self.world.def_parent[def as usize];
                 if parent != NONE
                     && self.world.kind(parent) == DefKind::Trait
@@ -4471,7 +4537,24 @@ impl<'a> Cx<'a> {
                         self.rollback(snap);
                     }
                 }
-                self.check_args(args, inputs, expr)?;
+                let is_variadic = self.world.tys.b(s) & crate::ty::FN_PTR_VARIADIC != 0;
+                if is_variadic {
+                    if args.len() < inputs.len() {
+                        return type_error(format!("expected at least {} arguments, found {}", inputs.len(), args.len()), expr);
+                    }
+                    self.check_args(&args[..inputs.len()], inputs, expr)?;
+                    for &extra in &args[inputs.len()..] {
+                        let ety = self.check_expr(extra, Expect::None)?;
+                        let es = self.shallow(ety);
+                        if self.world.tys.kind(es) == K::IntVar {
+                            let _ = self.unify(es, Tys::I32);
+                        } else if self.world.tys.kind(es) == K::FloatVar {
+                            let _ = self.unify(es, Tys::F64);
+                        }
+                    }
+                } else {
+                    self.check_args(args, inputs, expr)?;
+                }
                 if self.world.tys.b(s) == 1 {
                     self.set_res(expr, Res::Builtin);
                 } else if self.world.tys.b(s) == 2 {
@@ -4765,6 +4848,63 @@ impl<'a> Cx<'a> {
                 self.set_res(expr, Res::Mac(6));
                 let vec_ty = self.world.tys.adt(vec_def, &vec_args);
                 Ok(vec_ty)
+            }
+            "__nr_asm" => {
+                if args.len() < 2 {
+                    return unsupported("__nr_asm args", expr);
+                }
+                let str_ref = self.world.tys.reference(Tys::STR, false);
+                let t0 = self.check_expr(args[0], Expect::Has(str_ref))?;
+                self.coerce(args[0], t0, str_ref)?;
+                let t1 = self.check_expr(args[1], Expect::Has(str_ref))?;
+                self.coerce(args[1], t1, str_ref)?;
+                let opts_raw = self.src.text(self.src.lo(args[1]));
+                let opts_str = nanorust_syntax::builtin::unescape(opts_raw).unwrap_or_default();
+                let is_noreturn = opts_str.split(',').any(|o| o.trim() == "noreturn");
+                let mut i = 2usize;
+                while i < args.len() {
+                    let dt = self.check_expr(args[i], Expect::Has(str_ref))?;
+                    self.coerce(args[i], dt, str_ref)?;
+                    let desc_raw = self.src.text(self.src.lo(args[i]));
+                    let desc = nanorust_syntax::builtin::unescape(desc_raw).unwrap_or_default();
+                    let kind = desc.split(':').next().unwrap_or("");
+                    i += 1;
+                    match kind {
+                        "out_wild" | "lateout_wild" => {}
+                        "in" | "inout_wild" | "inlateout_wild" | "const" | "sym" => {
+                            if i >= args.len() {
+                                return unsupported("__nr_asm operand arity", expr);
+                            }
+                            let _ = self.check_expr(args[i], Expect::None)?;
+                            i += 1;
+                        }
+                        "out" | "lateout" | "inout_same" | "inlateout_same" => {
+                            if i >= args.len() {
+                                return unsupported("__nr_asm operand arity", expr);
+                            }
+                            let _ = self.check_expr(args[i], Expect::None)?;
+                            self.mark_place_mut_capture(args[i]);
+                            i += 1;
+                        }
+                        "inout_split" | "inlateout_split" => {
+                            if i + 1 >= args.len() {
+                                return unsupported("__nr_asm operand arity", expr);
+                            }
+                            let _ = self.check_expr(args[i], Expect::None)?;
+                            let _ = self.check_expr(args[i + 1], Expect::None)?;
+                            self.mark_place_mut_capture(args[i + 1]);
+                            i += 2;
+                        }
+                        _ => return unsupported("__nr_asm operand kind", expr),
+                    }
+                }
+                self.set_res(expr, Res::Mac(13));
+                if is_noreturn {
+                    self.diverges = true;
+                    Ok(Tys::NEVER)
+                } else {
+                    Ok(Tys::UNIT)
+                }
             }
             _ => unsupported("unknown builtin macro", expr),
         }
@@ -5982,7 +6122,12 @@ impl<'a> Cx<'a> {
         let mut param_tys = Vec::with_capacity(param_nodes.len());
         let mut pat_nodes = Vec::with_capacity(param_nodes.len());
         for (idx, &param) in param_nodes.iter().enumerate() {
-            let pchildren = self.src.children(param);
+            let pchildren: Vec<u32> = self
+                .src
+                .children(param)
+                .into_iter()
+                .filter(|c| self.src.kind(*c) != N::Attr)
+                .collect();
             let pat = pchildren[0];
             pat_nodes.push(pat);
             let pty = if pchildren.len() >= 2 {
@@ -6059,6 +6204,8 @@ impl<'a> Cx<'a> {
             };
             captures.push(ClosureCapture { local, mode, ty: cap_ty });
         }
+        let resolved_params: Vec<Ty> = param_tys.into_iter().map(|p| self.resolve_vars(p)).collect();
+        let resolved_ret = self.resolve_vars(ret_ty);
         let id = self.world.closures.len() as u32;
         self.world.closures_by_parent.entry(self.t.def).or_default().push(id);
         self.world.closures.push(ClosureInfo {
@@ -6067,8 +6214,8 @@ impl<'a> Cx<'a> {
             kind,
             is_move,
             captures,
-            params: param_tys,
-            ret: ret_ty,
+            params: resolved_params,
+            ret: resolved_ret,
             body,
             param_nodes: pat_nodes,
         });

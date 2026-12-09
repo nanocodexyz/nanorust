@@ -83,6 +83,7 @@ pub struct ColdProgram {
     pub world: World,
     pub items: Items,
     pub module: Module,
+    pub precompiled: BTreeMap<String, nanorust_backend::Precompiled>,
     pub bodies: usize,
     pub checked: usize,
     pub lowered: usize,
@@ -458,7 +459,11 @@ pub fn build_crate_with_deps_timed(
         let idx = owner as usize;
         if checked_map.get(idx).and_then(|o| o.as_ref()).is_none() && items.def_file.contains_key(&owner) {
             let mut cx = Cx::new_with_scratch(&mut world, &items, owner, check_scratch);
-            let res = cx.check_fn();
+            let res = if owner < local_defs_end {
+                cx.check_fn()
+            } else {
+                cx.check_fn_nonstrict()
+            };
             let (t, s) = cx.into_parts();
             check_scratch = s;
             if res.is_ok() {
@@ -829,7 +834,7 @@ pub fn build_crate_with_deps_timed(
                     } else if def >= local_defs_end && items.def_file.contains_key(&def) {
                         if let std::collections::hash_map::Entry::Vacant(entry) = lazy_checked.entry(def) {
                             let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
-                            let res = cx.check_fn();
+                            let res = cx.check_fn_nonstrict();
                             let (t, s) = cx.into_parts();
                             check_scratch = s;
                             if res.is_ok() {
@@ -983,7 +988,7 @@ pub fn build_crate_with_deps_timed(
             let idx = def as usize;
             if checked_map.get(idx).and_then(|o| o.as_ref()).is_none() && def >= local_defs_end && items.def_file.contains_key(&def) {
                 let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
-                let res = cx.check_fn();
+                let res = cx.check_fn_nonstrict();
                 let (t, s) = cx.into_parts();
                 check_scratch = s;
                 if res.is_ok() {
@@ -1129,6 +1134,7 @@ pub fn build_crate_with_deps_timed(
             world,
             items,
             module,
+            precompiled: ctx.precompiled,
             bodies,
             checked,
             lowered,
@@ -1252,6 +1258,7 @@ struct WorkerWaveDelta {
     new_sigs: Vec<Signature>,
     new_funcs: Vec<(String, Signature, Visibility)>,
     new_datas: Vec<nanorust_ir::Data>,
+    precompiled: BTreeMap<String, nanorust_backend::Precompiled>,
     results: Vec<WorkerJobResult>,
     closures: Vec<WorkerClosureEmission>,
     mono_reqs: Vec<WorkerMonoReq>,
@@ -1425,6 +1432,7 @@ fn collect_worker_wave_delta(
         new_sigs,
         new_funcs,
         new_datas,
+        precompiled: ctx.precompiled.clone(),
         results,
         closures,
         mono_reqs,
@@ -1467,6 +1475,9 @@ fn merge_wave_deltas(
 ) {
     for (wi, wd) in deltas.iter().enumerate() {
         ctx.unresolved_extern_calls += wd.unresolved_extern_calls;
+        for (sym, pc) in &wd.precompiled {
+            ctx.precompiled.entry(sym.clone()).or_insert_with(|| pc.clone());
+        }
         let maps = &mut worker_maps[wi];
         for sig in &wd.new_sigs {
             maps.sig_map.push(module.add_sig(sig.clone()));

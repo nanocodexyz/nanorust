@@ -91,7 +91,7 @@ fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
                         return false;
                     };
                     let args = world.tys.args_of(ty).to_vec();
-                    let last_ty = world.tys.subst(last_field, &args);
+                    let last_ty = world.subst_ty(last_field, &args);
                     is_unsized(world, last_ty, depth + 1)
                 }
                 crate::world::DefKind::Opaque => {
@@ -99,7 +99,7 @@ fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
                         return false;
                     };
                     let args = world.tys.args_of(ty).to_vec();
-                    let sub = world.tys.subst(concrete, &args);
+                    let sub = world.subst_ty(concrete, &args);
                     is_unsized(world, sub, depth + 1)
                 }
                 _ => false,
@@ -136,7 +136,7 @@ fn is_dyn_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
                         return false;
                     };
                     let args = world.tys.args_of(ty).to_vec();
-                    let last_ty = world.tys.subst(last_field, &args);
+                    let last_ty = world.subst_ty(last_field, &args);
                     is_dyn_unsized(world, last_ty, depth + 1)
                 }
                 crate::world::DefKind::Opaque => {
@@ -144,7 +144,7 @@ fn is_dyn_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
                         return false;
                     };
                     let args = world.tys.args_of(ty).to_vec();
-                    let sub = world.tys.subst(concrete, &args);
+                    let sub = world.subst_ty(concrete, &args);
                     is_dyn_unsized(world, sub, depth + 1)
                 }
                 _ => false,
@@ -251,7 +251,8 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
         K::Closure => {
             let id = world.tys.a(ty) as usize;
             let args = world.tys.args_small(ty);
-            let fields: Vec<Ty> = world.closures[id].captures.iter().map(|c| world.tys.subst(c.ty, &args)).collect();
+            let raw_fields: Vec<Ty> = world.closures[id].captures.iter().map(|c| c.ty).collect();
+            let fields: Vec<Ty> = raw_fields.into_iter().map(|t| world.subst_ty(t, &args)).collect();
             univariant(world, &fields, NONE, 0)?
         }
         K::Adt => {
@@ -279,18 +280,18 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             match world.kind(def) {
                 crate::world::DefKind::Struct => {
                     let fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|field| field.ty).collect::<Vec<_>>();
-                    let fields: Vec<Ty> = fields.into_iter().map(|field| world.tys.subst(field, &args)).collect();
+                    let fields: Vec<Ty> = fields.into_iter().map(|field| world.subst_ty(field, &args)).collect();
                     univariant(world, &fields, NONE, 0)?
                 }
                 crate::world::DefKind::Enum => enum_layout(world, def, &args)?,
                 crate::world::DefKind::Union => {
                     let fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|field| field.ty).collect::<Vec<_>>();
-                    let fields: Vec<Ty> = fields.into_iter().map(|field| world.tys.subst(field, &args)).collect();
+                    let fields: Vec<Ty> = fields.into_iter().map(|field| world.subst_ty(field, &args)).collect();
                     union_layout(world, &fields)?
                 }
                 crate::world::DefKind::Opaque => {
                     if let Some(&concrete) = world.opaque_concrete.get(&def) {
-                        let sub = world.tys.subst(concrete, &args);
+                        let sub = world.subst_ty(concrete, &args);
                         let resolved = world.normalize_deep(sub);
                         let id = layout(world, resolved)?;
                         return Ok((*world.layouts[id as usize]).clone());
@@ -300,7 +301,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                 crate::world::DefKind::TyAlias => {
                     let aliased = world.def_ty[def as usize];
                     if !aliased.is_none() {
-                        let sub = world.tys.subst(aliased, &args);
+                        let sub = world.subst_ty(aliased, &args);
                         let resolved = world.normalize_deep(sub);
                         let id = layout(world, resolved)?;
                         return Ok((*world.layouts[id as usize]).clone());
@@ -370,7 +371,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                 .collect();
             if world.kind(def) == crate::world::DefKind::TyAlias && !world.def_ty[def as usize].is_none() {
                 let aliased = world.def_ty[def as usize];
-                let sub = world.tys.subst(aliased, &args);
+                let sub = world.subst_ty(aliased, &args);
                 let resolved = world.normalize_deep(sub);
                 if resolved != ty {
                     let id = layout(world, resolved)?;
@@ -385,7 +386,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                     && let Some(&concrete) = world.opaque_concrete.get(&world.tys.a(args[0]))
                 {
                     let oargs = world.tys.args_of(args[0]).to_vec();
-                    let sub = world.tys.subst(concrete, &oargs);
+                    let sub = world.subst_ty(concrete, &oargs);
                     world.normalize_deep(sub)
                 } else {
                     args[0]
@@ -572,7 +573,7 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
     let mut all_empty = true;
     for (index, variant) in variants.iter().enumerate() {
         let fields: Vec<Ty> = world.def_fields[*variant as usize].iter().map(|field| field.ty).collect();
-        let fields: Vec<Ty> = fields.into_iter().map(|field| world.tys.subst(field, args)).collect();
+        let fields: Vec<Ty> = fields.into_iter().map(|field| world.subst_ty(field, args)).collect();
         all_empty &= fields.is_empty();
         let variant_layout = univariant(world, &fields, index as u32, tag_bytes)?;
         size = size.max(variant_layout.size);

@@ -53,6 +53,7 @@ pub struct Ctx {
     pub statics: FastMap<u32, nanorust_ir::DataId>,
     pub ctor_fns: FastMap<(u32, Ty), FuncId>,
     pub fn_by_name: FastMap<String, FuncId>,
+    pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
     pub file_names: Vec<String>,
 }
 
@@ -75,6 +76,7 @@ impl Ctx {
             statics: FastMap::default(),
             ctor_fns: FastMap::default(),
             fn_by_name: FastMap::default(),
+            precompiled: std::collections::BTreeMap::new(),
             file_names,
         }
     }
@@ -322,7 +324,7 @@ pub struct Lower<'a> {
 }
 
 pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
-    let body = text.strip_prefix('b').unwrap_or(text);
+    let body = text.strip_prefix('b').or_else(|| text.strip_prefix('c')).unwrap_or(text);
     if let Some(raw) = body.strip_prefix('r') {
         let hashes = raw.len() - raw.trim_start_matches('#').len();
         let inner = &raw[hashes + 1..raw.len() - hashes - 1];
@@ -471,12 +473,17 @@ pub fn fn_abi(world: &mut World, sig_ty: Ty) -> R<(Signature, Vec<Pass>, Pass)> 
     for input in inputs {
         passes.push(abi_params(world, *input, &mut params)?);
     }
+    let variadic = if world.tys.b(sig_ty) & crate::ty::FN_PTR_VARIADIC != 0 {
+        Some(params.len() as u32)
+    } else {
+        None
+    };
     Ok((
         Signature {
             call_conv: nanorust_ir::CallConv::C,
             params,
             returns,
-            variadic: None,
+            variadic,
         },
         passes,
         ret_pass,
@@ -514,7 +521,7 @@ impl<'a> Lower<'a> {
         scratch_slot: &mut LowerScratch,
     ) -> Lower<'a> {
         let mut scratch = std::mem::take(scratch_slot);
-        let ret_ty = if subst.is_empty() { t.ret } else { world.tys.subst(t.ret, &subst) };
+        let ret_ty = if subst.is_empty() { t.ret } else { world.subst_ty(t.ret, &subst) };
         let b = FunctionBuilder::new_with_scratch(&abi.sig, scratch.builder);
         let n_locals = t.locals.len();
         scratch.locals.clear();
@@ -644,7 +651,7 @@ impl<'a> Lower<'a> {
             let lay = self.lay(ty)?;
             for (idx, cap) in captures.iter().enumerate() {
                 if cap.mode == CaptureMode::ByValue {
-                    let field_ty = self.world.tys.subst(cap.ty, &args);
+                    let field_ty = self.world.subst_ty(cap.ty, &args);
                     if self.needs_drop(field_ty)? {
                         let off = lay.offsets[idx];
                         let faddr = if off == 0 {
@@ -1083,7 +1090,7 @@ impl<'a> Lower<'a> {
         if let Some(&cached) = self.subst_cache.get(&ty) {
             return cached;
         }
-        let subbed = self.world.tys.subst(ty, &self.subst);
+        let subbed = self.world.subst_ty(ty, &self.subst);
         let out = self.world.normalize_deep(subbed);
         self.subst_cache.insert(ty, out);
         out
@@ -1676,12 +1683,27 @@ impl<'a> Lower<'a> {
 
     fn lower_block_inner(&mut self, block: u32) -> R<V> {
         let stmts = self.src.children(block);
+        let last_active = stmts
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, stmt)| {
+                let k = self.src.kind(**stmt);
+                if k == N::StmtExpr || k == N::StmtSemi {
+                    let Some(expr) = self.src.children(**stmt).into_iter().find(|c| self.src.kind(*c) != N::Attr) else {
+                        return false;
+                    };
+                    return !self.t.ty(expr).is_none();
+                }
+                true
+            })
+            .map(|(idx, _)| idx);
         let mut tail = V::Zst;
         for (index, stmt) in stmts.iter().enumerate() {
             if self.dead() {
                 return Ok(V::Zst);
             }
-            let last = index + 1 == stmts.len();
+            let last = Some(index) == last_active;
             match self.src.kind(*stmt) {
                 N::StmtLet => {
                     if self.t.ty(*stmt).is_none() {
@@ -2500,14 +2522,14 @@ impl<'a> Lower<'a> {
                     let mut buf = [Ty::NONE; 8];
                     for i in 0..n {
                         let fty = self.world.def_fields[fields_def as usize][i].ty;
-                        buf[i] = self.world.tys.subst(fty, &args);
+                        buf[i] = self.world.subst_ty(fty, &args);
                     }
                     crate::ty::SmallTys::Inline(buf, n as u8)
                 } else {
                     let mut out = Vec::with_capacity(n);
                     for i in 0..n {
                         let fty = self.world.def_fields[fields_def as usize][i].ty;
-                        out.push(self.world.tys.subst(fty, &args));
+                        out.push(self.world.subst_ty(fty, &args));
                     }
                     crate::ty::SmallTys::Heap(out)
                 };
@@ -2548,7 +2570,7 @@ impl<'a> Lower<'a> {
                     raw_field_ty
                 } else {
                     let args = self.world.tys.args_small(ty);
-                    self.world.tys.subst(raw_field_ty, &args)
+                    self.world.subst_ty(raw_field_ty, &args)
                 };
                 (offset, field_ty)
             }
@@ -4105,6 +4127,15 @@ impl<'a> Lower<'a> {
                 let data = self.data(bytes);
                 Ok(V::Scalar(self.b.data_addr(data, 0)))
             }
+            T::CStr | T::RawCStr => {
+                let mut bytes = unescape_bytes(text).ok_or(Error::Unsupported("c-string escape", expr))?;
+                bytes.push(0);
+                let len = bytes.len();
+                let data = self.data(bytes);
+                let ptr = self.b.data_addr(data, 0);
+                let len = self.b.iconst(Type::I64, len as u128);
+                Ok(V::Pair(ptr, len))
+            }
             _ => unsupported("literal", expr),
         }
     }
@@ -5181,16 +5212,86 @@ impl<'a> Lower<'a> {
         }
         let returns = abi.sig.return_types();
         let pad = if abi.can_unwind { self.cleanup_pad()? } else { None };
-        let results = match pad {
-            Some(pad) => {
-                let next = self.b.create_block();
-                let results = self
-                    .b
-                    .invoke(nanorust_ir::Callee::Direct(abi.func), &args, &returns, (next, &[]), (pad, &[]));
-                self.b.switch_to_block(next);
-                results
+        let results = if let Some(fixed_ir_params) = abi.sig.variadic {
+            let mut full_params = abi.sig.params.clone();
+            for &(value, ty) in &arg_values[abi.args.len()..] {
+                let lay_id = layout(self.world, ty)?;
+                let pass = pass_of(self.world, lay_id);
+                let repr = self.world.layouts[lay_id as usize].repr;
+                match (pass, repr) {
+                    (Pass::Ignore, _) => {}
+                    (Pass::Direct, Repr::Scalar(scalar)) => {
+                        let mut sv = self.scalar(value, ty)?;
+                        let ir_ty = self.b.body.value_type(sv);
+                        let pushed_ty = match ir_ty {
+                            Type::I8 | Type::I16 => {
+                                let op = if scalar.signed { CastOp::Sext } else { CastOp::Zext };
+                                sv = self.b.cast(op, Type::I32, sv);
+                                Type::I32
+                            }
+                            Type::F32 => {
+                                sv = self.b.cast(CastOp::Fpromote, Type::F64, sv);
+                                Type::F64
+                            }
+                            other => other,
+                        };
+                        full_params.push(AbiParam::new(pushed_ty));
+                        args.push(sv);
+                    }
+                    (Pass::Pair, Repr::Pair(a, b)) => {
+                        let (va, vb) = self.pair(value, ty)?;
+                        full_params.push(AbiParam::new(ir_scalar(a)));
+                        full_params.push(AbiParam::new(ir_scalar(b)));
+                        args.push(va);
+                        args.push(vb);
+                    }
+                    _ => {
+                        let place = match value {
+                            V::Mem(addr) => addr,
+                            other => match self.spill(other, ty)? {
+                                Place::Mem(addr, _) => addr,
+                                _ => return unsupported("variadic indirect argument", NONE),
+                            },
+                        };
+                        full_params.push(AbiParam::new(Type::Ptr));
+                        args.push(place);
+                    }
+                }
             }
-            None => self.b.call(abi.func, &args, &returns),
+            let call_sig = Signature {
+                call_conv: abi.sig.call_conv,
+                params: full_params,
+                returns: abi.sig.returns.clone(),
+                variadic: Some(fixed_ir_params),
+            };
+            let sig_id = self.module.add_sig(call_sig);
+            let callee_ptr = self.b.func_addr(abi.func);
+            match pad {
+                Some(pad) => {
+                    let mut all = Vec::with_capacity(args.len() + 1);
+                    all.push(callee_ptr);
+                    all.extend_from_slice(&args);
+                    let next = self.b.create_block();
+                    let results = self
+                        .b
+                        .invoke(nanorust_ir::Callee::Indirect(sig_id), &all, &returns, (next, &[]), (pad, &[]));
+                    self.b.switch_to_block(next);
+                    results
+                }
+                None => self.b.call_indirect(sig_id, callee_ptr, &args, &returns),
+            }
+        } else {
+            match pad {
+                Some(pad) => {
+                    let next = self.b.create_block();
+                    let results = self
+                        .b
+                        .invoke(nanorust_ir::Callee::Direct(abi.func), &args, &returns, (next, &[]), (pad, &[]));
+                    self.b.switch_to_block(next);
+                    results
+                }
+                None => self.b.call(abi.func, &args, &returns),
+            }
         };
         if self.world.tys.kind(ret_ty) == K::Never || ret_lay.repr == Repr::Uninhabited {
             self.b.unreachable();
@@ -5245,10 +5346,15 @@ impl<'a> Lower<'a> {
                     return self.lower_default_value(ty, def, expr);
                 }
                 let abi = self.abi_for(def, args, expr)?;
-                if abi.args.len() == values.len() + 1 {
+                if abi.sig.variadic.is_none() && abi.args.len() == values.len() + 1 {
                     let location = self.location(expr)?;
                     let location_ty = self.world.tys.ptr(Tys::UNIT, false);
                     values.push((V::Scalar(location), location_ty));
+                } else if abi.sig.variadic.is_none()
+                    && values.len() > abi.args.len()
+                    && (self.world.path(def).starts_with("core::arch::") || self.world.path(def).starts_with("core::core_arch::"))
+                {
+                    values.truncate(abi.args.len());
                 }
                 self.call_args(&abi, &values, ty)
             }
@@ -5606,8 +5712,360 @@ impl<'a> Lower<'a> {
                 self.b.switch_to_block(done_bb);
                 Ok(V::Scalar(val_ptr))
             }
+            13 => self.lower_asm(expr, args),
             _ => unsupported("unknown builtin macro", expr),
         }
+    }
+
+    fn lower_asm(&mut self, expr: u32, args: &[u32]) -> R<V> {
+        if args.len() < 2 {
+            return unsupported("__nr_asm args", expr);
+        }
+        let tpl = unescape_bytes(self.src.text(self.src.lo(args[0])))
+            .and_then(|b| String::from_utf8(b).ok())
+            .ok_or(Error::Unsupported("asm template", args[0]))?;
+        let opts = unescape_bytes(self.src.text(self.src.lo(args[1])))
+            .and_then(|b| String::from_utf8(b).ok())
+            .ok_or(Error::Unsupported("asm options", args[1]))?;
+        let mut att_syntax = false;
+        let mut noreturn = false;
+        let mut raw_tpl = false;
+        for opt in opts.split(',') {
+            match opt.trim() {
+                "att_syntax" => att_syntax = true,
+                "noreturn" => noreturn = true,
+                "raw" => raw_tpl = true,
+                _ => {}
+            }
+        }
+        let mut specs: Vec<nanorust_asm::Operand> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut inputs: Vec<(usize, V, Ty)> = Vec::new();
+        let mut outputs: Vec<(usize, Place, Ty)> = Vec::new();
+        let mut i = 2usize;
+        while i < args.len() {
+            let desc = unescape_bytes(self.src.text(self.src.lo(args[i])))
+                .and_then(|b| String::from_utf8(b).ok())
+                .ok_or(Error::Unsupported("asm operand descriptor", args[i]))?;
+            let mut parts = desc.splitn(3, ':');
+            let kind = parts.next().unwrap_or("");
+            let reg = parts.next().unwrap_or("");
+            let op_name = parts.next().unwrap_or("").to_string();
+            i += 1;
+            let op_idx = specs.len();
+            names.push(op_name);
+            match kind {
+                "in" => {
+                    let constraint = asm_constraint(reg, expr)?;
+                    let in_node = args[i];
+                    i += 1;
+                    let adj_ty = self.adjusted_ty(in_node);
+                    let in_ty = self.coerced_ty(in_node, adj_ty);
+                    let val = self.operand(in_node)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    inputs.push((op_idx, val, in_ty));
+                    specs.push(nanorust_asm::Operand {
+                        constraint,
+                        input: true,
+                        output: false,
+                        late: false,
+                        clobber_only: false,
+                        constant: None,
+                        symbol: None,
+                    });
+                }
+                "out" | "lateout" => {
+                    let constraint = asm_constraint(reg, expr)?;
+                    let out_node = args[i];
+                    i += 1;
+                    let out_ty = self.adjusted_ty(out_node);
+                    let place = self.place(out_node)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    outputs.push((op_idx, place, out_ty));
+                    specs.push(nanorust_asm::Operand {
+                        constraint,
+                        input: false,
+                        output: true,
+                        late: kind == "lateout",
+                        clobber_only: false,
+                        constant: None,
+                        symbol: None,
+                    });
+                }
+                "out_wild" | "lateout_wild" => {
+                    let constraint = asm_constraint(reg, expr)?;
+                    specs.push(nanorust_asm::Operand {
+                        constraint,
+                        input: false,
+                        output: true,
+                        late: kind == "lateout_wild",
+                        clobber_only: true,
+                        constant: None,
+                        symbol: None,
+                    });
+                }
+                "inout_split" | "inlateout_split" => {
+                    let constraint = asm_constraint(reg, expr)?;
+                    let in_node = args[i];
+                    let out_node = args[i + 1];
+                    i += 2;
+                    let adj_ty = self.adjusted_ty(in_node);
+                    let in_ty = self.coerced_ty(in_node, adj_ty);
+                    let val = self.operand(in_node)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    let out_ty = self.adjusted_ty(out_node);
+                    let place = self.place(out_node)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    inputs.push((op_idx, val, in_ty));
+                    outputs.push((op_idx, place, out_ty));
+                    specs.push(nanorust_asm::Operand {
+                        constraint,
+                        input: true,
+                        output: true,
+                        late: kind == "inlateout_split",
+                        clobber_only: false,
+                        constant: None,
+                        symbol: None,
+                    });
+                }
+                "inout_wild" | "inlateout_wild" => {
+                    let constraint = asm_constraint(reg, expr)?;
+                    let in_node = args[i];
+                    i += 1;
+                    let adj_ty = self.adjusted_ty(in_node);
+                    let in_ty = self.coerced_ty(in_node, adj_ty);
+                    let val = self.operand(in_node)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    inputs.push((op_idx, val, in_ty));
+                    specs.push(nanorust_asm::Operand {
+                        constraint,
+                        input: true,
+                        output: true,
+                        late: kind == "inlateout_wild",
+                        clobber_only: true,
+                        constant: None,
+                        symbol: None,
+                    });
+                }
+                "inout_same" | "inlateout_same" => {
+                    let constraint = asm_constraint(reg, expr)?;
+                    let place_node = args[i];
+                    i += 1;
+                    let place_ty = self.adjusted_ty(place_node);
+                    let place = self.place(place_node)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    let val = self.read(place, place_ty)?;
+                    inputs.push((op_idx, val, place_ty));
+                    outputs.push((op_idx, place, place_ty));
+                    specs.push(nanorust_asm::Operand {
+                        constraint,
+                        input: true,
+                        output: true,
+                        late: kind == "inlateout_same",
+                        clobber_only: false,
+                        constant: None,
+                        symbol: None,
+                    });
+                }
+                "const" => {
+                    let cnode = args[i];
+                    i += 1;
+                    let cval = if self.src.kind(cnode) == N::ExprLit {
+                        parse_int(self.src.text(self.src.lo(cnode))).map(|v| v as i128)
+                    } else if let Res::Def(d) = self.t.res(cnode) {
+                        match self.world.const_values.get(&d) {
+                            Some(ConstVal::Int(v)) => Some(*v as i128),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(cval) = cval else {
+                        return unsupported("asm const operand", cnode);
+                    };
+                    specs.push(nanorust_asm::Operand {
+                        constraint: nanorust_asm::Constraint::Class(nanorust_asm::Class::Reg),
+                        input: false,
+                        output: false,
+                        late: false,
+                        clobber_only: false,
+                        constant: Some(cval),
+                        symbol: None,
+                    });
+                }
+                "sym" => {
+                    let snode = args[i];
+                    i += 1;
+                    let Res::Def(d) = self.t.res(snode) else {
+                        return unsupported("asm sym operand", snode);
+                    };
+                    let sym = self
+                        .world
+                        .extern_symbols
+                        .get(&d)
+                        .cloned()
+                        .unwrap_or_else(|| cold_fn_symbol(&self.ctx.crate_name, self.world, d, &[]));
+                    specs.push(nanorust_asm::Operand {
+                        constraint: nanorust_asm::Constraint::Class(nanorust_asm::Class::Reg),
+                        input: false,
+                        output: false,
+                        late: false,
+                        clobber_only: false,
+                        constant: None,
+                        symbol: Some(sym),
+                    });
+                }
+                _ => return unsupported("asm operand kind", expr),
+            }
+        }
+        let pieces = if raw_tpl {
+            vec![nanorust_asm::Piece::Text(tpl)]
+        } else {
+            parse_asm_template(&tpl, &names, specs.len(), expr)?
+        };
+        let block = nanorust_asm::Block {
+            pieces,
+            operands: specs,
+            att_syntax,
+            noreturn,
+        };
+        let helper = if cfg!(target_arch = "aarch64") {
+            nanorust_asm::aarch64::assemble_helper(&block)
+        } else {
+            nanorust_asm::assemble_helper(&block)
+        }
+        .map_err(|_| Error::Unsupported("inline assembly encoding", expr))?;
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in self.ctx.crate_name.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for &b in &helper.code {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for r in &helper.relocs {
+            h ^= r.offset as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            for &b in r.symbol.as_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        let name = format!("__nr_asm_{h:016x}");
+        let sig = Signature::new(&[Type::Ptr, Type::Ptr], &[]);
+        let func = self
+            .ctx
+            .get_or_declare_func(self.module, &name, sig, Linkage::Import, Visibility::Default);
+        let relocs = helper
+            .relocs
+            .into_iter()
+            .map(|r| nanorust_backend::PrecompiledReloc {
+                offset: r.offset as u64,
+                symbol: r.symbol,
+                addend: r.addend,
+                kind: asm_reloc_kind(r.kind),
+            })
+            .collect();
+        self.ctx.precompiled.entry(name).or_insert(nanorust_backend::Precompiled {
+            code: helper.code,
+            relocs,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+        });
+        let used = block
+            .operands
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.input || (o.output && !o.clobber_only))
+            .map(|(idx, _)| idx + 1)
+            .max()
+            .unwrap_or(1);
+        let buf_size = (used * nanorust_asm::SLOT_BYTES) as u64;
+        let in_buf = self.slot(buf_size, 16)?;
+        let out_buf = self.slot(buf_size, 16)?;
+        for (idx, val, ty) in inputs {
+            let off = (idx * nanorust_asm::SLOT_BYTES) as i32;
+            let lay = self.lay(ty)?;
+            match lay.repr {
+                Repr::Scalar(scalar) => {
+                    let sv = self.scalar(val, ty)?;
+                    let vt = self.b.body.value_type(sv);
+                    if vt.is_float() {
+                        let zero = self.b.iconst(Type::I64, 0);
+                        self.b.store(MemFlags::aligned(8), zero, in_buf, off);
+                        self.b.store(MemFlags::aligned(8), zero, in_buf, off + 8);
+                        self.b.store(MemFlags::aligned(8), sv, in_buf, off);
+                    } else {
+                        let wide = if vt == Type::I64 {
+                            sv
+                        } else if vt == Type::Ptr {
+                            self.b.cast(CastOp::Bitcast, Type::I64, sv)
+                        } else if scalar.signed {
+                            self.b.cast(CastOp::Sext, Type::I64, sv)
+                        } else {
+                            self.b.cast(CastOp::Zext, Type::I64, sv)
+                        };
+                        self.b.store(MemFlags::aligned(8), wide, in_buf, off);
+                    }
+                }
+                _ => {
+                    let place = self.spill(val, ty)?;
+                    let src_ptr = self.place_addr(place, ty, expr)?;
+                    let off_v = self.b.iconst(Type::Ptr, off as u128);
+                    let dst_ptr = self.b.binary(BinaryOp::Iadd, in_buf, off_v);
+                    let sz = self.b.iconst(Type::Ptr, lay.size as u128);
+                    self.b.memcpy(dst_ptr, src_ptr, sz);
+                }
+            }
+        }
+        self.b.call(func, &[in_buf, out_buf], &[]);
+        if noreturn {
+            self.b.unreachable();
+            return Ok(V::Zst);
+        }
+        for (idx, place, ty) in outputs {
+            let off = (idx * nanorust_asm::SLOT_BYTES) as i32;
+            let lay = self.lay(ty)?;
+            match lay.repr {
+                Repr::Scalar(scalar) => {
+                    let target_ty = ir_scalar(scalar);
+                    let out_v = if target_ty.is_float() {
+                        self.b.load(target_ty, MemFlags::aligned(8), out_buf, off)
+                    } else {
+                        let wide = self.b.load(Type::I64, MemFlags::aligned(8), out_buf, off);
+                        if target_ty == Type::I64 {
+                            wide
+                        } else if target_ty == Type::Ptr {
+                            self.b.cast(CastOp::Bitcast, Type::Ptr, wide)
+                        } else {
+                            self.b.cast(CastOp::Trunc, target_ty, wide)
+                        }
+                    };
+                    self.store(place, V::Scalar(out_v), ty)?;
+                }
+                _ => {
+                    let dst_ptr = self.place_addr(place, ty, expr)?;
+                    let off_v = self.b.iconst(Type::Ptr, off as u128);
+                    let src_ptr = self.b.binary(BinaryOp::Iadd, out_buf, off_v);
+                    let sz = self.b.iconst(Type::Ptr, lay.size as u128);
+                    self.b.memcpy(dst_ptr, src_ptr, sz);
+                }
+            }
+        }
+        Ok(V::Zst)
     }
 
     fn build_fmt_arguments(&mut self, tpl_node: u32, fmt_args: &[u32], expr: u32) -> R<V> {
@@ -5907,7 +6365,7 @@ impl<'a> Lower<'a> {
                     self.world.def_ty[*method_def as usize]
                 };
                 if !raw_sig.is_none() && raw_sig != Tys::ERROR {
-                    let subst_sig = self.world.tys.subst(raw_sig, &margs);
+                    let subst_sig = self.world.subst_ty(raw_sig, &margs);
                     if self.world.tys.has_param(subst_sig) {
                         continue;
                     }
@@ -6257,7 +6715,7 @@ impl<'a> Lower<'a> {
         if raw_sig.is_none() || raw_sig == Tys::ERROR {
             return unsupported("dyn method signature", expr);
         }
-        let sig_ty = self.world.tys.subst(raw_sig, &list);
+        let sig_ty = self.world.subst_ty(raw_sig, &list);
         let sig_ty = self.world.normalize_deep(sig_ty);
         let parts = self.world.tys.args_small(sig_ty);
         let (out_ty, in_tys) = parts.split_last().ok_or(Error::Unsupported("dyn method sig parts", expr))?;
@@ -6337,7 +6795,11 @@ impl<'a> Lower<'a> {
         let mut body = 0u32;
         for &child in &children {
             match self.src.kind(child) {
-                N::ClosureParam => pats.push(self.src.children(child)[0]),
+                N::ClosureParam => {
+                    if let Some(pat) = self.src.children(child).into_iter().find(|c| self.src.kind(*c) != N::Attr) {
+                        pats.push(pat);
+                    }
+                }
                 N::RetTy => {}
                 _ => body = child,
             }
@@ -6398,7 +6860,7 @@ impl<'a> Lower<'a> {
                 let def = self.world.tys.a(callee_ty);
                 let fargs = self.world.tys.args_small(callee_ty);
                 let sig = self.world.ext_def_ty(def);
-                let sig = self.world.tys.subst(sig, &fargs);
+                let sig = self.world.subst_ty(sig, &fargs);
                 let ret_ty = *self.world.tys.args_of(sig).last().expect("ret");
                 if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn[def as usize] {
                     let vals: Vec<V> = arg_vals.iter().map(|&(v, _)| v).collect();
@@ -6527,12 +6989,12 @@ impl<'a> Lower<'a> {
         };
         let mut param_tys = Vec::with_capacity(info.params.len());
         for p in &info.params {
-            let pt = self.world.tys.subst(*p, cargs);
+            let pt = self.world.subst_ty(*p, cargs);
             let pt = self.world.normalize_deep(pt);
             sig_inputs.push(pt);
             param_tys.push(pt);
         }
-        let raw_ret = self.world.tys.subst(info.ret, cargs);
+        let raw_ret = self.world.subst_ty(info.ret, cargs);
         let ret_ty = self.world.normalize_deep(raw_ret);
         sig_inputs.push(ret_ty);
         let abi = if let Some(abi) = existing {
@@ -6701,7 +7163,7 @@ impl<'a> Lower<'a> {
                 self.b.binary(BinaryOp::Iadd, addr, o)
             };
             let outer_ty = self.sub(self.t.locals[cap.local as usize].ty);
-            let sub_cap = self.world.tys.subst(cap.ty, &cargs);
+            let sub_cap = self.world.subst_ty(cap.ty, &cargs);
             let cap_ty = self.world.normalize_deep(sub_cap);
             let place = self.locals[cap.local as usize];
             match cap.mode {
@@ -6763,7 +7225,7 @@ impl<'a> Lower<'a> {
         };
         let info_kind = self.world.closures[id as usize].kind;
         let has_env = !self.world.closures[id as usize].captures.is_empty();
-        let raw_ret = self.world.tys.subst(self.world.closures[id as usize].ret, &cargs);
+        let raw_ret = self.world.subst_ty(self.world.closures[id as usize].ret, &cargs);
         let ret_ty = self.world.normalize_deep(raw_ret);
         let mut call_values: Vec<(V, Ty)> = Vec::with_capacity(arg_vals.len() + 1);
         if has_env {
@@ -6937,8 +7399,10 @@ impl<'a> Lower<'a> {
 
     fn call_dyn_fn_values(&mut self, dyn_ty: Ty, data_ptr: Value, vtable_raw: Value, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<V> {
         let dyn_id = self.world.tys.a(dyn_ty);
-        let (ck, inputs, output) = if let Some(sig) = self.world.dyn_fn_sig(dyn_id) {
-            sig
+        let (ck, inputs, output) = if let Some((ck, raw_inputs, raw_output)) = self.world.dyn_fn_sig(dyn_id) {
+            let sub_inputs: Vec<Ty> = raw_inputs.into_iter().map(|t| self.sub(t)).collect();
+            let sub_output = self.sub(raw_output);
+            (ck, sub_inputs, sub_output)
         } else if let Some((trait_def, _)) = self.world.dyn_principal_trait(dyn_id) {
             let ck = match self.world.name(trait_def) {
                 "Fn" => crate::world::ClosureKind::Fn,
@@ -7676,7 +8140,7 @@ impl<'a> Lower<'a> {
                 let cty = self.node_ty(callable);
                 let cid = self.world.tys.a(cty) as usize;
                 let cargs = self.world.tys.args_small(cty);
-                let raw = self.world.tys.subst(self.world.closures[cid].ret, &cargs);
+                let raw = self.world.subst_ty(self.world.closures[cid].ret, &cargs);
                 self.world.normalize_deep(raw)
             } else {
                 let cty = self.adjusted_ty(callable);
@@ -7684,7 +8148,7 @@ impl<'a> Lower<'a> {
                     K::Closure => {
                         let cid = self.world.tys.a(cty) as usize;
                         let cargs = self.world.tys.args_small(cty);
-                        let raw = self.world.tys.subst(self.world.closures[cid].ret, &cargs);
+                        let raw = self.world.subst_ty(self.world.closures[cid].ret, &cargs);
                         self.world.normalize_deep(raw)
                     }
                     K::FnPtr => *self.world.tys.args_of(cty).last().expect("ret"),
@@ -7692,7 +8156,7 @@ impl<'a> Lower<'a> {
                         let def = self.world.tys.a(cty);
                         let fargs = self.world.tys.args_small(cty);
                         let ext_sig = self.world.ext_def_ty(def);
-                        let sig = self.world.tys.subst(ext_sig, &fargs);
+                        let sig = self.world.subst_ty(ext_sig, &fargs);
                         *self.world.tys.args_of(sig).last().expect("ret")
                     }
                     _ => return unsupported("sort_by_key callable", expr),
@@ -8517,7 +8981,7 @@ impl<'a> Lower<'a> {
             let maddr = self.place_addr(mplace, ret_ty, expr)?;
             let mref = self.world.tys.reference(ret_ty, true);
             let ext_sig = self.world.ext_def_ty(ins_def);
-            let ins_sig = self.world.tys.subst(ext_sig, &margs);
+            let ins_sig = self.world.subst_ty(ext_sig, &margs);
             let ins_ret = *self.world.tys.args_of(ins_sig).last().expect("ret");
             Some((mplace, maddr, mref, ins_abi, ins_ret))
         } else {
@@ -8612,7 +9076,7 @@ impl<'a> Lower<'a> {
                 let cty = self.node_ty(callable);
                 let cid = self.world.tys.a(cty) as usize;
                 let cargs = self.world.tys.args_small(cty);
-                let raw = self.world.tys.subst(self.world.closures[cid].ret, &cargs);
+                let raw = self.world.subst_ty(self.world.closures[cid].ret, &cargs);
                 Some(self.world.normalize_deep(raw))
             } else {
                 let cty = self.adjusted_ty(callable);
@@ -8620,7 +9084,7 @@ impl<'a> Lower<'a> {
                     K::Closure => {
                         let cid = self.world.tys.a(cty) as usize;
                         let cargs = self.world.tys.args_small(cty);
-                        let raw = self.world.tys.subst(self.world.closures[cid].ret, &cargs);
+                        let raw = self.world.subst_ty(self.world.closures[cid].ret, &cargs);
                         Some(self.world.normalize_deep(raw))
                     }
                     K::FnPtr => Some(*self.world.tys.args_of(cty).last().expect("ret")),
@@ -8628,7 +9092,7 @@ impl<'a> Lower<'a> {
                         let def = self.world.tys.a(cty);
                         let fargs = self.world.tys.args_small(cty);
                         let ext_sig = self.world.ext_def_ty(def);
-                        let sig = self.world.tys.subst(ext_sig, &fargs);
+                        let sig = self.world.subst_ty(ext_sig, &fargs);
                         Some(*self.world.tys.args_of(sig).last().expect("ret"))
                     }
                     _ => None,
@@ -10191,7 +10655,7 @@ impl<'a> Lower<'a> {
         if self.ctx.allow_cold_mono && !self.world.ext.def_src.contains_key(&def) {
             let raw_sig = self.world.def_ty[def as usize];
             if !raw_sig.is_none() && raw_sig != Tys::ERROR && self.world.tys.kind(raw_sig) == K::FnPtr {
-                let sig_ty = self.world.tys.subst(raw_sig, &list);
+                let sig_ty = self.world.subst_ty(raw_sig, &list);
                 let sig_ty = self.world.normalize_deep(sig_ty);
                 if !self.world.tys.has_param(sig_ty) {
                     let (sig, arg_passes, ret) = fn_abi(self.world, sig_ty)?;
@@ -10221,7 +10685,7 @@ impl<'a> Lower<'a> {
             if self.ctx.allow_extern_import && self.world.ext.def_src.contains_key(&def) {
                 let ext_sig = self.world.ext_def_ty(def);
                 if !ext_sig.is_none() && ext_sig != Tys::ERROR && self.world.tys.kind(ext_sig) == K::FnPtr {
-                    let sig_ty = self.world.tys.subst(ext_sig, &list);
+                    let sig_ty = self.world.subst_ty(ext_sig, &list);
                     let sig_ty = self.world.normalize_deep(sig_ty);
                     if !self.world.tys.has_param(sig_ty) {
                         let (sig, arg_passes, ret) = fn_abi(self.world, sig_ty)?;
@@ -10540,7 +11004,7 @@ impl<'a> Lower<'a> {
                         return Ok(None);
                     }
                     covered[index] = true;
-                    let fty = self.world.tys.subst(fields[index].ty, &args);
+                    let fty = self.world.subst_ty(fields[index].ty, &args);
                     let Some((m, w)) = self.pat_moves_or_drops_all(sub, fty, allow_nested_variant)? else {
                         return Ok(None);
                     };
@@ -10549,7 +11013,7 @@ impl<'a> Lower<'a> {
                 }
                 for (index, field) in fields.iter().enumerate() {
                     if !covered[index] {
-                        let fty = self.world.tys.subst(field.ty, &args);
+                        let fty = self.world.subst_ty(field.ty, &args);
                         if self.needs_drop(fty)? {
                             any_wild = true;
                         }
@@ -12512,4 +12976,108 @@ pub fn prim_of(ty: Type) -> Prim {
         Type::F64 => Prim::F64,
         _ => Prim::Ptr,
     }
+}
+
+fn asm_constraint(reg: &str, expr: u32) -> R<nanorust_asm::Constraint> {
+    match reg {
+        "reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Reg)),
+        "vreg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::VReg)),
+        "vreg_low16" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::VRegLow16)),
+        "reg_abcd" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::RegAbcd)),
+        "reg_byte" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::RegByte)),
+        "xmm_reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Xmm)),
+        "ymm_reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Ymm)),
+        "" => unsupported("empty asm constraint", expr),
+        explicit => Ok(nanorust_asm::Constraint::Explicit(explicit.to_string())),
+    }
+}
+
+fn asm_reloc_kind(kind: nanorust_asm::RelocKind) -> nanorust_backend::ObjectRelocKind {
+    use nanorust_asm::RelocKind as A;
+    use nanorust_backend::ObjectRelocKind as O;
+    match kind {
+        A::X86Pc32 => O::Pc32,
+        A::X86Plt32 => O::X86Plt32,
+        A::A64Call26 => O::A64Call26,
+        A::A64AdrPage21 => O::A64AdrPage21,
+        A::A64AddLo12 => O::A64AddLo12,
+        A::A64Ldst8Lo12 => O::A64Ldst8Lo12,
+        A::A64Ldst16Lo12 => O::A64Ldst16Lo12,
+        A::A64Ldst32Lo12 => O::A64Ldst32Lo12,
+        A::A64Ldst64Lo12 => O::A64Ldst64Lo12,
+        A::A64Ldst128Lo12 => O::A64Ldst128Lo12,
+    }
+}
+
+fn parse_asm_template(tpl: &str, names: &[String], count: usize, expr: u32) -> R<Vec<nanorust_asm::Piece>> {
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    let mut chars = tpl.chars().peekable();
+    let mut next_pos = 0usize;
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    text.push('{');
+                    continue;
+                }
+                if !text.is_empty() {
+                    pieces.push(nanorust_asm::Piece::Text(std::mem::take(&mut text)));
+                }
+                let mut inner = String::new();
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    if ch == '}' {
+                        closed = true;
+                        break;
+                    }
+                    inner.push(ch);
+                }
+                if !closed {
+                    return unsupported("unclosed asm placeholder", expr);
+                }
+                let (arg_part, mod_part) = match inner.split_once(':') {
+                    Some((a, m)) => (a, Some(m)),
+                    None => (inner.as_str(), None),
+                };
+                let operand = if arg_part.is_empty() {
+                    let idx = next_pos;
+                    next_pos += 1;
+                    idx
+                } else if arg_part.bytes().all(|b| b.is_ascii_digit()) {
+                    arg_part
+                        .parse::<usize>()
+                        .map_err(|_| Error::Unsupported("asm placeholder index", expr))?
+                } else {
+                    names
+                        .iter()
+                        .position(|n| n == arg_part)
+                        .ok_or(Error::Unsupported("asm placeholder name", expr))?
+                };
+                if operand >= count {
+                    return unsupported("asm placeholder out of range", expr);
+                }
+                let modifier = match mod_part {
+                    None | Some("") => None,
+                    Some(m) if m.chars().count() == 1 => m.chars().next(),
+                    _ => return unsupported("asm placeholder modifier", expr),
+                };
+                pieces.push(nanorust_asm::Piece::Placeholder { operand, modifier });
+            }
+            '}' => {
+                if chars.peek() == Some(&'}') {
+                    chars.next();
+                    text.push('}');
+                } else {
+                    return unsupported("unmatched '}' in asm template", expr);
+                }
+            }
+            other => text.push(other),
+        }
+    }
+    if !text.is_empty() {
+        pieces.push(nanorust_asm::Piece::Text(text));
+    }
+    Ok(pieces)
 }

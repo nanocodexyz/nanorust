@@ -1022,7 +1022,12 @@ impl World {
             }
             schema::Ty::FnPtr => {
                 let parts = self.rec_args(rec_id, list)?;
-                self.tys.fn_ptr(&parts, 0)
+                let flags = if a & schema::FN_PTR_VARIADIC != 0 {
+                    crate::ty::FN_PTR_VARIADIC
+                } else {
+                    0
+                };
+                self.tys.fn_ptr(&parts, flags)
             }
             schema::Ty::Param => self.tys.param(a),
             schema::Ty::Dynamic => {
@@ -2146,7 +2151,9 @@ impl World {
                 return cached;
             }
             let res = self.normalize_with_uncached(trait_hash, ty, trait_args, assoc);
-            self.ext.assoc_cache.insert(cache_key, res);
+            if !self.tys.has_infer(ty) && !res.is_some_and(|t| self.tys.has_infer(t)) {
+                self.ext.assoc_cache.insert(cache_key, res);
+            }
             return res;
         }
         self.normalize_with_uncached(trait_hash, ty, trait_args, assoc)
@@ -3104,7 +3111,7 @@ impl World {
                 let mut any = false;
                 for cap in captures {
                     if cap.mode == crate::world::CaptureMode::ByValue {
-                        let field_ty = self.tys.subst(cap.ty, &args);
+                        let field_ty = self.subst_ty(cap.ty, &args);
                         any |= self.needs_drop(field_ty)?;
                     }
                 }

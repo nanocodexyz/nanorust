@@ -1480,7 +1480,7 @@ impl TyCx<'_> {
                         if given.next().is_some() {
                             return unsupported("type alias with extra arguments", node);
                         }
-                        Ok(world.tys.subst(ty, &full))
+                        Ok(world.subst_ty(ty, &full))
                     }
                     PathRes::Def(def) if world.kind(def) == DefKind::Const => {
                         if let Some(ConstVal::Int(v)) = world.const_values.get(&def) {
@@ -1849,6 +1849,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
         DefKind::Fn | DefKind::AssocFn => {
             let mut inputs = Vec::new();
             let mut output = Tys::UNIT;
+            let mut is_variadic = false;
             let mut extra_bounds: Vec<(Ty, u32, Vec<Ty>)> = Vec::new();
             let mut extra_proj: Vec<(Ty, u32, u32, Ty)> = Vec::new();
             for child in src.children(node) {
@@ -1882,7 +1883,9 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                         )?;
                         inputs.push(ty);
                     }
-                    N::Variadic => return unsupported("variadic parameter", child),
+                    N::Variadic => {
+                        is_variadic = true;
+                    }
                     N::RetTy => {
                         let ret_node = src.children(child)[0];
                         if src.kind(ret_node) == N::TyImplTrait {
@@ -1945,7 +1948,8 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                 output = opaque_ty;
             }
             inputs.push(output);
-            world.def_ty[def as usize] = world.tys.fn_ptr(&inputs, 0);
+            let flags = if is_variadic { crate::ty::FN_PTR_VARIADIC } else { 0 };
+            world.def_ty[def as usize] = world.tys.fn_ptr(&inputs, flags);
             if !extra_bounds.is_empty() {
                 world.bounds.entry(def).or_default().extend(extra_bounds);
             }

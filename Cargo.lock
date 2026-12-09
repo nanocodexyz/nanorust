@@ -92,6 +92,7 @@ dependencies = [
 name = "nanorust-front"
 version = "0.1.0"
 dependencies = [
+ "nanorust-asm",
  "nanorust-backend",
  "nanorust-export",
  "nanorust-ir",

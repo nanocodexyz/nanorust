@@ -1,5 +1,7 @@
 use nanorust_ir::FastSet;
 
+pub const FN_PTR_VARIADIC: u32 = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ty(pub u32);
 

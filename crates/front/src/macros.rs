@@ -226,7 +226,7 @@ fn collect_edits(
             }
             continue;
         }
-        if kind == N::Param {
+        if kind == N::Param || kind == N::ClosureParam {
             let plo = file.ast.lo[node] as usize;
             let phi = file.ast.hi[node] as usize;
             if plo < phi && phi <= file.tokens.kind.len() {
@@ -898,6 +898,7 @@ fn expand_one(
                 Some(block)
             }
         }
+        "asm" => expand_asm(source, file, tok_start, tok_end),
         "stringify" => Some(string_literal(inner)),
         "line" => {
             let line = source[..span_start].bytes().filter(|&b| b == b'\n').count() + 1;
@@ -1300,4 +1301,147 @@ fn eval_cfg_tokens(source: &str, file: &File, start: usize, end: usize, cfg: &[(
         };
     }
     None
+}
+
+fn find_top_level_fat_arrow(file: &File, start: usize, end: usize) -> Option<usize> {
+    let kinds = &file.tokens.kind;
+    let mut depth = 0i32;
+    let mut i = start;
+    while i + 1 < end {
+        match kinds[i] {
+            T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+            T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
+            T::Eq if depth == 0 && kinds[i + 1] == T::Gt && file.tokens.end[i] == file.tokens.start[i + 1] => {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expand_asm(source: &str, file: &File, tok_start: usize, tok_end: usize) -> Option<String> {
+    let kinds = &file.tokens.kind;
+    let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+    let mut templates: Vec<String> = Vec::new();
+    let mut options: Vec<String> = Vec::new();
+    let mut out_args: Vec<String> = Vec::new();
+    let mut reading_templates = true;
+    for (a, b) in parts {
+        if a >= b {
+            continue;
+        }
+        if reading_templates && b == a + 1 && matches!(kinds[a], T::Str | T::RawStr) {
+            let s = unescape(slice_text(source, file, a, b))?;
+            templates.push(s);
+            continue;
+        }
+        reading_templates = false;
+        let first = slice_text(source, file, a, a + 1);
+        if first == "options" && a + 1 < b && kinds[a + 1] == T::OpenParen {
+            let close = matching_close(kinds, a + 1, b)?;
+            for (oa, ob) in split_top_level(kinds, a + 2, close, T::Comma) {
+                if oa < ob {
+                    options.push(slice_text(source, file, oa, ob).trim().to_string());
+                }
+            }
+            continue;
+        }
+        if first == "clobber_abi" && a + 1 < b && kinds[a + 1] == T::OpenParen {
+            continue;
+        }
+        let mut cursor = a;
+        let mut op_name = String::new();
+        if cursor + 2 < b
+            && kinds[cursor + 1] == T::Eq
+            && !(kinds[cursor + 2] == T::Gt && file.tokens.end[cursor + 1] == file.tokens.start[cursor + 2])
+        {
+            op_name = slice_text(source, file, cursor, cursor + 1).to_string();
+            cursor += 2;
+        }
+        if cursor >= b {
+            return None;
+        }
+        let dir = slice_text(source, file, cursor, cursor + 1);
+        match dir {
+            "in" | "out" | "lateout" | "inout" | "inlateout" => {
+                if cursor + 1 >= b || kinds[cursor + 1] != T::OpenParen {
+                    return None;
+                }
+                let close = matching_close(kinds, cursor + 1, b)?;
+                let raw_reg = slice_text(source, file, cursor + 2, close).trim();
+                let reg = if raw_reg.starts_with('"') || raw_reg.starts_with("r#") || raw_reg.starts_with("r\"") {
+                    unescape(raw_reg)?
+                } else {
+                    raw_reg.to_string()
+                };
+                let expr_start = close + 1;
+                if expr_start >= b {
+                    return None;
+                }
+                match dir {
+                    "in" => {
+                        let expr_txt = slice_text(source, file, expr_start, b).trim();
+                        out_args.push(string_literal(&format!("in:{reg}:{op_name}")));
+                        out_args.push(format!("({expr_txt})"));
+                    }
+                    "out" | "lateout" => {
+                        let expr_txt = slice_text(source, file, expr_start, b).trim();
+                        if expr_txt == "_" {
+                            out_args.push(string_literal(&format!("{dir}_wild:{reg}:{op_name}")));
+                        } else {
+                            out_args.push(string_literal(&format!("{dir}:{reg}:{op_name}")));
+                            out_args.push(expr_txt.to_string());
+                        }
+                    }
+                    "inout" | "inlateout" => {
+                        if let Some(arrow) = find_top_level_fat_arrow(file, expr_start, b) {
+                            let in_txt = slice_text(source, file, expr_start, arrow).trim();
+                            let out_txt = slice_text(source, file, arrow + 2, b).trim();
+                            if out_txt == "_" {
+                                out_args.push(string_literal(&format!("{dir}_wild:{reg}:{op_name}")));
+                                out_args.push(format!("({in_txt})"));
+                            } else {
+                                out_args.push(string_literal(&format!("{dir}_split:{reg}:{op_name}")));
+                                out_args.push(format!("({in_txt})"));
+                                out_args.push(out_txt.to_string());
+                            }
+                        } else {
+                            let expr_txt = slice_text(source, file, expr_start, b).trim();
+                            out_args.push(string_literal(&format!("{dir}_same:{reg}:{op_name}")));
+                            out_args.push(expr_txt.to_string());
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            "const" => {
+                let expr_txt = slice_text(source, file, cursor + 1, b).trim();
+                out_args.push(string_literal(&format!("const::{op_name}")));
+                out_args.push(format!("({expr_txt})"));
+            }
+            "sym" => {
+                let path_txt = slice_text(source, file, cursor + 1, b).trim();
+                out_args.push(string_literal(&format!("sym::{op_name}")));
+                out_args.push(path_txt.to_string());
+            }
+            _ => return None,
+        }
+    }
+    if templates.is_empty() {
+        return None;
+    }
+    let tpl_joined = templates.join(
+        "
+",
+    );
+    let opts_joined = options.join(",");
+    let mut call = format!("__nr_asm({}, {}", string_literal(&tpl_joined), string_literal(&opts_joined));
+    for arg in out_args {
+        call.push_str(", ");
+        call.push_str(&arg);
+    }
+    call.push(')');
+    Some(call)
 }

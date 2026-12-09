@@ -12,4 +12,5 @@ nanorust-syntax = { path = "../syntax" }
 nanorust-ir = { path = "../ir" }
 nanorust-sim-core = { path = "../sim-core" }
 nanorust-export = { path = "../export" }
+nanorust-asm = { path = "../asm" }
 nanorust-backend = { path = "../backend" }
