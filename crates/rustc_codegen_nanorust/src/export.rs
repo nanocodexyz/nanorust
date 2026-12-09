@@ -126,13 +126,44 @@ fn shard_name(tcx: TyCtxt<'_>, cgu: &str) -> String {
     )
 }
 
+static LOWERED_SYMBOLS: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+pub fn prepare_shards(tcx: TyCtxt<'_>) {
+    let mut guard = LOWERED_SYMBOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if shard_mode(tcx) && tcx.incr_comp_session.is_some() {
+        *guard = Some(std::collections::HashSet::new());
+    } else {
+        *guard = None;
+    }
+}
+
+pub fn note_lowered_items<'tcx>(tcx: TyCtxt<'tcx>, items: &[(MonoItem<'tcx>, rustc_middle::mono::MonoItemData)]) {
+    let mut guard = LOWERED_SYMBOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(set) = guard.as_mut() else {
+        return;
+    };
+    for (item, _) in items {
+        match *item {
+            MonoItem::Fn(instance) => {
+                set.insert(tcx.symbol_name(instance).name.to_owned());
+            }
+            MonoItem::Static(def) => {
+                set.insert(tcx.symbol_name(Instance::mono(tcx, def)).name.to_owned());
+            }
+            MonoItem::GlobalAsm(_) => {}
+        }
+    }
+}
+
 pub fn shards<'tcx>(tcx: TyCtxt<'tcx>) {
+    let lowered = LOWERED_SYMBOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     if !shard_mode(tcx) {
         return;
     }
     let Some(incremental) = tcx.incr_comp_session else {
         return;
     };
+    let lowered = lowered.unwrap_or_default();
     arm_canary();
     let start = Instant::now();
     let exporter = exporter_key(tcx);
@@ -148,16 +179,19 @@ pub fn shards<'tcx>(tcx: TyCtxt<'tcx>) {
         let name = shard_name(tcx, cgu.name().as_str());
         let path = incremental.new_session_directory.join(&name);
         let previous = incremental.old_session_directory.as_deref().map(|old| old.join(&name));
-        let green = planted
-            || (marked
-                && tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_some()
-                && tcx.dep_graph.try_mark_green(tcx, &cgu.codegen_dep_node(tcx)).is_some());
+        let any_lowered = cgu.items().is_empty()
+            || cgu.items().keys().any(|item| match *item {
+                MonoItem::Fn(instance) => lowered.contains(tcx.symbol_name(instance).name),
+                MonoItem::Static(def) => lowered.contains(tcx.symbol_name(Instance::mono(tcx, def)).name),
+                MonoItem::GlobalAsm(_) => true,
+            });
+        let green = planted || (marked && tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_some() && !any_lowered);
         if shard_debug {
             eprintln!(
                 "nanorust-export: shard {} previous={} green={} items={}",
                 cgu.name(),
                 tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_some(),
-                tcx.dep_graph.is_green(&cgu.codegen_dep_node(tcx)),
+                !any_lowered,
                 cgu.items().len()
             );
         }

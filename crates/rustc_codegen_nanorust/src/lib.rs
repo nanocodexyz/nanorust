@@ -132,12 +132,14 @@ impl CodegenBackend for NanorustBackend {
         if tcx.sess.lto() != rustc_session::config::Lto::No {
             driver::since_start("front end done");
         }
-        partition::mark_reusable_units(tcx);
-        export::shards(tcx);
-        driver::with_crate_pool(tcx, || {
+        let _ = partition::mark_reusable_units as fn(TyCtxt<'_>);
+        export::prepare_shards(tcx);
+        let ongoing = driver::with_crate_pool(tcx, || {
             driver::prelower_units(tcx);
             Box::new(rustc_codegen_ssa::base::codegen_crate(driver::Driver, tcx))
-        })
+        });
+        export::shards(tcx);
+        ongoing
     }
 
     fn join_codegen(

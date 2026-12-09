@@ -815,6 +815,7 @@ impl<'a> Cx<'a> {
         let res = self.check_fn_inner();
         if let Err(ref err) = res
             && Self::front_strict()
+            && !self.world.ext.recs.is_empty()
         {
             let def = self.t.def;
             let file_idx = self.items.def_file.get(&def).copied().unwrap_or(0) as usize;

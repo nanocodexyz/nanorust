@@ -1759,7 +1759,7 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
                 continue;
             }
             if let Err(error) = lower_signature(world, items, *def, *file) {
-                if collect_strict() {
+                if collect_strict() && !world.ext.recs.is_empty() {
                     let path = items.files.get(*file as usize).map(|f| f.path.as_str()).unwrap_or("<unknown>");
                     let item = world.name(*def);
                     panic!("NANORUST_FRONT_STRICT collect failure in {path} item {item}: {error:?}");

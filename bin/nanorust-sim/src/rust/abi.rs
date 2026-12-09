@@ -161,7 +161,7 @@ impl Gen {
                 "{{ let x: u64 = $0; let r = std::panic::catch_unwind(move || {{ if x % {modulus} == 0 {{ panic!(\"caught {{}}\", x); }} x.wrapping_mul(7) }}); *h = mix(*h, match r {{ Ok(v) => v, Err(e) => e.downcast_ref::<String>().map(|s| s.len() as u64).unwrap_or(1) }}); }}"
             ),
             _ => format!(
-                "{{ let x: u64 = $0; let v = vec![x, x ^ 1, x.rotate_left(9)]; let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{ let index = (x % {modulus}) as usize + 1; v[index].wrapping_add(v.len() as u64) }})); *h = mix(*h, r.unwrap_or(3)); }}"
+                "{{ struct DropMark<'a>(&'a std::cell::Cell<u64>); impl Drop for DropMark<'_> {{ fn drop(&mut self) {{ self.0.set(self.0.get().wrapping_mul(31).wrapping_add(17)); }} }} let x: u64 = $0; let dropped = std::cell::Cell::new(x ^ 0x5a5a); let v = vec![x, x ^ 1, x.rotate_left(9)]; let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{ let _guard = DropMark(&dropped); let ok = v[(x % 3) as usize]; let index = (x % {modulus}) as usize + 3; v[index].wrapping_add(ok) }})); *h = mix(*h, r.unwrap_or(3) ^ dropped.get()); }}"
             ),
         };
         out.push(Stmt::line(template, vec![value]));

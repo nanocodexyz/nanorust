@@ -187,7 +187,13 @@ fn check_asm(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Violati
 }
 
 fn check_asm_a64(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Violation> {
-    let lines = nanorust_asm::sample::sample_a64_lines(seed, ASM_LINES);
+    let mut lines = nanorust_asm::sample::sample_a64_lines(seed, ASM_LINES);
+    let pair_offset = ((seed % 15) as i32 + 1) * 16;
+    let q0 = (seed % 30) as u32;
+    let q1 = q0 + 1;
+    let base = (seed % 28) as u32;
+    lines.push(format!("ldp q{q0}, q{q1}, [x{base}, #{pair_offset}]"));
+    lines.push(format!("stp q{q0}, q{q1}, [x{base}, #-{pair_offset}]"));
     let mut ours = Vec::with_capacity(lines.len());
     for line in &lines {
         let (bytes, _) = nanorust_asm::aarch64::assemble(line, &[])

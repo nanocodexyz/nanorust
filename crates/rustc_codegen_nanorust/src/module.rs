@@ -1973,6 +1973,7 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn lower_items(&mut self, items: &[(MonoItem<'tcx>, MonoItemData)], primary: bool) -> R<()> {
+        crate::export::note_lowered_items(self.tcx, items);
         self.instances.reserve(items.len());
         self.names.reserve(items.len());
         self.module.funcs.reserve(items.len());
