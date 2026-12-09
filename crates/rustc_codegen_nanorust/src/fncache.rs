@@ -717,6 +717,7 @@ pub fn compile_owned_with_mono(
     name: &str,
     module: &mut Module,
     precompiled: &BTreeMap<String, Precompiled>,
+    func_aligns: &BTreeMap<String, u32>,
     mono_hits: Vec<crate::monoprelower::MonoHit>,
     mono_misses: Vec<(FuncId, Key)>,
     local_crate_suffix: Option<&str>,
@@ -1130,6 +1131,7 @@ pub fn compile_owned_with_mono(
         }
         ids.sort_by_key(|id| id.func);
     }
+    crate::driver::apply_func_aligns(module, &mut compiled, func_aligns);
     let result = if with_ids && !ids.is_empty() {
         let mut fnid_bytes = Vec::new();
         encode_fnids(module, &mut ids, &mut fnid_bytes);

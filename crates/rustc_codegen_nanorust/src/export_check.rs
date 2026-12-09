@@ -847,7 +847,7 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
             };
             let _ = write!(from_rustc, "{mode}:{} ", arg.layout.size.bytes());
             if let rustc_target::callconv::PassMode::Cast { cast, .. } = &arg.mode
-                && let Ok(parts) = crate::abi::cast_parts(cast)
+                && let Ok(parts) = crate::abi::cast_parts(tcx, cast)
             {
                 for (offset, ty) in parts {
                     let code = nanorust_ir::Type::ALL.iter().position(|candidate| *candidate == ty).unwrap_or(255);

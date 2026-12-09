@@ -2172,7 +2172,7 @@ impl<'tcx> Cx<'tcx> {
                             PassMode::Ignore => (schema::PASS_IGNORE, None),
                             PassMode::Direct(_) => (schema::PASS_DIRECT, None),
                             PassMode::Pair(..) => (schema::PASS_PAIR, None),
-                            PassMode::Cast { cast, .. } => (schema::PASS_CAST, abi::cast_parts(cast).ok()),
+                            PassMode::Cast { cast, .. } => (schema::PASS_CAST, abi::cast_parts(self.tcx, cast).ok()),
                             PassMode::Indirect {
                                 mode: rustc_target::callconv::IndirectMode::Pointer,
                                 ..

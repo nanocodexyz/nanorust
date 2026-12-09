@@ -312,6 +312,40 @@ fn arm_op(name: &str) -> Option<ArmOp> {
 }
 
 pub fn lower_arm_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    if name == "llvm.aarch64.crypto.xar" || name.starts_with("llvm.aarch64.crypto.xar.") {
+        if values.len() != 3 {
+            return Ok(false);
+        }
+        let a = ptr_of(fx, values[0])?;
+        let b = ptr_of(fx, values[1])?;
+        let shift = values[2].load_scalar(fx)?;
+        let shift = fx.convert_int(shift, Type::I64, false)?;
+        let (out, temp) = out_ptr(fx, dest)?;
+        for index in 0..2u64 {
+            let x = ld(fx, a, Type::I64, index);
+            let y = ld(fx, b, Type::I64, index);
+            let xored = fx.b.binary(BinaryOp::Bxor, x, y);
+            let rotated = fx.b.binary(BinaryOp::Rotr, xored, shift);
+            st(fx, out, index, rotated);
+        }
+        finish(fx, dest, temp)?;
+        return Ok(true);
+    }
+    if name == "llvm.aarch64.crypto.eor3"
+        || name.starts_with("llvm.aarch64.crypto.eor3u.")
+        || name.starts_with("llvm.aarch64.crypto.eor3s.")
+    {
+        if values.len() != 3 || !is_simd128(fx.tcx, dest.layout) {
+            return Ok(false);
+        }
+        let a = crate::simd::v128(fx, values[0])?;
+        let b = crate::simd::v128(fx, values[1])?;
+        let c = crate::simd::v128(fx, values[2])?;
+        let ab = fx.b.vector(VectorOp::Xor, Lanes::I8x16, a, b);
+        let abc = fx.b.vector(VectorOp::Xor, Lanes::I8x16, ab, c);
+        dest.write_cvalue(fx, CValue::by_val(abc, dest.layout))?;
+        return Ok(true);
+    }
     let Some(op) = arm_op(name) else {
         return Ok(false);
     };
@@ -438,6 +472,53 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                 let shifted = fx.b.binary(BinaryOp::Sshr, wide, amount);
                 let narrowed = clamp(fx, shifted, shape.ty, result_signed)?;
                 st(fx, out, index, narrowed);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("vsli" | "vsri", [vector]) => {
+            let Some(shape) = shape(vector) else {
+                return Ok(false);
+            };
+            if values.len() != 3 {
+                return Ok(false);
+            }
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let shift = values[2].load_scalar(fx)?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            if op == "vsli" {
+                let shift64 = fx.convert_int(shift, Type::I64, false)?;
+                let shift_lane = fx.convert_int(shift64, shape.ty, false)?;
+                let one64 = imm(fx, Type::I64, 1);
+                let shifted_one = fx.b.binary(BinaryOp::Ishl, one64, shift64);
+                let mask64 = fx.b.binary(BinaryOp::Isub, shifted_one, one64);
+                let mask = fx.convert_int(mask64, shape.ty, false)?;
+                for index in 0..shape.count {
+                    let x = ld(fx, a, shape.ty, index);
+                    let y = ld(fx, b, shape.ty, index);
+                    let kept = fx.b.binary(BinaryOp::Band, x, mask);
+                    let shifted = fx.b.binary(BinaryOp::Ishl, y, shift_lane);
+                    let r = fx.b.binary(BinaryOp::Bor, shifted, kept);
+                    st(fx, out, index, r);
+                }
+            } else {
+                let shift128 = fx.convert_int(shift, Type::I128, false)?;
+                let bits = u128::from(shape.ty.bits());
+                let lane_mask = fx.b.iconst(Type::I128, (1u128 << bits) - 1);
+                let keep_lo = fx.b.binary(BinaryOp::Ushr, lane_mask, shift128);
+                let keep_mask = fx.b.binary(BinaryOp::Bxor, lane_mask, keep_lo);
+                for index in 0..shape.count {
+                    let raw_x = ld(fx, a, shape.ty, index);
+                    let raw_y = ld(fx, b, shape.ty, index);
+                    let x = fx.convert_int(raw_x, Type::I128, false)?;
+                    let y = fx.convert_int(raw_y, Type::I128, false)?;
+                    let kept = fx.b.binary(BinaryOp::Band, x, keep_mask);
+                    let shifted = fx.b.binary(BinaryOp::Ushr, y, shift128);
+                    let combined = fx.b.binary(BinaryOp::Bor, shifted, kept);
+                    let r = fx.convert_int(combined, shape.ty, false)?;
+                    st(fx, out, index, r);
+                }
             }
             finish(fx, dest, temp)?;
             Ok(true)

@@ -83,7 +83,7 @@ pub fn fat_lto(
     let Some(first) = parts.first() else {
         return Err("nanorust: -C lto without modules".to_string());
     };
-    if first.dump.is_some() || first.lower_only || !first.codegen {
+    if first.dump.is_some() || first.lower_only || !first.codegen || parts.iter().any(|part| !part.func_aligns.is_empty()) {
         return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto, allow_merged_sections)
             .map(|m| Output::Module(Box::new(m)));
     }
@@ -162,11 +162,18 @@ pub fn fat_lto(
     let foreign = upstream.without_ir.iter().any(|path| !crate::lto::in_sysroot(path));
     let mut upstream_precompiled: BTreeMap<String, Precompiled> = BTreeMap::new();
     let mut units = Vec::with_capacity(upstream.units.len());
-    for (module, helpers) in upstream.units {
+    let mut upstream_aligns: BTreeMap<String, u32> = BTreeMap::new();
+    for (module, helpers, aligns) in upstream.units {
         units.push(module);
         upstream_precompiled.extend(helpers);
+        for (name, align) in aligns {
+            upstream_aligns
+                .entry(name)
+                .and_modify(|cur| *cur = (*cur).max(align))
+                .or_insert(align);
+        }
     }
-    if units.is_empty() || foreign {
+    if units.is_empty() || foreign || !upstream_aligns.is_empty() {
         let mut precompiled = own_precompiled;
         precompiled.extend(upstream_precompiled);
         let mut ir = Vec::with_capacity(1 + units.len());
@@ -181,6 +188,7 @@ pub fn fat_lto(
             lower_only: false,
             codegen: true,
             precompiled,
+            func_aligns: upstream_aligns,
             mono_hits: Vec::new(),
             mono_misses: Vec::new(),
             preopt_pending: Vec::new(),

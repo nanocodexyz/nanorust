@@ -9,7 +9,12 @@ pub const PAYLOAD_BYTES_MAX: usize = 1 << 34;
 const CODEC_BYTES_PER_THREAD: usize = 4 << 20;
 const CODEC_THREADS_MAX: usize = 8;
 
-pub fn serialize(module: &Module, precompiled: &BTreeMap<String, Precompiled>, threads: usize) -> Vec<u8> {
+pub fn serialize(
+    module: &Module,
+    precompiled: &BTreeMap<String, Precompiled>,
+    func_aligns: &BTreeMap<String, u32>,
+    threads: usize,
+) -> Vec<u8> {
     let encoded = nanorust_ir::encode_module_threads(module, threads.clamp(1, CODEC_THREADS_MAX));
     let mut out = Vec::with_capacity(encoded.len() + 64);
     out.extend_from_slice(MAGIC);
@@ -42,6 +47,13 @@ pub fn serialize(module: &Module, precompiled: &BTreeMap<String, Precompiled>, t
                     .expect("known kind") as u16)
                     .to_le_bytes(),
             );
+        }
+    }
+    if !func_aligns.is_empty() {
+        out.extend_from_slice(&(func_aligns.len() as u32).to_le_bytes());
+        for (name, &align) in func_aligns {
+            put_bytes(&mut out, name.as_bytes());
+            out.extend_from_slice(&align.to_le_bytes());
         }
     }
     out
@@ -98,7 +110,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub type Unit = (Module, BTreeMap<String, Precompiled>);
+pub type Unit = (Module, BTreeMap<String, Precompiled>, BTreeMap<String, u32>);
 
 pub fn deserialize(payload: &[u8]) -> Result<Unit, String> {
     let mut reader = Reader { data: payload, at: 0 };
@@ -139,10 +151,19 @@ pub fn deserialize(payload: &[u8]) -> Result<Unit, String> {
             },
         );
     }
+    let mut func_aligns = BTreeMap::new();
+    if reader.at < payload.len() {
+        let align_count = reader.u32()?;
+        for _ in 0..align_count {
+            let name = reader.string()?;
+            let align = reader.u32()?;
+            func_aligns.insert(name, align);
+        }
+    }
     if reader.at != payload.len() {
         return Err("trailing bytes after IR payload".to_string());
     }
-    Ok((module, precompiled))
+    Ok((module, precompiled, func_aligns))
 }
 
 fn elf_section<'a>(object: &'a [u8], wanted: &str) -> Option<&'a [u8]> {

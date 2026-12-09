@@ -121,14 +121,29 @@ pub fn const_u32s<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) 
 
 fn lane_binary(fx: &mut FunctionCx<'_, '_>, name: &str, a: Value, b: Value, ty: Type, is_signed: bool) -> R<Value> {
     if ty.is_float() {
+        if matches!(
+            name,
+            "simd_fmin" | "simd_minimum_number_nsz" | "simd_fmax" | "simd_maximum_number_nsz"
+        ) {
+            let op = if matches!(name, "simd_fmin" | "simd_minimum_number_nsz") {
+                BinaryOp::Fmin
+            } else {
+                BinaryOp::Fmax
+            };
+            let a_ord = fx.b.fcmp(FloatCC::Ord, a, a);
+            let b_ord = fx.b.fcmp(FloatCC::Ord, b, b);
+            let both = fx.b.binary(op, a, b);
+            let a_ok = fx.b.select(b_ord, both, a);
+            let qnan = fx.b.binary(BinaryOp::Fadd, a, b);
+            let a_nan = fx.b.select(b_ord, b, qnan);
+            return Ok(fx.b.select(a_ord, a_ok, a_nan));
+        }
         let op = match name {
             "simd_add" => BinaryOp::Fadd,
             "simd_sub" => BinaryOp::Fsub,
             "simd_mul" => BinaryOp::Fmul,
             "simd_div" => BinaryOp::Fdiv,
             "simd_rem" => BinaryOp::Frem,
-            "simd_fmin" | "simd_minimum_number_nsz" => BinaryOp::Fmin,
-            "simd_fmax" | "simd_maximum_number_nsz" => BinaryOp::Fmax,
             other => return unsupported(format!("float lane operation {other}")),
         };
         return Ok(fx.b.binary(op, a, b));
@@ -301,6 +316,57 @@ fn lower_simd_lanes<'tcx>(
                 let flag = lane_compare(fx, name, x, y, a.ty, is_signed)?;
                 let mask = mask_of(fx, flag, out.ty)?;
                 store_lane(fx, &out, index, mask);
+            }
+            Ok(())
+        }
+        "simd_round" => {
+            let a = lanes_of(fx, values[0])?;
+            let out = dest_lanes(fx, dest)?;
+            let callee = fx
+                .mcx
+                .lib_func(if a.ty == Type::F32 { "roundf" } else { "round" }, &[a.ty], &[a.ty])?;
+            for index in 0..a.count {
+                let x = load_lane(fx, &a, index);
+                let r = fx.b.call(callee, &[x], &[a.ty])[0];
+                store_lane(fx, &out, index, r);
+            }
+            Ok(())
+        }
+        "simd_fma" | "simd_relaxed_fma" => {
+            let a = lanes_of(fx, values[0])?;
+            let b = lanes_of(fx, values[1])?;
+            let c = lanes_of(fx, values[2])?;
+            let out = dest_lanes(fx, dest)?;
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                let op = if a.ty == Type::F32 { X86Op::Fmadd32 } else { X86Op::Fmadd64 };
+                for index in 0..a.count {
+                    let x = load_lane(fx, &a, index);
+                    let y = load_lane(fx, &b, index);
+                    let z = load_lane(fx, &c, index);
+                    let r = fx.b.x86(op, &[x, y, z], 0);
+                    store_lane(fx, &out, index, r);
+                }
+            } else {
+                let callee = fx
+                    .mcx
+                    .lib_func(if a.ty == Type::F32 { "fmaf" } else { "fma" }, &[a.ty, a.ty, a.ty], &[a.ty])?;
+                for index in 0..a.count {
+                    let x = load_lane(fx, &a, index);
+                    let y = load_lane(fx, &b, index);
+                    let z = load_lane(fx, &c, index);
+                    let r = fx.b.call(callee, &[x, y, z], &[a.ty])[0];
+                    store_lane(fx, &out, index, r);
+                }
+            }
+            Ok(())
+        }
+        "simd_cast_ptr" => {
+            let a = lanes_of(fx, values[0])?;
+            let out = dest_lanes(fx, dest)?;
+            for index in 0..a.count {
+                let x = load_lane(fx, &a, index);
+                let converted = fx.convert(x, out.ty)?;
+                store_lane(fx, &out, index, converted);
             }
             Ok(())
         }

@@ -89,7 +89,162 @@ impl CastParts {
     }
 }
 
-fn cast_parts_inline(cast: &CastTarget) -> R<CastParts> {
+fn is_aarch64(tcx: TyCtxt<'_>) -> bool {
+    tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+}
+
+fn is_aarch64_darwin(tcx: TyCtxt<'_>) -> bool {
+    crate::target_of(&tcx.sess.target.llvm_target) == Some(nanorust_backend::Target::Aarch64Darwin)
+}
+
+fn darwin_narrow_ret_ext(tcx: TyCtxt<'_>, ret: &ArgAbi<'_, Ty<'_>>) -> Option<(Type, bool)> {
+    if !is_aarch64_darwin(tcx) {
+        return None;
+    }
+    let PassMode::Direct(attrs) = &ret.mode else {
+        return None;
+    };
+    let signed = match attrs.arg_ext {
+        ArgExtension::Sext => true,
+        ArgExtension::Zext => false,
+        ArgExtension::None => return None,
+    };
+    let BackendRepr::Scalar(scalar) = ret.layout.backend_repr else {
+        return None;
+    };
+    let ty = crate::module::scalar_type(tcx, scalar).ok()?;
+    matches!(ty, Type::I8 | Type::I16).then_some((ty, signed))
+}
+
+#[derive(Clone, Copy)]
+struct A64ArgState {
+    enabled: bool,
+    darwin: bool,
+    next_int: u32,
+    next_float: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct A64CastPlan {
+    pad_int: u32,
+    pad_float: u32,
+    byval_on_stack: bool,
+}
+
+impl A64ArgState {
+    fn new(tcx: TyCtxt<'_>) -> Self {
+        Self {
+            enabled: is_aarch64(tcx),
+            darwin: is_aarch64_darwin(tcx),
+            next_int: 0,
+            next_float: 0,
+        }
+    }
+
+    fn advance_scalar(&mut self, ty: Type) {
+        if !self.enabled {
+            return;
+        }
+        match ty {
+            Type::F32 | Type::F64 | Type::V128 => {
+                if self.next_float < 8 {
+                    self.next_float += 1;
+                }
+            }
+            Type::I128 => {
+                let start = if self.darwin {
+                    self.next_int
+                } else {
+                    self.next_int.next_multiple_of(2)
+                };
+                if start + 2 <= 8 {
+                    self.next_int = start + 2;
+                } else {
+                    self.next_int = 8;
+                }
+            }
+            _ => {
+                if self.next_int < 8 {
+                    self.next_int += 1;
+                }
+            }
+        }
+    }
+
+    fn plan_cast(&mut self, pad_i32_count: u8, parts: &[(u64, Type)], variadic_anon: bool) -> A64CastPlan {
+        if !self.enabled {
+            return A64CastPlan::default();
+        }
+        self.next_int = (self.next_int + u32::from(pad_i32_count)).min(8);
+        if variadic_anon {
+            return A64CastPlan::default();
+        }
+        let n = parts.len() as u32;
+        if n >= 2 && parts.iter().all(|&(_, ty)| ty.is_float()) {
+            if self.next_float + n <= 8 {
+                self.next_float += n;
+                return A64CastPlan::default();
+            }
+            let pad_float = 8u32.saturating_sub(self.next_float);
+            self.next_float = 8;
+            let byval_on_stack = !self.darwin && parts[0].1 == Type::F32;
+            return A64CastPlan {
+                pad_int: 0,
+                pad_float,
+                byval_on_stack,
+            };
+        }
+        if n >= 2 && parts.iter().all(|&(_, ty)| !ty.is_float() && ty != Type::I128) {
+            if self.next_int + n <= 8 {
+                self.next_int += n;
+                return A64CastPlan::default();
+            }
+            let pad_int = 8u32.saturating_sub(self.next_int);
+            self.next_int = 8;
+            return A64CastPlan {
+                pad_int,
+                pad_float: 0,
+                byval_on_stack: false,
+            };
+        }
+        for &(_, ty) in parts {
+            self.advance_scalar(ty);
+        }
+        A64CastPlan::default()
+    }
+
+    fn advance_non_cast<'tcx>(&mut self, tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, variadic_anon: bool) -> R<()> {
+        if !self.enabled || variadic_anon {
+            return Ok(());
+        }
+        match &arg.mode {
+            PassMode::Ignore | PassMode::Cast { .. } => {}
+            PassMode::Direct(_) => match arg.layout.backend_repr {
+                BackendRepr::Scalar(scalar) => self.advance_scalar(crate::module::scalar_type(tcx, scalar)?),
+                BackendRepr::SimdVector { .. } => self.advance_scalar(Type::V128),
+                _ => {}
+            },
+            PassMode::Pair(..) => {
+                if let BackendRepr::ScalarPair { a, b, .. } = arg.layout.backend_repr {
+                    self.advance_scalar(crate::module::scalar_type(tcx, a)?);
+                    self.advance_scalar(crate::module::scalar_type(tcx, b)?);
+                }
+            }
+            PassMode::Indirect { mode, .. } => {
+                if *mode != IndirectMode::OnStack {
+                    self.advance_scalar(Type::Ptr);
+                }
+            }
+            PassMode::IndirectUnsized { .. } => {
+                self.advance_scalar(Type::Ptr);
+                self.advance_scalar(Type::Ptr);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cast_parts_inline(cast: &CastTarget, aarch64: bool) -> R<CastParts> {
     let mut parts = CastParts::new();
     if let Some(rest_offset) = cast.rest_offset {
         if cast.prefix.len() != 1 {
@@ -113,55 +268,95 @@ fn cast_parts_inline(cast: &CastTarget) -> R<CastParts> {
         if cast.rest.unit.kind != RegKind::Integer {
             return unsupported("cast target with a partial float register");
         }
-        parts.push((
-            offset,
-            reg_type(Reg {
+        let rem_reg = if aarch64 && cast.prefix.is_empty() && unit_bytes == 8 {
+            cast.rest.unit
+        } else {
+            Reg {
                 kind: RegKind::Integer,
                 size: Size::from_bytes(remainder),
-            })?,
-        ));
+            }
+        };
+        parts.push((offset, reg_type(rem_reg)?));
     }
     Ok(parts)
 }
 
-pub fn cast_parts(cast: &CastTarget) -> R<Vec<(u64, Type)>> {
-    Ok(cast_parts_inline(cast)?.as_slice().to_vec())
+pub fn cast_parts(tcx: TyCtxt<'_>, cast: &CastTarget) -> R<Vec<(u64, Type)>> {
+    Ok(cast_parts_inline(cast, is_aarch64(tcx))?.as_slice().to_vec())
 }
 
-fn push_arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, out: &mut Vec<AbiParam>) -> R<()> {
+fn push_arg_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    arg: &ArgAbi<'tcx, Ty<'tcx>>,
+    state: Option<&mut A64ArgState>,
+    variadic_anon: bool,
+    out: &mut Vec<AbiParam>,
+) -> R<()> {
+    let aarch64 = is_aarch64(tcx);
     match &arg.mode {
         PassMode::Ignore => Ok(()),
-        PassMode::Direct(attrs) => match arg.layout.backend_repr {
-            BackendRepr::Scalar(scalar) => {
-                out.push(param(crate::module::scalar_type(tcx, scalar)?, attrs));
-                Ok(())
+        PassMode::Direct(attrs) => {
+            if let Some(state) = state {
+                state.advance_non_cast(tcx, arg, variadic_anon)?;
             }
-            BackendRepr::SimdVector { .. } => {
-                let ty = crate::simd::vector_abi_type(tcx, arg.layout)?;
-                let kind = if ty == Type::V128 { ParamKind::Plain } else { ParamKind::Vector };
-                out.push(AbiParam { ty, kind });
-                Ok(())
+            match arg.layout.backend_repr {
+                BackendRepr::Scalar(scalar) => {
+                    out.push(param(crate::module::scalar_type(tcx, scalar)?, attrs));
+                    Ok(())
+                }
+                BackendRepr::SimdVector { .. } => {
+                    let ty = crate::simd::vector_abi_type(tcx, arg.layout)?;
+                    let kind = if ty == Type::V128 { ParamKind::Plain } else { ParamKind::Vector };
+                    out.push(AbiParam { ty, kind });
+                    Ok(())
+                }
+                _ => unsupported(format!("direct argument of {}", arg.layout.ty)),
             }
-            _ => unsupported(format!("direct argument of {}", arg.layout.ty)),
-        },
-        PassMode::Pair(a_attrs, b_attrs) => match arg.layout.backend_repr {
-            BackendRepr::ScalarPair { a, b, .. } => {
-                out.push(param(crate::module::scalar_type(tcx, a)?, a_attrs));
-                out.push(param(crate::module::scalar_type(tcx, b)?, b_attrs));
-                Ok(())
+        }
+        PassMode::Pair(a_attrs, b_attrs) => {
+            if let Some(state) = state {
+                state.advance_non_cast(tcx, arg, variadic_anon)?;
             }
-            _ => unsupported(format!("pair argument of {}", arg.layout.ty)),
-        },
+            match arg.layout.backend_repr {
+                BackendRepr::ScalarPair { a, b, .. } => {
+                    out.push(param(crate::module::scalar_type(tcx, a)?, a_attrs));
+                    out.push(param(crate::module::scalar_type(tcx, b)?, b_attrs));
+                    Ok(())
+                }
+                _ => unsupported(format!("pair argument of {}", arg.layout.ty)),
+            }
+        }
         PassMode::Cast { cast, pad_i32_count } => {
             for _ in 0..*pad_i32_count {
                 out.push(AbiParam::new(Type::I32));
             }
-            for &(_, ty) in cast_parts_inline(cast)?.as_slice() {
+            let parts = cast_parts_inline(cast, aarch64)?;
+            let slice = parts.as_slice();
+            let plan = state.map_or_else(A64CastPlan::default, |s| s.plan_cast(*pad_i32_count, slice, variadic_anon));
+            for _ in 0..plan.pad_int {
+                out.push(AbiParam::new(Type::I64));
+            }
+            for _ in 0..plan.pad_float {
+                out.push(AbiParam::new(Type::F32));
+            }
+            if plan.byval_on_stack {
+                let size = u32::try_from(arg.layout.size.bytes()).or_else(|_| unsupported("byval argument over 4 GiB"))?;
+                let align = arg.layout.align.bytes() as u32;
+                out.push(AbiParam {
+                    ty: Type::Ptr,
+                    kind: ParamKind::ByVal { size, align },
+                });
+                return Ok(());
+            }
+            for &(_, ty) in slice {
                 out.push(AbiParam::new(ty));
             }
             Ok(())
         }
         PassMode::Indirect { attrs, mode, .. } => {
+            if let Some(state) = state {
+                state.advance_non_cast(tcx, arg, variadic_anon)?;
+            }
             if *mode == IndirectMode::OnStack {
                 let size = u32::try_from(arg.layout.size.bytes()).or_else(|_| unsupported("byval argument over 4 GiB"))?;
                 let align = attrs.pointee_align.unwrap_or(arg.layout.align).bytes() as u32;
@@ -175,6 +370,9 @@ fn push_arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, out: &
             Ok(())
         }
         PassMode::IndirectUnsized { attrs, .. } => {
+            if let Some(state) = state {
+                state.advance_non_cast(tcx, arg, variadic_anon)?;
+            }
             out.push(param(Type::Ptr, attrs));
             out.push(AbiParam::new(Type::Ptr));
             Ok(())
@@ -201,8 +399,11 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
             kind: ParamKind::Sret,
         }),
         PassMode::IndirectUnsized { .. } => return unsupported("unsized return value"),
+        _ if darwin_narrow_ret_ext(tcx, &fn_abi.ret).is_some() => {
+            returns.push(AbiParam::new(Type::I32));
+        }
         _ => {
-            push_arg_params(tcx, &fn_abi.ret, &mut returns)?;
+            push_arg_params(tcx, &fn_abi.ret, None, false, &mut returns)?;
             for ret in &mut returns {
                 if matches!(ret.kind, ParamKind::Sret | ParamKind::ByVal { .. }) {
                     ret.kind = ParamKind::Plain;
@@ -210,12 +411,14 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
             }
         }
     }
+    let mut a64_state = A64ArgState::new(tcx);
     let mut variadic = None;
     for (index, arg) in fn_abi.args.iter().enumerate() {
+        let variadic_anon = fn_abi.c_variadic && index >= fn_abi.fixed_count as usize;
         if fn_abi.c_variadic && index == fn_abi.fixed_count as usize {
             variadic = Some(params.len() as u32);
         }
-        push_arg_params(tcx, arg, &mut params)?;
+        push_arg_params(tcx, arg, Some(&mut a64_state), variadic_anon, &mut params)?;
     }
     if fn_abi.c_variadic && variadic.is_none() {
         variadic = Some(params.len() as u32);
@@ -231,6 +434,7 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
 fn param_value<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
     arg: &ArgAbi<'tcx, Ty<'tcx>>,
+    a64_state: &mut A64ArgState,
     params: &[Value],
     next: &mut usize,
 ) -> R<Option<CValue<'tcx>>> {
@@ -239,23 +443,33 @@ fn param_value<'tcx>(
         *next += 1;
         value
     };
+    let aarch64 = is_aarch64(fx.tcx);
     Ok(Some(match &arg.mode {
         PassMode::Ignore => return Ok(None),
         PassMode::Direct(_) if matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }) => {
+            a64_state.advance_non_cast(fx.tcx, arg, false)?;
             let value = take(next);
             crate::simd::vector_from_abi(fx, value, arg.layout)?
         }
-        PassMode::Direct(_) => CValue::by_val(take(next), arg.layout),
+        PassMode::Direct(_) => {
+            a64_state.advance_non_cast(fx.tcx, arg, false)?;
+            CValue::by_val(take(next), arg.layout)
+        }
         PassMode::Pair(..) => {
+            a64_state.advance_non_cast(fx.tcx, arg, false)?;
             let a = take(next);
             let b = take(next);
             CValue::by_val_pair(a, b, arg.layout)
         }
         PassMode::Cast { cast, pad_i32_count } => {
             *next += *pad_i32_count as usize;
-            let parts = cast_parts_inline(cast)?;
+            let parts = cast_parts_inline(cast, aarch64)?;
             let slice = parts.as_slice();
-            if slice.len() <= CAST_INLINE_CAP {
+            let plan = a64_state.plan_cast(*pad_i32_count, slice, false);
+            *next += plan.pad_int as usize + plan.pad_float as usize;
+            if plan.byval_on_stack {
+                CValue::by_ref(take(next), arg.layout)
+            } else if slice.len() <= CAST_INLINE_CAP {
                 let mut values = [Value::new(0); CAST_INLINE_CAP];
                 for slot in values.iter_mut().take(slice.len()) {
                     *slot = take(next);
@@ -266,7 +480,10 @@ fn param_value<'tcx>(
                 from_cast_parts(fx, &values, arg.layout, slice)?
             }
         }
-        PassMode::Indirect { .. } => CValue::by_ref(take(next), arg.layout),
+        PassMode::Indirect { .. } => {
+            a64_state.advance_non_cast(fx.tcx, arg, false)?;
+            CValue::by_ref(take(next), arg.layout)
+        }
         PassMode::IndirectUnsized { .. } => return unsupported("unsized argument"),
     }))
 }
@@ -337,13 +554,20 @@ fn write_cast_parts_to_place<'tcx>(
 }
 
 fn to_cast_parts_into<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, cast: &CastTarget, out: &mut Vec<Value>) -> R<()> {
-    let parts = cast_parts_inline(cast)?;
+    let parts = cast_parts_inline(cast, is_aarch64(fx.tcx))?;
     let slice = parts.as_slice();
     let needed = cast_size(slice);
     match value.inner {
-        CValueInner::Val(v) if slice.len() == 1 && slice[0].0 == 0 && fx.b.body.value_type(v) == slice[0].1 => {
-            out.push(v);
-            return Ok(());
+        CValueInner::Val(v) if slice.len() == 1 && slice[0].0 == 0 => {
+            let vt = fx.b.body.value_type(v);
+            if vt == slice[0].1 {
+                out.push(v);
+                return Ok(());
+            }
+            if !vt.is_float() && !slice[0].1.is_float() && vt.bytes() < slice[0].1.bytes() {
+                out.push(fx.convert_int(v, slice[0].1, false)?);
+                return Ok(());
+            }
         }
         CValueInner::Pair(a, b)
             if slice.len() == 2
@@ -389,6 +613,7 @@ pub fn prelude<'tcx>(
     layouts: &IndexVec<Local, TyAndLayout<'tcx>>,
     needs_addr: &IndexVec<Local, bool>,
     local_used: &[bool],
+    slot_plan: &crate::lower::StackSlotPlan,
 ) -> R<()> {
     let entry = fx.b.entry_block();
     let mut params = std::mem::take(&mut fx.entry_params);
@@ -404,6 +629,7 @@ pub fn prelude<'tcx>(
         _ => fx.make_local(layouts[RETURN_PLACE], needs_addr[RETURN_PLACE])?,
     };
     fx.locals.push(ret_place);
+    let mut a64_state = A64ArgState::new(fx.tcx);
     let mut args = fn_abi.args.iter();
     for local in fx.mir.args_iter() {
         let layout = layouts[local];
@@ -416,7 +642,7 @@ pub fn prelude<'tcx>(
                 let Some(arg) = args.next() else {
                     return unsupported("spread argument count");
                 };
-                if let Some(value) = param_value(fx, arg, &params, &mut next)? {
+                if let Some(value) = param_value(fx, arg, &mut a64_state, &params, &mut next)? {
                     let field = place.place_field(fx, FieldIdx::new(index))?;
                     field.write_cvalue(fx, value)?;
                 }
@@ -426,7 +652,7 @@ pub fn prelude<'tcx>(
             let Some(arg) = args.next() else {
                 return unsupported("argument count");
             };
-            match param_value(fx, arg, &params, &mut next)? {
+            match param_value(fx, arg, &mut a64_state, &params, &mut next)? {
                 Some(CValue {
                     inner: CValueInner::Ref(ptr, meta),
                     layout: value_layout,
@@ -450,13 +676,21 @@ pub fn prelude<'tcx>(
         let Some(arg) = args.next() else {
             return unsupported("missing caller location argument");
         };
-        fx.caller_location = param_value(fx, arg, &params, &mut next)?;
+        fx.caller_location = param_value(fx, arg, &mut a64_state, &params, &mut next)?;
     }
     let leftover = args.next().is_some() || next != params.len();
     fx.entry_params = params;
     if leftover {
         return unsupported("parameters left over after the prelude");
     }
+    let mut shared_ptrs = Vec::with_capacity(slot_plan.shared.len());
+    for &(size, align) in &slot_plan.shared {
+        shared_ptrs.push(fx.stack_slot(size, align)?);
+    }
+    let ret_ptr = match ret_place.inner {
+        CPlaceInner::Addr(ptr, None) => Some(ptr),
+        _ => None,
+    };
     for local in fx.mir.vars_and_temps_iter() {
         if !local_used[local.index()] {
             fx.locals.push(CPlace {
@@ -476,7 +710,22 @@ pub fn prelude<'tcx>(
             fx.locals.push(place);
             continue;
         }
-        let place = fx.make_local(layouts[local], needs_addr[local])?;
+        let place = match slot_plan
+            .locals
+            .get(local.index())
+            .copied()
+            .unwrap_or(crate::lower::SlotKind::Default)
+        {
+            crate::lower::SlotKind::AliasReturn => {
+                if let Some(ptr) = ret_ptr {
+                    CPlace::for_ptr(ptr, layouts[local])
+                } else {
+                    fx.make_local(layouts[local], needs_addr[local])?
+                }
+            }
+            crate::lower::SlotKind::Shared(group) => CPlace::for_ptr(shared_ptrs[group], layouts[local]),
+            crate::lower::SlotKind::Default => fx.make_local(layouts[local], needs_addr[local])?,
+        };
         fx.locals.push(place);
     }
     Ok(())
@@ -494,9 +743,13 @@ pub fn lower_return(fx: &mut FunctionCx<'_, '_>) -> R<()> {
             fx.b.ret(&[value]);
         }
         PassMode::Direct(_) => {
-            let ret_ty = fx.mcx.module.func(fx.func_id).sig.returns[0].ty;
             let value = place.to_cvalue(fx)?.load_scalar(fx)?;
-            let value = fx.convert(value, ret_ty)?;
+            let value = if let Some((_, signed)) = darwin_narrow_ret_ext(fx.tcx, &fn_abi.ret) {
+                fx.convert_int(value, Type::I32, signed)?
+            } else {
+                let ret_ty = fx.mcx.module.func(fx.func_id).sig.returns[0].ty;
+                fx.convert(value, ret_ty)?
+            };
             fx.b.ret(&[value]);
         }
         PassMode::Pair(..) => {
@@ -522,16 +775,20 @@ fn push_arg_values<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
     value: CValue<'tcx>,
     arg: &ArgAbi<'tcx, Ty<'tcx>>,
+    a64_state: &mut A64ArgState,
+    variadic_anon: bool,
     owned: bool,
     out: &mut Vec<Value>,
 ) -> R<()> {
     match &arg.mode {
         PassMode::Ignore => Ok(()),
         PassMode::Direct(_) if matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }) => {
+            a64_state.advance_non_cast(fx.tcx, arg, variadic_anon)?;
             out.push(crate::simd::vector_to_abi(fx, value)?);
             Ok(())
         }
         PassMode::Direct(attrs) => {
+            a64_state.advance_non_cast(fx.tcx, arg, variadic_anon)?;
             let scalar = value.load_scalar(fx)?;
             let BackendRepr::Scalar(abi_scalar) = arg.layout.backend_repr else {
                 return unsupported("direct argument without a scalar layout");
@@ -541,6 +798,7 @@ fn push_arg_values<'tcx>(
             Ok(())
         }
         PassMode::Pair(..) => {
+            a64_state.advance_non_cast(fx.tcx, arg, variadic_anon)?;
             let (a, b) = value.load_scalar_pair(fx)?;
             out.push(a);
             out.push(b);
@@ -549,6 +807,19 @@ fn push_arg_values<'tcx>(
         PassMode::Cast { cast, pad_i32_count } => {
             for _ in 0..*pad_i32_count {
                 out.push(fx.b.iconst(Type::I32, 0));
+            }
+            let parts = cast_parts_inline(cast, is_aarch64(fx.tcx))?;
+            let plan = a64_state.plan_cast(*pad_i32_count, parts.as_slice(), variadic_anon);
+            for _ in 0..plan.pad_int {
+                out.push(fx.b.iconst(Type::I64, 0));
+            }
+            for _ in 0..plan.pad_float {
+                out.push(fx.b.fconst(Type::F32, 0));
+            }
+            if plan.byval_on_stack {
+                let (ptr, _) = value.force_stack(fx)?;
+                out.push(ptr);
+                return Ok(());
             }
             to_cast_parts_into(fx, value, cast, out)?;
             Ok(())
@@ -562,6 +833,7 @@ fn push_arg_values<'tcx>(
             Ok(())
         }
         PassMode::Indirect { .. } => {
+            a64_state.advance_non_cast(fx.tcx, arg, variadic_anon)?;
             if owned && let CValueInner::Ref(ptr, None) = value.inner {
                 out.push(ptr);
                 return Ok(());
@@ -572,14 +844,17 @@ fn push_arg_values<'tcx>(
             out.push(ptr);
             Ok(())
         }
-        PassMode::IndirectUnsized { .. } => match value.inner {
-            CValueInner::Ref(ptr, Some(meta)) => {
-                out.push(ptr);
-                out.push(meta);
-                Ok(())
+        PassMode::IndirectUnsized { .. } => {
+            a64_state.advance_non_cast(fx.tcx, arg, variadic_anon)?;
+            match value.inner {
+                CValueInner::Ref(ptr, Some(meta)) => {
+                    out.push(ptr);
+                    out.push(meta);
+                    Ok(())
+                }
+                _ => unsupported("unsized argument"),
             }
-            _ => unsupported("unsized argument"),
-        },
+        }
     }
 }
 
@@ -873,14 +1148,17 @@ pub fn lower_call<'tcx>(
         };
         call_args.push(ptr);
     }
+    let mut a64_state = A64ArgState::new(fx.tcx);
     for (index, &(value, owned)) in values.iter().enumerate() {
+        let variadic_anon = fn_abi.c_variadic && index >= fn_abi.fixed_count as usize;
         if index == 0
             && let Some(data) = receiver
         {
+            a64_state.advance_scalar(Type::Ptr);
             call_args.push(data);
             continue;
         }
-        if let Err(e) = push_arg_values(fx, value, &fn_abi.args[index], owned, &mut call_args) {
+        if let Err(e) = push_arg_values(fx, value, &fn_abi.args[index], &mut a64_state, variadic_anon, owned, &mut call_args) {
             fx.call_values = values;
             fx.call_args = call_args;
             return Err(e);
@@ -910,9 +1188,8 @@ pub fn lower_call<'tcx>(
             _ => unsupported("direct return without a scalar layout"),
         },
         PassMode::Pair(..) => dest.write_cvalue(fx, CValue::by_val_pair(results[0], results[1], ret_abi.layout)),
-        PassMode::Cast { cast, .. } => {
-            cast_parts_inline(cast).and_then(|parts| write_cast_parts_to_place(fx, dest, &results, ret_abi.layout, parts.as_slice()))
-        }
+        PassMode::Cast { cast, .. } => cast_parts_inline(cast, is_aarch64(fx.tcx))
+            .and_then(|parts| write_cast_parts_to_place(fx, dest, &results, ret_abi.layout, parts.as_slice())),
         PassMode::Indirect { .. } => {
             if let Some(temp) = ret_temp {
                 temp.to_cvalue(fx).and_then(|value| dest.write_cvalue(fx, value))
@@ -1005,7 +1282,8 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
             let reference = place.place_ref(fx, ref_layout)?;
             let mut call_args = std::mem::take(&mut fx.call_args);
             call_args.clear();
-            if let Err(e) = push_arg_values(fx, reference, &fn_abi.args[0], true, &mut call_args) {
+            let mut a64_state = A64ArgState::new(fx.tcx);
+            if let Err(e) = push_arg_values(fx, reference, &fn_abi.args[0], &mut a64_state, false, true, &mut call_args) {
                 fx.call_args = call_args;
                 return Err(e);
             }
@@ -1017,7 +1295,7 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
                         return Err(e);
                     }
                 };
-                if let Err(e) = push_arg_values(fx, location, &fn_abi.args[1], false, &mut call_args) {
+                if let Err(e) = push_arg_values(fx, location, &fn_abi.args[1], &mut a64_state, false, false, &mut call_args) {
                     fx.call_args = call_args;
                     return Err(e);
                 }

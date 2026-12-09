@@ -34,6 +34,7 @@ pub struct FnAttrSummary {
     pub cold: bool,
     pub naked: bool,
     pub track_caller: bool,
+    pub align: u32,
 }
 
 fn summarize_attrs(attrs: &CodegenFnAttrs) -> FnAttrSummary {
@@ -53,6 +54,7 @@ fn summarize_attrs(attrs: &CodegenFnAttrs) -> FnAttrSummary {
         cold: attrs.flags.contains(CodegenFnAttrFlags::COLD),
         naked: attrs.flags.contains(CodegenFnAttrFlags::NAKED),
         track_caller: attrs.flags.contains(CodegenFnAttrFlags::TRACK_CALLER),
+        align: attrs.alignment.map_or(0, |align| align.bytes().min(u64::from(u32::MAX)) as u32),
     }
 }
 
@@ -638,6 +640,8 @@ pub struct ModuleCx<'tcx> {
     pub incremental: bool,
     pub dep_epoch: u32,
     pub base_features: u64,
+    pub func_aligns: std::collections::BTreeMap<String, u32>,
+    pub objc_image_info: bool,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
     pub mono_hits: Vec<crate::monoprelower::MonoHit>,
     pub mono_misses: Vec<(FuncId, nanorust_fncache::Key)>,
@@ -767,6 +771,8 @@ impl<'tcx> ModuleCx<'tcx> {
             incremental,
             dep_epoch,
             base_features,
+            func_aligns: std::collections::BTreeMap::new(),
+            objc_image_info: false,
             precompiled: std::collections::BTreeMap::new(),
             mono_hits: Vec::new(),
             mono_misses: Vec::new(),
@@ -1734,12 +1740,92 @@ impl<'tcx> ModuleCx<'tcx> {
         self.instances.insert(instance, id);
         self.set_func_origin(id, FuncOrigin::Instance(instance));
         if let Some(summary) = summary {
+            let fn_name = self.module.funcs[id.index()].name.clone();
             let function = &mut self.module.funcs[id.index()];
             function.target_features = self.base_features | summary.features;
             function.inline = summary.inline;
             function.cold = summary.cold;
+            self.record_func_align(&fn_name, summary.align)?;
         }
         Ok(id)
+    }
+
+    fn record_func_align(&mut self, name: &str, align: u32) -> R<()> {
+        if align == 0 {
+            return Ok(());
+        }
+        if u64::from(align) > nanorust_backend::FUNCTION_ALIGN_BYTES_MAX {
+            return unsupported(format!("function alignment {align}"));
+        }
+        self.func_aligns
+            .entry(name.to_string())
+            .and_modify(|current| *current = (*current).max(align))
+            .or_insert(align);
+        Ok(())
+    }
+
+    fn emit_eii_aliases(&mut self, instance: Instance<'tcx>) -> R<()> {
+        let ty::InstanceKind::Item(def_id) = instance.def else {
+            return Ok(());
+        };
+        let attrs = self.codegen_fn_attrs(def_id);
+        if attrs.foreign_item_symbol_aliases.is_empty() {
+            return Ok(());
+        }
+        let Some(&target_func) = self.instances.get(&instance) else {
+            return Ok(());
+        };
+        let target_name = self.module.func(target_func).name.clone();
+        let target_sig = self.module.func(target_func).sig.clone();
+        if target_sig.variadic.is_some() {
+            return unsupported("extern item impl alias on variadic function");
+        }
+        let target_features = self.module.func(target_func).target_features;
+        let target_align = self.func_aligns.get(&target_name).copied().unwrap_or(0);
+        let aliases: Vec<_> = attrs.foreign_item_symbol_aliases.clone();
+        for (alias_def_id, alias_linkage, alias_visibility) in aliases {
+            let alias_name = self.symbol_name(Instance::mono(self.tcx, alias_def_id));
+            if alias_name == target_name {
+                continue;
+            }
+            let (linkage, visibility) = map_linkage(alias_linkage, alias_visibility)?;
+            let mut b = nanorust_ir::FunctionBuilder::new(&target_sig);
+            let entry = b.entry_block();
+            let params: Vec<nanorust_ir::Value> = b.block_params(entry).to_vec();
+            let ret_types: Vec<Type> = target_sig.returns.iter().map(|ret| ret.ty).collect();
+            let mut results = Vec::with_capacity(ret_types.len());
+            b.call_with_into(nanorust_ir::Callee::Direct(target_func), &params, &ret_types, &mut results);
+            b.ret(&results);
+            let body = b.finish();
+            let alias_id = match self.names.get(alias_name.as_str()).copied() {
+                Some(SymbolRef::Func(id)) => {
+                    let function = &mut self.module.funcs[id.index()];
+                    function.sig = target_sig.clone();
+                    function.linkage = linkage;
+                    function.visibility = if linkage == Linkage::Local {
+                        Visibility::Default
+                    } else {
+                        visibility
+                    };
+                    function.target_features = target_features;
+                    function.body = Some(body);
+                    id
+                }
+                Some(SymbolRef::Data(_)) => return unsupported(format!("symbol {alias_name} is both a function and data")),
+                None => {
+                    let id = self.declare_func(&alias_name, target_sig.clone(), linkage, visibility)?;
+                    let function = &mut self.module.funcs[id.index()];
+                    function.target_features = target_features;
+                    function.body = Some(body);
+                    id
+                }
+            };
+            self.set_func_origin(alias_id, FuncOrigin::Instance(instance));
+            if target_align > 0 {
+                self.record_func_align(&alias_name, target_align)?;
+            }
+        }
+        Ok(())
     }
 
     fn declare_instance_deferred(
@@ -1759,10 +1845,12 @@ impl<'tcx> ModuleCx<'tcx> {
         let id = self.declare_func_cow(Cow::Borrowed(name), sig, linkage, visibility)?;
         self.instances.insert(instance, id);
         self.set_func_origin(id, FuncOrigin::Instance(instance));
+        let fn_name = self.module.funcs[id.index()].name.clone();
         let function = &mut self.module.funcs[id.index()];
         function.target_features = self.base_features | summary.features;
         function.inline = summary.inline;
         function.cold = summary.cold;
+        self.record_func_align(&fn_name, summary.align)?;
         Ok(id)
     }
 
@@ -1927,6 +2015,11 @@ impl<'tcx> ModuleCx<'tcx> {
         self.mono_prelower = mono_cfg;
         if let Some(error) = first_error {
             return Err(error);
+        }
+        for (item, _) in items {
+            if let MonoItem::Fn(instance) = item {
+                self.emit_eii_aliases(*instance)?;
+            }
         }
         crate::shims::maybe_create_entry_wrapper(self, primary)?;
         crate::constant::define_all(self)?;

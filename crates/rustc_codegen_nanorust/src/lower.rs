@@ -957,7 +957,8 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         }
         *const_stores_buf = stores.raw;
         *const_disqualified_buf = disqualified.raw;
-        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used.as_slice());
+        let slot_plan = plan_stack_slots(self, &layouts, &needs_addr, local_used.as_slice(), reachable);
+        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used.as_slice(), &slot_plan);
         *layouts_buf = layouts.raw;
         *needs_addr_buf = needs_addr.raw;
         prelude_res?;
@@ -1159,6 +1160,11 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         let dest_layout = dest.layout;
         match *rvalue {
             Rvalue::Use(ref operand, _) => {
+                if let Operand::Constant(constant) = operand
+                    && crate::constant::is_uninit_constant(self, constant)
+                {
+                    return Ok(());
+                }
                 let value = self.lower_operand(operand)?;
                 dest.write_cvalue(self, value)
             }
@@ -2182,4 +2188,639 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     pub fn fn_abi_of_fn_ptr(&self, sig: ty::PolyFnSig<'tcx>, extra: &'tcx ty::List<Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
         self.mcx.fn_abi_of_fn_ptr(sig, extra)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SlotKind {
+    Default,
+    AliasReturn,
+    Shared(usize),
+}
+
+pub struct StackSlotPlan {
+    pub locals: Vec<SlotKind>,
+    pub shared: Vec<(u64, u64)>,
+}
+
+const SLOT_COALESCE_MIN_BYTES: u64 = 64;
+const SLOT_COLOR_MIN_BYTES: u64 = 1024;
+const SLOT_CANDIDATES_MAX: usize = 256;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct BitSet256([u64; 4]);
+
+impl BitSet256 {
+    #[inline]
+    fn set(&mut self, idx: usize) {
+        self.0[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn clear(&mut self, idx: usize) {
+        self.0[idx >> 6] &= !(1u64 << (idx & 63));
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> bool {
+        (self.0[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn or_assign(&mut self, other: BitSet256) -> bool {
+        let mut changed = false;
+        for i in 0..4 {
+            let next = self.0[i] | other.0[i];
+            if next != self.0[i] {
+                self.0[i] = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    #[inline]
+    fn intersects(&self, other: BitSet256) -> bool {
+        ((self.0[0] & other.0[0]) | (self.0[1] & other.0[1]) | (self.0[2] & other.0[2]) | (self.0[3] & other.0[3])) != 0
+    }
+}
+
+fn mark_place_uses<'tcx>(
+    place: Place<'tcx>,
+    cand_of: &[u16],
+    bb: usize,
+    stmt_idx: usize,
+    uses: &mut [Vec<(usize, usize)>],
+    bb_uses: &mut [BitSet256],
+) {
+    let c = cand_of[place.local.index()];
+    if c != u16::MAX {
+        uses[usize::from(c)].push((bb, stmt_idx));
+        bb_uses[bb].set(usize::from(c));
+    }
+    for elem in place.projection {
+        if let PlaceElem::Index(idx_local) = elem {
+            let ic = cand_of[idx_local.index()];
+            if ic != u16::MAX {
+                uses[usize::from(ic)].push((bb, stmt_idx));
+                bb_uses[bb].set(usize::from(ic));
+            }
+        }
+    }
+}
+
+fn mark_operand_uses<'tcx>(
+    operand: &Operand<'tcx>,
+    cand_of: &[u16],
+    bb: usize,
+    stmt_idx: usize,
+    uses: &mut [Vec<(usize, usize)>],
+    bb_uses: &mut [BitSet256],
+) {
+    if let Operand::Copy(place) | Operand::Move(place) = operand {
+        mark_place_uses(*place, cand_of, bb, stmt_idx, uses, bb_uses);
+    }
+}
+
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn plan_stack_slots<'tcx>(
+    fx: &FunctionCx<'_, 'tcx>,
+    layouts: &IndexVec<Local, TyAndLayout<'tcx>>,
+    needs_addr: &IndexVec<Local, bool>,
+    local_used: &[bool],
+    reachable: &[bool],
+) -> StackSlotPlan {
+    let local_count = fx.mir.local_decls.len();
+    let empty = StackSlotPlan {
+        locals: Vec::new(),
+        shared: Vec::new(),
+    };
+    let mut cands: Vec<Local> = Vec::new();
+    if matches!(fx.fn_abi.ret.mode, rustc_target::callconv::PassMode::Indirect { .. }) {
+        let layout = layouts[RETURN_PLACE];
+        if !layout.is_unsized() && layout.size.bytes() >= SLOT_COALESCE_MIN_BYTES {
+            cands.push(RETURN_PLACE);
+        }
+    }
+    for local in fx.mir.vars_and_temps_iter() {
+        if !local_used[local.index()] || !needs_addr[local] {
+            continue;
+        }
+        if fx.const_locals.get(local.index()).copied().flatten().is_some() {
+            continue;
+        }
+        let layout = layouts[local];
+        if layout.is_zst() || layout.is_unsized() || layout.size.bytes() < SLOT_COALESCE_MIN_BYTES {
+            continue;
+        }
+        cands.push(local);
+    }
+    if cands.len() < 2 {
+        return empty;
+    }
+    if cands.len() > SLOT_CANDIDATES_MAX {
+        cands.sort_by(|&a, &b| {
+            layouts[b]
+                .size
+                .bytes()
+                .cmp(&layouts[a].size.bytes())
+                .then_with(|| a.index().cmp(&b.index()))
+        });
+        cands.truncate(SLOT_CANDIDATES_MAX);
+        cands.sort_by_key(|l| l.index());
+    }
+    let n = cands.len();
+    let mut cand_of = vec![u16::MAX; local_count];
+    for (idx, &local) in cands.iter().enumerate() {
+        cand_of[local.index()] = idx as u16;
+    }
+    let block_count = fx.mir.basic_blocks.len();
+    let mut uses: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    let mut bb_uses: Vec<BitSet256> = vec![BitSet256::default(); block_count];
+    let mut borrowed = vec![false; n];
+    let mut has_storage_live = vec![false; n];
+    let mut copies: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+    for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+        let bi = bb.index();
+        if !reachable[bi] {
+            continue;
+        }
+        for (si, stmt) in data.statements.iter().enumerate() {
+            match &stmt.kind {
+                StatementKind::StorageLive(local) => {
+                    let c = cand_of[local.index()];
+                    if c != u16::MAX {
+                        has_storage_live[usize::from(c)] = true;
+                    }
+                }
+                StatementKind::StorageDead(_)
+                | StatementKind::ConstEvalCounter
+                | StatementKind::Nop
+                | StatementKind::FakeRead(..)
+                | StatementKind::PlaceMention(..)
+                | StatementKind::BackwardIncompatibleDropHint { .. }
+                | StatementKind::AscribeUserType(..)
+                | StatementKind::Coverage(..) => {}
+                StatementKind::Assign(assign) => {
+                    let (place, rvalue) = &**assign;
+                    mark_place_uses(*place, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                    match rvalue {
+                        Rvalue::Use(op, _) => {
+                            if let Operand::Copy(src) | Operand::Move(src) = op
+                                && place.projection.is_empty()
+                                && src.projection.is_empty()
+                                && place.local != src.local
+                            {
+                                let dc = cand_of[place.local.index()];
+                                let sc = cand_of[src.local.index()];
+                                if dc != u16::MAX && sc != u16::MAX {
+                                    copies.push((bi, si, usize::from(dc), usize::from(sc)));
+                                }
+                            }
+                            mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                        }
+                        Rvalue::Repeat(op, _) => mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses),
+                        Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) | Rvalue::Reborrow(_, _, p) => {
+                            let c = cand_of[p.local.index()];
+                            if c != u16::MAX {
+                                borrowed[usize::from(c)] = true;
+                            }
+                            mark_place_uses(*p, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                        }
+                        Rvalue::ThreadLocalRef(_) => {}
+                        Rvalue::Cast(kind, op, _) => {
+                            if matches!(kind, CastKind::Transmute | CastKind::Subtype)
+                                && let Operand::Copy(src) | Operand::Move(src) = op
+                                && place.projection.is_empty()
+                                && src.projection.is_empty()
+                                && place.local != src.local
+                            {
+                                let dc = cand_of[place.local.index()];
+                                let sc = cand_of[src.local.index()];
+                                if dc != u16::MAX && sc != u16::MAX {
+                                    copies.push((bi, si, usize::from(dc), usize::from(sc)));
+                                }
+                            }
+                            mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                        }
+                        Rvalue::BinaryOp(_, ops) => {
+                            mark_operand_uses(&ops.0, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                            mark_operand_uses(&ops.1, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                        }
+                        Rvalue::UnaryOp(_, op) => mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses),
+                        Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => {
+                            mark_place_uses(*p, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                        }
+                        Rvalue::Aggregate(_, ops) => {
+                            for op in ops {
+                                mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                            }
+                        }
+                        Rvalue::WrapUnsafeBinder(op, _) => {
+                            mark_operand_uses(op, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                        }
+                    }
+                }
+                StatementKind::SetDiscriminant { place, .. } => {
+                    mark_place_uses(**place, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                }
+                StatementKind::Intrinsic(intr) => {
+                    if let NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) = &**intr {
+                        mark_operand_uses(src, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                        mark_operand_uses(dst, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                        mark_operand_uses(count, &cand_of, bi, si, &mut uses, &mut bb_uses);
+                    }
+                }
+            }
+        }
+        let term = data.terminator();
+        let ti = data.statements.len();
+        match &term.kind {
+            TerminatorKind::Return => {
+                let c = cand_of[RETURN_PLACE.index()];
+                if c != u16::MAX {
+                    uses[usize::from(c)].push((bi, ti));
+                    bb_uses[bi].set(usize::from(c));
+                }
+            }
+            TerminatorKind::SwitchInt { discr, .. } => {
+                mark_operand_uses(discr, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+            }
+            TerminatorKind::Drop { place, .. } => {
+                let c = cand_of[place.local.index()];
+                if c != u16::MAX {
+                    borrowed[usize::from(c)] = true;
+                }
+                mark_place_uses(*place, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+            }
+            TerminatorKind::Call {
+                func, args, destination, ..
+            } => {
+                mark_operand_uses(func, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+                for arg in args {
+                    mark_operand_uses(&arg.node, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+                }
+                mark_place_uses(*destination, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+            }
+            TerminatorKind::Assert { cond, .. } => {
+                mark_operand_uses(cond, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+            }
+            TerminatorKind::InlineAsm { operands, .. } => {
+                for op in operands {
+                    match op {
+                        mir::InlineAsmOperand::In { value, .. } => {
+                            mark_operand_uses(value, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+                        }
+                        mir::InlineAsmOperand::Out { place: Some(place), .. } => {
+                            let c = cand_of[place.local.index()];
+                            if c != u16::MAX {
+                                borrowed[usize::from(c)] = true;
+                            }
+                            mark_place_uses(*place, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+                        }
+                        mir::InlineAsmOperand::InOut { in_value, out_place, .. } => {
+                            mark_operand_uses(in_value, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+                            if let Some(place) = out_place {
+                                let c = cand_of[place.local.index()];
+                                if c != u16::MAX {
+                                    borrowed[usize::from(c)] = true;
+                                }
+                                mark_place_uses(*place, &cand_of, bi, ti, &mut uses, &mut bb_uses);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        for succ in term.successors() {
+            let si_bb = succ.index();
+            if reachable[si_bb] {
+                succs[bi].push(si_bb);
+                preds[si_bb].push(bi);
+            }
+        }
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    let class_size: Vec<u64> = cands.iter().map(|&l| layouts[l].size.bytes()).collect();
+    let mut class_align: Vec<u64> = cands.iter().map(|&l| layouts[l].align.bytes()).collect();
+    let class_is_ret: Vec<bool> = cands.iter().map(|&l| l == RETURN_PLACE).collect();
+    let mut killed_borrow = vec![false; n];
+    let mut elided_sites: Vec<(usize, usize)> = Vec::new();
+    let mut bfs_vis = vec![false; block_count];
+    let mut bfs_q: Vec<usize> = Vec::with_capacity(block_count);
+    for &(bi, si, dc, sc) in &copies {
+        let rd = uf_find(&mut parent, dc);
+        let rs = uf_find(&mut parent, sc);
+        if rd == rs || class_size[rd] != class_size[rs] {
+            continue;
+        }
+        if class_is_ret[rs] || (class_is_ret[rd] && class_align[rs] > class_align[rd]) {
+            continue;
+        }
+        let mut borrow_ok = true;
+        let stmts = &fx.mir.basic_blocks[BasicBlock::from_usize(bi)].statements;
+        for &m in &members[rs] {
+            if !borrowed[m] || killed_borrow[m] {
+                continue;
+            }
+            let local_m = cands[m];
+            let mut found_dead = false;
+            for stmt in &stmts[si + 1..] {
+                match stmt.kind {
+                    StatementKind::StorageDead(l) if l == local_m => {
+                        found_dead = true;
+                        break;
+                    }
+                    StatementKind::StorageDead(_) | StatementKind::StorageLive(_) | StatementKind::Nop => {}
+                    _ => break,
+                }
+            }
+            if !found_dead {
+                borrow_ok = false;
+                break;
+            }
+        }
+        if !borrow_ok {
+            continue;
+        }
+        bfs_vis.fill(false);
+        bfs_q.clear();
+        for &p in &preds[bi] {
+            if !bfs_vis[p] {
+                bfs_vis[p] = true;
+                bfs_q.push(p);
+            }
+        }
+        let mut head = 0;
+        while head < bfs_q.len() {
+            let cur = bfs_q[head];
+            head += 1;
+            for &p in &preds[cur] {
+                if !bfs_vis[p] {
+                    bfs_vis[p] = true;
+                    bfs_q.push(p);
+                }
+            }
+        }
+        let mut dst_before = false;
+        'check_dst: for &m in &members[rd] {
+            for &(ub, us) in &uses[m] {
+                if elided_sites.contains(&(ub, us)) {
+                    continue;
+                }
+                if (ub == bi && us < si) || bfs_vis[ub] {
+                    dst_before = true;
+                    break 'check_dst;
+                }
+            }
+        }
+        if dst_before {
+            continue;
+        }
+        bfs_vis.fill(false);
+        bfs_q.clear();
+        for &s in &succs[bi] {
+            if !bfs_vis[s] {
+                bfs_vis[s] = true;
+                bfs_q.push(s);
+            }
+        }
+        head = 0;
+        while head < bfs_q.len() {
+            let cur = bfs_q[head];
+            head += 1;
+            for &s in &succs[cur] {
+                if !bfs_vis[s] {
+                    bfs_vis[s] = true;
+                    bfs_q.push(s);
+                }
+            }
+        }
+        let mut src_after = false;
+        'check_src: for &m in &members[rs] {
+            for &(ub, us) in &uses[m] {
+                if elided_sites.contains(&(ub, us)) {
+                    continue;
+                }
+                if (ub == bi && us > si) || bfs_vis[ub] {
+                    src_after = true;
+                    break 'check_src;
+                }
+            }
+        }
+        if src_after {
+            continue;
+        }
+        for &m in &members[rs] {
+            if borrowed[m] {
+                killed_borrow[m] = true;
+            }
+        }
+        let src_members = std::mem::take(&mut members[rs]);
+        members[rd].extend(src_members);
+        class_align[rd] = class_align[rd].max(class_align[rs]);
+        parent[rs] = rd;
+        elided_sites.push((bi, si));
+    }
+    let mut always_live = BitSet256::default();
+    for (i, &has_live) in has_storage_live.iter().enumerate() {
+        if !has_live {
+            always_live.set(i);
+        }
+    }
+    let mut live_in = vec![BitSet256::default(); block_count];
+    let mut live_out = vec![BitSet256::default(); block_count];
+    live_in[START_BLOCK.index()] = always_live;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+            let bi = bb.index();
+            if !reachable[bi] {
+                continue;
+            }
+            let mut cur = live_in[bi];
+            cur.or_assign(always_live);
+            for stmt in &data.statements {
+                match stmt.kind {
+                    StatementKind::StorageLive(l) => {
+                        let c = cand_of[l.index()];
+                        if c != u16::MAX {
+                            cur.set(usize::from(c));
+                        }
+                    }
+                    StatementKind::StorageDead(l) => {
+                        let c = cand_of[l.index()];
+                        if c != u16::MAX && !always_live.get(usize::from(c)) {
+                            cur.clear(usize::from(c));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if cur != live_out[bi] {
+                live_out[bi] = cur;
+                for &s in &succs[bi] {
+                    if live_in[s].or_assign(cur) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut cand_root = vec![0usize; n];
+    for (i, slot) in cand_root.iter_mut().enumerate() {
+        *slot = uf_find(&mut parent, i);
+    }
+    let mut colorable: Vec<usize> = Vec::new();
+    for root in 0..n {
+        if cand_root[root] != root || class_is_ret[root] || class_size[root] < SLOT_COLOR_MIN_BYTES {
+            continue;
+        }
+        if members[root].iter().any(|&m| always_live.get(m)) {
+            continue;
+        }
+        colorable.push(root);
+    }
+    let mut shared: Vec<(u64, u64)> = Vec::new();
+    let mut root_slot: Vec<SlotKind> = vec![SlotKind::Default; n];
+    for root in 0..n {
+        if cand_root[root] != root {
+            continue;
+        }
+        if class_is_ret[root] {
+            if members[root].len() >= 2 {
+                root_slot[root] = SlotKind::AliasReturn;
+            }
+            continue;
+        }
+        if members[root].len() >= 2 && !colorable.contains(&root) {
+            let group = shared.len();
+            shared.push((class_size[root], class_align[root]));
+            root_slot[root] = SlotKind::Shared(group);
+        }
+    }
+    if colorable.len() >= 2 {
+        let mut color_idx = vec![usize::MAX; n];
+        for (idx, &root) in colorable.iter().enumerate() {
+            color_idx[root] = idx;
+        }
+        let k = colorable.len();
+        let mut interfere = vec![BitSet256::default(); k];
+        let mut add_clique = |bits: BitSet256| {
+            let mut active = BitSet256::default();
+            for (w, &word) in bits.0.iter().enumerate() {
+                let mut mask = word;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let c = (w << 6) + bit;
+                    let ci = color_idx[cand_root[c]];
+                    if ci != usize::MAX {
+                        active.set(ci);
+                    }
+                }
+            }
+            for w in 0..4 {
+                let mut mask = active.0[w];
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let ci = (w << 6) + bit;
+                    interfere[ci].or_assign(active);
+                }
+            }
+        };
+        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+            let bi = bb.index();
+            if !reachable[bi] {
+                continue;
+            }
+            let mut cur = live_in[bi];
+            cur.or_assign(always_live);
+            add_clique(cur);
+            for stmt in &data.statements {
+                match stmt.kind {
+                    StatementKind::StorageLive(l) => {
+                        let c = cand_of[l.index()];
+                        if c != u16::MAX {
+                            cur.set(usize::from(c));
+                            add_clique(cur);
+                        }
+                    }
+                    StatementKind::StorageDead(l) => {
+                        let c = cand_of[l.index()];
+                        if c != u16::MAX && !always_live.get(usize::from(c)) {
+                            cur.clear(usize::from(c));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut with_uses = cur;
+            with_uses.or_assign(bb_uses[bi]);
+            add_clique(with_uses);
+        }
+        let mut order: Vec<usize> = (0..k).collect();
+        order.sort_by(|&a, &b| {
+            class_size[colorable[b]]
+                .cmp(&class_size[colorable[a]])
+                .then_with(|| colorable[a].cmp(&colorable[b]))
+        });
+        let mut color_members: Vec<BitSet256> = Vec::new();
+        let mut color_group: Vec<usize> = Vec::new();
+        for ci in order {
+            let root = colorable[ci];
+            let mut chosen = None;
+            for (color, members_bits) in color_members.iter_mut().enumerate() {
+                if !interfere[ci].intersects(*members_bits) {
+                    members_bits.set(ci);
+                    let group = color_group[color];
+                    shared[group].0 = shared[group].0.max(class_size[root]);
+                    shared[group].1 = shared[group].1.max(class_align[root]);
+                    chosen = Some(group);
+                    break;
+                }
+            }
+            let group = match chosen {
+                Some(group) => group,
+                None => {
+                    let group = shared.len();
+                    shared.push((class_size[root], class_align[root]));
+                    let mut bits = BitSet256::default();
+                    bits.set(ci);
+                    color_members.push(bits);
+                    color_group.push(group);
+                    group
+                }
+            };
+            root_slot[root] = SlotKind::Shared(group);
+        }
+    } else if colorable.len() == 1 {
+        let root = colorable[0];
+        if members[root].len() >= 2 {
+            let group = shared.len();
+            shared.push((class_size[root], class_align[root]));
+            root_slot[root] = SlotKind::Shared(group);
+        }
+    }
+    let mut locals = vec![SlotKind::Default; local_count];
+    for (idx, &local) in cands.iter().enumerate() {
+        let kind = root_slot[cand_root[idx]];
+        if kind != SlotKind::Default && local != RETURN_PLACE {
+            locals[local.index()] = kind;
+        }
+    }
+    StackSlotPlan { locals, shared }
 }

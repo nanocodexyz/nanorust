@@ -85,6 +85,12 @@ pub fn lower_intrinsic<'tcx>(
         }
         "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
             let ty = generic.type_at(0);
+            let uninhabited = fx.layout_of(ty).is_uninhabited();
+            if uninhabited {
+                let message = with_no_visible_paths!(with_no_trimmed_paths!(format!("attempted to instantiate uninhabited type `{ty}`")));
+                fx.panic_nounwind(&message, source_info.span)?;
+                return Ok(None);
+            }
             let Some(requirement) = ValidityRequirement::from_intrinsic(name) else {
                 return unsupported(format!("validity intrinsic {name}"));
             };
@@ -104,6 +110,19 @@ pub fn lower_intrinsic<'tcx>(
                 return Ok(None);
             }
             None
+        }
+        "fadd_algebraic" | "fadd_fast" | "fsub_algebraic" | "fsub_fast" | "fmul_algebraic" | "fmul_fast" | "fdiv_algebraic"
+        | "fdiv_fast" | "frem_algebraic" | "frem_fast" => {
+            let values = operands(fx, args)?;
+            let v = scalars(fx, &values)?;
+            let op = match name.as_str() {
+                "fadd_algebraic" | "fadd_fast" => BinaryOp::Fadd,
+                "fsub_algebraic" | "fsub_fast" => BinaryOp::Fsub,
+                "fmul_algebraic" | "fmul_fast" => BinaryOp::Fmul,
+                "fdiv_algebraic" | "fdiv_fast" => BinaryOp::Fdiv,
+                _ => BinaryOp::Frem,
+            };
+            Some(fx.b.binary(op, v[0], v[1]))
         }
         "likely" | "unlikely" | "black_box" => {
             let values = operands(fx, args)?;

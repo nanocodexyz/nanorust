@@ -11,6 +11,29 @@ use rustc_middle::mir::{ConstOperand, ConstValue};
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty};
 
+pub fn is_uninit_constant<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, constant: &ConstOperand<'tcx>) -> bool {
+    let value = fx.monomorphize_const(constant.const_);
+    let ty = value.ty();
+    let layout = fx.layout_of(ty);
+    if layout.is_unsized() || layout.is_zst() {
+        return false;
+    }
+    let Some(ConstValue::Indirect { alloc_id, offset }) = fx.mcx.eval_const(value, constant.span) else {
+        return false;
+    };
+    let GlobalAlloc::Memory(alloc) = fx.mcx.global_alloc(alloc_id) else {
+        return false;
+    };
+    let alloc = alloc.inner();
+    if !alloc.provenance().ptrs().is_empty() {
+        return false;
+    }
+    alloc
+        .init_mask()
+        .range_as_init_chunks(rustc_middle::mir::interpret::alloc_range(offset, layout.size))
+        .all(|chunk| !chunk.is_init())
+}
+
 pub fn lower_constant<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, constant: &ConstOperand<'tcx>) -> R<CValue<'tcx>> {
     let value = fx.monomorphize_const(constant.const_);
     let ty = value.ty();
@@ -215,12 +238,117 @@ pub fn vtable_addr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, ty: Ty<'tcx>, trait_ref:
     Ok(fx.b.data_addr(data, 0))
 }
 
+fn ensure_objc_image_info(mcx: &mut ModuleCx<'_>) -> R<()> {
+    if mcx.objc_image_info {
+        return Ok(());
+    }
+    mcx.objc_image_info = true;
+    let name = format!("L_OBJC_IMAGE_INFO.{}", mcx.local_prefix);
+    mcx.declare_data(Data {
+        name,
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 4,
+        mutable: false,
+        tls: false,
+        section: Some("__DATA,__objc_imageinfo".to_string()),
+        init: Some(DataInit::Bytes {
+            bytes: vec![0, 0, 0, 0, 64, 0, 0, 0],
+            relocs: Vec::new(),
+        }),
+    })?;
+    Ok(())
+}
+
 pub fn data_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId) -> R<DataId> {
     if let Some((id, _)) = mcx.statics.get(&def_id) {
         return Ok(*id);
     }
     let tcx = mcx.tcx;
     let attrs = mcx.codegen_fn_attrs(def_id);
+    if let Some(class_name) = attrs.objc_class {
+        let class_sym = format!("OBJC_CLASS_$_{class_name}");
+        let class_id = match mcx.names.get(class_sym.as_str()).copied() {
+            Some(SymbolRef::Data(id)) => id,
+            Some(SymbolRef::Func(_)) => return unsupported(format!("symbol {class_sym} is both function and data")),
+            None => mcx.declare_data(Data {
+                name: class_sym,
+                linkage: Linkage::Import,
+                visibility: Visibility::Default,
+                align: 8,
+                mutable: true,
+                tls: false,
+                section: None,
+                init: None,
+            })?,
+        };
+        let ptr_bytes = tcx.data_layout.pointer_size().bytes() as usize;
+        let idx = mcx.module.datas.len();
+        let ref_name = format!("L_OBJC_CLASSLIST_REFERENCES_$_.{}{idx}", mcx.local_prefix);
+        let id = mcx.declare_data(Data {
+            name: ref_name,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            align: ptr_bytes as u32,
+            mutable: true,
+            tls: false,
+            section: Some("__DATA,__objc_classrefs".to_string()),
+            init: Some(DataInit::Bytes {
+                bytes: vec![0; ptr_bytes],
+                relocs: vec![Reloc {
+                    offset: 0,
+                    target: SymbolRef::Data(class_id),
+                    addend: 0,
+                }],
+            }),
+        })?;
+        ensure_objc_image_info(mcx)?;
+        mcx.statics.insert(def_id, (id, true));
+        mcx.set_data_origin(id, crate::module::DataOrigin::Static(def_id));
+        return Ok(id);
+    }
+    if let Some(selector_name) = attrs.objc_selector {
+        let idx = mcx.module.datas.len();
+        let mut cstr = selector_name.as_str().as_bytes().to_vec();
+        cstr.push(0);
+        let meth_name = format!("L_OBJC_METH_VAR_NAME_.{}{idx}", mcx.local_prefix);
+        let meth_id = mcx.declare_data(Data {
+            name: meth_name,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            align: 1,
+            mutable: false,
+            tls: false,
+            section: Some("__TEXT,__objc_methname".to_string()),
+            init: Some(DataInit::Bytes {
+                bytes: cstr,
+                relocs: Vec::new(),
+            }),
+        })?;
+        let ptr_bytes = tcx.data_layout.pointer_size().bytes() as usize;
+        let ref_name = format!("L_OBJC_SELECTOR_REFERENCES_.{}{idx}", mcx.local_prefix);
+        let id = mcx.declare_data(Data {
+            name: ref_name,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            align: ptr_bytes as u32,
+            mutable: true,
+            tls: false,
+            section: Some("__DATA,__objc_selrefs".to_string()),
+            init: Some(DataInit::Bytes {
+                bytes: vec![0; ptr_bytes],
+                relocs: vec![Reloc {
+                    offset: 0,
+                    target: SymbolRef::Data(meth_id),
+                    addend: 0,
+                }],
+            }),
+        })?;
+        ensure_objc_image_info(mcx)?;
+        mcx.statics.insert(def_id, (id, true));
+        mcx.set_data_origin(id, crate::module::DataOrigin::Static(def_id));
+        return Ok(id);
+    }
     if attrs.import_linkage.is_some() {
         return unsupported("static with #[linkage] import");
     }

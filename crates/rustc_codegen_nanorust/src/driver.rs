@@ -27,6 +27,7 @@ pub struct NanoModule {
     pub lower_only: bool,
     pub codegen: bool,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+    pub func_aligns: std::collections::BTreeMap<String, u32>,
     pub mono_hits: Vec<crate::monoprelower::MonoHit>,
     pub mono_misses: Vec<(nanorust_ir::FuncId, nanorust_fncache::Key)>,
     pub preopt_pending: Vec<crate::fncache::PreoptPending>,
@@ -160,6 +161,7 @@ fn new_module(
         lower_only,
         codegen,
         precompiled,
+        func_aligns: std::collections::BTreeMap::new(),
         mono_hits: Vec::new(),
         mono_misses: Vec::new(),
         preopt_pending: Vec::new(),
@@ -178,10 +180,12 @@ pub const CANARY_SHARD_KEEPS_LOCAL: &str = "lower-shard-keeps-local";
 
 type MonoHits = Vec<crate::monoprelower::MonoHit>;
 type MonoMisses = Vec<(nanorust_ir::FuncId, nanorust_fncache::Key)>;
+type FuncAligns = std::collections::BTreeMap<String, u32>;
 type Lowered = Result<
     (
         Module,
         std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+        FuncAligns,
         MonoHits,
         MonoMisses,
         Vec<bool>,
@@ -190,6 +194,25 @@ type Lowered = Result<
     ),
     crate::lower::Unsupported,
 >;
+
+pub(crate) fn apply_func_aligns(module: &Module, compiled: &mut [Option<nanorust_backend::CompiledFunction>], func_aligns: &FuncAligns) {
+    if func_aligns.is_empty() {
+        return;
+    }
+    for (func, slot) in module.funcs.iter().zip(compiled.iter_mut()) {
+        if let Some(code) = slot
+            && let Some(&align) = func_aligns.get(&func.name)
+        {
+            code.align = code.align.max(u64::from(align));
+        }
+    }
+}
+
+fn merge_func_aligns(into: &mut FuncAligns, from: FuncAligns) {
+    for (name, align) in from {
+        into.entry(name).and_modify(|cur| *cur = (*cur).max(align)).or_insert(align);
+    }
+}
 
 fn lower_shard_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -280,6 +303,7 @@ fn lower_shard<'tcx>(
     let queries = crate::module::query_nanos().saturating_sub(queries_before);
     let module = std::mem::replace(&mut mcx.module, Module::new());
     let precompiled = std::mem::take(&mut mcx.precompiled);
+    let func_aligns = std::mem::take(&mut mcx.func_aligns);
     let mono_hits = std::mem::take(&mut mcx.mono_hits);
     let mono_misses = std::mem::take(&mut mcx.mono_misses);
     let shared_funcs = std::mem::take(&mut mcx.shared_funcs);
@@ -290,6 +314,7 @@ fn lower_shard<'tcx>(
     Ok((
         module,
         precompiled,
+        func_aligns,
         mono_hits,
         mono_misses,
         shared_funcs,
@@ -511,16 +536,18 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
         })
     };
     let mut parts = Vec::with_capacity(lowered.len());
+    let mut func_aligns = FuncAligns::new();
     let mut shard_hits = Vec::with_capacity(lowered.len());
     let mut shard_misses = Vec::with_capacity(lowered.len());
     let mut shard_shared = Vec::with_capacity(lowered.len());
     let (mut shard_nanos, mut query_nanos) = (0u64, 0u64);
     for part in lowered {
         match part {
-            Ok((module, precompiled, hits, misses, shared_funcs, nanos, queries)) => {
+            Ok((module, precompiled, aligns, hits, misses, shared_funcs, nanos, queries)) => {
                 shard_nanos += nanos;
                 query_nanos += queries.min(nanos);
                 parts.push((module, precompiled));
+                merge_func_aligns(&mut func_aligns, aligns);
                 shard_hits.push(hits);
                 shard_misses.push(misses);
                 shard_shared.push(shared_funcs);
@@ -552,6 +579,7 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
         );
     }
     let mut out = new_module(tcx, module, precompiled);
+    out.func_aligns = func_aligns;
     out.mono_hits = mono_hits;
     out.mono_misses = mono_misses;
     out.local_crate_suffix = mono_info.and_then(|info| info.local_crate_suffix.clone());
@@ -591,15 +619,20 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
         }
         let prune_start = std::time::Instant::now();
         let insts = if components() { instructions(&module.module) } else { 0 };
-        let roots: Vec<String> = module
+        let mut roots: Vec<String> = module
             .precompiled
             .iter()
             .flat_map(|(name, helper)| std::iter::once(name.clone()).chain(helper.relocs.iter().map(|reloc| reloc.symbol.clone())))
             .collect();
+        for data in &module.module.datas {
+            if data.name.starts_with("__nanorust_asm_anchor.") {
+                roots.push(data.name.clone());
+            }
+        }
         nanorust_ir::internalize_and_prune(&mut module.module, &|_| true, &roots);
         component("lto-prune", prune_start, insts * BOUND_NS_PER_INST_LINK);
         let write_start = std::time::Instant::now();
-        let payload = crate::lto::serialize(&module.module, &module.precompiled, library_threads());
+        let payload = crate::lto::serialize(&module.module, &module.precompiled, &module.func_aligns, library_threads());
         let bytes =
             nanorust_backend::write_ir_object(module.target, crate::lto::IR_SECTION, &payload).map_err(|error| error.to_string())?;
         component("object", write_start, object_bound_ns(&payload));
@@ -617,6 +650,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 target,
                 opt,
                 precompiled,
+                func_aligns,
                 mono_hits,
                 mono_misses,
                 preopt_pending,
@@ -651,7 +685,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / thread_count);
                 }
                 let start = std::time::Instant::now();
-                let compiled = crate::fncache::generate_with_preopt(
+                let mut compiled = crate::fncache::generate_with_preopt(
                     &name,
                     &ir,
                     &precompiled,
@@ -663,6 +697,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     preopt_pending,
                     mono_misses,
                 )?;
+                apply_func_aligns(&ir, &mut compiled, &func_aligns);
                 timing(&format!("generate {name} ({} functions)", ir.funcs.len()), start);
                 if components() {
                     component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
@@ -716,6 +751,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     &name,
                     &mut module.module,
                     &module.precompiled,
+                    &module.func_aligns,
                     std::mem::take(&mut module.mono_hits),
                     std::mem::take(&mut module.mono_misses),
                     module.local_crate_suffix.as_deref(),
@@ -736,11 +772,31 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                             module.target,
                             module.opt,
                             &module.precompiled,
+                            &module.func_aligns,
                             verify,
                             module.merged_sections,
                             cache,
                             &module.shared_funcs,
                         )
+                    } else if !module.func_aligns.is_empty() {
+                        let opt_res = if verify {
+                            nanorust_backend::optimize_module_threads(&mut module.module, module.opt, cgu_threads)
+                        } else {
+                            nanorust_backend::optimize_module_unchecked(&mut module.module, module.opt, cgu_threads, &mut || {});
+                            Ok(())
+                        };
+                        opt_res.and_then(|()| {
+                            let mut compiled =
+                                nanorust_backend::generate_functions_threads(&module.module, module.target, module.opt, cgu_threads)?;
+                            apply_func_aligns(&module.module, &mut compiled, &module.func_aligns);
+                            nanorust_backend::write_object_owned_sections(
+                                &module.module,
+                                module.target,
+                                compiled,
+                                &module.precompiled,
+                                module.merged_sections,
+                            )
+                        })
                     } else {
                         nanorust_backend::compile_module_in_place(
                             &mut module.module,
@@ -812,6 +868,7 @@ fn compile_module_with_shared_cache(
     target: Target,
     opt: OptLevel,
     precompiled: &std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+    func_aligns: &FuncAligns,
     verify: bool,
     merged_sections: bool,
     cache: &crate::module::CrateCompiledCache,
@@ -827,7 +884,7 @@ fn compile_module_with_shared_cache(
         static SHARED_CGU_GEN: std::cell::RefCell<Option<(Target, Box<dyn nanorust_backend::CodeGenerator>)>> =
             const { std::cell::RefCell::new(None) };
     }
-    let compiled = SHARED_CGU_GEN.with(
+    let mut compiled = SHARED_CGU_GEN.with(
         |slot| -> Result<Vec<Option<nanorust_backend::CompiledFunction>>, nanorust_backend::BackendError> {
             let mut guard = slot.borrow_mut();
             let generator = match guard.as_mut() {
@@ -942,6 +999,7 @@ fn compile_module_with_shared_cache(
             Ok(out)
         },
     )?;
+    apply_func_aligns(module, &mut compiled, func_aligns);
     nanorust_backend::write_object_owned_sections(module, target, compiled, precompiled, merged_sections)
 }
 
@@ -1146,6 +1204,7 @@ pub(crate) fn merge_for_lto(
     let threads = lto_threads();
     since_start("crate modules lowered");
     let mut precompiled = std::collections::BTreeMap::new();
+    let mut func_aligns = FuncAligns::new();
     let mut own: Vec<Module> = Vec::with_capacity(parts.len());
     let thin_local = each_linked_rlib_for_lto.is_empty();
     struct DetachedMonoHit {
@@ -1219,6 +1278,7 @@ pub(crate) fn merge_for_lto(
         }
         own.push(part.module);
         precompiled.extend(part.precompiled);
+        merge_func_aligns(&mut func_aligns, part.func_aligns);
     }
     let start = std::time::Instant::now();
     let mut own =
@@ -1233,6 +1293,16 @@ pub(crate) fn merge_for_lto(
                 .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
                 .map(|(name, _)| name.clone())
                 .collect();
+            for helper in precompiled.values() {
+                for reloc in &helper.relocs {
+                    roots.push(reloc.symbol.clone());
+                }
+            }
+            for data in &own.datas {
+                if data.name.starts_with("__nanorust_asm_anchor.") {
+                    roots.push(data.name.clone());
+                }
+            }
             roots.extend(hit_extra_roots);
             let insts = if components() { instructions(&own) } else { 0 };
             nanorust_ir::internalize_and_prune(&mut own, &keep, &roots);
@@ -1370,11 +1440,21 @@ pub(crate) fn merge_for_lto(
         if preopt_hits.is_empty() && preopt_pending.is_empty() && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
             let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
             let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
-            let roots: Vec<String> = precompiled
+            let mut roots: Vec<String> = precompiled
                 .iter()
                 .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
                 .map(|(name, _)| name.clone())
                 .collect();
+            for helper in precompiled.values() {
+                for reloc in &helper.relocs {
+                    roots.push(reloc.symbol.clone());
+                }
+            }
+            for data in &own.datas {
+                if data.name.starts_with("__nanorust_asm_anchor.") {
+                    roots.push(data.name.clone());
+                }
+            }
             nanorust_ir::internalize_and_prune(&mut own, &keep, &roots);
         }
         timing(&format!("optimize own modules ({} functions)", own.funcs.len()), opt_start);
@@ -1388,6 +1468,7 @@ pub(crate) fn merge_for_lto(
             lower_only,
             codegen,
             precompiled,
+            func_aligns,
             mono_hits: preopt_hits,
             mono_misses: linked_mono_misses,
             preopt_pending,
@@ -1403,7 +1484,7 @@ pub(crate) fn merge_for_lto(
     let upstream = crate::lto::load_upstream(each_linked_rlib_for_lto, threads)?;
     timing(&format!("load {} upstream IR units", upstream.units.len()), load_start);
     if components() {
-        let insts: u64 = upstream.units.iter().map(|(module, _)| instructions(module)).sum();
+        let insts: u64 = upstream.units.iter().map(|(module, _, _)| instructions(module)).sum();
         component("lto-load", load_start, insts * BOUND_NS_PER_INST_LOAD / threads as u64);
     }
     let own_insts = if components() { instructions(&own) } else { 0 };
@@ -1417,9 +1498,10 @@ pub(crate) fn merge_for_lto(
     let mut ir: Vec<Module> = Vec::with_capacity(1 + upstream.units.len());
     ir.push(own);
     let merged_upstream = !upstream.units.is_empty();
-    for (module, helpers) in upstream.units {
+    for (module, helpers, aligns) in upstream.units {
         ir.push(module);
         precompiled.extend(helpers);
+        merge_func_aligns(&mut func_aligns, aligns);
     }
     let start = std::time::Instant::now();
     let mut linked =
@@ -1434,11 +1516,21 @@ pub(crate) fn merge_for_lto(
         let start = std::time::Instant::now();
         let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
         let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
-        let roots: Vec<String> = precompiled
+        let mut roots: Vec<String> = precompiled
             .iter()
             .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
             .map(|(name, _)| name.clone())
             .collect();
+        for helper in precompiled.values() {
+            for reloc in &helper.relocs {
+                roots.push(reloc.symbol.clone());
+            }
+        }
+        for data in &linked.datas {
+            if data.name.starts_with("__nanorust_asm_anchor.") {
+                roots.push(data.name.clone());
+            }
+        }
         let insts = if components() { instructions(&linked) } else { 0 };
         let stats = nanorust_ir::internalize_and_prune(&mut linked, &keep, &roots);
         component("lto-prune", start, insts * BOUND_NS_PER_INST_LINK);
@@ -1461,6 +1553,7 @@ pub(crate) fn merge_for_lto(
         lower_only,
         codegen,
         precompiled,
+        func_aligns,
         mono_hits: Vec::new(),
         mono_misses: Vec::new(),
         preopt_pending: Vec::new(),
