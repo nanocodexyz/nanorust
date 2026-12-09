@@ -8,8 +8,9 @@ use crate::lower::{
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
+use nanorust_abi::x86_64::CALLEE_SAVED_GPRS;
 use nanorust_codegen::{Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, PReg, PRegSet, Reg, RegClass};
-use nanorust_ir::{FuncId, Module};
+use nanorust_ir::{CallConv, FuncId, Module};
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 
 pub const ALLOCATABLE_GPRS: [Gpr; 14] = [
@@ -332,7 +333,16 @@ impl Compiler {
             self.stencil_writes = written_registers(&lowered.func, &self.allocation, env);
         }
         observe(Phase::Allocated);
-        let func_csr = callee_saved_for(module.func(func).sig.call_conv);
+        let func_sig = &module.func(func).sig;
+        let func_csr = callee_saved_for(func_sig);
+        let mut used = self.allocation.used;
+        if func_sig.call_conv == CallConv::PreserveMost {
+            for &number in func_csr {
+                if !CALLEE_SAVED_GPRS.contains(&number) {
+                    used.insert(gpr_preg(Gpr::from_number(number)));
+                }
+            }
+        }
         let leaf = !lowered
             .func
             .insts
@@ -345,7 +355,7 @@ impl Compiler {
             &lowered.func.insts,
             lowered.outgoing_bytes,
             lowered.outgoing_align,
-            self.allocation.used,
+            used,
             leaf,
             slot_markers.is_some(),
             use_local,

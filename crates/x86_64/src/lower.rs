@@ -233,8 +233,24 @@ pub fn call_clobbers(call_conv: CallConv) -> PRegSet {
     set
 }
 
-pub fn callee_saved_for(call_conv: CallConv) -> &'static [u8] {
-    abi::callee_saved_gprs(call_conv)
+pub fn callee_saved_for(sig: &Signature) -> &'static [u8] {
+    if sig.call_conv == CallConv::PreserveMost && armed(Canary::PreserveMostSaves) {
+        return abi::callee_saved_gprs(CallConv::C);
+    }
+    let int_returns = if armed(Canary::X86PreserveMostReturnSaved) {
+        0
+    } else {
+        classify_returns(&sig.returns).map_or(2, |locs| {
+            locs.iter()
+                .map(|loc| match loc {
+                    ArgLoc::Int(_) => 1,
+                    ArgLoc::IntPair(..) => 2,
+                    _ => 0,
+                })
+                .sum()
+        })
+    };
+    abi::defined_callee_saved_gprs(sig.call_conv, int_returns)
 }
 
 #[derive(Clone, Copy)]

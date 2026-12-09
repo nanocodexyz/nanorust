@@ -26,6 +26,7 @@ pub const FLOAT_RET_REGS: u8 = 2;
 pub const PRESERVE_NONE_INT_ARG_REGS: [u8; 12] = [R12, R13, R14, R15, RDI, RSI, RDX, RCX, R8, R9, R11, RAX];
 pub const CALLEE_SAVED_GPRS: [u8; 6] = [RBX, RBP, R12, R13, R14, R15];
 pub const PRESERVE_NONE_CALLEE_SAVED_GPRS: [u8; 1] = [RBP];
+pub const PRESERVE_MOST_CALLEE_SAVED_GPRS: [u8; 14] = [RBX, RBP, R12, R13, R14, R15, RCX, RSI, RDI, R8, R9, R10, RDX, RAX];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ArgLoc<R> {
@@ -49,7 +50,15 @@ pub fn int_arg_regs(call_conv: CallConv) -> &'static [u8] {
 pub fn callee_saved_gprs(call_conv: CallConv) -> &'static [u8] {
     match call_conv {
         CallConv::PreserveNone => &PRESERVE_NONE_CALLEE_SAVED_GPRS,
-        _ => &CALLEE_SAVED_GPRS,
+        CallConv::PreserveMost => &PRESERVE_MOST_CALLEE_SAVED_GPRS[..12],
+        CallConv::C => &CALLEE_SAVED_GPRS,
+    }
+}
+
+pub fn defined_callee_saved_gprs(call_conv: CallConv, int_returns: usize) -> &'static [u8] {
+    match call_conv {
+        CallConv::PreserveMost => &PRESERVE_MOST_CALLEE_SAVED_GPRS[..PRESERVE_MOST_CALLEE_SAVED_GPRS.len() - int_returns.min(2)],
+        _ => callee_saved_gprs(call_conv),
     }
 }
 

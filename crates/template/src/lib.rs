@@ -4898,6 +4898,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         return Ok(());
     }
     signature_supported(&function.sig)?;
+    if function.sig.call_conv == nanorust_ir::CallConv::PreserveMost {
+        return unsupported("preserve_most definition");
+    }
     let mut has_alias = false;
     let mut has_wide = false;
     for value in &body.values {

@@ -13,6 +13,7 @@ pub const CALLER_SAVED_FLOATS: [u8; 24] = [
     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
 ];
 pub const CALLEE_SAVED_FLOAT_LOW_HALVES: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+pub const PRESERVE_MOST_SAVED_INTS: [u8; 7] = [9, 10, 11, 12, 13, 14, 15];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Abi {

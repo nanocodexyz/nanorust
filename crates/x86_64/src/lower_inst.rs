@@ -1392,6 +1392,7 @@ impl Lower<'_> {
     ) -> Lowered<bool> {
         let caller_sret = self.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret);
         if self.stack_addr_escapes
+            || self.sig.call_conv == nanorust_ir::CallConv::PreserveMost
             || self.sig.variadic.is_some()
             || self.sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. }))
         {

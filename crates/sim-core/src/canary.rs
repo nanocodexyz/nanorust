@@ -187,6 +187,8 @@ pub enum Canary {
     DarwinCompactLsdaBit,
     Aarch64DarwinI128EvenPair,
     X86PreserveNoneNarrowArgs,
+    PreserveMostSaves,
+    X86PreserveMostReturnSaved,
 }
 
 impl Check {
@@ -399,6 +401,8 @@ impl Canary {
         Canary::DarwinCompactLsdaBit,
         Canary::Aarch64DarwinI128EvenPair,
         Canary::X86PreserveNoneNarrowArgs,
+        Canary::PreserveMostSaves,
+        Canary::X86PreserveMostReturnSaved,
     ];
 
     pub fn name(self) -> &'static str {
@@ -570,6 +574,8 @@ impl Canary {
             Canary::DarwinCompactLsdaBit => "darwin-compact-lsda-bit",
             Canary::Aarch64DarwinI128EvenPair => "aarch64-darwin-i128-even-pair",
             Canary::X86PreserveNoneNarrowArgs => "x86-preserve-none-narrow-args",
+            Canary::PreserveMostSaves => "preserve-most-saves",
+            Canary::X86PreserveMostReturnSaved => "x86-preserve-most-return-saved",
         }
     }
 
@@ -698,7 +704,11 @@ impl Canary {
             | Canary::WorktreeKeepsUnits
             | Canary::RunIgnoresShape
             | Canary::IncrMultiCrateDepGraph => Check::Incremental,
-            Canary::AssertIgnoresUnwind | Canary::BecomePlainCall | Canary::DarwinCompactLsdaBit => Check::RustPrograms,
+            Canary::AssertIgnoresUnwind
+            | Canary::BecomePlainCall
+            | Canary::DarwinCompactLsdaBit
+            | Canary::PreserveMostSaves
+            | Canary::X86PreserveMostReturnSaved => Check::RustPrograms,
             Canary::FlightIgnoresBusy
             | Canary::FlightWaitsUnbounded
             | Canary::FlightKeepsStaleLease
@@ -774,7 +784,8 @@ impl Canary {
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide
             | Canary::MergedBranchSkipsAddend
-            | Canary::X86PreserveNoneNarrowArgs => (!cfg!(all(target_arch = "x86_64", target_os = "linux"))).then_some("x86_64 Linux"),
+            | Canary::X86PreserveNoneNarrowArgs
+            | Canary::X86PreserveMostReturnSaved => (!cfg!(all(target_arch = "x86_64", target_os = "linux"))).then_some("x86_64 Linux"),
             Canary::DirectSkipsDependents | Canary::WorktreeKeepsUnits => (!cfg!(target_os = "linux")).then_some("Linux"),
             _ => None,
         }

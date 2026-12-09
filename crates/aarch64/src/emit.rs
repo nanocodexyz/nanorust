@@ -9,6 +9,7 @@ use crate::regmap::map_regs;
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_abi::STACK_ALIGN_BYTES;
 use nanorust_codegen::{Allocation, Edit, Location, MachFunction, PReg, PRegSet, RegClass};
+use nanorust_ir::CallConv;
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::Cfi;
 
@@ -21,6 +22,7 @@ const STACK_PROBE_PAGE_BYTES: u64 = 4096;
 const STACK_PROBE_TARGET: u8 = 17;
 pub const WIDE_SCRATCH: u8 = 15;
 pub const INT_PAIRS: [(u8, u8); 5] = [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)];
+pub const PRESERVE_MOST_INT_PAIRS: [(u8, u8); 4] = [(9, 10), (11, 12), (13, 14), (14, 15)];
 pub const FLOAT_PAIRS: [(u8, u8); 4] = [(8, 9), (10, 11), (12, 13), (14, 15)];
 pub const DWARF_FP: u16 = 29;
 pub const DWARF_LR: u16 = 30;
@@ -55,14 +57,25 @@ impl Frame {
         has_calls: bool,
         wide: bool,
         vector: bool,
-        preserve_none: bool,
+        call_conv: CallConv,
     ) -> bool {
         self.int_pairs.clear();
         self.float_pairs.clear();
-        if !preserve_none || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PreserveNoneSaves) {
+        if call_conv != CallConv::PreserveNone || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PreserveNoneSaves) {
             for &(lo, hi) in &INT_PAIRS {
                 if used.contains(PReg::new(RegClass::Int, lo)) || used.contains(PReg::new(RegClass::Int, hi)) {
                     self.int_pairs.push((lo, hi));
+                }
+            }
+            if call_conv == CallConv::PreserveMost && !nanorust_sim_core::armed(nanorust_sim_core::Canary::PreserveMostSaves) {
+                let mut clobbered = used;
+                if wide {
+                    clobbered.insert(PReg::new(RegClass::Int, WIDE_SCRATCH));
+                }
+                for &(lo, hi) in &PRESERVE_MOST_INT_PAIRS {
+                    if clobbered.contains(PReg::new(RegClass::Int, lo)) || clobbered.contains(PReg::new(RegClass::Int, hi)) {
+                        self.int_pairs.push((lo, hi));
+                    }
                 }
             }
             for &(lo, hi) in &FLOAT_PAIRS {

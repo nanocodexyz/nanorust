@@ -1,7 +1,7 @@
 use super::ast::{Stmt, Ty};
 use super::expr::Gen;
 
-pub const TAIL_FEATURES: &str = "#![feature(rust_preserve_none_cc, explicit_tail_calls)]\n#![allow(incomplete_features)]\n";
+pub const TAIL_FEATURES: &str = "#![feature(rust_preserve_none_cc, rust_cold_cc, explicit_tail_calls)]\n#![allow(incomplete_features)]\n";
 
 pub const TAIL_ITEMS: &str = r#"pub mod pn {
     use super::mix;
@@ -120,6 +120,56 @@ pub const TAIL_ITEMS: &str = r#"pub mod pn {
             write!(f, "{first:x}:{second:x}:{third:x}")
         }
     }
+
+    #[inline(never)]
+    pub fn churn(a: u64, b: u64) -> u64 {
+        let v = [a, b, a ^ b, a.rotate_left(7), b.rotate_right(11), a.wrapping_mul(b | 1), a >> 5, b << 3, a.wrapping_add(17), b ^ 0x5555, a | b, a & b];
+        v.iter().fold(a ^ b, |acc, x| mix(acc, *x))
+    }
+
+    pub extern "rust-cold" fn cold_wide(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, i: u64) -> u64 {
+        let first = churn(a ^ b, c ^ d);
+        let w = [mix(a, e), mix(b, f), mix(c, g), mix(d, i), a ^ g, b.rotate_left(3) ^ i, c.wrapping_mul(e | 1), d ^ f];
+        w.iter().fold(first, |acc, x| mix(acc, *x) ^ churn(*x, acc))
+    }
+
+    pub extern "rust-cold" fn cold_note(slot: &mut u64, a: u64) {
+        *slot = mix(*slot, churn(a, *slot));
+    }
+
+    pub extern "rust-cold" fn cold_pair(a: u64, b: u64) -> (u64, u64) {
+        (churn(a, b), churn(b, a))
+    }
+
+    pub extern "rust-cold" fn cold_float(x: f64, n: u64) -> f64 {
+        x * 0.5 + churn(n, x.to_bits()) as f64
+    }
+
+    pub extern "rust-cold" fn cold_fail(n: u64, a: u64) -> u64 {
+        let w = churn(n, a);
+        if n < 4000 {
+            panic!("cold {}", n);
+        }
+        w
+    }
+
+    #[inline(never)]
+    pub fn cold_hold(seed: u64, n: u64) -> u64 {
+        let a = seed.rotate_left(3);
+        let b = seed ^ 0x55;
+        let c = seed.wrapping_mul(7);
+        let d = n ^ 0xaa;
+        let e = n.rotate_right(9);
+        let f = seed ^ n;
+        let g = n.wrapping_add(11);
+        let mut slot = seed;
+        if n % 3 == 0 {
+            cold_note(&mut slot, a);
+        }
+        let r = cold_wide(a, b, c, d, e, f, g, slot);
+        let (p, q) = cold_pair(r, slot);
+        mix(mix(r ^ p, q ^ a), mix(b ^ c ^ d, e ^ f ^ g))
+    }
 }
 "#;
 
@@ -131,6 +181,9 @@ const TAIL_GUARDED: &str = "*h = mix(*h, pn::guarded(x, y % 2000));";
 const TAIL_DEPTH: &str = "*h = mix(*h, pn::depth(1000 + y % 1000));";
 const TAIL_ODD: &str =
     "*h = mix(*h, pn::odd128(x, (x as u128) << 64 | y as u128, y, if x & 1 == 1 { Some(y as i128 - 5) } else { None }, x ^ y));";
+const TAIL_COLD: &str = "let k = [x ^ 1, y ^ 2, x.rotate_left(5), y.rotate_left(9), x.wrapping_mul(3), y.wrapping_mul(7), x ^ y, x.wrapping_add(y)]; let c = pn::cold_wide(k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]); let mut s = x; pn::cold_note(&mut s, y); let (p, q) = pn::cold_pair(c, s); let f = pn::cold_float(x as f64, y); *h = mix(*h, k.iter().fold(c ^ s ^ p ^ q ^ f.to_bits(), |a, b| a.rotate_left(3) ^ b));";
+const TAIL_COLD_HOLD: &str = "*h = mix(*h, pn::cold_hold(x, y));";
+const TAIL_COLD_GUARD: &str = "let k = [x ^ 3, y ^ 4, x.rotate_left(11), y.rotate_left(13), x.wrapping_mul(5), y.wrapping_mul(9)]; let r = std::panic::catch_unwind(|| pn::cold_fail(y % 8000, x)).unwrap_or(23); *h = mix(*h, k.iter().fold(r, |a, b| a.rotate_left(7) ^ b));";
 const TAIL_SHOWN: &str = "let text = format!(\"{}|{}|{}|{}\", pn::Shown(x, y as u8), y, pn::Spilled(x, y), pn::Shown(y, x as u8)); *h = mix(*h, text.bytes().fold(text.len() as u64, |a, b| a.rotate_left(5) ^ b as u64));";
 
 impl Gen {
@@ -144,6 +197,9 @@ impl Gen {
             TAIL_DEPTH,
             TAIL_ODD,
             TAIL_SHOWN,
+            TAIL_COLD,
+            TAIL_COLD_HOLD,
+            TAIL_COLD_GUARD,
         ]);
         self.tail_line(body.to_string(), out);
     }
@@ -159,6 +215,9 @@ impl Gen {
                 TAIL_DEPTH,
                 TAIL_ODD,
                 TAIL_SHOWN,
+                TAIL_COLD,
+                TAIL_COLD_HOLD,
+                TAIL_COLD_GUARD,
             ]
             .join(" "),
             out,

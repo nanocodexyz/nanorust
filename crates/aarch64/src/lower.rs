@@ -1,5 +1,6 @@
 use crate::abi::{
-    Abi, ArgLoc, CALLEE_SAVED_FLOAT_LOW_HALVES, CALLER_SAVED_FLOATS, CALLER_SAVED_INTS, classify_params_for, classify_returns_for,
+    Abi, ArgLoc, CALLEE_SAVED_FLOAT_LOW_HALVES, CALLER_SAVED_FLOATS, CALLER_SAVED_INTS, PRESERVE_MOST_SAVED_INTS, classify_params_for,
+    classify_returns_for,
 };
 use crate::encode::{Sym, logical_immediate};
 use crate::inst::{AddOp, Addr, BitfieldOp, Extend, FpUnOp, IndexExtend, Inst, LogicImmOp, LogicOp, MemOp, MovOp, MulOp, Shift};
@@ -72,9 +73,15 @@ pub fn fp_of(ty: Type) -> Fp {
 }
 
 pub fn caller_saved() -> PRegSet {
+    caller_saved_keeping(&[])
+}
+
+fn caller_saved_keeping(kept: &[u8]) -> PRegSet {
     let mut set = PRegSet::EMPTY;
     for number in CALLER_SAVED_INTS {
-        set.insert(int_preg(number));
+        if !kept.contains(&number) {
+            set.insert(int_preg(number));
+        }
     }
     for number in CALLER_SAVED_FLOATS {
         set.insert(float_preg(number));
@@ -2574,7 +2581,7 @@ impl<'a> Lower<'a> {
             has_landing_pads: self.has_landing_pads,
             has_calls,
             vector: self.vector,
-            preserve_none: self.sig.call_conv == CallConv::PreserveNone,
+            call_conv: self.sig.call_conv,
             scratch: Scratch {
                 func: self.func,
                 symbols: self.symbols,
@@ -2929,7 +2936,11 @@ impl<'a> Lower<'a> {
     }
 
     pub fn call_clobbers_for(&self, call_conv: CallConv) -> PRegSet {
-        let mut set = caller_saved();
+        let mut set = if call_conv == CallConv::PreserveMost {
+            caller_saved_keeping(&PRESERVE_MOST_SAVED_INTS)
+        } else {
+            caller_saved()
+        };
         if call_conv == CallConv::PreserveNone {
             for number in 19u8..=28 {
                 set.insert(int_preg(number));
@@ -3995,6 +4006,6 @@ pub struct LoweredFunction {
     pub has_landing_pads: bool,
     pub has_calls: bool,
     pub vector: bool,
-    pub preserve_none: bool,
+    pub call_conv: CallConv,
     pub scratch: Scratch,
 }
