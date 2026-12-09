@@ -3,12 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ $# -lt 1 ]; then
   echo "usage: scripts/measure OUT_DIR [nanorust-bench flags...]" >&2
-  echo "env: MEASURE_REPOS (evm2-packed,evm2-tco,alloy; all for the whole corpus) MEASURE_RUNS (2) MEASURE_BASE (a previous OUT_DIR to gate against)" >&2
+  echo "env: MEASURE_REPOS (evm2-packed,evm2-tco,alloy-payload; all for the whole corpus) MEASURE_RUNS (2) MEASURE_BASE (a previous OUT_DIR to gate against)" >&2
   exit 2
 fi
 out=$1
 shift
-repos=${MEASURE_REPOS:-evm2-packed,evm2-tco,alloy}
+repos=${MEASURE_REPOS:-evm2-packed,evm2-tco,alloy-payload}
 runs=${MEASURE_RUNS:-2}
 case "$(uname -s)" in
   Darwin) backend=target/release/librustc_codegen_nanorust.dylib ;;
