@@ -178,6 +178,7 @@ pub enum Canary {
     NodeNoFallback,
     NodeExitDropsForwards,
     TargetConfigDropsFeatures,
+    Aarch64XarRotation,
 }
 
 impl Check {
@@ -381,6 +382,7 @@ impl Canary {
         Canary::NodeNoFallback,
         Canary::NodeExitDropsForwards,
         Canary::TargetConfigDropsFeatures,
+        Canary::Aarch64XarRotation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -543,6 +545,7 @@ impl Canary {
             Canary::NodeNoFallback => "node-no-fallback",
             Canary::NodeExitDropsForwards => "node-exit-drops-forwards",
             Canary::TargetConfigDropsFeatures => "target-config-drops-features",
+            Canary::Aarch64XarRotation => "aarch64-xar-rotation",
         }
     }
 
@@ -634,6 +637,7 @@ impl Canary {
             | Canary::Aarch64NeonQBit
             | Canary::Aarch64PairRegisters
             | Canary::Aarch64CrcPolynomial
+            | Canary::Aarch64XarRotation
             | Canary::AsmSibScale
             | Canary::AsmA64PairScale => Check::Encodings,
             Canary::AllocatorIgnoresClobbers

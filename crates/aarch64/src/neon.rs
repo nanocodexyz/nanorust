@@ -750,9 +750,14 @@ impl Neon {
                 if imm6 >= 64 {
                     return out_of_range("xar rotate", u32::from(imm6));
                 }
+                let rotation = if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64XarRotation) {
+                    (64 - u32::from(imm6)) & 63
+                } else {
+                    u32::from(imm6)
+                };
                 Ok(0xce80_0000
                     | (vr(rm, "second source")? << 16)
-                    | (u32::from(imm6) << 10)
+                    | (rotation << 10)
                     | (vr(rn, "first source")? << 5)
                     | vr(rd, "destination")?)
             }

@@ -766,7 +766,7 @@ fn run_canaries(options: &Options) -> ExitCode {
                         Check::RustPrograms | Check::RustCrates => 3,
                         Check::Incremental => 2,
                         Check::Native => CANARY_NATIVE_SEEDS_MAX,
-                        Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
+                        Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
                         _ => CANARY_CHEAP_SEEDS_MAX,
                     };
                     let mut command = Command::new(&executable);

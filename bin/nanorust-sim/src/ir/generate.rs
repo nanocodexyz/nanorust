@@ -656,6 +656,9 @@ impl FunctionGen<'_> {
                 if types[0] != Type::V128 {
                     operands[0] = self.value(builder, types[0]);
                 }
+                if op == ArmOp::Xar && self.prng.chance(500) {
+                    operands[2] = builder.iconst(Type::I64, u128::from(self.prng.below(64)));
+                }
                 let result = builder.arm(op, &operands);
                 if op.result_type() == Type::V128 {
                     result
