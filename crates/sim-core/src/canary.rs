@@ -184,6 +184,7 @@ pub enum Canary {
     Aarch64PreserveNoneOrder,
     Aarch64PreserveNoneSaves,
     LocalAllocatorUsedSkipsClobbers,
+    DarwinCompactLsdaBit,
 }
 
 impl Check {
@@ -393,6 +394,7 @@ impl Canary {
         Canary::Aarch64PreserveNoneOrder,
         Canary::Aarch64PreserveNoneSaves,
         Canary::LocalAllocatorUsedSkipsClobbers,
+        Canary::DarwinCompactLsdaBit,
     ];
 
     pub fn name(self) -> &'static str {
@@ -561,6 +563,7 @@ impl Canary {
             Canary::Aarch64PreserveNoneOrder => "aarch64-preserve-none-order",
             Canary::Aarch64PreserveNoneSaves => "aarch64-preserve-none-saves",
             Canary::LocalAllocatorUsedSkipsClobbers => "local-allocator-used-skips-clobbers",
+            Canary::DarwinCompactLsdaBit => "darwin-compact-lsda-bit",
         }
     }
 
@@ -689,7 +692,7 @@ impl Canary {
             | Canary::WorktreeKeepsUnits
             | Canary::RunIgnoresShape
             | Canary::IncrMultiCrateDepGraph => Check::Incremental,
-            Canary::AssertIgnoresUnwind | Canary::BecomePlainCall => Check::RustPrograms,
+            Canary::AssertIgnoresUnwind | Canary::BecomePlainCall | Canary::DarwinCompactLsdaBit => Check::RustPrograms,
             Canary::FlightIgnoresBusy
             | Canary::FlightWaitsUnbounded
             | Canary::FlightKeepsStaleLease
@@ -737,6 +740,7 @@ impl Canary {
     pub fn needs_host(self) -> Option<&'static str> {
         match self {
             Canary::Aarch64PreserveNoneOrder | Canary::Aarch64PreserveNoneSaves => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            Canary::DarwinCompactLsdaBit => (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS"),
             _ => None,
         }
     }

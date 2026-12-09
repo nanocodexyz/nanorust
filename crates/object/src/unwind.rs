@@ -508,7 +508,10 @@ pub fn compact_encoding(frame: &Frame) -> u32 {
             UNWIND_ARM64_MODE_DWARF
         }
     };
-    if encoding != UNWIND_ARM64_MODE_DWARF && frame.lsda.is_some() {
+    if encoding != UNWIND_ARM64_MODE_DWARF
+        && frame.lsda.is_some()
+        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::DarwinCompactLsdaBit)
+    {
         encoding | UNWIND_HAS_LSDA
     } else {
         encoding

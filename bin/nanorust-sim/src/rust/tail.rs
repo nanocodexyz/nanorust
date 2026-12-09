@@ -87,6 +87,14 @@ pub const TAIL_ITEMS: &str = r#"pub mod pn {
         deep(n, &anchor as *const u8 as usize)
     }
 
+    #[inline(never)]
+    pub fn guarded(seed: u64, n: u64) -> u64 {
+        let pad: [u64; 64] = std::hint::black_box(core::array::from_fn(|i| seed.rotate_left(i as u32) ^ n));
+        let w = wide(seed, n, 2, 3, 4, 5, 6, 7, 8);
+        let r = std::panic::catch_unwind(move || if n < 4000 { panic!("guarded {}", n) } else { w });
+        w ^ r.unwrap_or(17) ^ pad[(n % 64) as usize]
+    }
+
     pub struct Spilled(pub u64, pub u64);
 
     impl core::fmt::Display for Spilled {
@@ -113,6 +121,7 @@ const TAIL_WIDE: &str = "*h = mix(*h, pn::wide(x, y, x ^ y, x >> 1, y << 1, x.wr
 const TAIL_MIXED: &str = "*h = mix(*h, pn::mixed(x as u8, y, (x >> 8) as u16, (y >> 3) as u32, x & 1 == 1, (x as u128) << 64 | y as u128, x as f64 * 0.25, y ^ 3, (y % 1000) as f32, (x >> 13) as i8));";
 const TAIL_CHAIN: &str = "*h = mix(*h, pn::step0(x, y % 2000, x as u8, &pn::TABLE));";
 const TAIL_HOLD: &str = "*h = mix(*h, pn::hold(x, y % 2000));";
+const TAIL_GUARDED: &str = "*h = mix(*h, pn::guarded(x, y % 2000));";
 const TAIL_DEPTH: &str = "*h = mix(*h, pn::depth(1000 + y % 1000));";
 const TAIL_SHOWN: &str = "let text = format!(\"{}|{}|{}|{}\", pn::Shown(x, y as u8), y, pn::Spilled(x, y), pn::Shown(y, x as u8)); *h = mix(*h, text.bytes().fold(text.len() as u64, |a, b| a.rotate_left(5) ^ b as u64));";
 
@@ -120,13 +129,13 @@ impl Gen {
     pub fn tail_stmt(&mut self, out: &mut Vec<Stmt>) {
         let body = *self
             .prng
-            .pick(&[TAIL_WIDE, TAIL_MIXED, TAIL_CHAIN, TAIL_HOLD, TAIL_DEPTH, TAIL_SHOWN]);
+            .pick(&[TAIL_WIDE, TAIL_MIXED, TAIL_CHAIN, TAIL_HOLD, TAIL_GUARDED, TAIL_DEPTH, TAIL_SHOWN]);
         self.tail_line(body.to_string(), out);
     }
 
     pub fn tail_probe(&mut self, out: &mut Vec<Stmt>) {
         self.tail_line(
-            [TAIL_WIDE, TAIL_MIXED, TAIL_CHAIN, TAIL_HOLD, TAIL_DEPTH, TAIL_SHOWN].join(" "),
+            [TAIL_WIDE, TAIL_MIXED, TAIL_CHAIN, TAIL_HOLD, TAIL_GUARDED, TAIL_DEPTH, TAIL_SHOWN].join(" "),
             out,
         );
     }
