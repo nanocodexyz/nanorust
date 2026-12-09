@@ -1,0 +1,53 @@
+; RUN: %nanorust-ir opt --pass thread "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "side" import default c (i64) -> ()
+
+; CHECK-LABEL: func f1 "no_thread_local_cond_backedge"
+; CHECK: block1(v2: i64):
+; CHECK: [[COND:v[0-9]+]] = icmp ule v2,
+; CHECK: brif [[COND]], block2, block3(v2)
+; CHECK: block3(
+; CHECK: brif [[COND]], block4, block1(
+func f1 "no_thread_local_cond_backedge" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 256
+    jump block1(v0)
+block1(v2: i64):
+    v3 = icmp ule v2, v1
+    brif v3, block2, block3(v2)
+block2:
+    call f0(v2)
+    v4 = iadd.i64 v2, v1
+    jump block3(v4)
+block3(v5: i64):
+    call f0(v5)
+    v6 = iconst.i64 128
+    v7 = isub.i64 v5, v6
+    brif v3, block4, block1(v7)
+block4:
+    return v7
+}
+
+; CHECK-LABEL: func f2 "no_thread_local_edge_arg_backedge"
+; CHECK: block1(v2: i64, v3: i64):
+; CHECK: [[NEXT:v[0-9]+]] = iadd.i64 v2,
+; CHECK: [[EQ:v[0-9]+]] = icmp eq v3,
+; CHECK: brif [[EQ]], block2, block3
+; CHECK: block3:
+; CHECK: jump block1({{v[0-9]+}}, [[NEXT]])
+func f2 "no_thread_local_edge_arg_backedge" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 1
+    v5 = iadd.i64 v2, v4
+    v6 = icmp eq v3, v4
+    brif v6, block2, block3
+block2:
+    return v5
+block3:
+    call f0(v5)
+    v7 = iconst.i64 0
+    jump block1(v7, v5)
+}

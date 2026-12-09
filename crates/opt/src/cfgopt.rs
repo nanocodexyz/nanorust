@@ -1328,11 +1328,12 @@ fn incoming(
     if depth > FACT_DEPTH_MAX {
         return None;
     }
-    let value = match param_index(body, block, value) {
-        Some(index) => edge_args[index],
-        None => value,
+    let from_edge = match param_index(body, block, value) {
+        Some(index) => Some(edge_args[index]),
+        None if !local_result(body, block, value) => Some(value),
+        None => None,
     };
-    if !local_result(body, block, value) {
+    if let Some(value) = from_edge {
         if let Some(imm) = iconst_of(body, value) {
             return Some(Known::Const(imm));
         }
@@ -1343,9 +1344,6 @@ fn incoming(
             return Some(Known::NonZero);
         }
         return None;
-    }
-    if let Some(k) = edge_known(body, edge.from, edge.call, block, value) {
-        return Some(k);
     }
     match crate::util::def_data(body, value)? {
         InstData::Icmp { cond, args } => {
