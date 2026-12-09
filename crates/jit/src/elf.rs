@@ -10,7 +10,7 @@ use nanorust_ir::{Signature, Type};
 use crate::archive;
 use crate::eh::RegisteredEhFrames;
 use crate::mem::{ARENA_BYTES_DEFAULT, Arena, NearAllocation, page_bytes};
-use crate::runtime::{SharedLib, TlsDesc, builtin_symbol, cleanup_tls_for_engine, current_thread_pointer, dlsym_default};
+use crate::runtime::{SharedLib, TlsDesc, builtin_symbol, cleanup_tls_for_engine, dlsym_default};
 use crate::table::{IntMap, OwnedSymTable, StrMap, StrSet, read_cstr_ascii_fast};
 use crate::trampoline::{CallFrame, PLT_STUB_BYTES, cached_invoke_trampoline, write_plt_stub};
 use crate::{JitError, check_call_signature, pack_call_frame, unpack_call_frame};
@@ -2336,7 +2336,7 @@ impl ElfModule {
         };
         let plt_ptr = unsafe { rx_ptr.add(plt_off) };
         let got_ptr = unsafe { rw_ptr.add(got_off) };
-        let tp = current_thread_pointer();
+        let tp = nanorust_sys::thread_pointer();
         let mut near_tls: Vec<NearAllocation> = Vec::new();
         let tls_base: usize = if tls_size > 0 {
             if has_tpoff32 {
@@ -3626,7 +3626,7 @@ impl ElfModule {
             }
         };
         let mut ext_cache: StrMap<'_, usize> = StrMap::new();
-        let tp = current_thread_pointer();
+        let tp = nanorust_sys::thread_pointer();
         let mut got_used = 0usize;
         let mut plt_used = 0usize;
         let mut relocs_applied = 0usize;

@@ -143,6 +143,7 @@ dependencies = [
  "nanorust-fncache",
  "nanorust-ir",
  "nanorust-opt",
+ "nanorust-sys",
  "nanorust-template",
  "nanorust-x86-64",
 ]
@@ -165,6 +166,7 @@ version = "0.1.0"
 dependencies = [
  "nanorust-link",
  "nanorust-sim-core",
+ "nanorust-sys",
 ]
 
 [[package]]
@@ -250,6 +252,10 @@ dependencies = [
  "nanorust-resolve",
  "nanorust-syntax",
 ]
+
+[[package]]
+name = "nanorust-sys"
+version = "0.1.0"
 
 [[package]]
 name = "nanorust-template"

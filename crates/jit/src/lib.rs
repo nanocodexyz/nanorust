@@ -117,6 +117,7 @@ pub enum JitError {
     InvalidReloc { offset: u32, what: String },
     ElfInvalid { reason: String },
     IrLoadFailed { reason: String },
+    UnsupportedHost,
 }
 
 impl fmt::Display for JitError {
@@ -138,6 +139,7 @@ impl fmt::Display for JitError {
             JitError::InvalidReloc { offset, what } => write!(f, "invalid relocation at {offset}: {what}"),
             JitError::ElfInvalid { reason } => write!(f, "invalid ELF object: {reason}"),
             JitError::IrLoadFailed { reason } => write!(f, "failed to load IR module: {reason}"),
+            JitError::UnsupportedHost => write!(f, "the JIT emits x86_64 code and cannot run on {}", std::env::consts::ARCH),
         }
     }
 }
