@@ -298,6 +298,7 @@ fn arm_op(name: &str) -> Option<ArmOp> {
         "llvm.aarch64.crypto.sha512h2" => ArmOp::Sha512h2,
         "llvm.aarch64.crypto.sha512su0" => ArmOp::Sha512su0,
         "llvm.aarch64.crypto.sha512su1" => ArmOp::Sha512su1,
+        "llvm.aarch64.crypto.bcax" => ArmOp::Bcax,
         "llvm.aarch64.neon.pmull64" => ArmOp::Pmull64,
         "llvm.aarch64.crc32b" => ArmOp::Crc32b,
         "llvm.aarch64.crc32h" => ArmOp::Crc32h,
@@ -307,11 +308,30 @@ fn arm_op(name: &str) -> Option<ArmOp> {
         "llvm.aarch64.crc32ch" => ArmOp::Crc32ch,
         "llvm.aarch64.crc32cw" => ArmOp::Crc32cw,
         "llvm.aarch64.crc32cx" => ArmOp::Crc32cx,
+        _ if name.starts_with("llvm.aarch64.crypto.bcaxu.") || name.starts_with("llvm.aarch64.crypto.bcaxs.") => ArmOp::Bcax,
         _ => return None,
     })
 }
 
 pub fn lower_arm_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    if name == "llvm.aarch64.crypto.rax1" || name.starts_with("llvm.aarch64.crypto.rax1.") {
+        if values.len() != 2 {
+            return Ok(false);
+        }
+        let a = ptr_of(fx, values[0])?;
+        let b = ptr_of(fx, values[1])?;
+        let (out, temp) = out_ptr(fx, dest)?;
+        let one = imm(fx, Type::I64, 1);
+        for index in 0..2u64 {
+            let x = ld(fx, a, Type::I64, index);
+            let y = ld(fx, b, Type::I64, index);
+            let rot = fx.b.binary(BinaryOp::Rotl, y, one);
+            let xor = fx.b.binary(BinaryOp::Bxor, x, rot);
+            st(fx, out, index, xor);
+        }
+        finish(fx, dest, temp)?;
+        return Ok(true);
+    }
     if name == "llvm.aarch64.crypto.xar" || name.starts_with("llvm.aarch64.crypto.xar.") {
         if values.len() != 3 {
             return Ok(false);
@@ -384,6 +404,62 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
     let parts: Vec<&str> = rest.split('.').collect();
     let op = parts[0];
     match (op, &parts[1..]) {
+        ("pmull", ["v8i16"]) => {
+            if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 || values.len() != 2 || !is_simd128(fx.tcx, dest.layout) {
+                return Ok(false);
+            }
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let lhs = ld(fx, a, Type::I64, 0);
+            let rhs = ld(fx, b, Type::I64, 0);
+            let result = fx.b.arm(ArmOp::Pmull8, &[lhs, rhs]);
+            dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+            Ok(true)
+        }
+        ("pmull2", ["v8i16"]) => {
+            if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 || values.len() != 2 || !is_simd128(fx.tcx, dest.layout) {
+                return Ok(false);
+            }
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let lhs = ld(fx, a, Type::I64, 1);
+            let rhs = ld(fx, b, Type::I64, 1);
+            let result = fx.b.arm(ArmOp::Pmull8, &[lhs, rhs]);
+            dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+            Ok(true)
+        }
+        ("pmul", ["v8i8"]) => {
+            if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 || values.len() != 2 {
+                return Ok(false);
+            }
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let lhs = ld(fx, a, Type::I64, 0);
+            let rhs = ld(fx, b, Type::I64, 0);
+            let wide = fx.b.arm(ArmOp::Pmull8, &[lhs, rhs]);
+            let packed = fx.b.shuffle(wide, wide, [0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14]);
+            let low = fx.b.extract_lane(Lanes::I64x2, packed, 0);
+            let (out, temp) = out_ptr(fx, dest)?;
+            st(fx, out, 0, low);
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("pmul", ["v16i8"]) => {
+            if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 || values.len() != 2 || !is_simd128(fx.tcx, dest.layout) {
+                return Ok(false);
+            }
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let a0 = ld(fx, a, Type::I64, 0);
+            let b0 = ld(fx, b, Type::I64, 0);
+            let a1 = ld(fx, a, Type::I64, 1);
+            let b1 = ld(fx, b, Type::I64, 1);
+            let lo = fx.b.arm(ArmOp::Pmull8, &[a0, b0]);
+            let hi = fx.b.arm(ArmOp::Pmull8, &[a1, b1]);
+            let packed = fx.b.shuffle(lo, hi, [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]);
+            dest.write_cvalue(fx, CValue::by_val(packed, dest.layout))?;
+            Ok(true)
+        }
         ("umaxv" | "uminv" | "smaxv" | "sminv" | "uaddlv" | "saddlv", [result, vector]) => {
             let (Some(result_ty), Some(shape)) = (scalar_type(result), shape(vector)) else {
                 return Ok(false);

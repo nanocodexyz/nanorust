@@ -681,7 +681,22 @@ impl Lower<'_> {
             );
             return Ok(());
         }
-        if op == ArmOp::Pmull64 {
+        if op == ArmOp::Bcax {
+            let (a, b, c) = (self.get_one(args[0])?, self.get_one(args[1])?, self.get_one(args[2])?);
+            let out = self.float();
+            self.neon(
+                Neon::Bcax {
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
+                    ra: v(3),
+                },
+                &[def(out), use_(a), use_(b), use_(c)],
+            );
+            self.copy(RegClass::Float, dst, out);
+            return Ok(());
+        }
+        if matches!(op, ArmOp::Pmull64 | ArmOp::Pmull8) {
             let (a, b) = (self.get_one(args[0])?, self.get_one(args[1])?);
             let (left, right) = (self.float(), self.float());
             self.gpr_to_low(left, a);
@@ -690,6 +705,7 @@ impl Lower<'_> {
             self.neon(
                 Neon::Pmull {
                     high: false,
+                    wide: op == ArmOp::Pmull64,
                     rd: v(0),
                     rn: v(1),
                     rm: v(2),

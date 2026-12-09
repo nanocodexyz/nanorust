@@ -295,6 +295,8 @@ named_enum!(ArmOp {
     Sha512h2 = "sha512h2",
     Sha512su0 = "sha512su0",
     Sha512su1 = "sha512su1",
+    Bcax = "bcax",
+    Pmull8 = "pmull8",
     Pmull64 = "pmull64",
     Crc32b = "crc32b",
     Crc32h = "crc32h",
@@ -319,14 +321,15 @@ impl ArmOp {
             | ArmOp::Sha256su1
             | ArmOp::Sha512h
             | ArmOp::Sha512h2
-            | ArmOp::Sha512su1 => 3,
+            | ArmOp::Sha512su1
+            | ArmOp::Bcax => 3,
             _ => 2,
         }
     }
 
     pub fn operand_types(self) -> [Type; 3] {
         match self {
-            ArmOp::Pmull64 => [Type::I64, Type::I64, Type::I64],
+            ArmOp::Pmull8 | ArmOp::Pmull64 => [Type::I64, Type::I64, Type::I64],
             ArmOp::Sha1h => [Type::I32, Type::I32, Type::I32],
             ArmOp::Sha1c | ArmOp::Sha1p | ArmOp::Sha1m => [Type::V128, Type::I32, Type::V128],
             ArmOp::Crc32x | ArmOp::Crc32cx => [Type::I32, Type::I64, Type::I32],
@@ -424,6 +427,23 @@ impl ArmOp {
                 let [w0, w1, x0, x1, y0, y1] = [a as u64, (a >> 64) as u64, b as u64, (b >> 64) as u64, c as u64, (c >> 64) as u64];
                 let (high, low) = sha512(self, [w0, w1], [x0, x1], [y0, y1]);
                 (u128::from(high) << 64) | u128::from(low)
+            }
+            ArmOp::Bcax => a ^ (b & !args[2]),
+            ArmOp::Pmull8 => {
+                let (x, y) = (a as u64, b as u64);
+                let mut out = 0u128;
+                for lane in 0..8u32 {
+                    let lhs = ((x >> (lane * 8)) & 0xff) as u16;
+                    let rhs = ((y >> (lane * 8)) & 0xff) as u16;
+                    let mut prod = 0u16;
+                    for bit in 0..8u32 {
+                        if (rhs >> bit) & 1 != 0 {
+                            prod ^= lhs << bit;
+                        }
+                    }
+                    out |= u128::from(prod) << (lane * 16);
+                }
+                out
             }
             ArmOp::Pmull64 => {
                 let (x, y) = (a as u64, b as u64);

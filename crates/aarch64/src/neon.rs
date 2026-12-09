@@ -532,8 +532,15 @@ pub enum Neon {
         rd: Reg,
         rn: Reg,
     },
+    Bcax {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        ra: Reg,
+    },
     Pmull {
         high: bool,
+        wide: bool,
         rd: Reg,
         rn: Reg,
         rm: Reg,
@@ -696,9 +703,15 @@ impl Neon {
                 };
                 Ok(opcode | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
             }
-            Neon::Pmull { high, rd, rn, rm } => {
+            Neon::Bcax { rd, rn, rm, ra } => Ok(0xce20_0000
+                | (vr(rm, "second source")? << 16)
+                | (vr(ra, "third source")? << 10)
+                | (vr(rn, "first source")? << 5)
+                | vr(rd, "destination")?),
+            Neon::Pmull { high, wide, rd, rn, rm } => {
                 let q = u32::from(high) << 30;
-                Ok(0x0ee0_e000 | q | (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?)
+                let size = if wide { 3 << 22 } else { 0 };
+                Ok(0x0e20_e000 | q | size | (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?)
             }
             Neon::Crc32 {
                 bytes,
@@ -815,10 +828,23 @@ impl Neon {
                     rn.vector_name('v')
                 )
             }
-            Neon::Pmull { high, rd, rn, rm } => {
-                let (name, source) = if high { ("pmull2", "2d") } else { ("pmull", "1d") };
+            Neon::Bcax { rd, rn, rm, ra } => format!(
+                "bcax {}.16b, {}.16b, {}.16b, {}.16b",
+                rd.vector_name('v'),
+                rn.vector_name('v'),
+                rm.vector_name('v'),
+                ra.vector_name('v')
+            ),
+            Neon::Pmull { high, wide, rd, rn, rm } => {
+                let name = if high { "pmull2" } else { "pmull" };
+                let (dest, source) = match (wide, high) {
+                    (true, false) => ("1q", "1d"),
+                    (true, true) => ("1q", "2d"),
+                    (false, false) => ("8h", "8b"),
+                    (false, true) => ("8h", "16b"),
+                };
                 format!(
-                    "{name} {}.1q, {}.{source}, {}.{source}",
+                    "{name} {}.{dest}, {}.{source}, {}.{source}",
                     rd.vector_name('v'),
                     rn.vector_name('v'),
                     rm.vector_name('v')
@@ -934,8 +960,15 @@ impl Neon {
                 rm: g(rm),
             },
             Neon::ShaTwo { op, rd, rn } => Neon::ShaTwo { op, rd: g(rd), rn: g(rn) },
-            Neon::Pmull { high, rd, rn, rm } => Neon::Pmull {
+            Neon::Bcax { rd, rn, rm, ra } => Neon::Bcax {
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+                ra: g(ra),
+            },
+            Neon::Pmull { high, wide, rd, rn, rm } => Neon::Pmull {
                 high,
+                wide,
                 rd: g(rd),
                 rn: g(rn),
                 rm: g(rm),
@@ -962,7 +995,7 @@ impl Neon {
         let elem = |rng: &mut Rng| rng.pick(&[Elem::B, Elem::H, Elem::S, Elem::D]);
         let lanes = |rng: &mut Rng, elem: Elem| rng.below(u64::from(elem.lanes())) as u8;
         match rng.below(14) {
-            10 => match rng.below(4) {
+            10 => match rng.below(5) {
                 0 => Neon::Aes {
                     op: rng.pick(&[AesOp::Aese, AesOp::Aesd, AesOp::Aesmc, AesOp::Aesimc]),
                     rd: v(rng),
@@ -990,8 +1023,15 @@ impl Neon {
                     rd: v(rng),
                     rn: v(rng),
                 },
+                3 => Neon::Bcax {
+                    rd: v(rng),
+                    rn: v(rng),
+                    rm: v(rng),
+                    ra: v(rng),
+                },
                 _ => Neon::Pmull {
                     high: rng.chance(1, 2),
+                    wide: rng.chance(1, 2),
                     rd: v(rng),
                     rn: v(rng),
                     rm: v(rng),
