@@ -3,6 +3,7 @@ use crate::Options;
 use crate::checkout;
 use crate::compiler::{self, Compiler, Dirs, Profile, Verb};
 use crate::corpus::Repo;
+use crate::criterion;
 use crate::measure;
 use crate::report::{self, RUNTIME_TARGET_DENOMINATOR, RUNTIME_TARGET_NUMERATOR, RuntimeRow};
 use crate::timing;
@@ -172,6 +173,7 @@ fn run_one(options: &Options, repo: &Repo, source: &Path, compiler: Compiler) ->
         target: &target,
         store: &store,
         cache: &cache,
+        env: &repo.env,
     };
     let logs = options.work.join("logs").join(&repo.name);
     let command = compiler::command(&options.tools, compiler, Profile::Debug, Verb::Test, &dirs, &repo.test);
@@ -360,6 +362,7 @@ fn run_binary_timed(
     binary: &Path,
     args: &[String],
     cwd: &Path,
+    env: &[(String, String)],
     log_dir: &Path,
     runs: u64,
     timeout: std::time::Duration,
@@ -369,7 +372,10 @@ fn run_binary_timed(
     let stdout_log = log_dir.join("run.stdout");
     if runs > 1 {
         let mut warmup = std::process::Command::new(binary);
-        warmup.args(args).current_dir(cwd);
+        warmup
+            .args(args)
+            .current_dir(cwd)
+            .envs(env.iter().map(|(name, value)| (name, value)));
         let out = measure::run_split(warmup, &stderr_log, Some(&stdout_log), timeout)?;
         if out.exit != measure::Exit::Code(0) {
             return Err(format!("{} warmup exited {:?}", binary.display(), out.exit));
@@ -379,7 +385,7 @@ fn run_binary_timed(
     let mut expected_hash: Option<u64> = None;
     for _ in 0..runs {
         let mut cmd = std::process::Command::new(binary);
-        cmd.args(args).current_dir(cwd);
+        cmd.args(args).current_dir(cwd).envs(env.iter().map(|(name, value)| (name, value)));
         let out = measure::run_split(cmd, &stderr_log, Some(&stdout_log), timeout)?;
         if out.exit != measure::Exit::Code(0) {
             return Err(format!("{} exited {:?}", binary.display(), out.exit));
@@ -412,9 +418,10 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
         ordered_compilers.insert(0, Compiler::Llvm);
     }
     let mut rows = Vec::new();
+    let mut bench_rows = Vec::new();
     let mut failures = 0usize;
     for repo in repos {
-        if repo.runs.is_empty() {
+        if repo.runs.is_empty() && repo.benches.is_empty() {
             continue;
         }
         let checkout = match checkout::prepare(&options.work, repo, options.corpus_root.as_deref()) {
@@ -470,6 +477,7 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
                             target: &target,
                             store: &store,
                             cache: &cache,
+                            env: &repo.env,
                         };
                         let mut build_args = cargo_args.clone();
                         if locked && !build_args.iter().any(|arg| arg == "--locked") {
@@ -507,21 +515,28 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
                             continue;
                         }
                     };
-                    let (med_us, min_us, hash) =
-                        match run_binary_timed(&binary, &bin_args, &checkout.source, &log_dir, options.runs, options.timeout) {
-                            Ok(values) => values,
-                            Err(reason) => {
-                                println!(
-                                    "runtime repo={} profile={} spec={:?} compiler={} status=run_failed reason={reason:?}",
-                                    repo.name,
-                                    profile.name(),
-                                    spec_label,
-                                    compiler.name(),
-                                );
-                                failures += 1;
-                                continue;
-                            }
-                        };
+                    let (med_us, min_us, hash) = match run_binary_timed(
+                        &binary,
+                        &bin_args,
+                        &checkout.source,
+                        &repo.env,
+                        &log_dir,
+                        options.runs,
+                        options.timeout,
+                    ) {
+                        Ok(values) => values,
+                        Err(reason) => {
+                            println!(
+                                "runtime repo={} profile={} spec={:?} compiler={} status=run_failed reason={reason:?}",
+                                repo.name,
+                                profile.name(),
+                                spec_label,
+                                compiler.name(),
+                            );
+                            failures += 1;
+                            continue;
+                        }
+                    };
                     match compiler {
                         Compiler::Llvm => {
                             row.llvm_us = Some(med_us);
@@ -573,9 +588,15 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
                 }
                 rows.push(row);
             }
+            failures += criterion::run(options, repo, &checkout.source, profile, &ordered_compilers, &mut bench_rows);
         }
     }
-    println!("\n{}", report::runtime_markdown(&rows));
+    if !rows.is_empty() {
+        println!("\n{}", report::runtime_markdown(&rows));
+    }
+    if !bench_rows.is_empty() {
+        println!("\n{}", criterion::markdown(&bench_rows));
+    }
     if failures > 0 {
         return Err(format!("{failures} runtime check(s) failed"));
     }
