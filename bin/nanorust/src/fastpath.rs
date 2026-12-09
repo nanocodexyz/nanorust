@@ -2738,10 +2738,65 @@ fn path_is_under(path: &str, prefix: &str) -> bool {
     path.len() == prefix.len() || path.as_bytes()[prefix.len()] == b'/'
 }
 
+const DELTA_BASE_MARKER: &str = "nanorust-delta-base";
+const TIER1_PATCHED_MARKER: &str = "nanorust-tier1-patched";
+
+fn stage_session_dir(src: &Path, dst: &Path) -> bool {
+    if fs::create_dir_all(dst).is_err() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.ends_with(".lock") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let target_path = dst.join(&name);
+        if fs::hard_link(&path, &target_path).is_err() && fs::copy(&path, &target_path).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_delta_base_session(delta_store_dir: &Path, old_session_name: &std::ffi::OsStr) -> Option<PathBuf> {
+    let base = fs::read_to_string(delta_store_dir.join(DELTA_BASE_MARKER)).ok()?;
+    if base.as_str() != old_session_name.to_string_lossy().as_ref() {
+        return None;
+    }
+    newest_other_session_dir(delta_store_dir, std::ffi::OsStr::new(""))
+}
+
+fn commit_delta_session(delta_store_dir: &Path, session_dir_new: &Path, old_session_name: &std::ffi::OsStr) {
+    let Some(new_name) = session_dir_new.file_name() else {
+        return;
+    };
+    let _ = fs::remove_dir_all(delta_store_dir);
+    if fs::create_dir_all(delta_store_dir).is_err() {
+        return;
+    }
+    let dst = delta_store_dir.join(new_name);
+    if fs::rename(session_dir_new, &dst).is_ok() {
+        let marker = old_session_name.to_string_lossy();
+        let _ = crate::store::write_atomic(&delta_store_dir.join(DELTA_BASE_MARKER), marker.as_bytes(), 0o644);
+    }
+}
+
 fn build_rustc_delta_command(
     root_unit: &Unit,
     target: &Path,
     tmp_out: &Path,
+    delta_inc_root: &Path,
     use_no_link: bool,
     links_elf: bool,
 ) -> Option<std::process::Command> {
@@ -2769,12 +2824,17 @@ fn build_rustc_delta_command(
             i += 2;
             continue;
         }
+        if arg == "-C" && root_unit.argv.get(i + 1).is_some_and(|next| next.starts_with("incremental=")) {
+            i += 2;
+            continue;
+        }
         if !use_no_link && links_elf && arg == "-C" && root_unit.argv.get(i + 1).is_some_and(|next| next.starts_with("linker=")) {
             i += 2;
             continue;
         }
         if arg.starts_with("--out-dir=")
             || arg.starts_with("-Zcodegen-backend=")
+            || arg.starts_with("-Cincremental=")
             || (use_no_link && arg.starts_with("--emit="))
             || (!use_no_link && links_elf && arg.starts_with("-Clinker="))
         {
@@ -2796,6 +2856,7 @@ fn build_rustc_delta_command(
     }
     args.push("--out-dir".to_string());
     args.push(tmp_out.to_string_lossy().into_owned());
+    args.push(format!("-Cincremental={}", delta_inc_root.display()));
     args.push(format!("-Zcodegen-backend={backend_arg}"));
     if use_no_link {
         args.push("--emit=link".to_string());
@@ -2901,12 +2962,20 @@ fn try_rustc_delta_live_patch(
     strict: bool,
     stages: &mut StageTrace,
 ) -> Option<(LivePatchReport, bool)> {
-    if strict || !rustc_delta_enabled() || (bin_targets.is_empty() && archive_targets.is_empty()) {
+    if strict
+        || !rustc_delta_enabled()
+        || (bin_targets.is_empty() && archive_targets.is_empty())
+        || session_dir.join(TIER1_PATCHED_MARKER).exists()
+    {
         return None;
     }
     let crate_inc_dir = session_dir.parent()?;
+    let crate_inc_name = crate_inc_dir.file_name()?;
     let old_session_name = session_dir.file_name()?;
-    let (old_objs, total_old_bytes) = snapshot_session_objects(session_dir, true);
+    let delta_store_dir = target.join(".nanorust-delta-inc").join(crate_inc_name);
+    let base_session_dir = find_delta_base_session(&delta_store_dir, old_session_name).unwrap_or_else(|| session_dir.to_path_buf());
+    let base_session_name = base_session_dir.file_name()?;
+    let (old_objs, total_old_bytes) = snapshot_session_objects(&base_session_dir, true);
     let use_no_link = total_old_bytes <= DELTA_NOLINK_TOTAL_BYTES_MAX;
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2916,22 +2985,14 @@ fn try_rustc_delta_live_patch(
         return None;
     }
     let _guard = TempDirGuard(tmp_out.clone());
-    let preserved_dir = tmp_out.join("preserved");
-    let _ = fs::create_dir_all(&preserved_dir);
-    let mut preserved_files: Vec<std::ffi::OsString> = Vec::new();
-    if let Ok(entries) = fs::read_dir(session_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == SESSION_RECORD || name_str == PANICS_FILE || name_str.ends_with(".nrm") {
-                let dst = preserved_dir.join(&name);
-                if fs::hard_link(entry.path(), &dst).is_ok() || fs::copy(entry.path(), &dst).is_ok() {
-                    preserved_files.push(name);
-                }
-            }
-        }
+    let tmp_inc_root = target.join(format!(".nanorust-delta-tmp-{}-{unique}", std::process::id()));
+    let _inc_guard = TempDirGuard(tmp_inc_root.clone());
+    let staged_crate_inc = tmp_inc_root.join(crate_inc_name);
+    let staged_base = staged_crate_inc.join(base_session_name);
+    if !stage_session_dir(&base_session_dir, &staged_base) {
+        return None;
     }
-    let mut cmd = build_rustc_delta_command(root_unit, target, &tmp_out, use_no_link, is_root_bin)?;
+    let mut cmd = build_rustc_delta_command(root_unit, target, &tmp_out, &tmp_inc_root, use_no_link, is_root_bin)?;
     let compile_t0 = Instant::now();
     let output = cmd.output().ok()?;
     stages.compile_us += compile_t0.elapsed().as_micros();
@@ -2943,16 +3004,7 @@ fn try_rustc_delta_live_patch(
         }
         return None;
     }
-    let session_dir_new = newest_other_session_dir(crate_inc_dir, old_session_name)?;
-    for name in &preserved_files {
-        let dst = session_dir_new.join(name);
-        if !dst.exists() {
-            let src = preserved_dir.join(name);
-            if fs::hard_link(&src, &dst).is_err() {
-                let _ = fs::copy(&src, &dst);
-            }
-        }
-    }
+    let session_dir_new = newest_other_session_dir(&staged_crate_inc, base_session_name)?;
     let (new_objs, _) = snapshot_session_objects(&session_dir_new, false);
     if new_objs.len() < old_objs.len() {
         if trace {
@@ -3003,8 +3055,8 @@ fn try_rustc_delta_live_patch(
         return None;
     }
     if changed_obj_paths.is_empty() {
-        let syntax_new = session_dir_new.join(SYNTAX_TABLE);
-        let _ = crate::store::write_atomic(&syntax_new, new_syntax, 0o644);
+        commit_delta_session(&delta_store_dir, &session_dir_new, old_session_name);
+        let _ = crate::store::write_atomic(&session_dir.join(SYNTAX_TABLE), new_syntax, 0o644);
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if trace {
             stages.emit(start.elapsed().as_micros());
@@ -3144,8 +3196,8 @@ fn try_rustc_delta_live_patch(
         }
         return None;
     }
-    let syntax_new = session_dir_new.join(SYNTAX_TABLE);
-    let _ = crate::store::write_atomic(&syntax_new, new_syntax, 0o644);
+    commit_delta_session(&delta_store_dir, &session_dir_new, old_session_name);
+    let _ = crate::store::write_atomic(&session_dir.join(SYNTAX_TABLE), new_syntax, 0o644);
     let total_symbols = total_bin_symbols + total_arch_symbols;
     let patched_paths: Vec<PathBuf> = patched_set.into_iter().collect();
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -4477,6 +4529,7 @@ fn try_live_patch_root(
             }
         };
         let _ = crate::store::write_atomic(&syntax_path, &new_syntax, 0o644);
+        let _ = crate::store::write_atomic(&session_dir.join(TIER1_PATCHED_MARKER), b"", 0o644);
         stages.patch_us += patch_t0.elapsed().as_micros();
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if trace {
@@ -5848,6 +5901,7 @@ fn try_live_patch_root(
     }
 
     let _ = crate::store::write_atomic(&syntax_path, &new_syntax, 0o644);
+    let _ = crate::store::write_atomic(&session_dir.join(TIER1_PATCHED_MARKER), b"", 0o644);
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     if trace {
         stages.emit(start.elapsed().as_micros());
