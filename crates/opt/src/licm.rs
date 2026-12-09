@@ -89,9 +89,9 @@ fn make_preheader(body: &mut Body, lp: &Loop, in_loop: &[bool]) -> bool {
     true
 }
 
-pub const INT_LIVE_BUDGET_CALL: usize = 6;
+pub const INT_LIVE_BUDGET_CALL: usize = 8;
 pub const FLOAT_LIVE_BUDGET_CALL: usize = 0;
-pub const INT_LIVE_BUDGET_NOCALL: usize = 11;
+pub const INT_LIVE_BUDGET_NOCALL: usize = 12;
 pub const FLOAT_LIVE_BUDGET_NOCALL: usize = 12;
 pub const CALL_CHEAP_HOIST_CAP: usize = 4;
 
@@ -401,9 +401,16 @@ fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> bool 
     crate::alias::is_readonly_call(module, readonly, data)
 }
 
-fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, nonnull: &mut Vec<bool>) {
+fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>], nonnull: &mut Vec<bool>) {
     nonnull.clear();
     nonnull.resize(body.values.len(), false);
+    if !body.blocks.is_empty() {
+        for (idx, &param) in body.blocks[body.entry().index()].params.iter().enumerate() {
+            if noalias.get(idx).copied().flatten().is_some_and(|b| b > 0) {
+                nonnull[param.index()] = true;
+            }
+        }
+    }
     let mut cur = lp.header;
     for _ in 0..64 {
         let Some(parent) = cfg.idom_of(cur) else {
@@ -791,7 +798,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);
             let mut candidates: Vec<(Block, Inst)> = Vec::new();
             let mut trap_deps: Vec<Option<usize>> = Vec::new();
-            collect_dom_nonnull(body, &cfg, lp, dom_nonnull);
+            collect_dom_nonnull(body, &cfg, lp, noalias, dom_nonnull);
             collect_dom_derefs(body, &cfg, lp, in_loop, &memory, noalias, dom_derefs);
             let hoist = Hoist {
                 module,
@@ -853,22 +860,30 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             let candidates = select_candidates(body, lp, in_loop, defined_in, hoist.writes.hot_calls, &candidates, &trap_deps);
             if candidates.is_empty() {
                 if let Some(pre) = existing_preheader(body, &cfg, lp, in_loop)
-                    && (promote(body, &memory, lp, in_loop, pre, defined_in)
-                        || forward_loop_loads(
-                            module,
-                            body,
-                            &cfg,
-                            &memory,
-                            lp,
-                            in_loop,
-                            pre,
-                            defined_in,
-                            readonly,
-                            noalias,
-                            hoist.dom_nonnull,
-                            hoist.dom_derefs,
-                        )
-                        || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
+                    && (promote(
+                        body,
+                        &memory,
+                        lp,
+                        in_loop,
+                        pre,
+                        defined_in,
+                        noalias,
+                        hoist.dom_nonnull,
+                        hoist.dom_derefs,
+                    ) || forward_loop_loads(
+                        module,
+                        body,
+                        &cfg,
+                        &memory,
+                        lp,
+                        in_loop,
+                        pre,
+                        defined_in,
+                        readonly,
+                        noalias,
+                        hoist.dom_nonnull,
+                        hoist.dom_derefs,
+                    ) || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
                 {
                     for block in &lp.blocks {
                         in_loop[block.index()] = false;
@@ -951,7 +966,17 @@ fn blocks_reaching_loop(body: &Body, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn promote(body: &mut Body, memory: &Memory, lp: &Loop, in_loop: &[bool], pre: Block, defined_in: &[u32]) -> bool {
+fn promote(
+    body: &mut Body,
+    memory: &Memory,
+    lp: &Loop,
+    in_loop: &[bool],
+    pre: Block,
+    defined_in: &[u32],
+    noalias: &[Option<u32>],
+    dom_nonnull: &[bool],
+    dom_derefs: &[(Loc, u32)],
+) -> bool {
     let mut accesses: Vec<Access> = Vec::new();
     let mut memops: Vec<(Loc, Option<Loc>)> = Vec::new();
     let mut has_calls = false;
@@ -1020,24 +1045,39 @@ fn promote(body: &mut Body, memory: &Memory, lp: &Loop, in_loop: &[bool], pre: B
                     continue;
                 }
             }
-            Root::Value(_) => {
-                if has_calls {
+            Root::Value(v) => {
+                if has_calls && memory.call_clobbers(candidate.loc) {
                     continue;
                 }
-                let header_deref = body.blocks[lp.header.index()]
-                    .insts
-                    .iter()
-                    .take_while(|&&inst| {
-                        !can_trap(body, &body.insts[inst.index()])
-                            || accesses
+                let deref_before = (dom_nonnull.get(v.index()).copied().unwrap_or(false)
+                    && memory.noalias_param_bytes(v, noalias).is_some_and(|bytes| {
+                        candidate.loc.offset >= 0
+                            && (candidate.loc.offset as u64)
+                                .checked_add(u64::from(candidate.ty.bytes()))
+                                .is_some_and(|end| end <= u64::from(bytes))
+                    }))
+                    || dom_derefs.iter().any(|&(dloc, dalign)| {
+                        dloc.root == candidate.loc.root
+                            && dloc.offset <= candidate.loc.offset
+                            && candidate.loc.offset + i64::from(candidate.loc.size) <= dloc.offset + i64::from(dloc.size)
+                            && dalign >= candidate.flags.align()
+                            && ((candidate.loc.offset - dloc.offset) as u64).is_multiple_of(u64::from(candidate.flags.align().max(1)))
+                    });
+                let header_deref = deref_before
+                    || body.blocks[lp.header.index()]
+                        .insts
+                        .iter()
+                        .take_while(|&&inst| {
+                            !can_trap(body, &body.insts[inst.index()])
+                                || accesses
+                                    .iter()
+                                    .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
+                        })
+                        .any(|&inst| {
+                            accesses
                                 .iter()
                                 .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
-                    })
-                    .any(|&inst| {
-                        accesses
-                            .iter()
-                            .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
-                    });
+                        });
                 if !header_deref {
                     continue;
                 }

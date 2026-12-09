@@ -22,7 +22,7 @@ pub const THIN_FLAG_IS_LEAF: u8 = 1 << 6;
 pub const THIN_FLAG_IS_WRAPPER: u8 = 1 << 7;
 
 const THIN_COST_NORMAL_MAX: u32 = 120;
-const THIN_COST_HINT_MAX: u32 = 200;
+const THIN_COST_HINT_MAX: u32 = 240;
 const THIN_COST_ALWAYS_MAX: u32 = 4_000;
 const THIN_COST_SPEC_MAX: u32 = 240;
 const THIN_SMALL_INSTS_MAX: u32 = 24;
@@ -30,8 +30,8 @@ const THIN_WRAPPER_INSTS_MAX: u32 = 18;
 const THIN_COLD_INSTS_MAX: u32 = 8;
 const THIN_SLOTS_BYTES_MAX: u32 = 512;
 const THIN_ALWAYS_SLOTS_BYTES_MAX: u32 = 4_096;
-const THIN_CALLER_GROWTH_MAX: u32 = 440;
-const THIN_CALLER_TOTAL_MAX: u32 = 960;
+const THIN_CALLER_GROWTH_MAX: u32 = 480;
+const THIN_CALLER_TOTAL_MAX: u32 = 1_024;
 const THIN_CALLER_ALWAYS_TOTAL_MAX: u32 = 10_000;
 const THIN_CALLER_ROUNDS_MAX: usize = 6;
 const THIN_SPEC_CLONES_MAX: usize = 128;
@@ -46,9 +46,9 @@ const BONUS_FUNC_ARG: u32 = 64;
 const BONUS_DATA_ARG: u32 = 28;
 const BONUS_LOOP_SITE: u32 = 48;
 const BONUS_SINGLE_CALLER: u32 = 56;
-const BONUS_HINT: u32 = 40;
 const BONUS_LEAF: u32 = 26;
 const BONUS_WRAPPER: u32 = 36;
+const BONUS_SRET_SLOT: u32 = 36;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RetInfo {
@@ -2031,10 +2031,15 @@ fn should_inline_site(
     }
     let mut budget = match callee_func.inline {
         InlineHint::Always => THIN_COST_ALWAYS_MAX,
-        InlineHint::Hint => THIN_COST_NORMAL_MAX + BONUS_HINT,
+        InlineHint::Hint => THIN_COST_HINT_MAX,
         InlineHint::None => THIN_COST_NORMAL_MAX,
         InlineHint::Never => return false,
     };
+    if callee_func.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret))
+        && args.first().is_some_and(|a| matches!(known[a.index()], KnownVal::Stack(_, _)))
+    {
+        budget = budget.saturating_add(BONUS_SRET_SLOT);
+    }
     if single_caller && callee_func.linkage == Linkage::Local {
         budget = budget.saturating_add(BONUS_SINGLE_CALLER);
     }

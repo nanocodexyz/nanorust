@@ -812,6 +812,16 @@ impl Mirrors {
                     self.flags = None;
                     self.cmp_flags = Some(CmpFlags::RR(d, s, width));
                 } else {
+                    let sub_alias = if op == AluOp::Sub && d != s && self.aliased.contains(d) {
+                        let a = self.alias[d.index()];
+                        if a != MIRROR_ALIAS_NONE {
+                            Some(PReg::from_index(a as usize))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     self.cmp_flags = None;
                     let wide = matches!(width, Width::W32 | Width::W64);
                     let keep_z8 = wide
@@ -839,6 +849,7 @@ impl Mirrors {
                         AluOp::Add | AluOp::Sub => Some((d, width, false)),
                         _ => None,
                     };
+                    self.cmp_flags = sub_alias.and_then(|orig| (orig != d).then_some(CmpFlags::RR(orig, s, width)));
                 }
             }
             MInst::AluMem {

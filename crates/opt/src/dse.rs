@@ -148,6 +148,70 @@ fn covered_by_locs(locs: &[Loc], root: Root, offset: i64, size: u32) -> bool {
         .any(|entry| entry.root == root && entry.offset <= offset && end <= i128::from(entry.offset) + i128::from(entry.size))
 }
 
+fn is_redundant_self_store(
+    body: &Body,
+    memory: &Memory,
+    insts: &[nanorust_ir::Inst],
+    store_idx: usize,
+    val: nanorust_ir::Value,
+    loc: Loc,
+) -> bool {
+    let resolved = body.resolve(val);
+    let nanorust_ir::ValueDef::Result(load_inst, 0) = body.values[resolved.index()].def else {
+        return false;
+    };
+    let InstData::Load {
+        ty,
+        flags: lflags,
+        offset: loff,
+        addr: laddr,
+    } = body.insts[load_inst.index()]
+    else {
+        return false;
+    };
+    if lflags.volatile || ty.bytes() != loc.size {
+        return false;
+    }
+    let (lroot, loff_total) = root_of(body, laddr, i64::from(loff));
+    if lroot != loc.root || loff_total != loc.offset {
+        return false;
+    }
+    let start = store_idx.saturating_sub(32);
+    for j in (start..store_idx).rev() {
+        let cur = insts[j];
+        if cur == load_inst {
+            return true;
+        }
+        match body.insts[cur.index()] {
+            InstData::Store { flags, offset, args } => {
+                if flags.volatile {
+                    return false;
+                }
+                let (wroot, woff) = root_of(body, args[1], i64::from(offset));
+                let wloc = Loc {
+                    root: wroot,
+                    offset: woff,
+                    size: body.value_type(args[0]).bytes(),
+                };
+                if memory.may_alias(wloc, loc) {
+                    return false;
+                }
+            }
+            InstData::Memset { .. }
+            | InstData::Memcpy { .. }
+            | InstData::Memmove { .. }
+            | InstData::Call { .. }
+            | InstData::Invoke { .. }
+            | InstData::TailCall { .. }
+            | InstData::AtomicRmw { .. }
+            | InstData::AtomicCas { .. }
+            | InstData::Fence { .. } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: &[bool]) -> bool {
     if crate::inline::is_stub(body) {
         return false;
@@ -615,6 +679,12 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                     InstData::Store { flags, offset, args } if !flags.volatile => {
                         let size = body.value_type(args[0]).bytes();
                         let (root, off) = root_of(body, args[1], i64::from(offset));
+                        let self_loc = Loc { root, offset: off, size };
+                        if is_redundant_self_store(body, &memory, insts, idx, args[0], self_loc) {
+                            keep[idx] = false;
+                            block_changed = true;
+                            continue;
+                        }
                         if let Root::Slot(s) = root
                             && !memory.escaped[s as usize]
                         {
@@ -729,6 +799,15 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                         } else {
                             false
                         };
+                        if dst_root == src_root
+                            && dst_off == src_off
+                            && let Some(len) = len_opt
+                            && (src_safe || matches!(dst_root, Root::Slot(s) if slot_in_bounds(body, s, dst_off, len as u64)))
+                        {
+                            keep[idx] = false;
+                            block_changed = true;
+                            continue;
+                        }
                         if let Root::Slot(s) = dst_root
                             && !memory.escaped[s as usize]
                             && let Some(len) = len_opt

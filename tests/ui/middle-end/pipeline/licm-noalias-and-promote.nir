@@ -1,0 +1,58 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "memcmp" import default c (ptr, ptr, i64) -> (i32)
+
+; CHECK-LABEL: func f1 "hoist_noalias_across_memcmp"
+; CHECK: block0(
+; CHECK: load.i64 [v0 + 8] align 8
+; CHECK: block1(
+; CHECK-NOT: load.i64 [v0 + 8] align 8
+; CHECK: call f0(
+func f1 "hoist_noalias_across_memcmp" export default c (ptr noalias(16), ptr, i64) -> (i32) {
+block0(v0: ptr, v1: ptr, v2: i64):
+    v3 = iconst.i64 0
+    v4 = iconst.i32 0
+    jump block1(v3, v4)
+block1(v5: i64, v6: i32):
+    v7 = icmp ult v5, v2
+    brif v7, block2, block3
+block2:
+    v8 = load.ptr [v0 + 0] align 8
+    v9 = load.i64 [v0 + 8] align 8
+    v10 = call f0(v8, v1, v9)
+    v11 = iadd.i32 v6, v10
+    v12 = iconst.i64 1
+    v13 = iadd.i64 v5, v12
+    jump block1(v13, v11)
+block3:
+    return v6
+}
+
+; CHECK-LABEL: func f2 "promote_deref_before_loop_store"
+; CHECK: block2:
+; CHECK-NOT: store {{.*}}, [v0 + 8] align 8
+; CHECK: jump block1(
+; CHECK: store {{.*}}, [v0 + 8] align 8
+func f2 "promote_deref_before_loop_store" export default c (ptr noalias(16), ptr, i64) -> () {
+block0(v0: ptr, v1: ptr, v2: i64):
+    v3 = load.i64 [v0 + 8] align 8
+    jump block1(v3)
+block1(v4: i64):
+    v5 = icmp ult v4, v2
+    brif v5, block2, block3
+block2:
+    v6 = bitcast.ptr v4
+    v7 = iadd.ptr v1, v6
+    v8 = load.i8 [v7 + 0] align 1
+    v9 = iconst.i8 34
+    v10 = icmp eq v8, v9
+    brif v10, block3, block4
+block4:
+    v11 = iconst.i64 1
+    v12 = iadd.i64 v4, v11
+    store v12, [v0 + 8] align 8
+    jump block1(v12)
+block3:
+    return
+}

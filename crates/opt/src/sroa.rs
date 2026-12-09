@@ -1389,6 +1389,7 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                 continue;
             }
             let mut found_memcpy: Option<(Block, Inst, Value)> = None;
+            let mut skipped_sret_stores: Vec<(i64, u32)> = Vec::new();
             if let Some((normal, cleanup)) = invoke_dests {
                 if sret_loaded {
                     continue;
@@ -1411,9 +1412,19 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                         found_memcpy = Some((normal_block, later, margs[0]));
                         break;
                     }
-                    if !is_pure(&ldata) {
-                        break;
+                    if is_pure(&ldata) {
+                        continue;
                     }
+                    if let InstData::Store { offset, args: sargs, .. } = ldata
+                        && root_of(body, sargs[1], i64::from(offset)).0 == Root::Value(sret)
+                        && root_of(body, sargs[0], 0).0 != Root::Slot(tmp_slot)
+                    {
+                        let soff = root_of(body, sargs[1], i64::from(offset)).1;
+                        let ssize = body.value_type(sargs[0]).bytes();
+                        skipped_sret_stores.push((soff, ssize));
+                        continue;
+                    }
+                    break;
                 }
             } else {
                 for &later in &insts[pos + 1..] {
@@ -1425,9 +1436,19 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                         found_memcpy = Some((block, later, margs[0]));
                         break;
                     }
-                    if !is_pure(&ldata) {
-                        break;
+                    if is_pure(&ldata) {
+                        continue;
                     }
+                    if let InstData::Store { offset, args: sargs, .. } = ldata
+                        && root_of(body, sargs[1], i64::from(offset)).0 == Root::Value(sret)
+                        && root_of(body, sargs[0], 0).0 != Root::Slot(tmp_slot)
+                    {
+                        let soff = root_of(body, sargs[1], i64::from(offset)).1;
+                        let ssize = body.value_type(sargs[0]).bytes();
+                        skipped_sret_stores.push((soff, ssize));
+                        continue;
+                    }
+                    break;
                 }
             }
             let Some((memcpy_block, memcpy_inst, dst)) = found_memcpy else {
@@ -1435,6 +1456,13 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             };
             let (dst_root, dst_off) = root_of(body, dst, 0);
             if dst_root != Root::Value(sret) || dst_off < 0 || !(dst_off as u64).is_multiple_of(u64::from(tmp_info.align)) {
+                continue;
+            }
+            let dst_end = dst_off.saturating_add(i64::from(tmp_info.size));
+            if skipped_sret_stores
+                .iter()
+                .any(|&(soff, ssize)| soff < dst_end && soff.saturating_add(i64::from(ssize)) > dst_off)
+            {
                 continue;
             }
             if arg_list[1..].iter().any(|&v| root_of(body, v, 0).0 == Root::Value(sret)) {
@@ -2114,6 +2142,31 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                         to: Type::Ptr,
                         ..
                     } => {}
+                    InstData::Call {
+                        callee: Callee::Direct(cid),
+                        args,
+                    }
+                    | InstData::Invoke {
+                        callee: Callee::Direct(cid),
+                        args,
+                        ..
+                    } => {
+                        let list = body.list(args);
+                        let first_sret = module
+                            .func(cid)
+                            .sig
+                            .params
+                            .first()
+                            .is_some_and(|p| matches!(p.kind, ParamKind::Sret));
+                        let start = usize::from(first_sret);
+                        if list
+                            .get(start..)
+                            .is_some_and(|rest| rest.iter().any(|&v| root_of(body, v, 0).0 == Root::Value(sret_val)))
+                        {
+                            sret_write_only = false;
+                            break 'scan_sret;
+                        }
+                    }
                     _ => {
                         let mut touches = false;
                         body.for_each_arg(inst, |val| {

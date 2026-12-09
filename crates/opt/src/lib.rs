@@ -424,6 +424,9 @@ fn late(
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
         if slotcolor::run(body, nocapture) {
+            if dse::run(module, body, noalias, nounwind) {
+                step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            }
             single_changed = true;
         }
         if single_changed {
@@ -491,8 +494,11 @@ fn late(
             }
         }
     }
+    let sret_val = sret_param_of(module, func, body);
     let fwd_changed = if !changed && !body.slots.is_empty() {
-        sroa::forward_slot_copies(module, body, noalias) | sroa::elide_slot_sret_copies(module, func, body)
+        sroa::forward_slot_copies(module, body, noalias)
+            | sroa::elide_sret_copies(module, body, sret_val)
+            | sroa::elide_slot_sret_copies(module, func, body)
     } else {
         false
     };
@@ -501,7 +507,10 @@ fn late(
         if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
         }
-        if sroa::forward_slot_copies(module, body, noalias) | sroa::elide_slot_sret_copies(module, func, body) {
+        if sroa::forward_slot_copies(module, body, noalias)
+            | sroa::elide_sret_copies(module, body, sret_val)
+            | sroa::elide_slot_sret_copies(module, func, body)
+        {
             sroa::forward_slot_copies(module, body, noalias);
         }
         dse::run(module, body, noalias, nounwind);
@@ -531,6 +540,9 @@ fn late(
     }
     let mut post_changed = false;
     if slotcolor::run(body, nocapture) {
+        if dse::run(module, body, noalias, nounwind) {
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+        }
         post_changed = true;
     }
     if branchy(body) && cfgopt::sink_constants(body) {

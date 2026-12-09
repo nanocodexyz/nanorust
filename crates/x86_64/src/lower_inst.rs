@@ -2279,16 +2279,38 @@ impl Lower<'_> {
                 offset += 16;
             }
             if offset < len {
-                let tail = len - 16;
-                let a = self.float();
-                self.push(MInst::VectorLoad {
-                    dst: virt(a),
-                    src: Self::offset_amode(src, tail as i32),
-                });
-                self.push(MInst::VectorStore {
-                    src: virt(a),
-                    dst: Self::offset_amode(dst, tail as i32),
-                });
+                let rem = len - offset;
+                if rem.is_power_of_two() {
+                    let w = match rem {
+                        8 => Width::W64,
+                        4 => Width::W32,
+                        2 => Width::W16,
+                        _ => Width::W8,
+                    };
+                    let r = self.int();
+                    self.push(MInst::Load {
+                        width: w,
+                        extend: Extend::None,
+                        dst: virt(r),
+                        src: Self::offset_amode(src, offset as i32),
+                    });
+                    self.push(MInst::Store {
+                        width: w,
+                        src: virt(r),
+                        dst: Self::offset_amode(dst, offset as i32),
+                    });
+                } else {
+                    let tail = len - 16;
+                    let a = self.float();
+                    self.push(MInst::VectorLoad {
+                        dst: virt(a),
+                        src: Self::offset_amode(src, tail as i32),
+                    });
+                    self.push(MInst::VectorStore {
+                        src: virt(a),
+                        dst: Self::offset_amode(dst, tail as i32),
+                    });
+                }
             }
             return Ok(());
         }
@@ -2567,7 +2589,7 @@ impl Lower<'_> {
                 let rem = copy.len - off;
                 let (chunk_off, size) = if rem >= 16 {
                     (off, 16)
-                } else if copy.len >= 16 {
+                } else if copy.len >= 16 && !rem.is_power_of_two() {
                     (copy.len - 16, 16)
                 } else if rem >= 8 {
                     (off, 8)
@@ -2633,12 +2655,34 @@ impl Lower<'_> {
             off += 16;
         }
         if off < copy.len {
-            let tail_off = (copy.len - 16) as i32;
-            let src = Self::offset_amode(src_base, tail_off);
-            let dst = Self::offset_amode(dst_base, tail_off);
-            let tmp = self.float();
-            self.push(MInst::VectorLoad { dst: virt(tmp), src });
-            self.push(MInst::VectorStore { src: virt(tmp), dst });
+            let rem = copy.len - off;
+            if rem.is_power_of_two() {
+                let w = match rem {
+                    8 => Width::W64,
+                    4 => Width::W32,
+                    2 => Width::W16,
+                    _ => Width::W8,
+                };
+                let r = self.int();
+                self.push(MInst::Load {
+                    width: w,
+                    extend: Extend::None,
+                    dst: virt(r),
+                    src: Self::offset_amode(src_base, off as i32),
+                });
+                self.push(MInst::Store {
+                    width: w,
+                    src: virt(r),
+                    dst: Self::offset_amode(dst_base, off as i32),
+                });
+            } else {
+                let tail_off = (copy.len - 16) as i32;
+                let src = Self::offset_amode(src_base, tail_off);
+                let dst = Self::offset_amode(dst_base, tail_off);
+                let tmp = self.float();
+                self.push(MInst::VectorLoad { dst: virt(tmp), src });
+                self.push(MInst::VectorStore { src: virt(tmp), dst });
+            }
         }
         Ok(())
     }

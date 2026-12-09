@@ -1,0 +1,37 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "observe" import default c (ptr) -> ()
+
+; CHECK-LABEL: func f1 "drop_self_store"
+; CHECK-NOT: store
+; CHECK: return
+func f1 "drop_self_store" export default c (ptr noalias(8)) -> (i64) {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    store v1, [v0 + 0] align 8
+    return v1
+}
+
+; CHECK-LABEL: func f2 "keep_store_across_call_overwrite"
+; CHECK: store v1, [v0 + 0] align 8
+; CHECK: call f0(v0)
+; CHECK: store v2, [v0 + 0] align 8
+func f2 "keep_store_across_call_overwrite" export default c (ptr noalias(8), i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    v2 = load.i64 [v0 + 0] align 8
+    store v1, [v0 + 0] align 8
+    call f0(v0)
+    store v2, [v0 + 0] align 8
+    return v2
+}
+
+; CHECK-LABEL: func f3 "drop_self_memcpy"
+; CHECK-NOT: memcpy
+; CHECK: return
+func f3 "drop_self_memcpy" export default c (ptr noalias(24)) -> () {
+block0(v0: ptr):
+    v1 = iconst.i64 24
+    memcpy v0, v0, v1
+    return
+}
