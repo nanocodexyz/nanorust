@@ -234,7 +234,7 @@ fn lookup(context: &Context) -> Option<ScriptRun> {
     let pulled = mirror.pull_manifests(&context.store, &context.pre_key).ok()?;
     let run = if pulled > 0 { lookup_local(context)? } else { return None };
     let blobs: Vec<_> = run.files.iter().map(|file| file.digest).collect();
-    mirror.pull_blobs(&context.store, &blobs).ok()?;
+    mirror.pull_blobs(&context.store, &context.pre_key, &blobs).ok()?;
     Some(run)
 }
 

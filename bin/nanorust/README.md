@@ -117,25 +117,43 @@ another checkout's pinned dependency would record that dependency's SVH). `NANOR
 
 ## Remote store
 
-`nanorust store serve [--listen ADDR] [--read-only]` serves a store over plain HTTP/1.1 (`/v1/blobs/..`,
-`/v1/actions/..`, `/v1/manifests/<pre-key>/[<manifest>]`, the store's own layout). With
-`NANORUST_REMOTE=http://host:port`, a local miss asks the server for the manifests under its pre-key and
-their actions, matches them locally as usual, and fetches the blobs of the one that matches, for rustc
-compiles and build-script runs alike. After a compile, a detached `nanorust __push` uploads its blobs,
-action and manifest (`NANORUST_REMOTE_PUSH=0` only reads). The server checks every upload: a blob must
-hash to its name, a manifest must decode and hash to its name, an action must decode; anything else is
-refused. `NANORUST_REMOTE_TOKEN` makes the server require `Authorization: Bearer <token>` and the client
-send it. A refused connection makes every wrapper skip the remote for 60 s (`$NANORUST_HOME/remote-down`).
-Keys name the backend by digest, so machines share results when they run the same
-`librustc_codegen_nanorust.so` bytes and toolchain. There is no TLS: serve on localhost, a tailnet or an
-SSH tunnel.
+`nanorust store serve [--listen ADDR] [--read-only] [--max-size SIZE] [--upstream URL[,URL...]]` serves a
+store over plain HTTP/1.1 with keep-alive: the store's own layout (`/v1/blobs/..`, `/v1/actions/..`,
+`/v1/manifests/<pre-key>/[<manifest>]`) and batch routes under `/v1/batch/`. With
+`NANORUST_REMOTE=http://host:port`, a local miss asks the server for the manifests under its pre-key with
+their actions in one request, matches them locally as usual, and fetches the blobs of the one that matches
+in one more, for rustc compiles and build-script runs alike. After a compile, a detached `nanorust __push`
+asks which of its blobs, action and manifest the server lacks and uploads those in one frame
+(`NANORUST_REMOTE_PUSH=0` only reads). The server checks every upload: a blob must hash to its name, a
+manifest must decode and hash to its name, an action must decode; anything else is refused, and a frame
+with one bad record is refused whole. `NANORUST_REMOTE_TOKEN` makes the server require
+`Authorization: Bearer <token>` and the client send it. A refused connection makes every wrapper skip the
+remote for 60 s (`$NANORUST_HOME/remote-down`). Keys name the backend by digest, so machines share results
+when they run the same `librustc_codegen_nanorust.so` bytes and toolchain. There is no TLS: serve on
+localhost, a tailnet or an SSH tunnel. A server from before the batch routes still works: the client falls
+back to one request per object.
+
+A comma list shards the cache: `NANORUST_REMOTE=http://a:7878,http://b:7878` sends each compile's lookup,
+blobs and upload to one server picked by rendezvous hashing of its pre-key (an incremental session by its
+lineage). The list's order does not matter, and adding a server moves only the keys it takes. Every client
+must use the same list. `--upstream` makes a server a tier in front of others (a per-rack or per-host cache
+for an agent swarm): misses are filled from the upstream list, concurrent misses for one object make one
+upstream request, lookups go upstream at most once per pre-key every 10 s, and uploads are stored locally
+and forwarded upstream in the background (`NANORUST_UPSTREAM_TOKEN`, else `NANORUST_REMOTE_TOKEN`, is sent
+upstream) over at most 64 pooled keep-alive connections. Each wrapper is its own process and opens one
+connection per compile, so a tier on localhost is how a machine keeps its connections to a distant
+server open. `GET /v1/stats` (same token) prints counters: requests, connections, lookups, hits, misses,
+coalesced, upstream traffic and connects, bytes and the forward queue. Several `serve` processes may share one store
+directory: every write is a temporary file renamed into place; give `--max-size` to one of them. `nanorust doctor` probes each server and
+says whether it answers batches.
 
 The remote comes from `NANORUST_REMOTE`, else the first line of `$NANORUST_HOME/remote`, else of
 `~/.nanorust/remote` (`off` or an empty value turns it off), so one file points every build on a
 machine at a server whatever its `NANORUST_HOME`. `scripts/store-server` builds the driver, (re)starts
 `store serve --max-size` (gc every 10 minutes, actions served count as used) on the machine's tailnet
-address or `NANORUST_SERVE_ADDRESS`, and prints the line to write into `~/.nanorust/remote`. A new
-machine starts warm by copying an old server's store directory before starting its server.
+address or `NANORUST_SERVE_ADDRESS`, with `--upstream $NANORUST_SERVE_UPSTREAM` when set, and prints the
+line to write into `~/.nanorust/remote`. A new machine starts warm by copying an old server's store
+directory before starting its server.
 
 ## Verify
 

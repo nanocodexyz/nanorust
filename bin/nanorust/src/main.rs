@@ -13,6 +13,7 @@ mod native;
 mod neutral;
 mod noop;
 mod runfast;
+mod serve;
 mod setup;
 mod store;
 mod storecmd;
@@ -40,15 +41,16 @@ const USAGE: &str = "usage: nanorust <command> [args]
                          evict the least recently used results (default 20G)
   store verify [--repair]
                          rehash every blob and check every record
-  store serve [--listen ADDR] [--read-only]
-                         serve this store over HTTP to other machines' NANORUST_REMOTE
+  store serve [--listen ADDR] [--read-only] [--max-size SIZE] [--upstream URL[,URL...]]
+                         serve this store over HTTP to other machines' NANORUST_REMOTE;
+                         with --upstream, also fill misses from (and forward uploads to) those servers
   store push             upload the local store's entries the NANORUST_REMOTE server lacks
 environment:
   NANORUST_HOME          state directory (default ~/.nanorust)
   NANORUST_STORE         store directory (default $NANORUST_HOME/store)
   NANORUST_BACKEND       path to librustc_codegen_nanorust.{so,dylib}
   NANORUST_LLVM_CRATES   comma-separated crates to build with LLVM ('*' for all)
-  NANORUST_REMOTE        http://host:port of a 'nanorust store serve': read on a local miss,
+  NANORUST_REMOTE        http://host:port of a 'nanorust store serve' (a comma list shards the cache): read on a local miss,
                          written after each compile (NANORUST_REMOTE_PUSH=0 to only read)
   NANORUST_REMOTE_TOKEN  bearer token the server requires, when it was started with one
   NANORUST_TOOLCHAIN     rustup toolchain (default: the one setup recorded)

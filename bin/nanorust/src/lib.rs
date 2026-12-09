@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod compare;
 pub mod depinfo;
 pub mod derive;
@@ -13,3 +14,5 @@ pub mod remote;
 pub mod retain;
 pub mod roots;
 pub mod sha256;
+pub mod shard;
+pub mod tier;

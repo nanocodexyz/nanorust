@@ -101,11 +101,11 @@ pub fn run(args: &[String]) -> i32 {
             gc(&store, limit)
         }
         Some("verify") => verify(&store, args.iter().any(|arg| arg == "--repair")),
-        Some("serve") => serve(store, &args[1..]),
+        Some("serve") => crate::serve::serve(store, &args[1..]),
         Some("push") => push_all(&store),
         _ => {
             eprintln!(
-                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] | push"
+                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] [--upstream URL[,URL...]] | push"
             );
             2
         }
@@ -115,7 +115,9 @@ pub fn run(args: &[String]) -> i32 {
 fn push_all(store: &Store) -> i32 {
     let config = Config::from_env();
     let Some(mirror) = crate::mirror::from_env(&config.home) else {
-        eprintln!("nanorust store push: set NANORUST_REMOTE=http://host:port (or it was unreachable in the last minute)");
+        eprintln!(
+            "nanorust store push: set NANORUST_REMOTE=http://host:port[,http://host2:port] (or it was unreachable in the last minute)"
+        );
         return 2;
     };
     let mut entries: Vec<(Digest, Digest)> = Vec::new();
@@ -149,121 +151,6 @@ fn push_all(store: &Store) -> i32 {
         entries.len()
     );
     if failed == 0 { 0 } else { 1 }
-}
-
-pub const SERVE_CONNECTIONS_MAX: usize = 64;
-pub const SERVE_GC_INTERVAL: Duration = Duration::from_secs(600);
-pub const SERVE_LISTEN_DEFAULT: &str = "127.0.0.1:7878";
-
-fn serve_one(store: &Store, stream: std::net::TcpStream, read_only: bool, token: Option<&str>) -> std::io::Result<()> {
-    use nanorust::remote::{self, Object};
-    stream.set_read_timeout(Some(crate::http::IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(crate::http::IO_TIMEOUT))?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = std::io::BufReader::new(stream);
-    let request = crate::http::read_request(&mut reader, remote::OBJECT_BYTES_MAX)?;
-    if token.is_some() && request.token.as_deref() != token {
-        return crate::http::respond(&mut writer, 401, b"token required\n");
-    }
-    let Some(object) = remote::parse_path(&request.path) else {
-        return crate::http::respond(&mut writer, 404, b"no such object\n");
-    };
-    let path = crate::mirror::object_path(store, &object);
-    match (request.method.as_str(), &object) {
-        ("GET", Object::Manifests(_)) => {
-            let mut names: Vec<String> = fs::read_dir(&path)
-                .map(|entries| {
-                    entries
-                        .filter_map(Result::ok)
-                        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            names.retain(|name| Digest::from_hex(name).is_some());
-            names.sort();
-            let body: String = names.iter().map(|name| format!("{name}\n")).collect();
-            crate::http::respond(&mut writer, if names.is_empty() { 404 } else { 200 }, body.as_bytes())
-        }
-        ("GET", _) => match fs::read(&path) {
-            Ok(bytes) => {
-                if let Object::Action(key) = &object {
-                    store.touch_action(key);
-                }
-                crate::http::respond(&mut writer, 200, &bytes)
-            }
-            Err(_) => crate::http::respond(&mut writer, 404, b""),
-        },
-        ("HEAD", _) => crate::http::respond(&mut writer, if path.is_file() { 200 } else { 404 }, b""),
-        ("PUT", _) if read_only => crate::http::respond(&mut writer, 403, b"read-only\n"),
-        ("PUT", _) => match remote::check_upload(&object, &request.body) {
-            Err(error) => crate::http::respond(&mut writer, 400, format!("{error}\n").as_bytes()),
-            Ok(()) if path.is_file() => crate::http::respond(&mut writer, 200, b""),
-            Ok(()) => match crate::store::write_atomic(&path, &request.body, 0o444) {
-                Ok(()) => crate::http::respond(&mut writer, 201, b""),
-                Err(error) => crate::http::respond(&mut writer, 500, format!("{error}\n").as_bytes()),
-            },
-        },
-        _ => crate::http::respond(&mut writer, 405, b""),
-    }
-}
-
-fn serve(store: Store, args: &[String]) -> i32 {
-    let listen = args
-        .iter()
-        .position(|arg| arg == "--listen")
-        .and_then(|index| args.get(index + 1))
-        .map_or(SERVE_LISTEN_DEFAULT, String::as_str);
-    let read_only = args.iter().any(|arg| arg == "--read-only");
-    let limit = match args.iter().position(|arg| arg == "--max-size") {
-        None => None,
-        Some(index) => match args.get(index + 1).and_then(|text| parse_size(text)) {
-            Some(bytes) => Some(bytes),
-            None => {
-                eprintln!("nanorust store serve: --max-size needs a size like 40G");
-                return 2;
-            }
-        },
-    };
-    let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
-    let listener = match crate::http::bind(listen) {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("nanorust store serve: cannot listen on {listen}: {error}");
-            return 1;
-        }
-    };
-    say!(
-        "nanorust store serve: {} on http://{listen}{}{}",
-        store.layout.root.display(),
-        if read_only { ", read-only" } else { "" },
-        if token.is_some() { ", token required" } else { "" }
-    );
-    let store = std::sync::Arc::new(store);
-    if let Some(limit) = limit {
-        let collected = store.clone();
-        std::thread::spawn(move || {
-            loop {
-                gc(&collected, limit);
-                std::thread::sleep(SERVE_GC_INTERVAL);
-            }
-        });
-    }
-    let token = std::sync::Arc::new(token);
-    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        if active.load(std::sync::atomic::Ordering::SeqCst) >= SERVE_CONNECTIONS_MAX {
-            let _ = crate::http::respond(&mut stream, 503, b"busy\n");
-            continue;
-        }
-        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (store, token, active) = (store.clone(), token.clone(), active.clone());
-        std::thread::spawn(move || {
-            let _ = serve_one(&store, stream, read_only, token.as_deref());
-            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        });
-    }
-    0
 }
 
 fn stats(store: &Store) -> i32 {

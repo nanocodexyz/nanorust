@@ -13,7 +13,9 @@ cp target/release/nanorust "$BIN.new" && mv "$BIN.new" "$BIN"
 if [ -f "$(dirname "$STORE")/serve.pid" ]; then
   kill "$(cat "$(dirname "$STORE")/serve.pid")" 2>/dev/null || true
 fi
-NANORUST_STORE="$STORE" nohup "$BIN" store serve --listen "$ADDRESS:$PORT" --max-size "$MAX" >> "$(dirname "$STORE")/serve.log" 2>&1 &
+UPSTREAM=()
+if [ -n "${NANORUST_SERVE_UPSTREAM:-}" ]; then UPSTREAM=(--upstream "$NANORUST_SERVE_UPSTREAM"); fi
+NANORUST_STORE="$STORE" nohup "$BIN" store serve --listen "$ADDRESS:$PORT" --max-size "$MAX" "${UPSTREAM[@]}" >> "$(dirname "$STORE")/serve.log" 2>&1 &
 echo $! > "$(dirname "$STORE")/serve.pid"
-echo "store server pid $! on http://$ADDRESS:$PORT (store $STORE, max $MAX)"
+echo "store server pid $! on http://$ADDRESS:$PORT (store $STORE, max $MAX${NANORUST_SERVE_UPSTREAM:+, upstream $NANORUST_SERVE_UPSTREAM})"
 echo "point a machine at it:  mkdir -p ~/.nanorust && echo http://$ADDRESS:$PORT > ~/.nanorust/remote"

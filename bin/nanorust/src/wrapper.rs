@@ -2451,7 +2451,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 if let Some(mirror) = &mirror {
                     let mut blobs: Vec<Digest> = action.outputs.iter().map(|output| output.digest).collect();
                     blobs.extend(action.dep_info);
-                    if let Err(error) = mirror.pull_blobs(store, &blobs)
+                    if let Err(error) = mirror.pull_blobs(store, &prepared.pre_key, &blobs)
                         && config.debug
                     {
                         eprintln!("nanorust: debug: {}: {error}", invocation.crate_name);

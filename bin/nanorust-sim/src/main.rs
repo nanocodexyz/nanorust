@@ -13,6 +13,7 @@ mod machine;
 mod mirror;
 mod programs;
 mod rust;
+mod swarm;
 mod syntax;
 mod toolchain;
 mod verdicts;
@@ -436,6 +437,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 verdicts::check(seed, &mut stats)?;
                 mirror::check(seed, &mut stats)?;
                 flightsim::check(seed, &mut stats)?;
+                swarm::check(seed, &mut stats)?;
                 hostsim::check(seed, &mut stats)?;
                 journalsim::check(seed, &mut stats)?;
             }

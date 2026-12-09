@@ -151,6 +151,15 @@ pub enum Canary {
     FlightRecompilesCoalesced,
     FlightRestoresOtherManifest,
     FlightNestedWaits,
+    RemoteBatchAcceptsTruncated,
+    RemoteBatchIgnoresBounds,
+    RemoteBatchIgnoresTrailing,
+    RemoteBatchDropsStatus,
+    RemoteBatchPacksOverBudget,
+    RemoteShardIgnoresKey,
+    RemoteShardByPosition,
+    TierSkipsCoalescing,
+    TierStoresUnchecked,
 }
 
 impl Check {
@@ -327,6 +336,15 @@ impl Canary {
         Canary::FlightRecompilesCoalesced,
         Canary::FlightRestoresOtherManifest,
         Canary::FlightNestedWaits,
+        Canary::RemoteBatchAcceptsTruncated,
+        Canary::RemoteBatchIgnoresBounds,
+        Canary::RemoteBatchIgnoresTrailing,
+        Canary::RemoteBatchDropsStatus,
+        Canary::RemoteBatchPacksOverBudget,
+        Canary::RemoteShardIgnoresKey,
+        Canary::RemoteShardByPosition,
+        Canary::TierSkipsCoalescing,
+        Canary::TierStoresUnchecked,
     ];
 
     pub fn name(self) -> &'static str {
@@ -462,6 +480,15 @@ impl Canary {
             Canary::FlightRecompilesCoalesced => "flight-recompiles-coalesced",
             Canary::FlightRestoresOtherManifest => "flight-restores-other-manifest",
             Canary::FlightNestedWaits => "flight-nested-waits",
+            Canary::RemoteBatchAcceptsTruncated => "remote-batch-accepts-truncated",
+            Canary::RemoteBatchIgnoresBounds => "remote-batch-ignores-bounds",
+            Canary::RemoteBatchIgnoresTrailing => "remote-batch-ignores-trailing",
+            Canary::RemoteBatchDropsStatus => "remote-batch-drops-status",
+            Canary::RemoteBatchPacksOverBudget => "remote-batch-packs-over-budget",
+            Canary::RemoteShardIgnoresKey => "remote-shard-ignores-key",
+            Canary::RemoteShardByPosition => "remote-shard-by-position",
+            Canary::TierSkipsCoalescing => "tier-skips-coalescing",
+            Canary::TierStoresUnchecked => "tier-stores-unchecked",
         }
     }
 
@@ -594,6 +621,15 @@ impl Canary {
             | Canary::FlightRecompilesCoalesced
             | Canary::FlightRestoresOtherManifest
             | Canary::FlightNestedWaits => Check::StoreKeys,
+            Canary::RemoteBatchAcceptsTruncated
+            | Canary::RemoteBatchIgnoresBounds
+            | Canary::RemoteBatchIgnoresTrailing
+            | Canary::RemoteBatchDropsStatus
+            | Canary::RemoteBatchPacksOverBudget
+            | Canary::RemoteShardIgnoresKey
+            | Canary::RemoteShardByPosition
+            | Canary::TierSkipsCoalescing
+            | Canary::TierStoresUnchecked => Check::StoreKeys,
         }
     }
 

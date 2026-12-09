@@ -163,21 +163,33 @@ pub fn run(_args: &[String]) -> i32 {
             Err(error) => report.line(Verdict::Fail, "store", &error.to_string()),
         },
     }
-    if let Some(url) = crate::mirror::remote_url(&config.home) {
+    if let Some(list) = crate::mirror::remote_url(&config.home) {
         let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
-        let probe = nanorust::remote::path_of(&nanorust::remote::Object::Manifests(nanorust::sha256::digest(b"nanorust doctor")));
-        match crate::http::Remote::parse(&url, token).map(|remote| remote.request("GET", &probe, &[])) {
-            Err(error) => report.line(Verdict::Fail, "remote", &error),
-            Ok(Err(error)) => report.line(
-                Verdict::Warn,
-                "remote",
-                &format!("{url}: {error} (builds skip it for 60 s after each failed connect)"),
-            ),
-            Ok(Ok(response)) if response.status == 401 => {
-                report.line(Verdict::Warn, "remote", &format!("{url} wants a token: set NANORUST_REMOTE_TOKEN"))
+        let urls = nanorust::shard::parse_list(&list);
+        if urls.is_empty() {
+            report.line(Verdict::Fail, "remote", &format!("{list}: no server"));
+        }
+        for url in urls {
+            match crate::http::Remote::parse(&url, token.clone()).map(|remote| remote.request("GET", nanorust::batch::STATS_PATH, &[])) {
+                Err(error) => report.line(Verdict::Fail, "remote", &error),
+                Ok(Err(error)) => report.line(
+                    Verdict::Warn,
+                    "remote",
+                    &format!("{url}: {error} (builds skip it for 60 s after each failed connect)"),
+                ),
+                Ok(Ok(response)) if response.status == 401 => {
+                    report.line(Verdict::Warn, "remote", &format!("{url} wants a token: set NANORUST_REMOTE_TOKEN"))
+                }
+                Ok(Ok(response)) if response.status == 200 => {
+                    report.line(Verdict::Pass, "remote", &format!("{url} answers batch requests"))
+                }
+                Ok(Ok(response)) if response.status == 404 => report.line(
+                    Verdict::Warn,
+                    "remote",
+                    &format!("{url} answers but is an older server: one request per object (upgrade it for batches)"),
+                ),
+                Ok(Ok(response)) => report.line(Verdict::Warn, "remote", &format!("{url} answered {}", response.status)),
             }
-            Ok(Ok(response)) if matches!(response.status, 200 | 404) => report.line(Verdict::Pass, "remote", &format!("{url} answers")),
-            Ok(Ok(response)) => report.line(Verdict::Warn, "remote", &format!("{url} answered {}", response.status)),
         }
     }
     match std::env::var("RUSTC_WRAPPER") {

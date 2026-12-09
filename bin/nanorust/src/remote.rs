@@ -4,7 +4,7 @@ use crate::sha256::{Digest, digest};
 pub const OBJECT_BYTES_MAX: u64 = 1 << 31;
 pub const PREFIX: &str = "/v1/";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Object {
     Blob(Digest),
     Action(Digest),
