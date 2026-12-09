@@ -863,14 +863,17 @@ pub fn cargo(args: &[String]) -> i32 {
         }
     };
     let mut log_text = fs::read_to_string(&prepared.log).unwrap_or_default();
-    let mut lto_fallback = log_text.contains(" lto fallback: ");
-    let mut seen_fallbacks = retry_crates_from_log(&log_text);
+    let initial_round = parse_round_log(&log_text);
+    let mut lto_fallback = initial_round.lto_fallback;
+    let mut seen_fallback_crates = initial_round.all_fallback_crates;
+    let mut seen_failed_units = initial_round.failed_fallback_units.clone();
+    let mut pending_failed_units = initial_round.failed_fallback_units;
+    let mut cleanup_retries_left: usize = 1;
     let mut keep_going_added = false;
-    for attempt in 0..6 {
-        if status.success() || lto_fallback || seen_fallbacks.is_empty() {
+    for attempt in 0..RETRY_ROUNDS_MAX {
+        if status.success() || lto_fallback || (attempt == 0 && pending_failed_units.is_empty()) {
             break;
         }
-        let retry_crates: Vec<&str> = seen_fallbacks.iter().map(String::as_str).collect();
         if attempt == 0 && !keep_going_added && supports_keep_going(&cargo_args) {
             let mut retry_args = with_keep_going(&cargo_args);
             if journal.is_some() {
@@ -890,6 +893,8 @@ pub fn cargo(args: &[String]) -> i32 {
                 keep_going_added = true;
             }
         }
+        let retry_crates: Vec<&str> = seen_fallback_crates.iter().map(String::as_str).collect();
+        prepared.command.env("NANORUST_PIPELINE", "0");
         prepared.command.env("NANORUST_RETRY_LLVM_CRATES", retry_crates.join(","));
         let _ = fs::remove_file(&prepared.log);
         (status, units) = match run_collecting(&mut prepared.command) {
@@ -900,12 +905,24 @@ pub fn cargo(args: &[String]) -> i32 {
             }
         };
         log_text = fs::read_to_string(&prepared.log).unwrap_or_default();
-        lto_fallback = log_text.contains(" lto fallback: ");
-        let next_fallbacks = retry_crates_from_log(&log_text);
-        if next_fallbacks.is_empty() || next_fallbacks.is_subset(&seen_fallbacks) {
+        let next = parse_round_log(&log_text);
+        lto_fallback = next.lto_fallback;
+        seen_fallback_crates.extend(next.all_fallback_crates);
+        if status.success() || lto_fallback {
             break;
         }
-        seen_fallbacks.extend(next_fallbacks);
+        let has_new_unit = !next.failed_fallback_units.is_subset(&seen_failed_units);
+        let retired_prev = pending_failed_units.iter().any(|unit| next.succeeded_units.contains(unit));
+        seen_failed_units.extend(next.failed_fallback_units.iter().cloned());
+        pending_failed_units = next.failed_fallback_units;
+        if has_new_unit || (!pending_failed_units.is_empty() && retired_prev) {
+            continue;
+        }
+        if pending_failed_units.is_empty() && retired_prev && !next.failed_other_units.is_empty() && cleanup_retries_left > 0 {
+            cleanup_retries_left -= 1;
+            continue;
+        }
+        break;
     }
     if !status.success() && lto_fallback && std::env::var_os("NANORUST_IR_LIBRARIES").is_none() {
         let _ = fs::remove_file(&prepared.log);
@@ -925,6 +942,11 @@ pub fn cargo(args: &[String]) -> i32 {
                 prepared.command.env("NANORUST_UNITS_DIR", directory);
             }
         }
+        if !seen_fallback_crates.is_empty() {
+            let retry_crates: Vec<&str> = seen_fallback_crates.iter().map(String::as_str).collect();
+            prepared.command.env("NANORUST_RETRY_LLVM_CRATES", retry_crates.join(","));
+        }
+        prepared.command.env("NANORUST_PIPELINE", "0");
         (status, units) = match run_collecting(&mut prepared.command) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -978,19 +1000,55 @@ fn requested_target_triple(cargo_args: &[String]) -> Option<String> {
     None
 }
 
-fn retry_crates_from_log(log_text: &str) -> std::collections::BTreeSet<String> {
-    let mut crates = std::collections::BTreeSet::new();
+const RETRY_ROUNDS_MAX: usize = 16;
+
+#[derive(Default)]
+struct RoundLog {
+    failed_fallback_units: std::collections::BTreeSet<String>,
+    failed_other_units: std::collections::BTreeSet<String>,
+    all_fallback_crates: std::collections::BTreeSet<String>,
+    succeeded_units: std::collections::BTreeSet<String>,
+    lto_fallback: bool,
+}
+
+fn parse_round_log(log_text: &str) -> RoundLog {
+    let mut round = RoundLog::default();
     for line in log_text.lines() {
-        if !line.starts_with("failed ") || !line.contains("fallback: ") {
+        let mut parts = line.splitn(5, ' ');
+        let (Some(event), Some(crate_name), Some(_backend), Some(_ms)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if crate_name.starts_with("build_script_run:") {
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let _event = parts.next();
-        if let Some(name) = parts.next() {
-            crates.insert(name.to_string());
+        let detail = parts.next().unwrap_or("");
+        let unit = detail.split_whitespace().find_map(|token| token.strip_prefix("unit="));
+        let unit_key = match unit {
+            Some(id) if !id.is_empty() => format!("{crate_name}:{id}"),
+            _ => crate_name.to_string(),
+        };
+        let has_fallback = detail.contains("fallback: ");
+        if detail.contains("lto fallback: ") {
+            round.lto_fallback = true;
+        }
+        if has_fallback {
+            round.all_fallback_crates.insert(crate_name.to_string());
+        }
+        match event {
+            "failed" => {
+                if has_fallback {
+                    round.failed_fallback_units.insert(unit_key);
+                } else {
+                    round.failed_other_units.insert(unit_key);
+                }
+            }
+            "hit" | "miss" | "unstored" | "uncacheable" => {
+                round.succeeded_units.insert(unit_key);
+            }
+            _ => {}
         }
     }
-    crates
+    round
 }
 
 fn supports_keep_going(cargo_args: &[String]) -> bool {

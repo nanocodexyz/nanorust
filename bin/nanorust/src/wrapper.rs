@@ -880,6 +880,7 @@ fn commit_staged_outputs(
 fn compile_pipelined(
     rustc: &str,
     args: &[String],
+    llvm_args: &[String],
     extra: &[String],
     env: &[(&str, String)],
     rewrite: Option<(&str, &str)>,
@@ -888,6 +889,7 @@ fn compile_pipelined(
     cwd: &str,
     retry: bool,
     no_rustc: bool,
+    on_fallback: &dyn Fn(&str),
 ) -> Compiled {
     let crate_name = invocation.crate_name.as_str();
     let mut with_backend = extra.to_vec();
@@ -963,24 +965,47 @@ fn compile_pipelined(
         panic!("NANORUST_NO_RUSTC: nanorust backend failed for crate '{crate_name}' ({reason}); refused LLVM fallback");
     }
     eprintln!("{}", policy::warning_line(crate_name, &reason));
-    if retry {
-        eprintln!(
-            "nanorust: warning: {crate_name}'s LTO flags change its crate hash under LLVM, so the driver builds again with it on LLVM"
-        );
-        return Compiled {
-            code: PIPELINE_RETRY_EXIT,
-            stdout: attempt.stdout,
-            stderr: Vec::new(),
-            backend: Backend::Llvm,
-            fallback: Some(reason),
-        };
-    }
+    on_fallback(&reason);
     let shown: std::collections::BTreeSet<Vec<u8>> = attempt.stderr.split_inclusive(|byte| *byte == b'\n').map(<[u8]>::to_vec).collect();
     wait_native(args);
+    let abs_out_dir = PathBuf::from(absolute(cwd, &invocation.out_dir));
+    let live_rmeta = metadata_already_emitted(invocation, &attempt.stderr, &abs_out_dir);
+    if retry {
+        if live_rmeta.is_some() {
+            eprintln!(
+                "nanorust: warning: {crate_name}'s LTO flags change its crate hash under LLVM, so the driver builds again with it on LLVM"
+            );
+            return Compiled {
+                code: PIPELINE_RETRY_EXIT,
+                stdout: attempt.stdout,
+                stderr: Vec::new(),
+                backend: Backend::Llvm,
+                fallback: Some(reason),
+            };
+        }
+        return match run_streaming_with(rustc, llvm_args, extra, env, &attempt_rewrites, &shown, None, false) {
+            Ok(rerun) => Compiled {
+                code: rerun.code,
+                stdout: rerun.stdout,
+                stderr: rerun.stderr,
+                backend: Backend::Llvm,
+                fallback: Some(reason),
+            },
+            Err(error) => {
+                eprintln!("nanorust: cannot run {rustc}: {error}");
+                Compiled {
+                    code: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    backend: Backend::Llvm,
+                    fallback: Some(reason),
+                }
+            }
+        };
+    }
     let mut fallback_env = env.to_vec();
     fallback_env.push(("NANORUST_DELEGATE_LLVM", "1".to_string()));
-    let abs_out_dir = PathBuf::from(absolute(cwd, &invocation.out_dir));
-    if let Some(live_rmeta) = metadata_already_emitted(invocation, &attempt.stderr, &abs_out_dir) {
+    if let Some(live_rmeta) = live_rmeta {
         let staging_name = crate::store::temporary_name("nanorust-fallback");
         let staging_abs = abs_out_dir.join(&staging_name);
         let staging_arg = format!("{}/{staging_name}", invocation.out_dir.trim_end_matches('/'));
@@ -1003,6 +1028,8 @@ fn compile_pipelined(
                 Ok(rerun) if rerun.code == 0 => {
                     match commit_staged_outputs(&staging_abs, &abs_out_dir, &live_rmeta, &stage_rewrites, driver_retry) {
                         Ok(true) if driver_retry => {
+                            let changed_reason = format!("metadata-changed: {reason}");
+                            on_fallback(&changed_reason);
                             eprintln!(
                                 "nanorust: warning: {crate_name}'s metadata changed under LLVM fallback, so the driver builds again with it on LLVM"
                             );
@@ -1011,7 +1038,7 @@ fn compile_pipelined(
                                 stdout: rerun.stdout,
                                 stderr: Vec::new(),
                                 backend: Backend::Llvm,
-                                fallback: Some(format!("metadata-changed: {reason}")),
+                                fallback: Some(changed_reason),
                             }
                         }
                         Ok(_) => {
@@ -1105,6 +1132,7 @@ fn compile(
     remembered: Option<&str>,
     pipelined: bool,
     no_rustc: bool,
+    on_fallback: &dyn Fn(&str),
 ) -> Compiled {
     let crate_name = invocation.crate_name.as_str();
     if *choice == Choice::Nanorust
@@ -1148,6 +1176,7 @@ fn compile(
         return compile_pipelined(
             rustc,
             args,
+            llvm_args,
             extra,
             env,
             rewrite,
@@ -1156,6 +1185,7 @@ fn compile(
             cwd,
             args != llvm_args,
             no_rustc,
+            on_fallback,
         );
     }
     if *choice == Choice::Nanorust {
@@ -1220,6 +1250,7 @@ fn compile(
         };
         let line = policy::warning_line(crate_name, &reason);
         eprintln!("{line}");
+        on_fallback(&reason);
         return match run_streaming(rustc, llvm_args, extra, env, rewrite) {
             Ok((code, stdout, stderr)) => Compiled {
                 code,
@@ -2148,6 +2179,13 @@ pub(crate) fn log_event_backend(
     }
 }
 
+fn unit_id(invocation: &Invocation) -> Option<String> {
+    invocation.codegen_option("metadata").filter(|value| !value.is_empty()).or_else(|| {
+        let trimmed = invocation.extra_filename.trim_start_matches('-');
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
 fn log_event(
     config: &Config,
     store: Option<&Store>,
@@ -2157,7 +2195,16 @@ fn log_event(
     elapsed_ms: u128,
     detail: &str,
 ) {
-    log_event_backend(config, store, event, &invocation.crate_name, backend.name(), elapsed_ms, detail);
+    if let Some(unit) = unit_id(invocation) {
+        let tagged = if detail.is_empty() {
+            format!("unit={unit}")
+        } else {
+            format!("{detail} unit={unit}")
+        };
+        log_event_backend(config, store, event, &invocation.crate_name, backend.name(), elapsed_ms, &tagged);
+    } else {
+        log_event_backend(config, store, event, &invocation.crate_name, backend.name(), elapsed_ms, detail);
+    }
 }
 
 pub const HOST_OPT_LEVEL: &str = "2";
@@ -2421,19 +2468,16 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         .map(|text| text.trim().to_string())
         .filter(|reason| !reason.is_empty())
         .or_else(|| retry_llvm_crate(&invocation.crate_name).then(|| "failed nanorust in earlier pass".to_string()));
-    let remember = |compiled: &Compiled| {
+    let remember_reason = |reason: &str| {
         if remembered.is_none()
-            && let (Some(path), Some(reason)) = (&fallback_memo, &compiled.fallback)
+            && let Some(path) = &fallback_memo
         {
-            let _ = write_atomic(
-                path,
-                format!(
-                    "{reason}
-"
-                )
-                .as_bytes(),
-                0o644,
-            );
+            let _ = write_atomic(path, format!("{reason}\n").as_bytes(), 0o644);
+        }
+    };
+    let remember = |compiled: &Compiled| {
+        if let Some(reason) = &compiled.fallback {
+            remember_reason(reason);
         }
     };
     match (&prepared, store_ref) {
@@ -2608,31 +2652,15 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 invocation.incremental.as_deref(),
                 &prepared.cwd,
             );
-            let ws_alias = prepared
-                .roots
-                .get(Root::Ws)
-                .filter(|ws| store.ws_alias_allowed(ws, prepared.roots.get(Root::Target)))
-                .and_then(|ws| store.ensure_ws_alias(ws).ok().map(|alias| (ws.to_string(), alias)));
-            let mut alias_env: Vec<(&str, String)> = Vec::new();
+            let mut extra_env: Vec<(&str, String)> = Vec::new();
             if disable_incremental_linker(&invocation) {
-                alias_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
+                extra_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
             }
             if !crate::fnstore::identities_supported(invocation.target.as_deref()) {
-                alias_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
+                extra_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
             }
             if lease.is_some() || remote_scope.is_some() {
-                alias_env.push((crate::lease::ENV_LEASE_HELD, "1".to_string()));
-            }
-            let mut compile_extra = extra.clone();
-            if let Some((ws, alias)) = &ws_alias {
-                compile_extra.push(format!("--remap-path-prefix={alias}={REMAPPED_WS}"));
-                for name in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {
-                    if let Ok(value) = std::env::var(name)
-                        && under(&value, ws)
-                    {
-                        alias_env.push((name, format!("{alias}{}", &value[ws.len()..])));
-                    }
-                }
+                extra_env.push((crate::lease::ENV_LEASE_HELD, "1".to_string()));
             }
             if should_try_cold_front(&config, &invocation) {
                 match try_cold_front(&config, &invocation, args, &prepared.cwd, rustc) {
@@ -2666,14 +2694,13 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
-            let rewrite = ws_alias.as_ref().map(|(ws, alias)| (alias.as_str(), ws.as_str()));
             let compiled = compile(
                 rustc,
                 args,
                 &llvm_args,
-                &compile_extra,
-                &alias_env,
-                rewrite,
+                &extra,
+                &extra_env,
+                None,
                 &choice,
                 backend_argument.as_deref(),
                 &invocation,
@@ -2681,23 +2708,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 remembered.as_deref(),
                 pipelined,
                 config.no_rustc,
+                &remember_reason,
             );
-            if compiled.code == 0
-                && let Some((ws, alias)) = &ws_alias
-            {
-                let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
-                for (emit, name) in invocation.outputs() {
-                    if emit == Emit::DepInfo {
-                        let dep_path = out_dir.join(&name);
-                        if let Ok(text) = fs::read_to_string(&dep_path)
-                            && text.contains(alias.as_str())
-                        {
-                            let cleaned = text.replace(alias.as_str(), ws.as_str());
-                            let _ = write_atomic(&dep_path, cleaned.as_bytes(), 0o644);
-                        }
-                    }
-                }
-            }
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
             if let Some(lineage) = &lineage
@@ -2810,6 +2822,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 remembered.as_deref(),
                 pipelined,
                 config.no_rustc,
+                &remember_reason,
             );
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();

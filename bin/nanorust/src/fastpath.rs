@@ -2669,7 +2669,6 @@ impl Drop for TempDirGuard {
 
 type ObjMeta = (u64, u64, u64, i64, i64);
 
-const DELTA_NOLINK_TOTAL_BYTES_MAX: u64 = 8 * 1024 * 1024;
 const DELTA_DATA_SEC_HASH_MAX: u64 = 1024 * 1024;
 
 fn hash_object_file(path: &Path) -> Option<u64> {
@@ -2741,8 +2740,26 @@ fn path_is_under(path: &str, prefix: &str) -> bool {
 const DELTA_BASE_MARKER: &str = "nanorust-delta-base";
 const TIER1_PATCHED_MARKER: &str = "nanorust-tier1-patched";
 
+fn session_lock_name(session_name: &std::ffi::OsStr) -> Option<String> {
+    let name = session_name.to_str()?;
+    let (prefix, _) = name.rsplit_once('-')?;
+    if !prefix.starts_with("s-") {
+        return None;
+    }
+    Some(format!("{prefix}.lock"))
+}
+
 fn stage_session_dir(src: &Path, dst: &Path) -> bool {
+    let Some(lock_name) = dst.file_name().and_then(session_lock_name) else {
+        return false;
+    };
+    let Some(parent) = dst.parent() else {
+        return false;
+    };
     if fs::create_dir_all(dst).is_err() {
+        return false;
+    }
+    if fs::File::create(parent.join(&lock_name)).is_err() {
         return false;
     }
     let Ok(entries) = fs::read_dir(src) else {
@@ -2797,7 +2814,6 @@ fn build_rustc_delta_command(
     target: &Path,
     tmp_out: &Path,
     delta_inc_root: &Path,
-    use_no_link: bool,
     links_elf: bool,
 ) -> Option<std::process::Command> {
     let rustc_exe = root_unit.argv.first()?;
@@ -2820,23 +2836,18 @@ fn build_rustc_delta_command(
             i += 2;
             continue;
         }
-        if use_no_link && arg == "--emit" {
-            i += 2;
-            continue;
-        }
         if arg == "-C" && root_unit.argv.get(i + 1).is_some_and(|next| next.starts_with("incremental=")) {
             i += 2;
             continue;
         }
-        if !use_no_link && links_elf && arg == "-C" && root_unit.argv.get(i + 1).is_some_and(|next| next.starts_with("linker=")) {
+        if links_elf && arg == "-C" && root_unit.argv.get(i + 1).is_some_and(|next| next.starts_with("linker=")) {
             i += 2;
             continue;
         }
         if arg.starts_with("--out-dir=")
             || arg.starts_with("-Zcodegen-backend=")
             || arg.starts_with("-Cincremental=")
-            || (use_no_link && arg.starts_with("--emit="))
-            || (!use_no_link && links_elf && arg.starts_with("-Clinker="))
+            || (links_elf && arg.starts_with("-Clinker="))
         {
             i += 1;
             continue;
@@ -2858,11 +2869,7 @@ fn build_rustc_delta_command(
     args.push(tmp_out.to_string_lossy().into_owned());
     args.push(format!("-Cincremental={}", delta_inc_root.display()));
     args.push(format!("-Zcodegen-backend={backend_arg}"));
-    if use_no_link {
-        args.push("--emit=link".to_string());
-        args.push("-Z".to_string());
-        args.push("no-link".to_string());
-    } else if links_elf && Path::new("/bin/true").is_file() {
+    if links_elf && Path::new("/bin/true").is_file() {
         args.push("-C".to_string());
         args.push("linker=/bin/true".to_string());
     }
@@ -2887,20 +2894,11 @@ fn build_rustc_delta_command(
         .unwrap_or(root_unit.cwd.as_str());
     let ws = nanorust::roots::plain(ws_raw);
     let target_str = nanorust::roots::plain(&target.to_string_lossy());
-    let ws_alias = if !ws.is_empty() {
+    if !ws.is_empty() {
         args.push(crate::incremental::ws_remap(&ws, &root_unit.cwd, crate::wrapper::REMAPPED_WS));
         if !target_str.is_empty() && !path_is_under(&target_str, &ws) {
             args.push(format!("--remap-path-prefix={target_str}={}", crate::wrapper::REMAPPED_TARGET));
         }
-        store
-            .as_ref()
-            .filter(|s| s.ws_alias_allowed(&ws, (!target_str.is_empty()).then_some(target_str.as_str())))
-            .and_then(|s| s.ensure_ws_alias(&ws).ok())
-    } else {
-        None
-    };
-    if let Some(alias) = &ws_alias {
-        args.push(format!("--remap-path-prefix={alias}={}", crate::wrapper::REMAPPED_WS));
     }
     cmd.args(&args);
     cmd.current_dir(&root_unit.cwd);
@@ -2909,13 +2907,6 @@ fn build_rustc_delta_command(
     cmd.env_remove("NANORUST_WRAPPER");
     for (k, v) in &root_unit.env {
         if k == "RUSTC_WRAPPER" || k == "RUSTC_WORKSPACE_WRAPPER" || k == "NANORUST_WRAPPER" {
-            continue;
-        }
-        if let Some(alias) = &ws_alias
-            && (k == "CARGO_MANIFEST_DIR" || k == "CARGO_MANIFEST_PATH")
-            && path_is_under(v, &ws)
-        {
-            cmd.env(k, format!("{alias}{}", &v[ws.len()..]));
             continue;
         }
         cmd.env(k, v);
@@ -2969,14 +2960,28 @@ fn try_rustc_delta_live_patch(
     {
         return None;
     }
+    if !bin_targets
+        .iter()
+        .all(|bt| Path::new(&bt.state_path).is_file() && Path::new(&bt.image_path).is_file())
+    {
+        return None;
+    }
     let crate_inc_dir = session_dir.parent()?;
     let crate_inc_name = crate_inc_dir.file_name()?;
     let old_session_name = session_dir.file_name()?;
     let delta_store_dir = target.join(".nanorust-delta-inc").join(crate_inc_name);
     let base_session_dir = find_delta_base_session(&delta_store_dir, old_session_name).unwrap_or_else(|| session_dir.to_path_buf());
     let base_session_name = base_session_dir.file_name()?;
-    let (old_objs, total_old_bytes) = snapshot_session_objects(&base_session_dir, true);
-    let use_no_link = total_old_bytes <= DELTA_NOLINK_TOTAL_BYTES_MAX;
+    if session_lock_name(base_session_name).is_none()
+        || !base_session_dir.join("dep-graph.bin").is_file()
+        || !base_session_dir.join("work-products.bin").is_file()
+    {
+        return None;
+    }
+    let (old_objs, _) = snapshot_session_objects(&base_session_dir, false);
+    if old_objs.is_empty() {
+        return None;
+    }
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -2992,7 +2997,7 @@ fn try_rustc_delta_live_patch(
     if !stage_session_dir(&base_session_dir, &staged_base) {
         return None;
     }
-    let mut cmd = build_rustc_delta_command(root_unit, target, &tmp_out, &tmp_inc_root, use_no_link, is_root_bin)?;
+    let mut cmd = build_rustc_delta_command(root_unit, target, &tmp_out, &tmp_inc_root, is_root_bin)?;
     let compile_t0 = Instant::now();
     let output = cmd.output().ok()?;
     stages.compile_us += compile_t0.elapsed().as_micros();
@@ -3016,23 +3021,44 @@ fn try_rustc_delta_live_patch(
         }
         return None;
     }
-    let mut changed_obj_paths: Vec<PathBuf> = Vec::new();
+    let mut candidate_paths: Vec<(&std::ffi::OsString, PathBuf, bool)> = Vec::new();
     for (name, (new_meta, _)) in &new_objs {
         match old_objs.get(name) {
-            Some((old_meta, old_hash)) => {
+            Some((old_meta, _)) => {
                 if old_meta.0 == new_meta.0 && old_meta.1 == new_meta.1 && old_meta.2 == new_meta.2 {
                     continue;
                 }
-                let path = session_dir_new.join(name);
-                if let Some(prev_hash) = old_hash
-                    && hash_object_file(&path) == Some(*prev_hash)
-                {
-                    continue;
-                }
-                changed_obj_paths.push(path);
+                candidate_paths.push((name, session_dir_new.join(name), true));
             }
-            None => changed_obj_paths.push(session_dir_new.join(name)),
+            None => candidate_paths.push((name, session_dir_new.join(name), false)),
         }
+    }
+    if candidate_paths.len() > 32 {
+        if trace {
+            let same_names = new_objs.keys().filter(|k| old_objs.contains_key(*k)).count();
+            let same_inos = new_objs
+                .iter()
+                .filter(|(k, (nm, _))| old_objs.get(*k).is_some_and(|(om, _)| om.1 == nm.1))
+                .count();
+            eprintln!(
+                "nanorust-fastpath: rustc-delta declined crate={crate_name}: {} candidate objs (same_names={same_names}/{} same_inos={same_inos})",
+                candidate_paths.len(),
+                new_objs.len()
+            );
+        }
+        return None;
+    }
+    let mut changed_obj_paths: Vec<PathBuf> = Vec::new();
+    for (name, path, had_old) in candidate_paths {
+        if had_old {
+            let old_path = base_session_dir.join(name);
+            if let (Some(old_hash), Some(new_hash)) = (hash_object_file(&old_path), hash_object_file(&path))
+                && old_hash == new_hash
+            {
+                continue;
+            }
+        }
+        changed_obj_paths.push(path);
     }
     changed_obj_paths.sort();
     if changed_obj_paths.len() > 8 {
@@ -3047,7 +3073,7 @@ fn try_rustc_delta_live_patch(
                 .filter(|(k, (nm, _))| old_objs.get(*k).is_some_and(|(om, _)| om.1 == nm.1))
                 .count();
             eprintln!(
-                "nanorust-fastpath: rustc-delta declined crate={crate_name}: {} changed objs (no_link={use_no_link} same_names={same_names}/{} same_inos={same_inos} same_sizes={same_sizes})",
+                "nanorust-fastpath: rustc-delta declined crate={crate_name}: {} changed objs (same_names={same_names}/{} same_inos={same_inos} same_sizes={same_sizes})",
                 changed_obj_paths.len(),
                 new_objs.len()
             );

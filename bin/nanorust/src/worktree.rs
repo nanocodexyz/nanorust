@@ -1550,6 +1550,13 @@ fn restore_from_view(
         relocated_outputs = classified.1;
     }
 
+    if !relocated_outputs.is_empty() && !store.ws_alias_allowed(&nanorust::roots::plain(&ws.to_string_lossy()), None) {
+        if let Some(dir) = &local_stage_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(None);
+    }
+
     if defer_staging && !relocated_outputs.is_empty() {
         let mut buffer = Vec::new();
         let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);

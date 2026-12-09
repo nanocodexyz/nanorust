@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 pub const RUNNER: &str = "nanorust-runner";
 pub const RECORD_VARIABLE: &str = "NANORUST_RUN_RECORD";
-pub const MAGIC: &str = "NRR2";
+pub const MAGIC: &str = "NRR3";
 pub const FIELD: char = '\u{1f}';
 pub const INVOCATIONS_MAX: usize = 4096;
 pub const STATUS_WIDTH: usize = 12;
@@ -388,7 +388,44 @@ fn targets(pre: &[String], subcommand: usize, llvm: bool, no_store: bool, cwd: &
     Some(out)
 }
 
-fn invocations(captured: &[Captured], targets: &BTreeMap<String, Target>) -> Option<Vec<Invocation>> {
+fn strip_post_args(doc: bool, args: &[String], post: &[String], quiet: bool) -> Option<Vec<String>> {
+    if doc {
+        if post.is_empty() {
+            return Some(args.to_vec());
+        }
+        let needle: Vec<&str> = post.iter().flat_map(|arg| ["--test-args", arg.as_str()]).collect();
+        let pos = args
+            .windows(needle.len())
+            .rposition(|window| window.iter().zip(&needle).all(|(a, b)| a.as_str() == *b))?;
+        let mut base = Vec::with_capacity(args.len() - needle.len());
+        base.extend_from_slice(&args[..pos]);
+        base.extend_from_slice(&args[pos + needle.len()..]);
+        return Some(base);
+    }
+    let mut base = args.to_vec();
+    if quiet && !base.ends_with(post) && base.last().map(String::as_str) == Some("--quiet") {
+        base.pop();
+    }
+    if !post.is_empty() {
+        if !base.ends_with(post) {
+            return None;
+        }
+        base.truncate(base.len() - post.len());
+    }
+    if quiet && base.last().map(String::as_str) == Some("--quiet") {
+        base.pop();
+    }
+    Some(base)
+}
+
+fn invocations(
+    captured: &[Captured],
+    targets: &BTreeMap<String, Target>,
+    mode: Mode,
+    pre: &[String],
+    post: &[String],
+) -> Option<Vec<Invocation>> {
+    let quiet = pre.iter().any(|arg| arg == "-q" || arg == "--quiet");
     let current: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect();
@@ -422,13 +459,17 @@ fn invocations(captured: &[Captured], targets: &BTreeMap<String, Target>) -> Opt
                 .filter(|name| !invocation.env.contains_key(*name) && *name != RECORD_VARIABLE)
                 .map(|name| (name.clone(), None)),
         );
+        let args = match mode {
+            Mode::Run => Vec::new(),
+            Mode::Test => strip_post_args(invocation.doc, &invocation.args, post, quiet)?,
+        };
         out.push(Invocation {
             doc: invocation.doc,
             label,
             hint,
             program: invocation.program.clone(),
             cwd: invocation.cwd.clone(),
-            args: invocation.args.clone(),
+            args,
             env,
         });
     }
@@ -445,6 +486,30 @@ fn command(invocation: &Invocation, args: &[String]) -> Command {
         };
     }
     command
+}
+
+fn test_replay_args(invocation: &Invocation, post: &[String], quiet: bool) -> Vec<String> {
+    let mut run_args = invocation.args.clone();
+    if invocation.doc {
+        for arg in post {
+            run_args.push("--test-args".to_string());
+            run_args.push(arg.clone());
+        }
+        if quiet
+            && !run_args
+                .windows(2)
+                .any(|pair| pair[0] == "--test-args" && (pair[1] == "-q" || pair[1] == "--quiet"))
+        {
+            run_args.push("--test-args".to_string());
+            run_args.push("--quiet".to_string());
+        }
+    } else {
+        run_args.extend(post.iter().cloned());
+        if quiet && !run_args.iter().any(|arg| arg == "-q" || arg == "--quiet") {
+            run_args.push("--quiet".to_string());
+        }
+    }
+    run_args
 }
 
 fn replay(mode: Mode, invocations: &[Invocation], pre: &[String], post: &[String], cwd: &Path) -> i32 {
@@ -466,7 +531,8 @@ fn replay(mode: Mode, invocations: &[Invocation], pre: &[String], post: &[String
         if !quiet {
             status(if invocation.doc { "Doc-tests" } else { "Running" }, &invocation.label);
         }
-        let passed = command(invocation, &invocation.args).status().is_ok_and(|status| status.success());
+        let run_args = test_replay_args(invocation, post, quiet);
+        let passed = command(invocation, &run_args).status().is_ok_and(|status| status.success());
         if passed {
             continue;
         }
@@ -566,7 +632,7 @@ pub fn run(args: &[String], llvm: bool, no_store: bool, jit: bool) -> Option<i32
         Mode::Test => targets(pre, subcommand, llvm, no_store, &cwd),
     };
     if let Some(text) = targets
-        .and_then(|targets| invocations(&captured, &targets))
+        .and_then(|targets| invocations(&captured, &targets, mode, pre, post))
         .and_then(|invocations| encode(&shape_paths(&captured, &cwd), &invocations))
     {
         let _ = crate::store::write_atomic(&record, text.as_bytes(), 0o644);

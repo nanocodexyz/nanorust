@@ -1702,17 +1702,8 @@ impl Store {
         Ok(digest)
     }
 
-    pub fn ws_alias_allowed(&self, ws: &str, target: Option<&str>) -> bool {
-        let root = nanorust::roots::plain(&self.layout.root.to_string_lossy());
-        if !root.starts_with('/') || nanorust::derive::under(&root, ws) {
-            return false;
-        }
-        if let Some(target) = target
-            && nanorust::derive::under(&root, target)
-        {
-            return false;
-        }
-        true
+    pub fn ws_alias_allowed(&self, _ws: &str, _target: Option<&str>) -> bool {
+        false
     }
 
     pub fn ws_alias_path(&self, ws: &str) -> String {
