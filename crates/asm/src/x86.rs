@@ -2131,16 +2131,89 @@ pub fn assemble_text(text: &str, att_syntax: bool) -> Result<Vec<u8>, AsmError> 
     Ok(code)
 }
 
+fn strip_labels<'a>(asm: &mut Asm, mut line: &'a str) -> Result<&'a str, AsmError> {
+    line = line.trim();
+    while let Some((label, rest)) = line.split_once(':') {
+        let label = label.trim();
+        if label.is_empty() || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$') {
+            break;
+        }
+        if asm.labels.len() >= LABELS_MAX {
+            return Err(AsmError::Unsupported("too many labels".to_string()));
+        }
+        let numeric = label.chars().all(|c| c.is_ascii_digit());
+        if !numeric && asm.labels.iter().any(|(name, _)| name == label) {
+            return Err(AsmError::Syntax(format!("label {label} defined twice")));
+        }
+        asm.labels.push((label.to_string(), asm.out.len()));
+        line = rest.trim();
+    }
+    Ok(line)
+}
+
+fn is_numeric_local_ref(label: &str) -> bool {
+    label
+        .strip_suffix(['b', 'B', 'f', 'F'])
+        .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub fn assemble(text: &str, att_syntax: bool, symbols: &[String]) -> Result<(Vec<u8>, Vec<Reloc>), AsmError> {
+    let lines = crate::expand::expand(text, true)?;
     let mut asm = Asm::new();
     asm.symbols = symbols.to_vec();
-    for raw in text.split(['\n', ';']) {
+    for raw in &lines {
         let line = if att_syntax { att_to_intel(raw)? } else { raw.trim().to_string() };
         instruction(&mut asm, &line)?;
         if asm.out.len() > CODE_BYTES_MAX {
             return Err(AsmError::Unsupported("block too large".to_string()));
         }
     }
+    finish_x86(asm, false)
+}
+
+pub fn assemble_global(text: &str, mut att_syntax: bool, symbols: &[String], macho: bool) -> Result<crate::GlobalAsm, AsmError> {
+    let lines = crate::expand::expand(text, true)?;
+    let mut asm = Asm::new();
+    asm.symbols = symbols.to_vec();
+    let mut directives = crate::expand::GlobalDirectives::default();
+    for raw in &lines {
+        let rest = strip_labels(&mut asm, raw)?;
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some(effect) = crate::expand::parse_global_directive(&mut directives, rest, false, macho)? {
+            match effect {
+                crate::expand::DirectiveEffect::None => {}
+                crate::expand::DirectiveEffect::SyntaxAtt(att) => att_syntax = att,
+                crate::expand::DirectiveEffect::EmitBytes(bytes) => {
+                    asm.out.extend_from_slice(&bytes);
+                }
+                crate::expand::DirectiveEffect::Align(bytes) => {
+                    let rem = asm.out.len() % bytes;
+                    if rem != 0 {
+                        asm.out.resize(asm.out.len() + (bytes - rem), 0x90);
+                    }
+                }
+            }
+        } else {
+            let line = if att_syntax { att_to_intel(rest)? } else { rest.to_string() };
+            instruction(&mut asm, &line)?;
+        }
+        if asm.out.len() > CODE_BYTES_MAX {
+            return Err(AsmError::Unsupported("block too large".to_string()));
+        }
+    }
+    let labels_copy = asm.labels.clone();
+    let (code, relocs) = finish_x86(asm, true)?;
+    let defined = crate::expand::build_global_symbols(&labels_copy, &directives, code.len());
+    Ok(crate::GlobalAsm {
+        code,
+        relocs,
+        symbols: defined,
+    })
+}
+
+fn finish_x86(asm: Asm, allow_extern_jumps: bool) -> Result<(Vec<u8>, Vec<Reloc>), AsmError> {
     let Asm {
         mut out,
         labels,
@@ -2153,7 +2226,7 @@ pub fn assemble(text: &str, att_syntax: bool, symbols: &[String]) -> Result<(Vec
     assert!(pending.is_none());
     for fixup in &fixups {
         let Some(target) = resolve(&labels, fixup) else {
-            if symbols.contains(&fixup.label) {
+            if symbols.contains(&fixup.label) || (allow_extern_jumps && !is_numeric_local_ref(&fixup.label)) {
                 relocs.push(Reloc {
                     offset: fixup.at,
                     symbol: fixup.label.clone(),

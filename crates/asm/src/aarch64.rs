@@ -331,19 +331,25 @@ fn parse_arg(raw: &str, default_arr: Option<Arr>) -> Result<Arg, AsmError> {
             other => other,
         });
     }
-    if let Some(inner) = text.strip_prefix('{') {
-        let inner = inner
-            .strip_suffix('}')
-            .ok_or_else(|| AsmError::Syntax(format!("operand {raw}")))?
-            .trim();
+    if let Some(after_open) = text.strip_prefix('{') {
+        let Some((inner, trailing)) = after_open.split_once('}') else {
+            return Err(AsmError::Syntax(format!("operand {raw}")));
+        };
+        let list_arr = match trailing.trim() {
+            "" => default_arr,
+            rest => match rest.strip_prefix('.').and_then(arrangement) {
+                Some(arr) => Some(arr),
+                None => return Err(AsmError::Syntax(format!("register list {raw}"))),
+            },
+        };
+        let inner = inner.trim();
         let mut regs = Vec::new();
         for part in inner.split(',') {
             let part = part.trim();
             if let Some((low, high)) = part.split_once('-') {
-                let (Some(Arg::Vec { num: a, arr }), Some(Arg::Vec { num: b, arr: arr2 })) = (
-                    register_with_arr(low.trim(), default_arr),
-                    register_with_arr(high.trim(), default_arr),
-                ) else {
+                let (Some(Arg::Vec { num: a, arr }), Some(Arg::Vec { num: b, arr: arr2 })) =
+                    (register_with_arr(low.trim(), list_arr), register_with_arr(high.trim(), list_arr))
+                else {
                     return Err(AsmError::Syntax(format!("register list {raw}")));
                 };
                 if arr != arr2 {
@@ -359,7 +365,7 @@ fn parse_arg(raw: &str, default_arr: Option<Arr>) -> Result<Arg, AsmError> {
                 }
                 continue;
             }
-            match register_with_arr(part, default_arr) {
+            match register_with_arr(part, list_arr) {
                 Some(Arg::Vec { num, arr }) => regs.push((num, arr)),
                 _ => return Err(AsmError::Syntax(format!("register list {raw}"))),
             }
@@ -1683,6 +1689,7 @@ fn fp_one_source(mnemonic: &str) -> Option<u32> {
 fn scalar_fp(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<bool, AsmError> {
     let reg = |num: &u8| u32::from(*num);
     match (mnemonic, args) {
+        ("fjcvtzs", [Arg::Gpr { num: d, wide: false }, Arg::Fp { num: n, bytes: 8 }]) => asm.word(0x1e7e_0000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Gpr { num: d, wide: false }, Arg::Fp { num: n, bytes: 2 }]) => asm.word(0x1ee6_0000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Fp { num: d, bytes: 2 }, Arg::Gpr { num: n, wide: false }]) => asm.word(0x1ee7_0000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Gpr { num: d, wide: true }, Arg::Fp { num: n, bytes: 2 }]) => asm.word(0x9ee6_0000 | reg(n) << 5 | reg(d)),
@@ -2576,10 +2583,37 @@ fn resolve(labels: &[(String, usize)], fixup: &Fixup) -> Option<usize> {
     labels.iter().find(|(other, _)| other == label).map(|(_, at)| *at)
 }
 
+fn strip_labels<'a>(asm: &mut Asm, mut line: &'a str) -> Result<&'a str, AsmError> {
+    line = line.trim();
+    while let Some((label, rest)) = line.split_once(':') {
+        let label = label.trim();
+        if label.is_empty() || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$') {
+            break;
+        }
+        if asm.labels.len() >= LABELS_MAX {
+            return Err(AsmError::Unsupported("too many labels".to_string()));
+        }
+        let numeric = label.chars().all(|c| c.is_ascii_digit());
+        if !numeric && asm.labels.iter().any(|(name, _)| name == label) {
+            return Err(AsmError::Syntax(format!("label {label} defined twice")));
+        }
+        asm.labels.push((label.to_string(), asm.out.len()));
+        line = rest.trim();
+    }
+    Ok(line)
+}
+
+fn is_numeric_local_ref(label: &str) -> bool {
+    label
+        .strip_suffix(['b', 'B', 'f', 'F'])
+        .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub fn assemble(text: &str, symbols: &[String]) -> Result<(Vec<u8>, Vec<Reloc>), AsmError> {
+    let lines = crate::expand::expand(text, false)?;
     let mut asm = Asm::new();
     asm.symbols = symbols.to_vec();
-    for raw in text.split(['\n', ';']) {
+    for raw in &lines {
         instruction(&mut asm, raw)?;
         if asm.out.len() > CODE_BYTES_MAX {
             return Err(AsmError::Unsupported("block too large".to_string()));
@@ -2588,17 +2622,98 @@ pub fn assemble(text: &str, symbols: &[String]) -> Result<(Vec<u8>, Vec<Reloc>),
     asm.finish()
 }
 
+pub fn assemble_global(text: &str, symbols: &[String], macho: bool) -> Result<crate::GlobalAsm, AsmError> {
+    let lines = crate::expand::expand(text, false)?;
+    let mut asm = Asm::new();
+    asm.symbols = symbols.to_vec();
+    let mut directives = crate::expand::GlobalDirectives::default();
+    for raw in &lines {
+        let rest = strip_labels(&mut asm, raw)?;
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some(effect) = crate::expand::parse_global_directive(&mut directives, rest, true, macho)? {
+            match effect {
+                crate::expand::DirectiveEffect::None | crate::expand::DirectiveEffect::SyntaxAtt(_) => {}
+                crate::expand::DirectiveEffect::EmitBytes(bytes) => {
+                    asm.out.extend_from_slice(&bytes);
+                }
+                crate::expand::DirectiveEffect::Align(bytes) => {
+                    let rem = asm.out.len() % bytes;
+                    if rem != 0 {
+                        let pad = bytes - rem;
+                        if pad % 4 == 0 {
+                            for _ in 0..(pad / 4) {
+                                asm.word(0xd503_201f);
+                            }
+                        } else {
+                            asm.out.resize(asm.out.len() + pad, 0);
+                        }
+                    }
+                }
+            }
+        } else {
+            instruction(&mut asm, rest)?;
+        }
+        if asm.out.len() > CODE_BYTES_MAX {
+            return Err(AsmError::Unsupported("block too large".to_string()));
+        }
+    }
+    let labels_copy = asm.labels.clone();
+    let (code, relocs) = asm.finish_with_externs(true)?;
+    let defined = crate::expand::build_global_symbols(&labels_copy, &directives, code.len());
+    Ok(crate::GlobalAsm {
+        code,
+        relocs,
+        symbols: defined,
+    })
+}
+
+pub fn assemble_global_block(block: &crate::Block, macho: bool) -> Result<crate::GlobalAsm, AsmError> {
+    if let Some(operand) = block
+        .operands
+        .iter()
+        .find(|operand| operand.constant.is_none() && operand.symbol.is_none())
+    {
+        return Err(AsmError::Unsupported(format!("global_asm operand {operand:?}")));
+    }
+    let text = render(block, &vec![None; block.operands.len()])?;
+    assemble_global(&text, &symbols_of(block), macho)
+}
+
 impl Asm {
     pub fn finish(self) -> Result<(Vec<u8>, Vec<Reloc>), AsmError> {
+        self.finish_with_externs(false)
+    }
+
+    fn finish_with_externs(self, allow_extern_branches: bool) -> Result<(Vec<u8>, Vec<Reloc>), AsmError> {
         let Asm {
             mut out,
             labels,
             fixups,
-            relocs,
+            mut relocs,
             ..
         } = self;
         for fixup in &fixups {
             let Some(target) = resolve(&labels, fixup) else {
+                if allow_extern_branches && fixup.kind == Branch::Imm26 && !is_numeric_local_ref(&fixup.label) {
+                    assert!(fixup.at + 4 <= out.len());
+                    let word = u32::from_le_bytes(out[fixup.at..fixup.at + 4].try_into().expect("four bytes"));
+                    let kind = if word == 0x9400_0000 {
+                        RelocKind::A64Call26
+                    } else if word == 0x1400_0000 {
+                        RelocKind::A64Jump26
+                    } else {
+                        return Err(AsmError::Unsupported(format!("branch to {}", fixup.label)));
+                    };
+                    relocs.push(Reloc {
+                        offset: fixup.at,
+                        symbol: fixup.label.clone(),
+                        addend: 0,
+                        kind,
+                    });
+                    continue;
+                }
                 return Err(AsmError::Unsupported(format!("branch to {}", fixup.label)));
             };
             assert!(fixup.at + 4 <= out.len());

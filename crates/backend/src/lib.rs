@@ -62,11 +62,21 @@ pub struct PrecompiledReloc {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct PrecompiledSymbol {
+    pub name: String,
+    pub offset: u64,
+    pub size: u64,
+    pub linkage: Linkage,
+    pub visibility: Visibility,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Precompiled {
     pub code: Vec<u8>,
     pub relocs: Vec<PrecompiledReloc>,
     pub linkage: Linkage,
     pub visibility: Visibility,
+    pub symbols: Vec<PrecompiledSymbol>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -598,6 +608,41 @@ pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
 
 pub fn compile_module(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<u8>, BackendError> {
     compile_module_precompiled(module, target, opt, &BTreeMap::new())
+}
+
+fn custom_section_is_zero_fill(target: Target, name: &str) -> bool {
+    match target.format() {
+        nanorust_object::Format::MachO => {
+            if name.contains(',') {
+                let mut parts = name.split(',');
+                let _seg = parts.next();
+                let sec = parts.next().unwrap_or("").trim();
+                let mut explicit: Option<bool> = None;
+                for part in parts {
+                    match part.trim() {
+                        "zerofill" | "thread_local_zerofill" => explicit = Some(true),
+                        "regular"
+                        | "cstring_literals"
+                        | "4byte_literals"
+                        | "8byte_literals"
+                        | "literal_pointers"
+                        | "mod_init_funcs"
+                        | "mod_term_funcs"
+                        | "coalesced"
+                        | "interposing"
+                        | "16byte_literals"
+                        | "thread_local_regular"
+                        | "thread_local_variables" => explicit = Some(false),
+                        _ => {}
+                    }
+                }
+                explicit.unwrap_or(matches!(sec, "__bss" | "__common" | "__thread_bss"))
+            } else {
+                false
+            }
+        }
+        nanorust_object::Format::Elf => name == ".bss" || name.starts_with(".bss.") || name == ".tbss" || name.starts_with(".tbss."),
+    }
 }
 
 fn binding(linkage: Linkage) -> Binding {
@@ -2040,6 +2085,7 @@ fn write_object_with_scratch(
     } else {
         Vec::with_capacity(precompiled.len())
     };
+    let mut precompiled_symbols: BTreeMap<&str, SymbolId> = BTreeMap::new();
     let take_owned = compiled.is_owned();
     let mut any_cfi = false;
     let mut any_relocs = false;
@@ -2116,19 +2162,36 @@ fn write_object_with_scratch(
                         any_relocs = true;
                         total_relocs += helper.relocs.len();
                     }
-                    let symbol = object.define(
-                        &function.name,
-                        binding(helper.linkage),
-                        SymbolKind::Func,
-                        section,
-                        offset,
-                        helper.code.len() as u64,
-                    );
-                    object.symbol_mut(symbol).visibility = visibility(helper.visibility);
+                    let symbol = if helper.symbols.is_empty() {
+                        let symbol = object.define(
+                            &function.name,
+                            binding(helper.linkage),
+                            SymbolKind::Func,
+                            section,
+                            offset,
+                            helper.code.len() as u64,
+                        );
+                        object.symbol_mut(symbol).visibility = visibility(helper.visibility);
+                        Some(symbol)
+                    } else {
+                        for extra in &helper.symbols {
+                            let sym = object.define(
+                                &extra.name,
+                                binding(extra.linkage),
+                                SymbolKind::Func,
+                                section,
+                                offset + extra.offset,
+                                extra.size,
+                            );
+                            object.symbol_mut(sym).visibility = visibility(extra.visibility);
+                            precompiled_symbols.insert(extra.name.as_str(), sym);
+                        }
+                        None
+                    };
                     let pre_idx = precompiled_sections.len() as u32;
                     precompiled_sections.push((section, offset, helper));
                     scratch.copy_jobs.push((index, pre_idx, offset as usize));
-                    scratch.func_symbols.push(Some(symbol));
+                    scratch.func_symbols.push(symbol);
                     scratch.func_sections.push(None);
                     continue;
                 }
@@ -2266,20 +2329,37 @@ fn write_object_with_scratch(
                     let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, 16);
                     let offset = object.append(section, &helper.code, 16);
                     assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
-                    let symbol = object.define(
-                        &function.name,
-                        binding(helper.linkage),
-                        SymbolKind::Func,
-                        section,
-                        offset,
-                        helper.code.len() as u64,
-                    );
-                    object.symbol_mut(symbol).visibility = visibility(helper.visibility);
+                    let symbol = if helper.symbols.is_empty() {
+                        let symbol = object.define(
+                            &function.name,
+                            binding(helper.linkage),
+                            SymbolKind::Func,
+                            section,
+                            offset,
+                            helper.code.len() as u64,
+                        );
+                        object.symbol_mut(symbol).visibility = visibility(helper.visibility);
+                        Some(symbol)
+                    } else {
+                        for extra in &helper.symbols {
+                            let sym = object.define(
+                                &extra.name,
+                                binding(extra.linkage),
+                                SymbolKind::Func,
+                                section,
+                                offset + extra.offset,
+                                extra.size,
+                            );
+                            object.symbol_mut(sym).visibility = visibility(extra.visibility);
+                            precompiled_symbols.insert(extra.name.as_str(), sym);
+                        }
+                        None
+                    };
                     if !helper.relocs.is_empty() {
                         any_relocs = true;
                     }
                     precompiled_sections.push((section, offset, helper));
-                    scratch.func_symbols.push(Some(symbol));
+                    scratch.func_symbols.push(symbol);
                     scratch.func_sections.push(None);
                     continue;
                 }
@@ -2322,6 +2402,15 @@ fn write_object_with_scratch(
             object.symbol_mut(symbol).visibility = visibility(function.visibility);
             scratch.func_symbols.push(Some(symbol));
             scratch.func_sections.push(Some((section, offset, code_len)));
+        }
+    }
+    if !precompiled_symbols.is_empty() {
+        for (index, function) in module.funcs.iter().enumerate() {
+            if scratch.func_symbols[index].is_none()
+                && let Some(&symbol) = precompiled_symbols.get(function.name.as_str())
+            {
+                scratch.func_symbols[index] = Some(symbol);
+            }
         }
     }
 
@@ -2367,10 +2456,13 @@ fn write_object_with_scratch(
             Some(name) if name.contains("__mod_init_func") => SectionKind::InitArray,
             Some(name) if name.contains("__mod_term_func") => SectionKind::FiniArray,
             Some(name) if section_kind.is_zero_fill() => {
-                return Err(BackendError::Unsupported {
-                    symbol: data.name.clone(),
-                    what: format!("zero-filled static in section {name}"),
-                });
+                if custom_section_is_zero_fill(target, name) {
+                    section_kind
+                } else if data.tls {
+                    SectionKind::TlsData
+                } else {
+                    SectionKind::Data
+                }
             }
             Some(_) => section_kind,
         };
@@ -2461,6 +2553,14 @@ fn write_object_with_scratch(
             let Some(symbol) = *symbol else {
                 continue;
             };
+            if !may_extern(name) {
+                continue;
+            }
+            if let Some(at) = externs.get(name) {
+                scratch.matched[at] = scratch.matched[at].or(Some(symbol));
+            }
+        }
+        for (&name, &symbol) in &precompiled_symbols {
             if !may_extern(name) {
                 continue;
             }

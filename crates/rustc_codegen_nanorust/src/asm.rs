@@ -289,6 +289,155 @@ pub fn lower_naked<'tcx>(
             relocs,
             linkage,
             visibility,
+            symbols: Vec::new(),
+        },
+    );
+    Ok(())
+}
+
+fn normalize_global_asm_symbol(name: &str, macho: bool) -> String {
+    if !macho {
+        return name.to_string();
+    }
+    match name.strip_prefix('_') {
+        Some(stripped) if !stripped.is_empty() => stripped.to_string(),
+        _ => format!("\u{1}{name}"),
+    }
+}
+
+pub fn lower_global_asm<'tcx>(mcx: &mut crate::module::ModuleCx<'tcx>, item_id: rustc_hir::ItemId) -> R<()> {
+    let tcx = mcx.tcx;
+    let item = tcx.hir_item(item_id);
+    let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else {
+        return unsupported("global_asm! item kind");
+    };
+    let aarch64 = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
+    if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 && !aarch64 {
+        return unsupported("global_asm! on this architecture");
+    }
+    let macho = tcx.sess.target.is_like_darwin;
+    let mut specs = Vec::with_capacity(asm.operands.len());
+    for (operand, _span) in asm.operands.iter() {
+        let spec = match *operand {
+            rustc_hir::InlineAsmOperand::Const { ref anon_const } => {
+                let Ok(rustc_middle::mir::ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int))) =
+                    tcx.const_eval_poly(anon_const.def_id.to_def_id())
+                else {
+                    return unsupported("global_asm! const operand");
+                };
+                let ty = tcx.typeck_body(anon_const.body).node_type(anon_const.hir_id);
+                let raw = int.to_bits(int.size());
+                let bits = if crate::num::is_signed(ty) {
+                    int.size().sign_extend(raw)
+                } else {
+                    raw as i128
+                };
+                nanorust_asm::Operand {
+                    constant: Some(bits),
+                    symbol: None,
+                    ..sym_operand(String::new())
+                }
+            }
+            rustc_hir::InlineAsmOperand::SymFn { expr } => {
+                let ty = tcx.typeck(item_id.owner_id).expr_ty(expr);
+                let rustc_middle::ty::FnDef(def_id, args) = *ty.kind() else {
+                    return unsupported("global_asm! sym operand that is not a function");
+                };
+                let Some(args) = args.no_bound_vars() else {
+                    return unsupported("global_asm! sym operand with bound variables");
+                };
+                let target =
+                    rustc_middle::ty::Instance::resolve_for_fn_ptr(tcx, rustc_middle::ty::TypingEnv::fully_monomorphized(), def_id, args)
+                        .ok_or_else(|| crate::lower::Unsupported("global_asm! sym operand that does not resolve".to_string()))?;
+                let func = mcx.get_func(target)?;
+                anchor(mcx, func)?;
+                let raw = mcx.module.funcs[func.index()].name.clone();
+                let rendered = if macho { format!("_{raw}") } else { raw };
+                sym_operand(rendered)
+            }
+            rustc_hir::InlineAsmOperand::SymStatic { def_id, .. } => {
+                if mcx.is_thread_local(def_id) {
+                    return unsupported("global_asm! sym operand of a thread local");
+                }
+                let data = crate::constant::data_for_static(mcx, def_id)?;
+                let raw = mcx.module.datas[data.index()].name.clone();
+                let rendered = if macho { format!("_{raw}") } else { raw };
+                sym_operand(rendered)
+            }
+            _ => return unsupported("global_asm! operand that is not const or sym"),
+        };
+        specs.push(spec);
+    }
+    let pieces = asm
+        .template
+        .iter()
+        .map(|piece| match piece {
+            InlineAsmTemplatePiece::String(s) => nanorust_asm::Piece::Text(s.to_string()),
+            InlineAsmTemplatePiece::Placeholder { operand_idx, modifier, .. } => nanorust_asm::Piece::Placeholder {
+                operand: *operand_idx,
+                modifier: *modifier,
+            },
+        })
+        .collect();
+    let block = nanorust_asm::Block {
+        pieces,
+        operands: specs,
+        att_syntax: asm.options.contains(InlineAsmOptions::ATT_SYNTAX),
+        noreturn: false,
+    };
+    let assembled = if aarch64 {
+        nanorust_asm::aarch64::assemble_global_block(&block, macho)
+    } else {
+        nanorust_asm::assemble_global_block(&block, macho)
+    }
+    .map_err(|error| crate::lower::Unsupported(error.to_string()))?;
+    if assembled.code.is_empty() && assembled.symbols.is_empty() {
+        return Ok(());
+    }
+    let relocs = assembled
+        .relocs
+        .into_iter()
+        .map(|reloc| nanorust_backend::PrecompiledReloc {
+            offset: reloc.offset as u64,
+            symbol: normalize_global_asm_symbol(&reloc.symbol, macho),
+            addend: reloc.addend,
+            kind: reloc_kind(reloc.kind),
+        })
+        .collect();
+    let symbols = assembled
+        .symbols
+        .into_iter()
+        .map(|sym| nanorust_backend::PrecompiledSymbol {
+            name: normalize_global_asm_symbol(&sym.name, macho),
+            offset: sym.offset as u64,
+            size: sym.size as u64,
+            linkage: if sym.weak {
+                Linkage::Weak
+            } else if sym.global {
+                Linkage::Export
+            } else {
+                Linkage::Local
+            },
+            visibility: if sym.hidden {
+                Visibility::Hidden
+            } else if sym.protected {
+                Visibility::Protected
+            } else {
+                Visibility::Default
+            },
+        })
+        .collect();
+    let index = mcx.precompiled.len();
+    let name = format!("__nanorust_global_asm.{}{index}", mcx.local_prefix);
+    mcx.declare_func(&name, Signature::new(&[], &[]), Linkage::Import, Visibility::Default)?;
+    mcx.precompiled.insert(
+        name,
+        nanorust_backend::Precompiled {
+            code: assembled.code,
+            relocs,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            symbols,
         },
     );
     Ok(())
@@ -324,6 +473,7 @@ fn reloc_kind(kind: nanorust_asm::RelocKind) -> nanorust_backend::ObjectRelocKin
         A::X86Pc32 => O::Pc32,
         A::X86Plt32 => O::X86Plt32,
         A::A64Call26 => O::A64Call26,
+        A::A64Jump26 => O::A64Jump26,
         A::A64AdrPage21 => O::A64AdrPage21,
         A::A64AddLo12 => O::A64AddLo12,
         A::A64Ldst8Lo12 => O::A64Ldst8Lo12,
@@ -520,6 +670,7 @@ fn lower_assembled<'tcx>(
             relocs,
             linkage: Linkage::Local,
             visibility: Visibility::Default,
+            symbols: Vec::new(),
         },
     );
     let used = block

@@ -11,7 +11,7 @@ use nanorust_ir::{
 type SymbolIds = nanorust_ir::FastMap<RelocTarget, u32>;
 
 pub const BLOCK_NONE: u32 = u32::MAX;
-pub const SLOT_ALIGN_MAX_BYTES: u32 = 4096;
+pub const SLOT_ALIGN_MAX_BYTES: u32 = 1 << 20;
 pub const CALLER_SAVED_INTS: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30];
 pub const CALLER_SAVED_FLOATS: [u8; 24] = [
     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,

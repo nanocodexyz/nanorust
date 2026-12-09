@@ -1,10 +1,10 @@
-use nanorust_backend::{ObjectRelocKind, Precompiled, PrecompiledReloc};
+use nanorust_backend::{ObjectRelocKind, Precompiled, PrecompiledReloc, PrecompiledSymbol};
 use nanorust_ir::{Linkage, Module, Visibility};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const IR_SECTION: &str = ".nanorust.ir";
-const MAGIC: &[u8] = b"NANORUST-IR 2\n";
+const MAGIC: &[u8] = b"NANORUST-IR 3\n";
 pub const PAYLOAD_BYTES_MAX: usize = 1 << 34;
 const CODEC_BYTES_PER_THREAD: usize = 4 << 20;
 const CODEC_THREADS_MAX: usize = 8;
@@ -46,6 +46,24 @@ pub fn serialize(
                     .position(|kind| *kind == reloc.kind)
                     .expect("known kind") as u16)
                     .to_le_bytes(),
+            );
+        }
+        out.extend_from_slice(&(helper.symbols.len() as u32).to_le_bytes());
+        for sym in &helper.symbols {
+            put_bytes(&mut out, sym.name.as_bytes());
+            out.extend_from_slice(&sym.offset.to_le_bytes());
+            out.extend_from_slice(&sym.size.to_le_bytes());
+            out.push(
+                Linkage::ALL
+                    .iter()
+                    .position(|linkage| *linkage == sym.linkage)
+                    .expect("known linkage") as u8,
+            );
+            out.push(
+                Visibility::ALL
+                    .iter()
+                    .position(|visibility| *visibility == sym.visibility)
+                    .expect("known visibility") as u8,
             );
         }
     }
@@ -141,6 +159,22 @@ pub fn deserialize(payload: &[u8]) -> Result<Unit, String> {
                 kind,
             });
         }
+        let sym_count = reader.u32()?;
+        let mut symbols = Vec::with_capacity(sym_count as usize);
+        for _ in 0..sym_count {
+            let sym_name = reader.string()?;
+            let offset = reader.u64()?;
+            let size = reader.u64()?;
+            let sym_linkage = *Linkage::ALL.get(usize::from(reader.u8()?)).ok_or("bad symbol linkage")?;
+            let sym_visibility = *Visibility::ALL.get(usize::from(reader.u8()?)).ok_or("bad symbol visibility")?;
+            symbols.push(PrecompiledSymbol {
+                name: sym_name,
+                offset,
+                size,
+                linkage: sym_linkage,
+                visibility: sym_visibility,
+            });
+        }
         precompiled.insert(
             name,
             Precompiled {
@@ -148,6 +182,7 @@ pub fn deserialize(payload: &[u8]) -> Result<Unit, String> {
                 relocs,
                 linkage,
                 visibility,
+                symbols,
             },
         );
     }

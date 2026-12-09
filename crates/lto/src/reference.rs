@@ -276,8 +276,7 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
         }
     }
     for (name, helper) in &precompiled {
-        if helper.linkage != Linkage::Local
-            && keep(name)
+        if (helper.linkage != Linkage::Local && keep(name) || !helper.symbols.is_empty())
             && let Some(&target) = by_name.get(name.as_str())
         {
             match target {

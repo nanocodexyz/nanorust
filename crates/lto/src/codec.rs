@@ -1,5 +1,5 @@
 use crate::thin::{RetInfo, ThinSummary};
-use nanorust_backend::{ObjectRelocKind, Precompiled, PrecompiledReloc};
+use nanorust_backend::{ObjectRelocKind, Precompiled, PrecompiledReloc, PrecompiledSymbol};
 use nanorust_fncache::Key;
 use nanorust_ir::{
     AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, BlockCall, BlockCallData, BlockData, Body, CallConv, Callee, CastOp, Data, DataId,
@@ -216,6 +216,14 @@ impl Writer {
             self.bytes(reloc.symbol.as_bytes());
             self.iv(reloc.addend);
             self.index_of(&ObjectRelocKind::ALL, &reloc.kind);
+        }
+        self.uv32(helper.symbols.len() as u32);
+        for sym in &helper.symbols {
+            self.bytes(sym.name.as_bytes());
+            self.uv(sym.offset);
+            self.uv(sym.size);
+            self.index_of(Linkage::ALL, &sym.linkage);
+            self.index_of(Visibility::ALL, &sym.visibility);
         }
     }
 
@@ -847,11 +855,23 @@ impl<'a> Reader<'a> {
                 kind: self.read_index(&ObjectRelocKind::ALL, "helper reloc kind")?,
             });
         }
+        let sym_count = self.uv32()? as usize;
+        let mut symbols = Vec::with_capacity(sym_count);
+        for _ in 0..sym_count {
+            symbols.push(PrecompiledSymbol {
+                name: self.string()?,
+                offset: self.uv()?,
+                size: self.uv()?,
+                linkage: self.read_index(Linkage::ALL, "helper symbol linkage")?,
+                visibility: self.read_index(Visibility::ALL, "helper symbol visibility")?,
+            });
+        }
         Ok(Precompiled {
             code,
             relocs,
             linkage,
             visibility,
+            symbols,
         })
     }
 

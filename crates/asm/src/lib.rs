@@ -1,10 +1,11 @@
 use std::fmt;
 
+mod expand;
 pub mod sample;
 mod x86;
 
 use x86::Asm;
-pub use x86::{assemble, assemble_text};
+pub use x86::{assemble, assemble_global, assemble_text};
 
 pub mod aarch64;
 
@@ -13,6 +14,7 @@ pub enum RelocKind {
     X86Pc32,
     X86Plt32,
     A64Call26,
+    A64Jump26,
     A64AdrPage21,
     A64AddLo12,
     A64Ldst8Lo12,
@@ -28,6 +30,24 @@ pub struct Reloc {
     pub symbol: String,
     pub addend: i64,
     pub kind: RelocKind,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GlobalSymbol {
+    pub name: String,
+    pub offset: usize,
+    pub size: usize,
+    pub global: bool,
+    pub weak: bool,
+    pub hidden: bool,
+    pub protected: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GlobalAsm {
+    pub code: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+    pub symbols: Vec<GlobalSymbol>,
 }
 
 pub const OPERANDS_MAX: usize = 128;
@@ -318,6 +338,20 @@ pub fn assemble_naked(block: &Block) -> Result<Helper, AsmError> {
     let symbols: Vec<String> = block.operands.iter().filter_map(|operand| operand.symbol.clone()).collect();
     let (code, relocs) = assemble(&text, block.att_syntax, &symbols)?;
     Ok(Helper { code, relocs })
+}
+
+pub fn assemble_global_block(block: &Block, macho: bool) -> Result<GlobalAsm, AsmError> {
+    if let Some(operand) = block
+        .operands
+        .iter()
+        .find(|operand| operand.constant.is_none() && operand.symbol.is_none())
+    {
+        return Err(AsmError::Unsupported(format!("global_asm operand {operand:?}")));
+    }
+    let assigned = vec![None; block.operands.len()];
+    let text = render(block, &assigned)?;
+    let symbols: Vec<String> = block.operands.iter().filter_map(|operand| operand.symbol.clone()).collect();
+    assemble_global(&text, block.att_syntax, &symbols, macho)
 }
 
 pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {

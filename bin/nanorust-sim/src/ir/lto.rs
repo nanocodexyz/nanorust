@@ -129,6 +129,7 @@ fn helper_for(target: Target, callee: &str) -> Precompiled {
         }],
         linkage: Linkage::Export,
         visibility: Visibility::Default,
+        symbols: Vec::new(),
     }
 }
 

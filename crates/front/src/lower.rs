@@ -5984,6 +5984,7 @@ impl<'a> Lower<'a> {
             relocs,
             linkage: Linkage::Local,
             visibility: Visibility::Default,
+            symbols: Vec::new(),
         });
         let used = block
             .operands
@@ -12999,6 +13000,7 @@ fn asm_reloc_kind(kind: nanorust_asm::RelocKind) -> nanorust_backend::ObjectRelo
         A::X86Pc32 => O::Pc32,
         A::X86Plt32 => O::X86Plt32,
         A::A64Call26 => O::A64Call26,
+        A::A64Jump26 => O::A64Jump26,
         A::A64AdrPage21 => O::A64AdrPage21,
         A::A64AddLo12 => O::A64AddLo12,
         A::A64Ldst8Lo12 => O::A64Ldst8Lo12,

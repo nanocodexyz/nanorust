@@ -291,7 +291,10 @@ fn push_arg_params<'tcx>(
                     out.push(AbiParam { ty, kind });
                     Ok(())
                 }
-                _ => unsupported(format!("direct argument of {}", arg.layout.ty)),
+                _ => unsupported(rustc_middle::ty::print::with_no_trimmed_paths!(format!(
+                    "direct argument of {}",
+                    arg.layout.ty
+                ))),
             }
         }
         PassMode::Pair(a_attrs, b_attrs) => {
@@ -304,7 +307,10 @@ fn push_arg_params<'tcx>(
                     out.push(param(crate::module::scalar_type(tcx, b)?, b_attrs));
                     Ok(())
                 }
-                _ => unsupported(format!("pair argument of {}", arg.layout.ty)),
+                _ => unsupported(rustc_middle::ty::print::with_no_trimmed_paths!(format!(
+                    "pair argument of {}",
+                    arg.layout.ty
+                ))),
             }
         }
         PassMode::Cast { cast, pad_i32_count } => {
@@ -1212,7 +1218,12 @@ fn method_of_dyn<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, mut arg: CValue<'tcx>, ind
         BackendRepr::ScalarPair { .. } => arg.load_scalar_pair(fx)?,
         _ => match arg.inner {
             CValueInner::Ref(ptr, Some(meta)) => (ptr, meta),
-            _ => return unsupported(format!("dyn receiver {}", arg.layout.ty)),
+            _ => {
+                return unsupported(rustc_middle::ty::print::with_no_trimmed_paths!(format!(
+                    "dyn receiver {}",
+                    arg.layout.ty
+                )));
+            }
         },
     };
     let method = fx.vtable_entry(vtable, index);

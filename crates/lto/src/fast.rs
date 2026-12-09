@@ -1193,8 +1193,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
         }
     }
     for (name, helper) in &precompiled {
-        if helper.linkage != Linkage::Local
-            && keep_name(name)
+        if (helper.linkage != Linkage::Local && keep_name(name) || !helper.symbols.is_empty())
             && let Some(target) = names.get(name)
         {
             match target {

@@ -94,6 +94,9 @@ impl Frame {
             cursor += u64::from(size);
         }
         let body = (slot_base + cursor).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
+        if body > u64::from(SPILL_AREA_MAX_BYTES) && !wide {
+            return false;
+        }
         if body > u64::from(FRAME_BYTES_MAX) {
             return false;
         }
@@ -1679,13 +1682,76 @@ impl Emitter<'_> {
                 shift12: false,
             })?;
             let mask = !(u64::from(self.frame.realign_bytes) - 1);
-            self.put(Inst::LogicalImm {
-                op: crate::inst::LogicImmOp::And,
-                size: Size::X,
-                rd: Hw::SP,
-                rn: scratch,
-                imm: mask,
-            })?;
+            if u64::from(self.frame.realign_bytes) <= STACK_PROBE_PAGE_BYTES {
+                self.put(Inst::LogicalImm {
+                    op: crate::inst::LogicImmOp::And,
+                    size: Size::X,
+                    rd: Hw::SP,
+                    rn: scratch,
+                    imm: mask,
+                })?;
+            } else {
+                let target = Hw::x(STACK_PROBE_TARGET);
+                self.put(Inst::LogicalImm {
+                    op: crate::inst::LogicImmOp::And,
+                    size: Size::X,
+                    rd: target,
+                    rn: scratch,
+                    imm: mask,
+                })?;
+                self.put(Inst::AddImm {
+                    op: AddOp::Sub,
+                    flags: false,
+                    size: Size::X,
+                    rd: scratch,
+                    rn: Hw::SP,
+                    imm12: 1,
+                    shift12: true,
+                })?;
+                self.put(Inst::AddShifted {
+                    op: AddOp::Sub,
+                    flags: true,
+                    size: Size::X,
+                    rd: Hw::ZR,
+                    rn: scratch,
+                    rm: target,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                })?;
+                self.put(Inst::BCond {
+                    cond: Cond::Ls,
+                    offset: 16,
+                })?;
+                self.put(Inst::AddImm {
+                    op: AddOp::Add,
+                    flags: false,
+                    size: Size::X,
+                    rd: Hw::SP,
+                    rn: scratch,
+                    imm12: 0,
+                    shift12: false,
+                })?;
+                self.put(Inst::Mem {
+                    op: MemOp::LdrX,
+                    rt: Hw::ZR,
+                    addr: Addr::Scaled { base: Hw::SP, offset: 0 },
+                })?;
+                self.put(Inst::B { offset: -20 })?;
+                self.put(Inst::AddImm {
+                    op: AddOp::Add,
+                    flags: false,
+                    size: Size::X,
+                    rd: Hw::SP,
+                    rn: target,
+                    imm12: 0,
+                    shift12: false,
+                })?;
+                self.put(Inst::Mem {
+                    op: MemOp::LdrX,
+                    rt: Hw::ZR,
+                    addr: Addr::Scaled { base: Hw::SP, offset: 0 },
+                })?;
+            }
         }
         Ok(())
     }

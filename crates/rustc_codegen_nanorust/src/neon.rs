@@ -27,6 +27,26 @@ fn shape(text: &str) -> Option<Shape> {
     Some(Shape { count, ty })
 }
 
+fn mem_shape(text: &str) -> Option<Shape> {
+    let body = text.strip_prefix('v')?;
+    let split = body.find(['i', 'f'])?;
+    let count: u64 = body[..split].parse().ok()?;
+    let ty = match &body[split..] {
+        "i8" => Type::I8,
+        "i16" => Type::I16,
+        "i32" => Type::I32,
+        "i64" => Type::I64,
+        "f32" => Type::F32,
+        "f64" => Type::F64,
+        _ => return None,
+    };
+    let total = count * u64::from(ty.bytes());
+    if count == 0 || (total != 8 && total != 16) {
+        return None;
+    }
+    Some(Shape { count, ty })
+}
+
 fn scalar_type(text: &str) -> Option<Type> {
     match text {
         "i32" => Some(Type::I32),
@@ -597,6 +617,100 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                 let y = fx.convert_int(y, shape.ty, signed)?;
                 let product = fx.b.binary(BinaryOp::Imul, x, y);
                 st(fx, out, index, product);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("st1x2" | "st1x3" | "st1x4", [vector, "p0"]) => {
+            let Some(shape) = mem_shape(vector) else {
+                return Ok(false);
+            };
+            let count = usize::from(op.as_bytes()[4] - b'0');
+            if values.len() != count + 1 {
+                return Ok(false);
+            }
+            let vec_bytes = shape.count * u64::from(shape.ty.bytes());
+            let ptr = values[count].load_scalar(fx)?;
+            for (index, &value) in values[..count].iter().enumerate() {
+                let offset = (index as u64 * vec_bytes) as i32;
+                if vec_bytes == 16 && is_simd128(fx.tcx, value.layout) {
+                    let v = crate::simd::v128(fx, value)?;
+                    fx.b.store(MemFlags::aligned(1), v, ptr, offset);
+                } else if vec_bytes == 8 {
+                    let src = ptr_of(fx, value)?;
+                    let v = ld(fx, src, Type::I64, 0);
+                    fx.b.store(MemFlags::aligned(1), v, ptr, offset);
+                } else {
+                    let src = ptr_of(fx, value)?;
+                    let lo = ld(fx, src, Type::I64, 0);
+                    let hi = ld(fx, src, Type::I64, 1);
+                    fx.b.store(MemFlags::aligned(1), lo, ptr, offset);
+                    fx.b.store(MemFlags::aligned(1), hi, ptr, offset + 8);
+                }
+            }
+            Ok(true)
+        }
+        ("ld1x2" | "ld1x3" | "ld1x4", [vector, "p0"]) => {
+            let Some(shape) = mem_shape(vector) else {
+                return Ok(false);
+            };
+            let count = usize::from(op.as_bytes()[4] - b'0');
+            let vec_bytes = shape.count * u64::from(shape.ty.bytes());
+            if values.len() != 1 || dest.layout.size.bytes() != count as u64 * vec_bytes {
+                return Ok(false);
+            }
+            let ptr = values[0].load_scalar(fx)?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..count {
+                let offset = (index as u64 * vec_bytes) as i32;
+                if vec_bytes == 16 {
+                    let v = fx.b.load(Type::V128, MemFlags::aligned(1), ptr, offset);
+                    fx.b.store(MemFlags::aligned(1), v, out, offset);
+                } else {
+                    let v = fx.b.load(Type::I64, MemFlags::aligned(1), ptr, offset);
+                    fx.b.store(MemFlags::aligned(1), v, out, offset);
+                }
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("st2" | "st3" | "st4", [vector, "p0"]) => {
+            let Some(shape) = mem_shape(vector) else {
+                return Ok(false);
+            };
+            let count = usize::from(op.as_bytes()[2] - b'0');
+            if values.len() != count + 1 {
+                return Ok(false);
+            }
+            let ptr = values[count].load_scalar(fx)?;
+            let mut srcs = Vec::with_capacity(count);
+            for &value in &values[..count] {
+                srcs.push(ptr_of(fx, value)?);
+            }
+            for lane in 0..shape.count {
+                for (reg_index, &src) in srcs.iter().enumerate() {
+                    let v = ld(fx, src, shape.ty, lane);
+                    st(fx, ptr, lane * count as u64 + reg_index as u64, v);
+                }
+            }
+            Ok(true)
+        }
+        ("ld2" | "ld3" | "ld4", [vector, "p0"]) => {
+            let Some(shape) = mem_shape(vector) else {
+                return Ok(false);
+            };
+            let count = usize::from(op.as_bytes()[2] - b'0');
+            let vec_bytes = shape.count * u64::from(shape.ty.bytes());
+            if values.len() != 1 || dest.layout.size.bytes() != count as u64 * vec_bytes {
+                return Ok(false);
+            }
+            let ptr = values[0].load_scalar(fx)?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for reg_index in 0..count {
+                for lane in 0..shape.count {
+                    let v = ld(fx, ptr, shape.ty, lane * count as u64 + reg_index as u64);
+                    st(fx, out, reg_index as u64 * shape.count + lane, v);
+                }
             }
             finish(fx, dest, temp)?;
             Ok(true)

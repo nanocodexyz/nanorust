@@ -644,7 +644,11 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
         let mut roots: Vec<String> = module
             .precompiled
             .iter()
-            .flat_map(|(name, helper)| std::iter::once(name.clone()).chain(helper.relocs.iter().map(|reloc| reloc.symbol.clone())))
+            .flat_map(|(name, helper)| {
+                std::iter::once(name.clone())
+                    .chain(helper.relocs.iter().map(|reloc| reloc.symbol.clone()))
+                    .chain(helper.symbols.iter().map(|sym| sym.name.clone()))
+            })
             .collect();
         for data in &module.module.datas {
             if data.name.starts_with("__nanorust_asm_anchor.") {
@@ -1350,7 +1354,7 @@ pub(crate) fn merge_for_lto(
             let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name) || hit_got_keep.contains(name);
             let mut roots: Vec<String> = precompiled
                 .iter()
-                .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
+                .filter(|(name, helper)| (helper.linkage != nanorust_ir::Linkage::Local && keep(name)) || !helper.symbols.is_empty())
                 .map(|(name, _)| name.clone())
                 .collect();
             for helper in precompiled.values() {
@@ -1503,7 +1507,7 @@ pub(crate) fn merge_for_lto(
             let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
             let mut roots: Vec<String> = precompiled
                 .iter()
-                .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
+                .filter(|(name, helper)| (helper.linkage != nanorust_ir::Linkage::Local && keep(name)) || !helper.symbols.is_empty())
                 .map(|(name, _)| name.clone())
                 .collect();
             for helper in precompiled.values() {
@@ -1585,7 +1589,7 @@ pub(crate) fn merge_for_lto(
         let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
         roots = precompiled
             .iter()
-            .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
+            .filter(|(name, helper)| (helper.linkage != nanorust_ir::Linkage::Local && keep(name)) || !helper.symbols.is_empty())
             .map(|(name, _)| name.clone())
             .collect();
         for helper in precompiled.values() {

@@ -2085,7 +2085,7 @@ impl<'tcx> ModuleCx<'tcx> {
                     let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
                     crate::constant::define_static(self, *def_id, linkage, visibility)?;
                 }
-                MonoItem::GlobalAsm(_) => return unsupported("global_asm!"),
+                MonoItem::GlobalAsm(item_id) => crate::asm::lower_global_asm(self, *item_id)?,
             }
         }
         self.mono_prelower = mono_cfg;
