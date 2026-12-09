@@ -66,8 +66,27 @@ fn section_name(target: Target, kind: SectionKind, index: u64, rng: &mut Rng) ->
                 ])
                 .to_string();
         }
-        if kind == SectionKind::Data && rng.chance(1, 4) {
-            return format!("__DATA,__nr{}", rng.below(3));
+        if kind == SectionKind::InitArray && rng.chance(1, 2) {
+            return "__DATA,__mod_init_func,mod_init_funcs".to_string();
+        }
+        if kind == SectionKind::FiniArray && rng.chance(1, 2) {
+            return "__DATA,__mod_term_func,mod_term_funcs".to_string();
+        }
+        if kind == SectionKind::ReadOnlyStrings && rng.chance(1, 2) {
+            return "__TEXT,__my_cstr,cstring_literals".to_string();
+        }
+        if kind == SectionKind::ZeroFill && rng.chance(1, 3) {
+            return "__DATA,__my_bss,zerofill".to_string();
+        }
+        if kind == SectionKind::Data && rng.chance(1, 3) {
+            return rng
+                .pick(&[
+                    "__DATA,__nr0",
+                    "__DATA,__nr1,regular,no_dead_strip",
+                    "__DATA,__nr2,regular,live_support+no_dead_strip",
+                    "__DATA,__nr3,coalesced,strip_static_syms+live_support",
+                ])
+                .to_string();
         }
         return format!("piece{index}");
     }
@@ -428,7 +447,7 @@ fn summarize_macho(object: &Object) -> Result<Summary, ObjectError> {
     };
     for &at in &layout.order {
         let merged = &layout.merged[at];
-        let bytes = if merged.kind.is_zero_fill() {
+        let bytes = if merged.is_zero_fill() {
             Vec::new()
         } else {
             vec![0u8; merged.size_bytes as usize]
@@ -443,9 +462,10 @@ fn summarize_macho(object: &Object) -> Result<Summary, ObjectError> {
     }
     let mut fields = Vec::new();
     for (index, section) in object.sections.iter().enumerate() {
-        let at = position(layout.piece_merged[index]);
+        let merged_index = layout.piece_merged[index];
+        let at = position(merged_index);
         let base = layout.piece_offset[index];
-        if !section.kind.is_zero_fill() {
+        if !layout.merged[merged_index].is_zero_fill() {
             summary.sections[at].bytes[base as usize..base as usize + section.bytes.len()].copy_from_slice(&section.bytes);
         }
         for relocation in &section.relocations {
@@ -517,7 +537,9 @@ pub fn check_object(object: &Object) -> Result<usize, String> {
     if bytes != again {
         return Err("two writes of the same object differ".to_string());
     }
-    let actual = read(&bytes).map_err(|error| format!("read back: {error}"))?.lines();
+    let actual_summary = read(&bytes).map_err(|error| format!("read back: {error}"))?;
+    actual_summary.validate_macho_compact_unwind()?;
+    let actual = actual_summary.lines();
     let expected = summarize(object).map_err(|error| format!("summarize: {error}"))?.lines();
     for (line, (want, got)) in expected.iter().zip(&actual).enumerate() {
         if want != got {
@@ -602,20 +624,79 @@ fn add_random_frames(object: &mut Object, rng: &mut Rng) {
             continue;
         }
         let mut cfi = Vec::new();
-        let mut at = 0u64;
-        let mut depth = 0u32;
-        for _ in 0..rng.below(12) {
-            at = (at + rng.below(24)).min(size_bytes);
-            let op = match random_cfi(rng, object.target) {
-                Cfi::RestoreState if depth == 0 => Cfi::RememberState,
-                other => other,
-            };
-            match op {
-                Cfi::RememberState => depth += 1,
-                Cfi::RestoreState => depth -= 1,
-                _ => {}
+        let shape = if object.target.arch() == Arch::Aarch64 { rng.below(3) } else { 2 };
+        if shape == 0 {
+            cfi.push((
+                0,
+                Cfi::DefCfa {
+                    register: unwind::AARCH64_FP,
+                    offset: 16,
+                },
+            ));
+            cfi.push((
+                0,
+                Cfi::Offset {
+                    register: unwind::AARCH64_FP,
+                    cfa_offset: -16,
+                },
+            ));
+            cfi.push((
+                0,
+                Cfi::Offset {
+                    register: unwind::AARCH64_LR,
+                    cfa_offset: -8,
+                },
+            ));
+            if rng.chance(1, 2) {
+                cfi.push((
+                    0,
+                    Cfi::Offset {
+                        register: 19,
+                        cfa_offset: -24,
+                    },
+                ));
+                cfi.push((
+                    0,
+                    Cfi::Offset {
+                        register: 20,
+                        cfa_offset: -32,
+                    },
+                ));
             }
-            cfi.push((at as u32, op));
+        } else if shape == 1 {
+            cfi.push((0, Cfi::DefCfaOffset(16 * (1 + rng.below(16) as i64))));
+            if rng.chance(1, 2) {
+                cfi.push((
+                    0,
+                    Cfi::Offset {
+                        register: 19,
+                        cfa_offset: -8,
+                    },
+                ));
+                cfi.push((
+                    0,
+                    Cfi::Offset {
+                        register: 20,
+                        cfa_offset: -16,
+                    },
+                ));
+            }
+        } else {
+            let mut at = 0u64;
+            let mut depth = 0u32;
+            for _ in 0..rng.below(12) {
+                at = (at + rng.below(24)).min(size_bytes);
+                let op = match random_cfi(rng, object.target) {
+                    Cfi::RestoreState if depth == 0 => Cfi::RememberState,
+                    other => other,
+                };
+                match op {
+                    Cfi::RememberState => depth += 1,
+                    Cfi::RestoreState => depth -= 1,
+                    _ => {}
+                }
+                cfi.push((at as u32, op));
+            }
         }
         let personality = if rng.chance(1, 3) {
             Some(object.import(rng.pick(&["__gxx_personality_v0", "rust_eh_personality"]), SymbolKind::NoType))

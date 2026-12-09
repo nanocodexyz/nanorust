@@ -374,9 +374,11 @@ fn push_coalesced_cfi(ops: &mut Vec<(u32, Cfi)>, offset: u32, op: Cfi) {
     ops.push((offset, op));
 }
 
-const UNWIND_ARM64_MODE_FRAMELESS: u32 = 0x0200_0000;
-const UNWIND_ARM64_MODE_DWARF: u32 = 0x0300_0000;
-const UNWIND_ARM64_MODE_FRAME: u32 = 0x0400_0000;
+pub const UNWIND_HAS_LSDA: u32 = 0x4000_0000;
+pub const UNWIND_ARM64_MODE_MASK: u32 = 0x0f00_0000;
+pub const UNWIND_ARM64_MODE_FRAMELESS: u32 = 0x0200_0000;
+pub const UNWIND_ARM64_MODE_DWARF: u32 = 0x0300_0000;
+pub const UNWIND_ARM64_MODE_FRAME: u32 = 0x0400_0000;
 const EH_ALIAS_NAME: &str = ".L$eh";
 const FDE_RESERVE_BYTES: usize = 32;
 const COMPACT_FRAMELESS_STACK_MAX_BYTES: i64 = 4095 * 16;
@@ -486,18 +488,29 @@ pub fn compact_encoding(frame: &Frame) -> u32 {
             Cfi::Restore(_) | Cfi::RememberState | Cfi::RestoreState => break,
         }
     }
-    if cfa_register == AARCH64_FP && cfa_offset == 16 && saved.remove(AARCH64_FP) == Some(-16) && saved.remove(AARCH64_LR) == Some(-8) {
-        return pair_bits(&saved, -24).map_or(UNWIND_ARM64_MODE_DWARF, |bits| UNWIND_ARM64_MODE_FRAME | bits);
+    let encoding = if cfa_register == AARCH64_FP
+        && cfa_offset == 16
+        && saved.remove(AARCH64_FP) == Some(-16)
+        && saved.remove(AARCH64_LR) == Some(-8)
+    {
+        pair_bits(&saved, -24).map_or(UNWIND_ARM64_MODE_DWARF, |bits| UNWIND_ARM64_MODE_FRAME | bits)
+    } else {
+        let frameless = cfa_register == AARCH64_SP
+            && cfa_offset % 16 == 0
+            && (0..=COMPACT_FRAMELESS_STACK_MAX_BYTES).contains(&cfa_offset)
+            && saved.get(AARCH64_FP).is_none()
+            && saved.get(AARCH64_LR).is_none();
+        if frameless && let Some(bits) = pair_bits(&saved, -8) {
+            UNWIND_ARM64_MODE_FRAMELESS | (((cfa_offset / 16) as u32) << 12) | bits
+        } else {
+            UNWIND_ARM64_MODE_DWARF
+        }
+    };
+    if encoding != UNWIND_ARM64_MODE_DWARF && frame.lsda.is_some() {
+        encoding | UNWIND_HAS_LSDA
+    } else {
+        encoding
     }
-    let frameless = cfa_register == AARCH64_SP
-        && cfa_offset % 16 == 0
-        && (0..=COMPACT_FRAMELESS_STACK_MAX_BYTES).contains(&cfa_offset)
-        && saved.get(AARCH64_FP).is_none()
-        && saved.get(AARCH64_LR).is_none();
-    if frameless && let Some(bits) = pair_bits(&saved, -8) {
-        return UNWIND_ARM64_MODE_FRAMELESS | (((cfa_offset / 16) as u32) << 12) | bits;
-    }
-    UNWIND_ARM64_MODE_DWARF
 }
 
 pub(crate) struct UnwindOverlay {
@@ -841,7 +854,8 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
             let compact = object.add_section("__LD,__compact_unwind", SectionKind::Data, 8);
             for (idx, frame) in frames.iter().enumerate() {
                 let encoding = compact_encoding(frame);
-                if encoding == UNWIND_ARM64_MODE_DWARF {
+                let is_dwarf = encoding == UNWIND_ARM64_MODE_DWARF;
+                if is_dwarf {
                     s.dwarf_idx.push(idx);
                 }
                 let size = u32::try_from(frame.size_bytes).map_err(|_| bad_frame_sink(object, frame, "function larger than 4 GiB"))?;
@@ -849,7 +863,11 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
                 entry[8..12].copy_from_slice(&size.to_le_bytes());
                 entry[12..16].copy_from_slice(&encoding.to_le_bytes());
                 let at = object.append(compact, &entry, 8);
-                let pointers = [(0, Some(frame.function)), (16, frame.personality), (24, frame.lsda)];
+                let pointers = if is_dwarf {
+                    [(0, Some(frame.function)), (16, None), (24, None)]
+                } else {
+                    [(0, Some(frame.function)), (16, frame.personality), (24, frame.lsda)]
+                };
                 for (field, symbol) in pointers {
                     if let Some(symbol) = symbol {
                         object.add_relocation(

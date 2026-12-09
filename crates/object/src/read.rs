@@ -135,6 +135,70 @@ impl Summary {
         }
         lines
     }
+
+    pub fn validate_macho_compact_unwind(&self) -> Result<(), String> {
+        if self.target.format() != Format::MachO {
+            return Ok(());
+        }
+        for (sec_idx, section) in self.sections.iter().enumerate() {
+            if section.name != "__LD,__compact_unwind" {
+                continue;
+            }
+            if section.size_bytes % 32 != 0 || section.bytes.len() as u64 != section.size_bytes {
+                return Err(format!(
+                    "__LD,__compact_unwind size {} bytes={}",
+                    section.size_bytes,
+                    section.bytes.len()
+                ));
+            }
+            let entry_count = (section.size_bytes / 32) as usize;
+            for entry_idx in 0..entry_count {
+                let base = entry_idx * 32;
+                let base_u64 = base as u64;
+                let encoding = u32::from_le_bytes([
+                    section.bytes[base + 12],
+                    section.bytes[base + 13],
+                    section.bytes[base + 14],
+                    section.bytes[base + 15],
+                ]);
+                let mode = encoding & crate::unwind::UNWIND_ARM64_MODE_MASK;
+                let has_lsda_bit = (encoding & crate::unwind::UNWIND_HAS_LSDA) != 0;
+                let has_reloc = |offset: u64| {
+                    self.relocations
+                        .iter()
+                        .any(|r| r.section == sec_idx && r.offset_bytes == offset && r.kind == RelocKind::Abs64)
+                };
+                let has_fn_reloc = has_reloc(base_u64);
+                let has_pers_reloc = has_reloc(base_u64 + 16);
+                let has_lsda_reloc = has_reloc(base_u64 + 24);
+                if !has_fn_reloc {
+                    return Err(format!("compact unwind entry {entry_idx} missing function relocation"));
+                }
+                match mode {
+                    crate::unwind::UNWIND_ARM64_MODE_DWARF => {
+                        if has_lsda_bit || has_pers_reloc || has_lsda_reloc {
+                            return Err(format!(
+                                "compact unwind entry {entry_idx} DWARF mode has unexpected LSDA/personality (encoding={encoding:#x})"
+                            ));
+                        }
+                    }
+                    crate::unwind::UNWIND_ARM64_MODE_FRAME | crate::unwind::UNWIND_ARM64_MODE_FRAMELESS => {
+                        if has_lsda_bit != has_lsda_reloc {
+                            return Err(format!(
+                                "compact unwind entry {entry_idx} UNWIND_HAS_LSDA={has_lsda_bit} mismatches lsda reloc={has_lsda_reloc} (encoding={encoding:#x})"
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "compact unwind entry {entry_idx} has unknown arm64 mode {mode:#x} (encoding={encoding:#x})"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Bytes<'a> {

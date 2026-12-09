@@ -44,18 +44,28 @@ const SECTION_COUNT_MAX: usize = 255;
 const S_REGULAR: u32 = 0x0;
 const S_ZEROFILL: u32 = 0x1;
 const S_CSTRING_LITERALS: u32 = 0x2;
+const S_4BYTE_LITERALS: u32 = 0x3;
+const S_8BYTE_LITERALS: u32 = 0x4;
+const S_LITERAL_POINTERS: u32 = 0x5;
 const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9;
 const S_MOD_TERM_FUNC_POINTERS: u32 = 0xa;
 const S_COALESCED: u32 = 0xb;
+const S_INTERPOSING: u32 = 0xd;
+const S_16BYTE_LITERALS: u32 = 0xe;
 const S_THREAD_LOCAL_REGULAR: u32 = 0x11;
 const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
 const S_THREAD_LOCAL_VARIABLES: u32 = 0x13;
+const SECTION_TYPE_MASK: u32 = 0x0000_00ff;
 const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_NO_TOC: u32 = 0x4000_0000;
 const S_ATTR_STRIP_STATIC_SYMS: u32 = 0x2000_0000;
+const S_ATTR_NO_DEAD_STRIP: u32 = 0x1000_0000;
 const S_ATTR_LIVE_SUPPORT: u32 = 0x0800_0000;
+const S_ATTR_SELF_MODIFYING_CODE: u32 = 0x0400_0000;
 const S_ATTR_DEBUG: u32 = 0x0200_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+const S_ATTR_EXT_RELOC: u32 = 0x0000_0200;
+const S_ATTR_LOC_RELOC: u32 = 0x0000_0100;
 
 const N_EXT: u8 = 0x01;
 const N_ABS: u8 = 0x02;
@@ -117,16 +127,111 @@ fn takes_addend_record(kind: RelocKind) -> bool {
     )
 }
 
-pub(crate) fn segment_section(object: &Object, name: &str, kind: SectionKind) -> Result<(String, String), ObjectError> {
-    if let Some((segment, section)) = name.split_once(',') {
+fn parse_section_type(token: &str) -> Option<u32> {
+    Some(match token {
+        "regular" => S_REGULAR,
+        "zerofill" => S_ZEROFILL,
+        "cstring_literals" => S_CSTRING_LITERALS,
+        "4byte_literals" => S_4BYTE_LITERALS,
+        "8byte_literals" => S_8BYTE_LITERALS,
+        "literal_pointers" => S_LITERAL_POINTERS,
+        "mod_init_funcs" => S_MOD_INIT_FUNC_POINTERS,
+        "mod_term_funcs" => S_MOD_TERM_FUNC_POINTERS,
+        "coalesced" => S_COALESCED,
+        "interposing" => S_INTERPOSING,
+        "16byte_literals" => S_16BYTE_LITERALS,
+        "thread_local_regular" => S_THREAD_LOCAL_REGULAR,
+        "thread_local_zerofill" => S_THREAD_LOCAL_ZEROFILL,
+        "thread_local_variables" => S_THREAD_LOCAL_VARIABLES,
+        _ => return None,
+    })
+}
+
+fn parse_section_attr(token: &str) -> Option<u32> {
+    Some(match token {
+        "pure_instructions" => S_ATTR_PURE_INSTRUCTIONS,
+        "no_toc" => S_ATTR_NO_TOC,
+        "strip_static_syms" => S_ATTR_STRIP_STATIC_SYMS,
+        "no_dead_strip" => S_ATTR_NO_DEAD_STRIP,
+        "live_support" => S_ATTR_LIVE_SUPPORT,
+        "self_modifying_code" => S_ATTR_SELF_MODIFYING_CODE,
+        "debug" => S_ATTR_DEBUG,
+        "some_instructions" => S_ATTR_SOME_INSTRUCTIONS,
+        "ext_reloc" => S_ATTR_EXT_RELOC,
+        "loc_reloc" => S_ATTR_LOC_RELOC,
+        _ => return None,
+    })
+}
+
+pub(crate) fn flags_is_zero_fill(flags: u32) -> bool {
+    matches!(flags & SECTION_TYPE_MASK, S_ZEROFILL | S_THREAD_LOCAL_ZEROFILL)
+}
+
+pub(crate) fn segment_section_flags(object: &Object, name: &str, kind: SectionKind) -> Result<(String, String, u32), ObjectError> {
+    if name.contains(',') {
+        let mut parts = name.split(',');
+        let segment = parts.next().unwrap_or("").trim();
+        let section = parts.next().unwrap_or("").trim();
         if segment.len() > 16 || section.len() > 16 || segment.is_empty() || section.is_empty() {
             return Err(ObjectError::Unsupported {
                 target: object.target,
                 what: format!("Mach-O section name {name}"),
             });
         }
-        return Ok((segment.to_string(), section.to_string()));
+        let mut explicit_type: Option<u32> = None;
+        let mut explicit_attrs = 0u32;
+        let mut saw_extra = false;
+        for part in parts {
+            saw_extra = true;
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err(ObjectError::Unsupported {
+                    target: object.target,
+                    what: format!("Mach-O section name {name}"),
+                });
+            }
+            for token in trimmed.split('+') {
+                let token = token.trim();
+                if token.is_empty() {
+                    return Err(ObjectError::Unsupported {
+                        target: object.target,
+                        what: format!("Mach-O section name {name}"),
+                    });
+                }
+                if let Some(ty) = parse_section_type(token) {
+                    if let Some(prev) = explicit_type
+                        && prev != ty
+                    {
+                        return Err(ObjectError::Unsupported {
+                            target: object.target,
+                            what: format!("Mach-O section name {name}"),
+                        });
+                    }
+                    explicit_type = Some(ty);
+                } else if let Some(attr) = parse_section_attr(token) {
+                    explicit_attrs |= attr;
+                } else {
+                    return Err(ObjectError::Unsupported {
+                        target: object.target,
+                        what: format!("Mach-O section name {name}"),
+                    });
+                }
+            }
+        }
+        let flags = if !saw_extra {
+            section_flags(kind, segment, section)
+        } else {
+            let base_type = explicit_type.unwrap_or_else(|| section_flags(kind, segment, section) & SECTION_TYPE_MASK);
+            base_type | explicit_attrs
+        };
+        return Ok((segment.to_string(), section.to_string(), flags));
     }
+    let (segment, section) = default_segment_section(object, name, kind)?;
+    let flags = section_flags(kind, &segment, &section);
+    Ok((segment, section, flags))
+}
+
+fn default_segment_section(object: &Object, name: &str, kind: SectionKind) -> Result<(String, String), ObjectError> {
     let (segment, section) = match kind {
         SectionKind::Text => ("__TEXT", "__text"),
         SectionKind::Data => ("__DATA", "__data"),
@@ -318,11 +423,16 @@ pub(crate) fn lower_thread_locals(object: &Object) -> Object {
 pub(crate) struct Merged {
     pub segment: String,
     pub section: String,
-    pub kind: SectionKind,
     pub flags: u32,
     pub align_bytes: u64,
     pub size_bytes: u64,
     pub address: u64,
+}
+
+impl Merged {
+    pub(crate) fn is_zero_fill(&self) -> bool {
+        flags_is_zero_fill(self.flags)
+    }
 }
 
 pub(crate) struct Layout {
@@ -379,16 +489,37 @@ pub(crate) fn layout(object: &Object) -> Result<Layout, ObjectError> {
     let mut piece_merged = vec![0usize; object.sections.len()];
     let mut piece_offset = vec![0u64; object.sections.len()];
     for (index, section) in object.sections.iter().enumerate() {
-        let (segment, name) = segment_section(object, &section.name, section.kind)?;
+        let (segment, name, flags) = segment_section_flags(object, &section.name, section.kind)?;
+        let sec_zero_fill = flags_is_zero_fill(flags);
+        if sec_zero_fill && (!section.relocations.is_empty() || section.bytes.iter().any(|&b| b != 0)) {
+            return Err(ObjectError::Unsupported {
+                target: object.target,
+                what: format!("zerofill section {} has non-zero bytes or relocations", section.name),
+            });
+        }
+        if section.kind.is_zero_fill() && !sec_zero_fill {
+            return Err(ObjectError::Unsupported {
+                target: object.target,
+                what: format!("zero-fill section {} has non-zerofill Mach-O type", section.name),
+            });
+        }
         let key = (segment.clone(), name.clone());
         let at = match by_name.get(&key) {
-            Some(&at) => at,
+            Some(&at) => {
+                let target = &mut merged[at];
+                if (target.flags & SECTION_TYPE_MASK) != (flags & SECTION_TYPE_MASK) {
+                    return Err(ObjectError::Unsupported {
+                        target: object.target,
+                        what: format!("section {} conflicts with Mach-O section type", section.name),
+                    });
+                }
+                target.flags |= flags & !SECTION_TYPE_MASK;
+                at
+            }
             None => {
-                let flags = section_flags(section.kind, &segment, &name);
                 merged.push(Merged {
                     segment,
                     section: name,
-                    kind: section.kind,
                     flags,
                     align_bytes: 1,
                     size_bytes: 0,
@@ -399,7 +530,7 @@ pub(crate) fn layout(object: &Object) -> Result<Layout, ObjectError> {
             }
         };
         let target = &mut merged[at];
-        if target.kind.is_zero_fill() != section.kind.is_zero_fill() {
+        if target.is_zero_fill() != sec_zero_fill {
             return Err(ObjectError::Unsupported {
                 target: object.target,
                 what: format!("section {} mixes zero fill and bytes", section.name),
@@ -418,8 +549,8 @@ pub(crate) fn layout(object: &Object) -> Result<Layout, ObjectError> {
             max: SECTION_COUNT_MAX as u64,
         });
     }
-    let mut order: Vec<usize> = (0..merged.len()).filter(|&i| !merged[i].kind.is_zero_fill()).collect();
-    order.extend((0..merged.len()).filter(|&i| merged[i].kind.is_zero_fill()));
+    let mut order: Vec<usize> = (0..merged.len()).filter(|&i| !merged[i].is_zero_fill()).collect();
+    order.extend((0..merged.len()).filter(|&i| merged[i].is_zero_fill()));
     let mut number = vec![0u8; merged.len()];
     let mut address = 0u64;
     for (position, &at) in order.iter().enumerate() {
@@ -430,7 +561,7 @@ pub(crate) fn layout(object: &Object) -> Result<Layout, ObjectError> {
     }
     let file_size = order
         .iter()
-        .filter(|&&at| !merged[at].kind.is_zero_fill())
+        .filter(|&&at| !merged[at].is_zero_fill())
         .map(|&at| merged[at].address + merged[at].size_bytes)
         .max()
         .unwrap_or(0);
@@ -571,7 +702,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
     let mut contents: Vec<Vec<u8>> = merged
         .iter()
         .map(|m| {
-            if m.kind.is_zero_fill() {
+            if m.is_zero_fill() {
                 Vec::new()
             } else {
                 vec![0u8; m.size_bytes as usize]
@@ -582,7 +713,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
     for (index, section) in object.sections.iter().enumerate() {
         let at = piece_merged[index];
         let base = piece_offset[index];
-        if !section.kind.is_zero_fill() {
+        if !merged[at].is_zero_fill() {
             contents[at][base as usize..base as usize + section.bytes.len()].copy_from_slice(&section.bytes);
         }
         for relocation in &section.relocations {
@@ -715,11 +846,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         out.name16(&m.segment);
         out.u64(m.address);
         out.u64(m.size_bytes);
-        out.u32(if m.kind.is_zero_fill() {
-            0
-        } else {
-            (data_start + m.address) as u32
-        });
+        out.u32(if m.is_zero_fill() { 0 } else { (data_start + m.address) as u32 });
         out.u32(m.align_bytes.trailing_zeros());
         out.u32(relocation_offset[at] as u32);
         out.u32(records[at].len() as u32);
@@ -757,7 +884,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
     assert_eq!(out.len(), data_start);
 
     for &at in &order {
-        if merged[at].kind.is_zero_fill() {
+        if merged[at].is_zero_fill() {
             continue;
         }
         out.bytes.resize((data_start + merged[at].address) as usize, 0);

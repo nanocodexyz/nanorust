@@ -16,7 +16,7 @@ use std::time::Instant;
 pub use nanorust_object::RelocKind as ObjectRelocKind;
 pub use nanorust_object::Target;
 
-pub const FUNCTION_ALIGN_BYTES_MAX: u64 = 4096;
+pub const FUNCTION_ALIGN_BYTES_MAX: u64 = nanorust_object::SECTION_ALIGN_MAX_BYTES;
 pub const EXTRA_SECTION_ALIGN_BYTES: u64 = 8;
 pub const CODEGEN_CHUNK_FUNCTIONS: usize = 8;
 const OBJECT_RESERVE_SLACK: usize = 16;
@@ -2024,19 +2024,28 @@ fn write_object_with_scratch(
                 continue;
             }
             if scratch.icf.func_stub[index] != ICF_EMPTY {
+                let align = compiled.slice()[index]
+                    .as_ref()
+                    .map_or(stub_align, |code| stub_align.max(code.align));
+                if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
+                    return Err(BackendError::BadCode {
+                        symbol: function.name.clone(),
+                        what: format!("alignment {align}"),
+                    });
+                }
                 let code_len = stub_bytes.len() as u64;
                 any_relocs = true;
                 total_relocs += 1;
                 let section = match text_section {
                     Some(id) => id,
                     None => {
-                        let id = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, stub_align);
+                        let id = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, align);
                         text_section = Some(id);
                         id
                     }
                 };
-                max_align = max_align.max(stub_align);
-                let offset = align_up_u64(cursor, stub_align);
+                max_align = max_align.max(align);
+                let offset = align_up_u64(cursor, align);
                 cursor = offset + code_len;
                 let symbol = object.define(
                     &function.name,
@@ -2094,6 +2103,12 @@ fn write_object_with_scratch(
                 continue;
             };
             let align = code.align;
+            if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
+                return Err(BackendError::BadCode {
+                    symbol: function.name.clone(),
+                    what: format!("alignment {align}"),
+                });
+            }
             let code_len = code.code.len() as u64;
             if !code.cfi.is_empty() {
                 any_cfi = true;
@@ -2183,10 +2198,19 @@ fn write_object_with_scratch(
                 continue;
             }
             if scratch.icf.func_stub[index] != ICF_EMPTY {
+                let align = compiled.slice()[index]
+                    .as_ref()
+                    .map_or(stub_align, |code| stub_align.max(code.align));
+                if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
+                    return Err(BackendError::BadCode {
+                        symbol: function.name.clone(),
+                        what: format!("alignment {align}"),
+                    });
+                }
                 let code_len = stub_bytes.len() as u64;
                 any_relocs = true;
-                let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, stub_align);
-                let offset = object.append(section, stub_bytes, stub_align);
+                let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, align);
+                let offset = object.append(section, stub_bytes, align);
                 let symbol = object.define(
                     &function.name,
                     binding(function.linkage),
@@ -2230,6 +2254,12 @@ fn write_object_with_scratch(
                 continue;
             };
             let align = code.align;
+            if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
+                return Err(BackendError::BadCode {
+                    symbol: function.name.clone(),
+                    what: format!("alignment {align}"),
+                });
+            }
             let code_len = code.code.len() as u64;
             if !code.cfi.is_empty() {
                 any_cfi = true;
