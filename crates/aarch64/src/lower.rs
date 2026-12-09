@@ -279,7 +279,7 @@ pub struct Lower<'a> {
 impl<'a> Lower<'a> {
     #[inline(always)]
     pub fn resolve(&self, val: Value) -> Value {
-        if self.has_aliases { self.resolve(val) } else { val }
+        if self.has_aliases { self.body.resolve(val) } else { val }
     }
 
     #[inline(always)]
@@ -495,11 +495,23 @@ impl<'a> Lower<'a> {
                     op: op @ (nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub),
                     ..
                 }) = lower.defining(addr)
-                    && ((planted_shared_add && *op == nanorust_ir::BinaryOp::Iadd)
-                        || (lower.use_count(addr) == 1 && lower.offset_fold(addr, i64::from(offset)).is_some()))
-                    && let ValueDef::Result(add, 0) = body.values[(if has_aliases { body.resolve(addr) } else { addr }).index()].def
                 {
-                    lower.absorbed[add.index()] = true;
+                    let fold = if lower.use_count(addr) == 1 {
+                        lower.offset_fold(addr, i64::from(offset))
+                    } else {
+                        None
+                    };
+                    if ((planted_shared_add && *op == nanorust_ir::BinaryOp::Iadd) || fold.is_some())
+                        && let ValueDef::Result(add, 0) = body.values[(if has_aliases { body.resolve(addr) } else { addr }).index()].def
+                    {
+                        lower.absorbed[add.index()] = true;
+                        if let Some(OffsetFold::Base { base, .. }) = fold {
+                            let resolved = if has_aliases { body.resolve(base) } else { base };
+                            if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
+                                pinned[def.index()] = true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2574,6 +2586,14 @@ impl<'a> Lower<'a> {
         }
     }
 
+    pub fn has_fused_value(&self, value: Value) -> bool {
+        let resolved = self.resolve(value);
+        match self.body.values[resolved.index()].def {
+            ValueDef::Result(inst, 0) => self.has_fused[inst.index()],
+            _ => false,
+        }
+    }
+
     fn extend_index_i32(&self, val: Value) -> Option<(Value, IndexExtend, IrInst)> {
         let resolved = self.resolve(val);
         let ValueDef::Result(prod, 0) = self.body.values[resolved.index()].def else {
@@ -2759,6 +2779,9 @@ impl<'a> Lower<'a> {
     }
 
     fn offset_fold(&self, addr: Value, offset: i64) -> Option<OffsetFold> {
+        if self.has_fused_value(addr) {
+            return None;
+        }
         let (base_val, imm) = match self.defining(addr).copied()? {
             InstData::Binary {
                 op: nanorust_ir::BinaryOp::Iadd,
@@ -2790,7 +2813,7 @@ impl<'a> Lower<'a> {
                 offset: total,
             });
         }
-        if self.use_count(addr) != 1 || self.is_remat(base_val) {
+        if self.use_count(addr) != 1 || self.is_remat(base_val) || self.is_absorbed_value(base_val) {
             return None;
         }
         Some(OffsetFold::Base {

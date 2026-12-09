@@ -573,7 +573,7 @@ impl Lower<'_> {
     }
 
     fn defer_compare(&mut self, inst: IrInst) -> bool {
-        let result = self.body.inst_results(inst)[0];
+        let result = self.resolve(self.body.inst_results(inst)[0]);
         if self.use_count(result) != 1 {
             return false;
         }
@@ -592,8 +592,7 @@ impl Lower<'_> {
             if let Some(consumer) = consumer
                 && self.resolve(consumer) == result
             {
-                let resolved = self.resolve(result);
-                self.deferred[resolved.index()] = true;
+                self.deferred[result.index()] = true;
                 return true;
             }
         }
@@ -601,7 +600,7 @@ impl Lower<'_> {
     }
 
     fn overflow_fuses(&self, inst: IrInst) -> bool {
-        let flag = self.body.inst_results(inst)[1];
+        let flag = self.resolve(self.body.inst_results(inst)[1]);
         if self.use_count(flag) != 1 {
             return false;
         }
@@ -889,16 +888,17 @@ impl Lower<'_> {
                                 None
                             };
                             if let Some(other) = other {
-                                if let Some(InstData::Binary {
-                                    op: BinaryOp::Band,
-                                    args: bargs,
-                                }) = self.defining(other).copied()
+                                if !self.has_fused_value(other)
+                                    && let Some(InstData::Binary {
+                                        op: BinaryOp::Band,
+                                        args: bargs,
+                                    }) = self.defining(other).copied()
                                     && self.value_type(bargs[0]) == cmp_ty
                                 {
                                     let bit_src = [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, c)| {
                                         let imm = self.const_of(c)?;
                                         let mask = (imm & zero_mask) as u64;
-                                        if mask.is_power_of_two() && mask.trailing_zeros() < cmp_ty.bits() {
+                                        if mask.is_power_of_two() && mask.trailing_zeros() < cmp_ty.bits() && !self.is_absorbed_value(v) {
                                             Some((v, mask.trailing_zeros() as u8))
                                         } else {
                                             None
@@ -942,6 +942,9 @@ impl Lower<'_> {
                                 if !mask.is_power_of_two() || mask.trailing_zeros() >= cmp_ty.bits() {
                                     return None;
                                 }
+                                if self.has_fused_value(val) {
+                                    return None;
+                                }
                                 let InstData::Binary {
                                     op: BinaryOp::Band,
                                     args: bargs,
@@ -954,7 +957,7 @@ impl Lower<'_> {
                                 }
                                 [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, bc)| {
                                     let bimm = self.const_of(bc)?;
-                                    if (bimm & zero_mask) as u64 == mask {
+                                    if (bimm & zero_mask) as u64 == mask && !self.is_absorbed_value(v) {
                                         Some((v, mask.trailing_zeros() as u8))
                                     } else {
                                         None
