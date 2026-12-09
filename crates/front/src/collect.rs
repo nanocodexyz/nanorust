@@ -709,9 +709,16 @@ pub fn collect(
                 N::ItemMod => Some(T::KwMod),
                 _ => None,
             };
-            let name = keyword
-                .and_then(|keyword| src.keyword_ident(node, keyword))
-                .map(|token| src.ident(token).to_string());
+            let is_anon_const = kind == N::ItemConst
+                && (src.lo(node)..src.hi(node))
+                    .any(|t| src.tok(t) == T::KwConst && t + 1 < src.hi(node) && src.tok(t + 1) == T::KwUnderscore);
+            let name = if is_anon_const {
+                None
+            } else {
+                keyword
+                    .and_then(|keyword| src.keyword_ident(node, keyword))
+                    .map(|token| src.ident(token).to_string())
+            };
             (kind, name, items.files[file as usize].path.clone())
         };
         if cfg_off(&items.files[file as usize].src(), items.cfg.as_deref(), node) {
@@ -1767,8 +1774,9 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         }
         if pass == 0 {
             for (def, file) in &pending {
-                if matches!(world.kind(*def), DefKind::AssocFn | DefKind::Impl) {
+                if matches!(world.kind(*def), DefKind::Fn | DefKind::AssocFn | DefKind::Impl | DefKind::Trait) {
                     world.bounds.remove(def);
+                    world.proj_bounds.remove(def);
                     let _ = collect_bounds(world, items, *def, *file);
                 }
             }
@@ -3806,7 +3814,7 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
             return Ok(());
         };
         let Some((trait_def, last_seg)) = resolve_bound_trait(world, &cx, &src, path) else {
-            return unsupported("unresolved bound", bound);
+            return Ok(());
         };
         let args = lower_trait_bound_args(world, &cx, &src, last_seg, ty, trait_def, &mut found_proj)?;
         found.push((ty, trait_def, args));

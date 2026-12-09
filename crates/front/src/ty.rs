@@ -155,6 +155,7 @@ const FLAG_INFER: u8 = 2;
 const FLAG_ALIAS: u8 = 4;
 const FLAG_OPAQUE: u8 = 8;
 const FLAG_ERROR: u8 = 16;
+const FLAG_DYN: u8 = 32;
 
 pub struct Tys {
     pub kind: Vec<K>,
@@ -306,6 +307,7 @@ impl Tys {
             }
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags[a as usize],
             K::ArrayConst => self.flags[a as usize] | self.flags[b as usize],
+            K::Dyn => FLAG_DYN,
             _ => 0,
         };
         for arg in args {
@@ -436,6 +438,22 @@ impl Tys {
     #[inline]
     pub fn has_infer_or_error(&self, ty: Ty) -> bool {
         self.flags[ty.0 as usize] & (FLAG_INFER | FLAG_ERROR) != 0
+    }
+
+    #[inline]
+    pub fn has_dyn(&self, ty: Ty) -> bool {
+        self.flags[ty.0 as usize] & FLAG_DYN != 0
+    }
+
+    #[inline]
+    pub fn flags_of(&self, ty: Ty) -> u8 {
+        self.flags[ty.0 as usize]
+    }
+
+    pub fn dyn_ty(&mut self, dyn_id: u32, extra_flags: u8) -> Ty {
+        let ty = self.intern(K::Dyn, dyn_id, 0, &[]);
+        self.flags[ty.0 as usize] |= extra_flags | FLAG_DYN;
+        ty
     }
 
     pub fn subst(&mut self, ty: Ty, args: &[Ty]) -> Ty {

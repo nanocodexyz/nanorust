@@ -1095,7 +1095,100 @@ impl World {
             self.ext.dyn_index.insert(hash, next);
             next
         };
-        self.tys.intern(K::Dyn, dyn_id, 0, &[])
+        let mut extra = 0u8;
+        for (_, _, pargs, term) in &self.ext.dyn_preds[dyn_id as usize] {
+            for &a in pargs {
+                extra |= self.tys.flags_of(a);
+            }
+            if let Some(tty) = *term {
+                extra |= self.tys.flags_of(tty);
+            }
+        }
+        self.tys.dyn_ty(dyn_id, extra)
+    }
+
+    pub fn subst_ty(&mut self, ty: Ty, args: &[Ty]) -> Ty {
+        if args.is_empty() || !self.tys.has_param(ty) {
+            return ty;
+        }
+        if !self.tys.has_dyn(ty) {
+            return self.tys.subst(ty, args);
+        }
+        let kind = self.tys.kind(ty);
+        match kind {
+            K::Param => {
+                let index = self.tys.a(ty) as usize;
+                if index < args.len() { args[index] } else { ty }
+            }
+            K::Dyn => {
+                let dyn_id = self.tys.a(ty) as usize;
+                let preds = self.ext.dyn_preds[dyn_id].clone();
+                let mut changed = false;
+                let mut new_preds = Vec::with_capacity(preds.len());
+                for (pkind, pdef_hash, pargs, term) in preds {
+                    let mut new_pargs = Vec::with_capacity(pargs.len());
+                    for a in pargs {
+                        let na = self.subst_ty(a, args);
+                        if na != a {
+                            changed = true;
+                        }
+                        new_pargs.push(na);
+                    }
+                    let new_term = term.map(|t| {
+                        let nt = self.subst_ty(t, args);
+                        if nt != t {
+                            changed = true;
+                        }
+                        nt
+                    });
+                    new_preds.push((pkind, pdef_hash, new_pargs, new_term));
+                }
+                if !changed {
+                    return ty;
+                }
+                self.intern_dyn(new_preds)
+            }
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
+                let old_inner = self.tys.inner(ty);
+                let inner = self.subst_ty(old_inner, args);
+                if inner == old_inner {
+                    return ty;
+                }
+                let b = self.tys.b(ty);
+                self.tys.intern(kind, inner.0, b, &[])
+            }
+            K::ArrayConst => {
+                let old_inner = self.tys.inner(ty);
+                let old_len = Ty(self.tys.b(ty));
+                let inner = self.subst_ty(old_inner, args);
+                let len = self.subst_ty(old_len, args);
+                if inner == old_inner && len == old_len {
+                    return ty;
+                }
+                self.tys.array_const(inner, len)
+            }
+            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure | K::Alias => {
+                let old_args = self.tys.args_of(ty).to_vec();
+                if old_args.is_empty() {
+                    return ty;
+                }
+                let mut new_args = Vec::with_capacity(old_args.len());
+                let mut changed = false;
+                for a in old_args {
+                    let na = self.subst_ty(a, args);
+                    if na != a {
+                        changed = true;
+                    }
+                    new_args.push(na);
+                }
+                if !changed {
+                    return ty;
+                }
+                let (a, b) = (self.tys.a(ty), self.tys.b(ty));
+                self.tys.intern(kind, a, b, &new_args)
+            }
+            _ => ty,
+        }
     }
 
     pub fn dyn_principal_trait(&mut self, dyn_id: u32) -> Option<(u32, Vec<Ty>)> {
@@ -1162,16 +1255,69 @@ impl World {
         Some((ck, inputs, output.unwrap_or(Tys::UNIT)))
     }
 
-    pub fn trait_vtable_methods(&mut self, trait_def: u32) -> Vec<u32> {
-        let mut methods: Vec<u32> = Vec::new();
-        for item in 0..self.def_kind.len() as u32 {
-            if self.def_parent[item as usize] == trait_def && self.kind(item) == DefKind::AssocFn && self.def_has_self[item as usize] {
-                methods.push(item);
+    fn ext_method_vtable_dispatchable(&mut self, rec_id: u16, method_row: u32) -> bool {
+        let rec = self.ext.recs[rec_id as usize];
+        let generics = rec.def_generics(method_row);
+        if generics == NONE {
+            return true;
+        }
+        for at in rec.csr(S::GenParamStart, generics as usize) {
+            if rec.u8(S::ParamKind, at) != schema::PARAM_LIFETIME {
+                return false;
             }
         }
-        if !methods.is_empty() {
-            return methods;
+        let sized_hash = self.ext.lang.get("sized").copied();
+        if let Some(sh) = sized_hash {
+            let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+            for pid in preds {
+                let pid = pid as usize;
+                if rec.u8(S::PredKind, pid) != schema::Pred::Trait as u8 {
+                    continue;
+                }
+                if rec.u32(S::PredTerm, pid) != schema::POLARITY_POSITIVE {
+                    continue;
+                }
+                let pdef_row = rec.u32(S::PredDef, pid);
+                if rec.def_hash(pdef_row) != sh {
+                    continue;
+                }
+                let plist = rec.u32(S::PredList, pid);
+                if let Some(pargs) = self.rec_args(rec_id, plist)
+                    && pargs.first().copied() == Some(self.tys.param(0))
+                {
+                    return false;
+                }
+            }
         }
+        true
+    }
+
+    pub fn trait_assoc_def(&mut self, trait_def: u32, name: &str) -> Option<u32> {
+        let sym = self.syms.intern(name);
+        if let Some(&def) = self.trait_items.get(&(trait_def, sym)) {
+            return Some(def);
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let trait_row = rec.def_extra(row);
+        if trait_row == NONE || (trait_row as usize) >= rec.rows(S::TraitDef) {
+            return None;
+        }
+        let mut found_hash = None;
+        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)) {
+            let assoc = assoc as usize;
+            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_TYPE && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                found_hash = Some(rec.def_hash(rec.u32(S::AssocDef, assoc)));
+                break;
+            }
+        }
+        let def = self.def_for_hash(found_hash?)?;
+        self.trait_items.insert((trait_def, sym), def);
+        Some(def)
+    }
+
+    pub fn trait_vtable_methods(&mut self, trait_def: u32) -> Vec<u32> {
+        let mut methods: Vec<u32> = Vec::new();
         if let Some(&(rec_id, row)) = self.ext.def_src.get(&trait_def) {
             let rec = self.ext.recs[rec_id as usize];
             let trait_row = rec.def_extra(row);
@@ -1186,7 +1332,11 @@ impl World {
                     if flags & schema::ASSOC_HAS_SELF == 0 {
                         continue;
                     }
-                    let hash = rec.def_hash(rec.u32(S::AssocDef, assoc));
+                    let assoc_def_row = rec.u32(S::AssocDef, assoc);
+                    if !self.ext_method_vtable_dispatchable(rec_id, assoc_def_row) {
+                        continue;
+                    }
+                    let hash = rec.def_hash(assoc_def_row);
                     if let Some(def) = self.def_for_hash(hash)
                         && self.kind(def) == DefKind::AssocFn
                     {
@@ -1194,6 +1344,25 @@ impl World {
                         methods.push(def);
                     }
                 }
+            }
+            return methods;
+        }
+        let trait_params = self.def_params[trait_def as usize];
+        let sized_def = self.lang_def("sized");
+        for item in 0..self.def_kind.len() as u32 {
+            if self.def_parent[item as usize] == trait_def && self.kind(item) == DefKind::AssocFn && self.def_has_self[item as usize] {
+                if self.def_params[item as usize] > trait_params {
+                    continue;
+                }
+                if let Some(sd) = sized_def
+                    && self
+                        .bounds
+                        .get(&item)
+                        .is_some_and(|b| b.iter().any(|(bty, td, _)| *bty == self.tys.param(0) && *td == sd))
+                {
+                    continue;
+                }
+                methods.push(item);
             }
         }
         methods
@@ -1921,7 +2090,12 @@ impl World {
                 }
                 let rebuilt = if changed { self.tys.intern(kind, a, b, norm_args) } else { ty };
                 if kind == K::Alias && !self.tys.has_param(rebuilt) {
-                    return self.normalize_assoc(a, norm_args).unwrap_or(rebuilt);
+                    if let Some(norm) = self.normalize_assoc(a, norm_args)
+                        && norm != rebuilt
+                    {
+                        return self.normalize_deep(norm);
+                    }
+                    return rebuilt;
                 }
                 rebuilt
             }
@@ -1979,6 +2153,9 @@ impl World {
     }
 
     fn normalize_with_uncached(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
+        if self.tys.kind(ty).is_infer() {
+            return None;
+        }
         if self.tys.kind(ty) == K::Adt {
             let def = self.tys.a(ty);
             if self.kind(def) == DefKind::Opaque {
@@ -2507,6 +2684,8 @@ impl World {
         if args.len() < trait_count {
             return None;
         }
+        let norm_args: Vec<Ty> = args.iter().map(|&a| self.normalize_deep(a)).collect();
+        let args = &norm_args;
         let self_ty = args[0];
         let trait_args = &args[..trait_count];
         let own = &args[trait_count..];
