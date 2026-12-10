@@ -1,6 +1,6 @@
 use nanorust_ir::{
     AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, Callee, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC,
-    Lanes, Linkage, MemFlags, Module, OverflowOp, ParamKind, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp,
+    Kernel, Lanes, Linkage, MemFlags, Module, OverflowOp, ParamKind, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp,
     VectorShiftOp, Visibility, X86Op,
 };
 use nanorust_sim_core::Prng;
@@ -8,6 +8,10 @@ use nanorust_sim_core::Prng;
 pub const FUNCTIONS_MAX: u64 = 5;
 pub const ARM_SEED_SALT: u64 = 0x6172_6d6f_7073_0001;
 pub const ARM_PER_MILLE: u64 = 500;
+pub const KERNEL_SEED_SALT: u64 = 0x6b65_726e_656c_0001;
+pub const KERNEL_MODULE_PER_MILLE: u64 = 250;
+pub const KERNEL_PER_MILLE: u64 = 40;
+pub const KERNEL_CONSTANT_PER_MILLE: u64 = 500;
 pub const PARAMS_MAX: u64 = 9;
 pub const DATAS_MAX: u64 = 2;
 pub const DATA_BYTES: u32 = 64;
@@ -86,6 +90,8 @@ struct FunctionGen<'a> {
     scalars: Vec<Type>,
     prng: &'a mut Prng,
     arm_prng: &'a mut Prng,
+    kernel_prng: &'a mut Prng,
+    kernels: bool,
     pool: Vec<Value>,
     slots: Vec<StackSlot>,
     callees: &'a [(FuncId, Signature, u64, SigId)],
@@ -102,6 +108,8 @@ struct FunctionGen<'a> {
 pub fn generate(seed: u64) -> Generated {
     let mut prng = Prng::new(seed);
     let mut arm_prng = Prng::new(seed ^ ARM_SEED_SALT);
+    let mut kernel_prng = Prng::new(seed ^ KERNEL_SEED_SALT);
+    let kernels = kernel_prng.chance(KERNEL_MODULE_PER_MILLE);
     let features = Features {
         wide: prng.chance(500),
         floats: prng.chance(700),
@@ -181,6 +189,8 @@ pub fn generate(seed: u64) -> Generated {
             scalars: scalars.clone(),
             prng: &mut prng,
             arm_prng: &mut arm_prng,
+            kernel_prng: &mut kernel_prng,
+            kernels,
             pool,
             slots: Vec::new(),
             callees: &declared,
@@ -676,6 +686,10 @@ impl FunctionGen<'_> {
 
     fn inst(&mut self, builder: &mut FunctionBuilder) {
         self.cost += self.multiplier;
+        if self.kernels && self.kernel_prng.chance(KERNEL_PER_MILLE) {
+            self.kernel(builder);
+            return;
+        }
         let ty = self.scalar();
         let memory = if self.region_count() == 0 { 0 } else { 3 };
         let atomics = if self.features.atomics { memory } else { 0 };
@@ -825,6 +839,24 @@ impl FunctionGen<'_> {
             _ => self.constant(builder, ty),
         };
         self.pool.push(made);
+    }
+
+    fn kernel(&mut self, builder: &mut FunctionBuilder) {
+        let kernel = *self.kernel_prng.pick(Kernel::ALL);
+        let info = kernel.info();
+        let mut operands = Vec::with_capacity(info.operands.len());
+        for ty in info.operands {
+            let candidates = self.of_type(builder, *ty);
+            let operand = if candidates.is_empty() || self.kernel_prng.chance(KERNEL_CONSTANT_PER_MILLE) {
+                let bits = scalar_bits(self.kernel_prng, *ty);
+                builder.iconst(*ty, bits)
+            } else {
+                candidates[self.kernel_prng.index(candidates.len())]
+            };
+            operands.push(operand);
+        }
+        let results = builder.kernel(kernel, &operands);
+        self.pool.extend(results);
     }
 
     fn escape(&mut self, builder: &mut FunctionBuilder, ty: Type) -> Option<Value> {

@@ -74,6 +74,7 @@ pub enum Canary {
     Aarch64AbsorbsSharedAdd,
     Aarch64CarryBorrowNotInverted,
     Aarch64CarryKeptAcrossClobber,
+    Aarch64KernelCarryDropped,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -302,6 +303,7 @@ impl Canary {
         Canary::Aarch64AbsorbsSharedAdd,
         Canary::Aarch64CarryBorrowNotInverted,
         Canary::Aarch64CarryKeptAcrossClobber,
+        Canary::Aarch64KernelCarryDropped,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -510,6 +512,7 @@ impl Canary {
             Canary::Aarch64AbsorbsSharedAdd => "aarch64-absorbs-shared-add",
             Canary::Aarch64CarryBorrowNotInverted => "aarch64-carry-borrow-not-inverted",
             Canary::Aarch64CarryKeptAcrossClobber => "aarch64-carry-kept-across-clobber",
+            Canary::Aarch64KernelCarryDropped => "aarch64-kernel-carry-dropped",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -745,6 +748,7 @@ impl Canary {
             | Canary::Aarch64AbsorbsSharedAdd
             | Canary::Aarch64CarryBorrowNotInverted
             | Canary::Aarch64CarryKeptAcrossClobber
+            | Canary::Aarch64KernelCarryDropped
             | Canary::RegallocEdgeMoveCycle
             | Canary::RegallocRematLiveRangeSplit
             | Canary::AllocatorReloadKeepsClobbered => Check::Native,

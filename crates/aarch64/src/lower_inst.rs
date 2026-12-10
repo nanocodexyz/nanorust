@@ -8,8 +8,8 @@ use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, use_, v, x};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{
-    AbiParam, AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, Inst as IrInst, InstData, IntCC, OverflowOp, RmwOp, SymbolRef, Type,
-    UnaryOp, Value,
+    AbiParam, AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, Inst as IrInst, InstData, IntCC, Kernel, OverflowOp, RmwOp, SymbolRef,
+    Type, UnaryOp, Value,
 };
 
 fn int_cond(cond: IntCC) -> Cond {
@@ -1228,7 +1228,11 @@ impl Lower<'_> {
                 let args = body.list(args);
                 self.lower_x86(inst, op, args)
             }
-            InstData::Kernel { kernel, .. } => unsupported(format!("kernel {kernel} on aarch64")),
+            InstData::Kernel { kernel, args } => {
+                let body = self.body;
+                let args = body.list(args);
+                self.lower_kernel(inst, kernel, args)
+            }
             InstData::Invoke {
                 callee,
                 args,
@@ -4050,6 +4054,36 @@ impl Lower<'_> {
             self.mem(chunk_ops(width).1, pattern, address);
         }
         Ok(())
+    }
+
+    fn lower_kernel(&mut self, inst: IrInst, kernel: Kernel, args: &[Value]) -> Lowered<()> {
+        let info = kernel.info();
+        assert_eq!(args.len(), info.operands.len(), "kernel {kernel} operand count");
+        match kernel {
+            Kernel::U256Add => {
+                let limbs = info.results.len();
+                let mut operands = Vec::with_capacity(args.len());
+                for arg in args {
+                    operands.push(self.get_one(*arg)?);
+                }
+                let mut results = Vec::with_capacity(limbs);
+                for index in 0..limbs {
+                    results.push(self.result(inst, index).one());
+                }
+                let (a, b) = operands.split_at(limbs);
+                let last = limbs - 1;
+                self.add3(AddOp::Add, true, Size::X, results[0], a[0], b[0]);
+                for index in 1..last {
+                    self.carry3(AddOp::Add, true, results[index], a[index], b[index]);
+                }
+                if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelCarryDropped) {
+                    self.add3(AddOp::Add, false, Size::X, results[last], a[last], b[last]);
+                } else {
+                    self.carry3(AddOp::Add, false, results[last], a[last], b[last]);
+                }
+                Ok(())
+            }
+        }
     }
 }
 
