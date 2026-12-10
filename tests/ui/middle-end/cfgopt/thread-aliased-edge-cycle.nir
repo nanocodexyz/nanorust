@@ -1,0 +1,27 @@
+; RUN: %nanorust-ir opt --pass cfg "%s" > "%t.cfg.nir"
+; RUN: %FileCheck "%s" --input-file="%t.cfg.nir"
+; RUN: %nanorust-ir opt --pass thread "%s" > "%t.thread.nir"
+; RUN: %FileCheck "%s" --input-file="%t.thread.nir"
+; RUN: %nanorust-ir opt "%s" > "%t.opt.nir"
+; RUN: %FileCheck "%s" --check-prefix=OPT --input-file="%t.opt.nir"
+
+; CHECK-LABEL: func f0 "thread_cycle"
+; CHECK: return
+; OPT-LABEL: func f0 "thread_cycle"
+; OPT: bnot.i64
+; OPT: return
+func f0 "thread_cycle" export default c (i64, i64, i8) -> (i64) {
+block0(v0: i64, v1: i64, v2: i8):
+    v3 = iconst.i32 1
+    jump block1(v0, v1, v3)
+block1(v4: i64, v5: i64, v6: i32):
+    v7 = bnot.i64 v4
+    v8 = icmp eq v6, v3
+    brif v8, block3(v5, v7), block2(v5, v5)
+block2(v9: i64, v10: i64):
+    jump block1(v9, v10, v3)
+block3(v11: i64, v12: i64):
+    brif v2, block4(v12), block2(v11, v12)
+block4(v13: i64):
+    return v13
+}

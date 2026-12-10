@@ -1747,6 +1747,18 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
     {
         decisions.retain(|decision| decision.block == first);
     }
+    let mut mutated_calls = vec![false; body.block_calls.len()];
+    let mut read_targets = vec![false; body.block_calls.len()];
+    decisions.retain(|decision| {
+        let call = decision.call.index();
+        let target = decision.target.index();
+        if call == target || mutated_calls[call] || mutated_calls[target] || read_targets[call] {
+            return false;
+        }
+        mutated_calls[call] = true;
+        read_targets[target] = true;
+        true
+    });
     let changed = !decisions.is_empty();
     let mut demoted: Vec<(Block, Vec<(Value, StackSlot)>)> = Vec::new();
     for decision in &decisions {

@@ -1178,8 +1178,24 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
             .filter(|scc| pending[*scc as usize].load(Ordering::Relaxed) == 0)
             .collect(),
     );
+    struct PanicGuard<'a> {
+        ready: &'a std::sync::Mutex<Vec<u32>>,
+        wake: &'a std::sync::Condvar,
+        poisoned: &'a std::sync::atomic::AtomicBool,
+        armed: bool,
+    }
+    impl Drop for PanicGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.poisoned.store(true, Ordering::Release);
+                let _queue = self.ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.wake.notify_all();
+            }
+        }
+    }
     let wake = std::sync::Condvar::new();
     let remaining = AtomicUsize::new(scc_count);
+    let poisoned = std::sync::atomic::AtomicBool::new(false);
     {
         let shared: &Module = module;
         let source = Finished {
@@ -1187,75 +1203,87 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
             devirt: &devirt_flags,
         };
         let graph_ref = &graph;
-        let run = || loop {
-            let scc = {
-                let mut queue = ready.lock().expect("ready queue");
-                loop {
-                    if let Some(scc) = queue.pop() {
-                        break Some(scc);
-                    }
-                    if remaining.load(Ordering::Acquire) == 0 {
-                        break None;
-                    }
-                    queue = wake.wait(queue).expect("ready queue");
-                }
+        let run = || {
+            let mut guard = PanicGuard {
+                ready: &ready,
+                wake: &wake,
+                poisoned: &poisoned,
+                armed: true,
             };
-            let Some(scc) = scc else {
-                wake.notify_all();
-                return;
-            };
-            let mut members = std::mem::take(&mut *tasks[scc as usize].lock().expect("each task has one owner"));
-            let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
-            if members.len() > 1 && members.len() <= INLINE_SCC_MEMBERS_MAX {
-                for (func, body) in &members {
-                    if let Some(body) = body
-                        && signature_inlinable(shared, *func)
-                    {
-                        let c = cost(body);
-                        if c <= INLINE_SCC_LOOP_COST_MAX {
-                            scc_snap.insert(*func, (body.clone(), c));
+            loop {
+                let scc = {
+                    let mut queue = ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if poisoned.load(Ordering::Acquire) {
+                            break None;
+                        }
+                        if let Some(scc) = queue.pop() {
+                            break Some(scc);
+                        }
+                        if remaining.load(Ordering::Acquire) == 0 {
+                            break None;
+                        }
+                        queue = wake.wait(queue).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                };
+                let Some(scc) = scc else {
+                    guard.armed = false;
+                    wake.notify_all();
+                    return;
+                };
+                let mut members = std::mem::take(&mut *tasks[scc as usize].lock().expect("each task has one owner"));
+                let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
+                if members.len() > 1 && members.len() <= INLINE_SCC_MEMBERS_MAX {
+                    for (func, body) in &members {
+                        if let Some(body) = body
+                            && signature_inlinable(shared, *func)
+                        {
+                            let c = cost(body);
+                            if c <= INLINE_SCC_LOOP_COST_MAX {
+                                scc_snap.insert(*func, (body.clone(), c));
+                            }
                         }
                     }
                 }
-            }
-            let wrapped = WithScc {
-                base: &source,
-                scc: &scc_snap,
-            };
-            for (func, body) in members.iter_mut() {
-                let Some(body) = body else {
-                    continue;
+                let wrapped = WithScc {
+                    base: &source,
+                    scc: &scc_snap,
                 };
-                let (_, inlined_devirt) = inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind);
-                let ind_before = indirect_calls(body);
-                early(shared, *func, body, &nounwind);
-                if inlined_devirt || (ind_before > 0 && indirect_calls(body) < ind_before) {
-                    devirt_flags[func.index()].store(true, Ordering::Release);
-                }
-            }
-            for (func, body) in members {
-                if let Some(body) = body {
-                    let body_cost = if nanorust_sim_core::armed(nanorust_sim_core::Canary::OptParallelStaleCost) {
-                        0
-                    } else {
-                        cost(&body)
+                for (func, body) in members.iter_mut() {
+                    let Some(body) = body else {
+                        continue;
                     };
-                    assert!(done[func.index()].set((body, body_cost)).is_ok(), "each function finishes once");
+                    let (_, inlined_devirt) = inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind);
+                    let ind_before = indirect_calls(body);
+                    early(shared, *func, body, &nounwind);
+                    if inlined_devirt || (ind_before > 0 && indirect_calls(body) < ind_before) {
+                        devirt_flags[func.index()].store(true, Ordering::Release);
+                    }
                 }
-            }
-            let mut newly = Vec::new();
-            for dependent in &dependents[scc as usize] {
-                if pending[*dependent as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    newly.push(*dependent);
+                for (func, body) in members {
+                    if let Some(body) = body {
+                        let body_cost = if nanorust_sim_core::armed(nanorust_sim_core::Canary::OptParallelStaleCost) {
+                            0
+                        } else {
+                            cost(&body)
+                        };
+                        assert!(done[func.index()].set((body, body_cost)).is_ok(), "each function finishes once");
+                    }
                 }
+                let mut newly = Vec::new();
+                for dependent in &dependents[scc as usize] {
+                    if pending[*dependent as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
+                        newly.push(*dependent);
+                    }
+                }
+                let left = remaining.fetch_sub(1, Ordering::AcqRel) - 1;
+                assert!(left < scc_count);
+                let mut queue = ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                queue.extend(newly);
+                drop(queue);
+                let _ = left;
+                wake.notify_all();
             }
-            let left = remaining.fetch_sub(1, Ordering::AcqRel) - 1;
-            assert!(left < scc_count);
-            let mut queue = ready.lock().expect("ready queue");
-            queue.extend(newly);
-            drop(queue);
-            let _ = left;
-            wake.notify_all();
         };
         if threads == 1 {
             run();
