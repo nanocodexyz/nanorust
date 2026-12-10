@@ -1,3 +1,4 @@
+use crate::section::SectionChange;
 use crate::{AsmError, CODE_BYTES_MAX, GlobalSymbol};
 use std::collections::BTreeMap;
 
@@ -573,7 +574,31 @@ pub enum DirectiveEffect {
     None,
     SyntaxAtt(bool),
     EmitBytes(Vec<u8>),
-    Align(usize),
+    EmitData(Vec<u8>, Vec<crate::DataReloc>),
+    Align {
+        bytes: usize,
+        fill: Option<u8>,
+        max: Option<usize>,
+    },
+    Section(SectionChange),
+}
+
+fn parse_symbol_ref(item: &str) -> Option<(String, i64)> {
+    let split = item.find(['+', '-']).unwrap_or(item.len());
+    let (name, offset) = item.split_at(split);
+    let name = name.trim();
+    let valid = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$');
+    if name.is_empty() || name == "." || name.starts_with(|c: char| c.is_ascii_digit()) || !valid {
+        return None;
+    }
+    let addend = if offset.is_empty() {
+        0
+    } else if let Some(positive) = offset.strip_prefix('+') {
+        parse_int(positive).filter(|&value| value >= 0)?
+    } else {
+        parse_int(offset)?
+    };
+    Some((name.to_string(), addend))
 }
 
 fn is_text_section(spec: &str) -> bool {
@@ -631,18 +656,40 @@ pub fn parse_global_directive(
         | ".altmacro"
         | ".noaltmacro" => Ok(Some(DirectiveEffect::None)),
         _ if head.starts_with(".cfi_") => Ok(Some(DirectiveEffect::None)),
-        ".text" => Ok(Some(DirectiveEffect::None)),
-        ".section" | ".pushsection" | ".popsection" => {
-            if head == ".popsection" || is_text_section(tail) {
-                Ok(Some(DirectiveEffect::None))
+        ".text" => Ok(Some(DirectiveEffect::Section(SectionChange::Set(None)))),
+        ".data" | ".bss" | ".rodata" | ".const" | ".const_data" => Ok(Some(DirectiveEffect::Section(SectionChange::Set(Some(
+            crate::section::parse_named(&head, tail, macho)?,
+        ))))),
+        ".popsection" => Ok(Some(DirectiveEffect::Section(SectionChange::Pop))),
+        ".section" | ".pushsection" => {
+            let spec = if is_text_section(tail) {
+                None
             } else {
-                Err(AsmError::Unsupported(format!("directive {line}")))
+                Some(crate::section::parse_section(tail, macho)?)
+            };
+            if head == ".section" {
+                Ok(Some(DirectiveEffect::Section(SectionChange::Set(spec))))
+            } else {
+                Ok(Some(DirectiveEffect::Section(SectionChange::Push(spec))))
             }
         }
         ".intel_syntax" => Ok(Some(DirectiveEffect::SyntaxAtt(false))),
         ".att_syntax" => Ok(Some(DirectiveEffect::SyntaxAtt(true))),
         ".p2align" | ".align" | ".balign" => {
-            let first = tail.split(',').next().unwrap_or("").trim();
+            let mut args = tail.split(',').map(str::trim);
+            let first = args.next().unwrap_or("");
+            let fill = match args.next() {
+                Some(v) if !v.is_empty() => Some(parse_int(v).ok_or_else(|| AsmError::Unsupported(format!("alignment {line}")))? as u8),
+                _ => None,
+            };
+            let max = match args.next() {
+                Some(v) if !v.is_empty() => Some(
+                    parse_int(v)
+                        .filter(|&n| n >= 0)
+                        .ok_or_else(|| AsmError::Unsupported(format!("alignment {line}")))? as usize,
+                ),
+                _ => None,
+            };
             let Some(raw) = parse_int(first).filter(|&v| v >= 0) else {
                 return Err(AsmError::Syntax(format!("alignment directive {line}")));
             };
@@ -662,7 +709,7 @@ pub fn parse_global_directive(
             if bytes > ALIGN_BYTES_MAX {
                 return Err(AsmError::Unsupported(format!("alignment {line}")));
             }
-            Ok(Some(DirectiveEffect::Align(bytes)))
+            Ok(Some(DirectiveEffect::Align { bytes, fill, max }))
         }
         ".byte" | ".2byte" | ".short" | ".hword" | ".4byte" | ".word" | ".long" | ".8byte" | ".quad" => {
             let width = match head.as_str() {
@@ -672,13 +719,27 @@ pub fn parse_global_directive(
                 _ => 8,
             };
             let mut bytes = Vec::new();
+            let mut relocs = Vec::new();
             for item in tail.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let Some(val) = parse_int(item) else {
-                    return Err(AsmError::Unsupported(format!("directive {line}")));
+                    let Some((symbol, addend)) = parse_symbol_ref(item).filter(|_| width == 8) else {
+                        return Err(AsmError::Unsupported(format!("directive {line}")));
+                    };
+                    relocs.push(crate::DataReloc {
+                        offset: bytes.len(),
+                        symbol,
+                        addend,
+                    });
+                    bytes.extend_from_slice(&[0; 8]);
+                    continue;
                 };
                 bytes.extend_from_slice(&val.to_le_bytes()[..width]);
             }
-            Ok(Some(DirectiveEffect::EmitBytes(bytes)))
+            if relocs.is_empty() {
+                Ok(Some(DirectiveEffect::EmitBytes(bytes)))
+            } else {
+                Ok(Some(DirectiveEffect::EmitData(bytes, relocs)))
+            }
         }
         ".zero" | ".space" | ".skip" => {
             let mut parts = tail.split(',').map(str::trim);

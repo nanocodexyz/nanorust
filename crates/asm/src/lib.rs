@@ -2,6 +2,7 @@ use std::fmt;
 
 mod expand;
 pub mod sample;
+mod section;
 mod x86;
 
 use x86::Asm;
@@ -48,6 +49,25 @@ pub struct GlobalAsm {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub symbols: Vec<GlobalSymbol>,
+    pub datas: Vec<GlobalData>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DataReloc {
+    pub offset: usize,
+    pub symbol: String,
+    pub addend: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct GlobalData {
+    pub section: String,
+    pub writable: bool,
+    pub zero_fill: bool,
+    pub align: usize,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<DataReloc>,
+    pub label: Option<GlobalSymbol>,
 }
 
 pub const OPERANDS_MAX: usize = 128;

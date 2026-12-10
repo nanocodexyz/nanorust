@@ -2627,18 +2627,28 @@ pub fn assemble_global(text: &str, symbols: &[String], macho: bool) -> Result<cr
     let mut asm = Asm::new();
     asm.symbols = symbols.to_vec();
     let mut directives = crate::expand::GlobalDirectives::default();
+    let mut sections = crate::section::Sections::default();
     for raw in &lines {
+        let labels_before = asm.labels.len();
         let rest = strip_labels(&mut asm, raw)?;
+        if !sections.in_text() {
+            sections.labels(asm.labels.split_off(labels_before));
+        }
         if rest.is_empty() {
             continue;
         }
         if let Some(effect) = crate::expand::parse_global_directive(&mut directives, rest, true, macho)? {
             match effect {
                 crate::expand::DirectiveEffect::None | crate::expand::DirectiveEffect::SyntaxAtt(_) => {}
+                crate::expand::DirectiveEffect::Section(change) => sections.change(change)?,
+                effect if !sections.in_text() => sections.data(effect, rest)?,
                 crate::expand::DirectiveEffect::EmitBytes(bytes) => {
                     asm.out.extend_from_slice(&bytes);
                 }
-                crate::expand::DirectiveEffect::Align(bytes) => {
+                crate::expand::DirectiveEffect::EmitData(..) => {
+                    return Err(AsmError::Unsupported(format!("data relocation in text section {rest}")));
+                }
+                crate::expand::DirectiveEffect::Align { bytes, .. } => {
                     let rem = asm.out.len() % bytes;
                     if rem != 0 {
                         let pad = bytes - rem;
@@ -2652,6 +2662,8 @@ pub fn assemble_global(text: &str, symbols: &[String], macho: bool) -> Result<cr
                     }
                 }
             }
+        } else if !sections.in_text() {
+            return Err(AsmError::Unsupported(format!("instruction in data section {rest}")));
         } else {
             instruction(&mut asm, rest)?;
         }
@@ -2660,12 +2672,14 @@ pub fn assemble_global(text: &str, symbols: &[String], macho: bool) -> Result<cr
         }
     }
     let labels_copy = asm.labels.clone();
+    let datas = sections.finish(&directives, &labels_copy)?;
     let (code, relocs) = asm.finish_with_externs(true)?;
     let defined = crate::expand::build_global_symbols(&labels_copy, &directives, code.len());
     Ok(crate::GlobalAsm {
         code,
         relocs,
         symbols: defined,
+        datas,
     })
 }
 

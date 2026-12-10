@@ -391,6 +391,7 @@ pub fn lower_global_asm<'tcx>(mcx: &mut crate::module::ModuleCx<'tcx>, item_id: 
         nanorust_asm::assemble_global_block(&block, macho)
     }
     .map_err(|error| crate::lower::Unsupported(error.to_string()))?;
+    lower_global_asm_datas(mcx, &assembled, macho)?;
     if assembled.code.is_empty() && assembled.symbols.is_empty() {
         return Ok(());
     }
@@ -407,24 +408,15 @@ pub fn lower_global_asm<'tcx>(mcx: &mut crate::module::ModuleCx<'tcx>, item_id: 
     let symbols = assembled
         .symbols
         .into_iter()
-        .map(|sym| nanorust_backend::PrecompiledSymbol {
-            name: normalize_global_asm_symbol(&sym.name, macho),
-            offset: sym.offset as u64,
-            size: sym.size as u64,
-            linkage: if sym.weak {
-                Linkage::Weak
-            } else if sym.global {
-                Linkage::Export
-            } else {
-                Linkage::Local
-            },
-            visibility: if sym.hidden {
-                Visibility::Hidden
-            } else if sym.protected {
-                Visibility::Protected
-            } else {
-                Visibility::Default
-            },
+        .map(|sym| {
+            let (linkage, visibility) = symbol_linkage(&sym);
+            nanorust_backend::PrecompiledSymbol {
+                name: normalize_global_asm_symbol(&sym.name, macho),
+                offset: sym.offset as u64,
+                size: sym.size as u64,
+                linkage,
+                visibility,
+            }
         })
         .collect();
     let helper = nanorust_backend::Precompiled {
@@ -466,6 +458,129 @@ fn content_hash(helper: &nanorust_backend::Precompiled) -> u64 {
         feed(symbol.name.as_bytes());
     }
     hash
+}
+
+fn symbol_linkage(sym: &nanorust_asm::GlobalSymbol) -> (Linkage, Visibility) {
+    let linkage = if sym.weak {
+        Linkage::Weak
+    } else if sym.global {
+        Linkage::Export
+    } else {
+        Linkage::Local
+    };
+    let visibility = if sym.hidden {
+        Visibility::Hidden
+    } else if sym.protected {
+        Visibility::Protected
+    } else {
+        Visibility::Default
+    };
+    (linkage, visibility)
+}
+
+fn lower_global_asm_datas(mcx: &mut crate::module::ModuleCx<'_>, assembled: &nanorust_asm::GlobalAsm, macho: bool) -> R<()> {
+    let mut ids = Vec::with_capacity(assembled.datas.len());
+    for data in &assembled.datas {
+        let Ok(align) = u32::try_from(data.align) else {
+            return unsupported("global_asm! data alignment");
+        };
+        let (name, linkage, visibility) = match &data.label {
+            Some(sym) => {
+                let (linkage, visibility) = symbol_linkage(sym);
+                (normalize_global_asm_symbol(&sym.name, macho), linkage, visibility)
+            }
+            None => (
+                format!("__nanorust_global_asm_data.{}{}", mcx.local_prefix, mcx.module.datas.len()),
+                Linkage::Local,
+                Visibility::Default,
+            ),
+        };
+        let init = if data.zero_fill {
+            nanorust_ir::DataInit::Zeros(data.bytes.len() as u64)
+        } else {
+            nanorust_ir::DataInit::Bytes {
+                bytes: data.bytes.clone(),
+                relocs: Vec::new(),
+            }
+        };
+        let declared = nanorust_ir::Data {
+            name: name.clone(),
+            linkage,
+            visibility,
+            align,
+            mutable: data.writable,
+            tls: false,
+            section: Some(data.section.clone()),
+            init: Some(init),
+        };
+        let id = match mcx.names.get(name.as_str()).copied() {
+            None => mcx.declare_data(declared)?,
+            Some(nanorust_ir::SymbolRef::Data(existing))
+                if mcx.module.datas[existing.index()].init.is_none() && mcx.module.datas[existing.index()].linkage == Linkage::Import =>
+            {
+                mcx.module.datas[existing.index()] = declared;
+                existing
+            }
+            Some(_) => return unsupported(format!("global_asm! data symbol {name} defined twice")),
+        };
+        ids.push(id);
+    }
+    for (data, id) in assembled.datas.iter().zip(ids) {
+        let mut relocs = Vec::with_capacity(data.relocs.len());
+        for reloc in &data.relocs {
+            let Ok(offset) = u32::try_from(reloc.offset) else {
+                return unsupported("global_asm! data relocation offset");
+            };
+            let target = global_asm_data_target(mcx, assembled, &normalize_global_asm_symbol(&reloc.symbol, macho), macho)?;
+            relocs.push(nanorust_ir::Reloc {
+                offset,
+                target,
+                addend: reloc.addend,
+            });
+        }
+        if let Some(nanorust_ir::DataInit::Bytes { relocs: slot, .. }) = &mut mcx.module.datas[id.index()].init {
+            *slot = relocs;
+        }
+    }
+    Ok(())
+}
+
+fn global_asm_data_target<'tcx>(
+    mcx: &mut crate::module::ModuleCx<'tcx>,
+    assembled: &nanorust_asm::GlobalAsm,
+    name: &str,
+    macho: bool,
+) -> R<nanorust_ir::SymbolRef> {
+    if let Some(target) = mcx.names.get(name).copied() {
+        return Ok(target);
+    }
+    let in_text = assembled
+        .symbols
+        .iter()
+        .any(|sym| normalize_global_asm_symbol(&sym.name, macho) == name);
+    if !in_text {
+        let tcx = mcx.tcx;
+        for unit in tcx.collect_and_partition_mono_items(()).codegen_units {
+            for item in unit.items().keys() {
+                match *item {
+                    rustc_middle::mono::MonoItem::Fn(instance) if mcx.symbol_name_str(instance) == name => {
+                        return Ok(nanorust_ir::SymbolRef::Func(mcx.get_func(instance)?));
+                    }
+                    rustc_middle::mono::MonoItem::Static(def_id)
+                        if tcx.symbol_name(rustc_middle::ty::Instance::mono(tcx, def_id)).name == name =>
+                    {
+                        if mcx.is_thread_local(def_id) {
+                            return unsupported("global_asm! data relocation to a thread local");
+                        }
+                        return Ok(nanorust_ir::SymbolRef::Data(crate::constant::data_for_static(mcx, def_id)?));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let func = mcx.declare_func(name, Signature::new(&[], &[]), Linkage::Import, Visibility::Default)?;
+    Ok(nanorust_ir::SymbolRef::Func(func))
 }
 
 fn anchor(mcx: &mut crate::module::ModuleCx<'_>, func: nanorust_ir::FuncId) -> R<()> {
