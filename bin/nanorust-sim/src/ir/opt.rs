@@ -154,6 +154,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_copy_fact_call_arg(seed, stats)?;
     check_loop_unroll_vector_thread(seed, stats)?;
     check_idiom_opts(seed, stats)?;
+    check_table_dispatch_inline(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -617,6 +618,103 @@ block8(v28: i64):
             "IdiomOptMissingTransform",
             seed,
             format!("expected memset={saw_memset}, vadd={saw_vadd}, no_call={}", !saw_call),
+            &optimized,
+        ));
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const TABLE_DISPATCH_MODULE: &str = r#"sig0 = c (i64, i64) -> (i64)
+data d0 "table" local default align 8 const bytes "00000000000000000000000000000000" relocs [0: f0 + 0, 8: f1 + 0]
+func f0 "op_stop" local default c (i64, i64) -> (i64) inline {
+block0(v0: i64, v1: i64):
+    return v0
+}
+func f1 "op_add" local default c (i64, i64) -> (i64) inline {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 3
+    v3 = imul.i64 v1, v2
+    v4 = iadd.i64 v0, v3
+    return v4
+}
+func f2 "dispatch_inner" local default c (i64, i64, i64) -> (i64) inline_always cold {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 2
+    v4 = icmp ult v2, v3
+    brif v4, block1, block2
+block1:
+    v5 = data_addr d0 + 0
+    v6 = iconst.i64 3
+    v7 = ishl.i64 v2, v6
+    v8 = bitcast.ptr v7
+    v9 = iadd.ptr v5, v8
+    v10 = load.i64 [v9 + 0] align 1
+    v11 = bitcast.ptr v10
+    jump block3(v11)
+block2:
+    v12 = func_addr f0
+    jump block3(v12)
+block3(v13: ptr):
+    v14 = func_addr f0
+    v15 = select.ptr v13, v13, v14
+    v16 = call sig0 v15(v0, v1)
+    return v16
+}
+func f3 "dispatch_add" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v1, v2
+    brif v3, block2, block1
+block1:
+    v4 = iconst.i64 1
+    v5 = call f2(v0, v1, v4)
+    return v5
+block2:
+    return v0
+}
+"#;
+
+fn check_table_dispatch_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(TABLE_DISPATCH_MODULE).expect("valid table dispatch module");
+    verify_module(&module).expect("table dispatch module verifies");
+    let left = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let right = u128::from(seed ^ 0x5bd1_e995);
+    let calls = vec![
+        ("dispatch_add".to_string(), vec![left, right]),
+        ("dispatch_add".to_string(), vec![left, 0]),
+        ("dispatch_add".to_string(), vec![right, 1]),
+    ];
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation(
+            "TableDispatchTrap",
+            seed,
+            "table dispatch module trapped".to_string(),
+            &module,
+        ));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "table-dispatch", &module, &optimized, &calls, &expected)?;
+    let entry = optimized
+        .funcs
+        .iter()
+        .find(|function| function.name == "dispatch_add")
+        .and_then(|function| function.body.as_ref())
+        .expect("dispatch_add keeps its body");
+    let calls_left = entry
+        .layout
+        .iter()
+        .flat_map(|&block| entry.blocks[block.index()].insts.iter())
+        .filter(|&&inst| matches!(entry.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+        .count();
+    let cold_blocks = entry.layout.iter().filter(|&&block| entry.blocks[block.index()].cold).count();
+    if calls_left != 0 || cold_blocks != 0 {
+        return Err(violation(
+            "TableDispatchNotInlined",
+            seed,
+            format!("dispatch_add keeps {calls_left} calls and {cold_blocks} cold blocks"),
             &optimized,
         ));
     }

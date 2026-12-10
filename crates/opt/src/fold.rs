@@ -927,6 +927,13 @@ impl Folder<'_> {
                         );
                     }
                 }
+                if matches!(
+                    def_data(body, args[0]),
+                    Some(InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. })
+                ) && !armed(Canary::FoldSelectKeepsAddressCondition)
+                {
+                    return self.replace(body, inst, args[1]);
+                }
                 match iconst_of(body, args[0]) {
                     Some(imm) => {
                         let picked = if imm != 0 { args[1] } else { args[2] };
@@ -2478,6 +2485,21 @@ impl Folder<'_> {
 
     fn cast(&mut self, body: &mut Body, inst: Inst, op: CastOp, to: Type, arg: Value) -> Action {
         let from = body.value_type(arg);
+        if op == CastOp::Bitcast
+            && to == Type::Ptr
+            && from.is_int()
+            && from.bytes() == Type::Ptr.bytes()
+            && let Some(InstData::Load { flags, offset, addr, .. }) = def_data(body, arg)
+            && !flags.volatile
+            && !armed(Canary::FoldPtrWordLoadKeepsIndirect)
+        {
+            let (base, total) = address_base(body, addr, i64::from(offset));
+            match self.const_load(body, Type::Ptr, flags, base, total) {
+                Some(ConstLoad::Func(func)) => return self.mutate(body, inst, InstData::FuncAddr { func }),
+                Some(ConstLoad::Data(data, offset)) => return self.mutate(body, inst, InstData::DataAddr { data, offset }),
+                _ => {}
+            }
+        }
         let constant = if from.is_float() {
             fconst_of(body, arg).map(u128::from)
         } else {

@@ -145,7 +145,10 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
                     | InstData::Invoke {
                         callee: nanorust_ir::Callee::Direct(func),
                         ..
-                    } if module.func(func).cold || is_cold_symbol(&module.func(func).name) => {
+                    } if (module.func(func).cold
+                        && (module.func(func).inline != nanorust_ir::InlineHint::Always || armed(Canary::ColdAlwaysInlineMarksCaller)))
+                        || is_cold_symbol(&module.func(func).name) =>
+                    {
                         sc.cold[block.index()] = true;
                         any_cold = true;
                         break;

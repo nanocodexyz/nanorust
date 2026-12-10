@@ -190,6 +190,10 @@ pub enum Canary {
     PreserveMostSaves,
     X86PreserveMostReturnSaved,
     NativeLateFailureSkipsRerun,
+    FoldPtrWordLoadKeepsIndirect,
+    ColdAlwaysInlineMarksCaller,
+    FoldSelectKeepsAddressCondition,
+    EarlyCfgSkipsFold,
 }
 
 impl Check {
@@ -405,6 +409,10 @@ impl Canary {
         Canary::PreserveMostSaves,
         Canary::X86PreserveMostReturnSaved,
         Canary::NativeLateFailureSkipsRerun,
+        Canary::FoldPtrWordLoadKeepsIndirect,
+        Canary::ColdAlwaysInlineMarksCaller,
+        Canary::FoldSelectKeepsAddressCondition,
+        Canary::EarlyCfgSkipsFold,
     ];
 
     pub fn name(self) -> &'static str {
@@ -579,6 +587,10 @@ impl Canary {
             Canary::PreserveMostSaves => "preserve-most-saves",
             Canary::X86PreserveMostReturnSaved => "x86-preserve-most-return-saved",
             Canary::NativeLateFailureSkipsRerun => "native-late-failure-skips-rerun",
+            Canary::FoldPtrWordLoadKeepsIndirect => "fold-ptr-word-load-keeps-indirect",
+            Canary::ColdAlwaysInlineMarksCaller => "cold-always-inline-marks-caller",
+            Canary::FoldSelectKeepsAddressCondition => "fold-select-keeps-address-condition",
+            Canary::EarlyCfgSkipsFold => "early-cfg-skips-fold",
         }
     }
 
@@ -637,7 +649,11 @@ impl Canary {
             | Canary::OptFill
             | Canary::OptSroaAliasBounds
             | Canary::OptCopyFactCallArg
-            | Canary::OptLoopUnrollVectorThread => Check::Opt,
+            | Canary::OptLoopUnrollVectorThread
+            | Canary::FoldPtrWordLoadKeepsIndirect
+            | Canary::ColdAlwaysInlineMarksCaller
+            | Canary::FoldSelectKeepsAddressCondition
+            | Canary::EarlyCfgSkipsFold => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv

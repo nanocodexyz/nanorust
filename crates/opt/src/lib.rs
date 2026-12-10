@@ -19,6 +19,7 @@ mod util;
 mod vecopt;
 
 use nanorust_ir::{Body, FuncId, Module, ParamKind};
+use nanorust_sim_core::{Canary, armed};
 
 pub const LATE_ROUNDS_MAX: u32 = 2;
 
@@ -319,7 +320,9 @@ fn early(
     }
     if dirty && branchy(body) && (!module.func(func).cold || body.blocks.len() <= 64) {
         cfgopt::mark_cold(module, body);
-        step(module, body, Pass::Cfg, observer, noalias);
+        if step(module, body, Pass::Cfg, observer, noalias) && !armed(Canary::EarlyCfgSkipsFold) {
+            step(module, body, Pass::Fold, observer, noalias);
+        }
     }
     if branchy(body) && cfgopt::sink_to_cold(body) {
         dirty = true;
