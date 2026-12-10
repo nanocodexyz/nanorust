@@ -551,12 +551,11 @@ fn find_latest_session(crate_dirs: &[PathBuf], norm_root: Option<&str>) -> Optio
             candidates.push((modified, dir));
         }
     }
-    if candidates.len() <= 1 || norm_root.is_none() {
+    let Some(want) = norm_root else {
         return candidates.into_iter().max_by_key(|(time, _)| *time).map(|(_, dir)| dir);
-    }
-    let want = norm_root.expect("checked above");
+    };
     let mut best_match: Option<(SystemTime, PathBuf)> = None;
-    let mut best_any: Option<(SystemTime, PathBuf)> = None;
+    let mut best_unknown: Option<(SystemTime, PathBuf)> = None;
     for (modified, dir) in candidates {
         if let Some(syn_bytes) = map_file(&dir.join(SYNTAX_TABLE))
             && let Ok(syn_rec) = crate_table::Record::parse(syn_bytes)
@@ -565,12 +564,13 @@ fn find_latest_session(crate_dirs: &[PathBuf], norm_root: Option<&str>) -> Optio
             if path_matches_root(syn_root, want) && best_match.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
                 best_match = Some((modified, dir.clone()));
             }
+            continue;
         }
-        if best_any.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
-            best_any = Some((modified, dir));
+        if best_unknown.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
+            best_unknown = Some((modified, dir));
         }
     }
-    best_match.or(best_any).map(|(_, dir)| dir)
+    best_match.or(best_unknown).map(|(_, dir)| dir)
 }
 
 fn find_latest_sessions_per_dir(crate_dirs: &[PathBuf]) -> Vec<PathBuf> {
@@ -1172,6 +1172,7 @@ fn matching_uplifts(unit: &Unit, bin_out: &Path) -> Vec<PathBuf> {
 const SHARD_IDX_MAGIC: [u8; 8] = *b"NRSI0011";
 const SHARD_PRUNE_MIN: usize = 4;
 const SHARD_SEED_FANOUT_MAX: usize = 12;
+const LOCAL_SHARD_SEED_FANOUT_MAX: usize = 64;
 const STD_TAG_FANOUT_CAP: usize = 2;
 const MISSING_TAG_FANOUT_CAP: usize = 4;
 const MAX_UPSTREAM_SHARD_CRATES: usize = 128;
@@ -2709,9 +2710,32 @@ fn transitive_dirty_deps(deps: &[Vec<usize>], start: usize, root_idx: usize, all
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_prefix_to_path(old_rec: &crate_table::Record<'_>, cwd: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for ei in 0..old_rec.entry_count() {
+        let e = old_rec.entry(ei);
+        if let Some(prefix) = e.key.strip_suffix(crate_table::FILE_KEY) {
+            let (p, _, present) = old_rec.file(e.file as usize);
+            if present {
+                let resolved = if let Some(stripped) = p.strip_prefix("/nanorust/ws/") {
+                    resolve_path(stripped, cwd)
+                } else if let Some(stripped) = strip_ws_alias(p) {
+                    resolve_path(stripped, cwd)
+                } else {
+                    resolve_path(p, cwd)
+                };
+                map.insert(prefix.to_string(), crate_table::normalize(&resolved));
+            }
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_delta_object(
     full_table: Option<&crate_table::Table>,
     parsed_cache: &mut HashMap<String, SourceFile>,
+    prefix_to_path: &HashMap<String, String>,
     changed_paths: &HashSet<String>,
     root_file: &str,
     edition: Edition,
@@ -2782,7 +2806,23 @@ fn compile_delta_object(
                     }
                 }
             });
-            let mut load = |parent_path: &str, name: &str, _prefix: &str| -> Option<SourceFile> {
+            let mut load = |parent_path: &str, name: &str, prefix: &str| -> Option<SourceFile> {
+                if let Some(norm) = prefix_to_path.get(prefix) {
+                    if let Some(sf) = parsed_cache.remove(norm) {
+                        return Some(expand_sf(sf));
+                    }
+                    if let Ok(source) = fs::read_to_string(norm) {
+                        let mut file = nanorust_syntax::File::default();
+                        if file.parse(&source, edition).is_some() {
+                            return None;
+                        }
+                        return Some(expand_sf(SourceFile {
+                            path: norm.clone(),
+                            source,
+                            file,
+                        }));
+                    }
+                }
                 let dir = Path::new(parent_path).parent().unwrap_or(Path::new(""));
                 let stem = Path::new(parent_path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 let is_root_like = matches!(stem, "lib" | "main" | "mod");
@@ -3113,8 +3153,64 @@ fn commit_delta_session(delta_store_dir: &Path, session_dir_new: &Path, old_sess
     }
 }
 
+fn append_delta_ws_remaps(args: &mut Vec<String>, ws: Option<&str>, cwd: &str, target: Option<&str>) {
+    let mut canonical_ws: Option<String> = None;
+    if let Some(ws) = ws {
+        args.push(format!("--remap-path-prefix={ws}={}", crate::wrapper::REMAPPED_WS));
+        if let Ok(canon) = fs::canonicalize(ws)
+            && let Some(canon_str) = canon.to_str()
+        {
+            let plain = nanorust::roots::plain(canon_str);
+            if plain != ws {
+                args.push(format!("--remap-path-prefix={plain}={}", crate::wrapper::REMAPPED_WS));
+                canonical_ws = Some(plain);
+            }
+        }
+        let plain_cwd = nanorust::roots::plain(cwd);
+        if Path::new(ws) == Path::new(&plain_cwd) {
+            args.push(crate::incremental::ws_remap(ws, &plain_cwd, crate::wrapper::REMAPPED_WS));
+        } else if path_is_under(&plain_cwd, ws) {
+            let tail = plain_cwd[ws.len()..].trim_start_matches('/');
+            if tail.is_empty() {
+                args.push(format!("-Zremap-cwd-prefix={}", crate::wrapper::REMAPPED_WS));
+            } else {
+                args.push(format!("-Zremap-cwd-prefix={}/{tail}", crate::wrapper::REMAPPED_WS));
+            }
+        } else if let Some(canon) = &canonical_ws {
+            if Path::new(canon) == Path::new(&plain_cwd) {
+                args.push(format!("-Zremap-cwd-prefix={}", crate::wrapper::REMAPPED_WS));
+            } else if path_is_under(&plain_cwd, canon) {
+                let tail = plain_cwd[canon.len()..].trim_start_matches('/');
+                if tail.is_empty() {
+                    args.push(format!("-Zremap-cwd-prefix={}", crate::wrapper::REMAPPED_WS));
+                } else {
+                    args.push(format!("-Zremap-cwd-prefix={}/{tail}", crate::wrapper::REMAPPED_WS));
+                }
+            }
+        }
+    }
+    if let Some(target) = target
+        && !ws.is_some_and(|w| path_is_under(target, w))
+        && !canonical_ws.as_deref().is_some_and(|w| path_is_under(target, w))
+    {
+        args.push(format!("--remap-path-prefix={target}={}", crate::wrapper::REMAPPED_TARGET));
+        if let Ok(canon) = fs::canonicalize(target)
+            && let Some(canon_str) = canon.to_str()
+        {
+            let plain = nanorust::roots::plain(canon_str);
+            if plain != target
+                && !ws.is_some_and(|w| path_is_under(&plain, w))
+                && !canonical_ws.as_deref().is_some_and(|w| path_is_under(&plain, w))
+            {
+                args.push(format!("--remap-path-prefix={plain}={}", crate::wrapper::REMAPPED_TARGET));
+            }
+        }
+    }
+}
+
 fn build_rustc_delta_command(
     root_unit: &Unit,
+    driver_env: &[(String, String)],
     target: &Path,
     tmp_out: &Path,
     delta_inc_root: &Path,
@@ -3191,26 +3287,27 @@ fn build_rustc_delta_command(
             args.push(format!("-Zthreads={threads}"));
         }
     }
-    let ws_raw = root_unit
+    if let Ok(extra) = std::env::var("NANORUST_RUSTC_FLAGS") {
+        args.extend(extra.split_whitespace().map(str::to_string));
+    }
+    let cargo_home = nanorust::roots::plain(&crate::wrapper::cargo_home());
+    let ws = root_unit
         .env
         .iter()
-        .find_map(|(k, v)| (k == "NANORUST_WS").then_some(v.as_str()))
-        .filter(|v| !v.is_empty())
-        .unwrap_or(root_unit.cwd.as_str());
-    let ws = nanorust::roots::plain(ws_raw);
+        .chain(driver_env.iter())
+        .find_map(|(k, v)| (k == "NANORUST_WS" && !v.is_empty()).then_some(v.clone()))
+        .or_else(|| std::env::var("NANORUST_WS").ok().filter(|v| !v.is_empty()))
+        .or_else(|| crate::wrapper::workspace_root(Path::new(&root_unit.cwd), &cargo_home))
+        .map(|v| nanorust::roots::plain(&v));
     let target_str = nanorust::roots::plain(&target.to_string_lossy());
-    if !ws.is_empty() {
-        args.push(crate::incremental::ws_remap(&ws, &root_unit.cwd, crate::wrapper::REMAPPED_WS));
-        if !target_str.is_empty() && !path_is_under(&target_str, &ws) {
-            args.push(format!("--remap-path-prefix={target_str}={}", crate::wrapper::REMAPPED_TARGET));
-        }
-    }
+    let target_opt = (!target_str.is_empty()).then_some(target_str.as_str());
+    append_delta_ws_remaps(&mut args, ws.as_deref(), &root_unit.cwd, target_opt);
     cmd.args(&args);
     cmd.current_dir(&root_unit.cwd);
     cmd.env_remove("RUSTC_WRAPPER");
     cmd.env_remove("RUSTC_WORKSPACE_WRAPPER");
     cmd.env_remove("NANORUST_WRAPPER");
-    for (k, v) in &root_unit.env {
+    for (k, v) in driver_env.iter().chain(root_unit.env.iter()) {
         if k == "RUSTC_WRAPPER" || k == "RUSTC_WORKSPACE_WRAPPER" || k == "NANORUST_WRAPPER" {
             continue;
         }
@@ -3251,10 +3348,12 @@ struct BinTarget {
 
 const RUSTC_DELTA_CANDIDATE_OBJS_MAX: usize = 1024;
 const RUSTC_DELTA_CHANGED_OBJS_MAX: usize = 8;
+const RUSTC_DELTA_SINGLE_BIN_OBJS_MAX: usize = 64;
 
 #[allow(clippy::too_many_arguments)]
 fn try_rustc_delta_live_patch(
     root_unit: &Unit,
+    driver_env: &[(String, String)],
     target: &Path,
     crate_name: &str,
     session_dir: &Path,
@@ -3298,6 +3397,15 @@ fn try_rustc_delta_live_patch(
     if old_objs.is_empty() {
         return None;
     }
+    if is_root_bin && all_dirty_len == 1 && old_objs.len() > RUSTC_DELTA_SINGLE_BIN_OBJS_MAX {
+        if trace {
+            eprintln!(
+                "nanorust-fastpath: rustc-delta skipped crate={crate_name}: single binary with {} objs",
+                old_objs.len()
+            );
+        }
+        return None;
+    }
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -3316,7 +3424,7 @@ fn try_rustc_delta_live_patch(
     let needs_session_export = !session_dir.join(SESSION_RECORD).is_file();
     let export_dir_buf = target.join(EXPORT_DIRECTORY);
     let export_dir_opt = needs_session_export.then_some(export_dir_buf.as_path());
-    let mut cmd = build_rustc_delta_command(root_unit, target, &tmp_out, &tmp_inc_root, root_is_elf, export_dir_opt)?;
+    let mut cmd = build_rustc_delta_command(root_unit, driver_env, target, &tmp_out, &tmp_inc_root, root_is_elf, export_dir_opt)?;
     let compile_t0 = Instant::now();
     let output = cmd.output().ok()?;
     stages.compile_us += compile_t0.elapsed().as_micros();
@@ -3952,6 +4060,7 @@ fn try_live_patch_root(
                 && (!bin_targets.is_empty() || !archive_targets.is_empty())
                 && let Some(res) = try_rustc_delta_live_patch(
                     root_unit,
+                    &units.driver_env,
                     target,
                     &root_inv.crate_name,
                     &session_dir,
@@ -4239,7 +4348,23 @@ fn try_live_patch_root(
             crate_table::diff(&old_rec, &new_rec, &mut diff_changes);
             if !crate_table::body_only(&diff_changes) {
                 if trace {
-                    eprintln!("nanorust-fastpath: decline: not body_only");
+                    let sample: Vec<String> = diff_changes
+                        .iter()
+                        .filter(|(k, c)| {
+                            !matches!(c, Change::Unchanged | Change::Moved | Change::Layout)
+                                && !(*c == Change::Body && !k.ends_with(crate_table::FILE_KEY))
+                        })
+                        .take(5)
+                        .map(|(k, c)| format!("{c:?}:{k}"))
+                        .collect();
+                    eprintln!(
+                        "nanorust-fastpath: decline: not body_only (session={} old_root={} root={} changes={:?} diff=[{}])",
+                        session_dir.display(),
+                        old_rec.root(),
+                        root_file,
+                        changes,
+                        sample.join(", ")
+                    );
                 }
                 return None;
             }
@@ -4533,6 +4658,7 @@ fn try_live_patch_root(
         stages.targets_us = targets_t0.elapsed().as_micros();
         if let Some(res) = try_rustc_delta_live_patch(
             root_unit,
+            &units.driver_env,
             target,
             &root_inv.crate_name,
             &session_dir,
@@ -4738,7 +4864,7 @@ fn try_live_patch_root(
         let only_ref = &only_hashes;
         let tags_ref = &std_tags;
         let seed_ref = &seed_hashes;
-        let shards_h = scope.spawn(|| map_shards_pruned_ex(&session_dir, only_ref, tags_ref, seed_ref, SHARD_SEED_FANOUT_MAX));
+        let shards_h = scope.spawn(|| map_shards_pruned_ex(&session_dir, only_ref, tags_ref, seed_ref, LOCAL_SHARD_SEED_FANOUT_MAX));
         let panics_h = scope.spawn(|| panics(&session_dir));
         let reachable_and_upstream = collect_reachable(units, deps, root_idx);
         let root_bin_outs = root_bin_h.join().unwrap_or_default();
@@ -4960,9 +5086,11 @@ fn try_live_patch_root(
     let mut total_symbols = 0usize;
     let mut total_bytes = 0usize;
     let mut patched_paths: Vec<PathBuf> = Vec::new();
+    let prefix_to_path = build_prefix_to_path(&old_rec, &root_unit.cwd);
     let try_rustc_fallback = |stages: &mut StageTrace| {
         try_rustc_delta_live_patch(
             root_unit,
+            &units.driver_env,
             target,
             &root_inv.crate_name,
             &session_dir,
@@ -4984,6 +5112,7 @@ fn try_live_patch_root(
         let pass1 = compile_delta_object(
             full_table.as_ref(),
             &mut parsed_cache,
+            &prefix_to_path,
             &changed_paths,
             &root_file,
             edition,
@@ -5013,21 +5142,27 @@ fn try_live_patch_root(
                 if !all_deps_loaded {
                     append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
                 }
-                let up = resolve_upstream_bounded(
-                    &pending_upstream,
-                    &direct_extern_set,
-                    &file_idents,
-                    &only_hashes,
-                    &std_tags,
-                    &seed_hashes,
-                    &missing_msgs,
-                    inc_cache,
-                );
-                all_deps_static.extend(up.shards.iter().copied());
-                let up_dirs = up.fallback_dirs;
+                let all_local_missing = !missing_msgs.is_empty() && missing_msgs.iter().all(|m| m.contains(" crate::"));
+                let up_dirs = if all_local_missing {
+                    Vec::new()
+                } else {
+                    let up = resolve_upstream_bounded(
+                        &pending_upstream,
+                        &direct_extern_set,
+                        &file_idents,
+                        &only_hashes,
+                        &std_tags,
+                        &seed_hashes,
+                        &missing_msgs,
+                        inc_cache,
+                    );
+                    all_deps_static.extend(up.shards.iter().copied());
+                    up.fallback_dirs
+                };
                 match compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
+                    &prefix_to_path,
                     &changed_paths,
                     &root_file,
                     edition,
@@ -5081,6 +5216,7 @@ fn try_live_patch_root(
                 match compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
+                    &prefix_to_path,
                     &changed_paths,
                     &root_file,
                     edition,
@@ -5200,6 +5336,7 @@ fn try_live_patch_root(
         let pass1 = compile_delta_object(
             full_table.as_ref(),
             &mut parsed_cache,
+            &prefix_to_path,
             &changed_paths,
             &root_file,
             edition,
@@ -5238,21 +5375,27 @@ fn try_live_patch_root(
                         push_unique_record(&mut all_deps_static, bin_rec, &mut all_seen_crates);
                     }
                 }
-                let up = resolve_upstream_bounded(
-                    &pending_upstream,
-                    &direct_extern_set,
-                    &file_idents,
-                    &only_hashes,
-                    &std_tags,
-                    &seed_hashes,
-                    &missing_msgs,
-                    inc_cache,
-                );
-                all_deps_static.extend(up.shards.iter().copied());
-                let up_dirs = up.fallback_dirs;
+                let all_local_missing = !missing_msgs.is_empty() && missing_msgs.iter().all(|m| m.contains(" crate::"));
+                let up_dirs = if all_local_missing {
+                    Vec::new()
+                } else {
+                    let up = resolve_upstream_bounded(
+                        &pending_upstream,
+                        &direct_extern_set,
+                        &file_idents,
+                        &only_hashes,
+                        &std_tags,
+                        &seed_hashes,
+                        &missing_msgs,
+                        inc_cache,
+                    );
+                    all_deps_static.extend(up.shards.iter().copied());
+                    up.fallback_dirs
+                };
                 match compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
+                    &prefix_to_path,
                     &changed_paths,
                     &root_file,
                     edition,
@@ -5313,6 +5456,7 @@ fn try_live_patch_root(
                 match compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
+                    &prefix_to_path,
                     &changed_paths,
                     &root_file,
                     edition,
@@ -5485,6 +5629,7 @@ fn try_live_patch_root(
             let mut shared_delta = compile_delta_object(
                 full_table.as_ref(),
                 &mut parsed_cache,
+                &prefix_to_path,
                 &changed_paths,
                 &root_file,
                 edition,
@@ -5545,6 +5690,7 @@ fn try_live_patch_root(
                 shared_delta = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
+                    &prefix_to_path,
                     &changed_paths,
                     &root_file,
                     edition,
@@ -5849,6 +5995,7 @@ fn try_live_patch_root(
                 let mut union_res = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
+                    &prefix_to_path,
                     &changed_paths,
                     &root_file,
                     edition,
@@ -5914,6 +6061,7 @@ fn try_live_patch_root(
                     union_res = compile_delta_object(
                         full_table.as_ref(),
                         &mut parsed_cache,
+                        &prefix_to_path,
                         &changed_paths,
                         &root_file,
                         edition,
@@ -6071,6 +6219,7 @@ fn try_live_patch_root(
                 let mut primary_res = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
+                    &prefix_to_path,
                     &changed_paths,
                     &root_file,
                     edition,
@@ -6132,6 +6281,7 @@ fn try_live_patch_root(
                     primary_res = compile_delta_object(
                         full_table.as_ref(),
                         &mut parsed_cache,
+                        &prefix_to_path,
                         &changed_paths,
                         &root_file,
                         edition,
@@ -6231,6 +6381,7 @@ fn try_live_patch_root(
                                     let fallback_delta = match compile_delta_object(
                                         full_table_ref,
                                         &mut retry_cache,
+                                        &prefix_to_path,
                                         changed_paths_ref,
                                         root_file_ref,
                                         edition,
@@ -6379,11 +6530,13 @@ fn try_live_patch_root(
                         let bin_targets_ref = &bin_targets;
                         let slot_deps_ref = &slot_deps;
                         let extra_sessions_ref = &extra_sessions;
+                        let prefix_to_path_ref = &prefix_to_path;
                         handles.push(scope.spawn(move || {
                             let mut empty_cache = HashMap::new();
                             let bin_delta = match compile_delta_object(
                                 full_table_ref,
                                 &mut empty_cache,
+                                prefix_to_path_ref,
                                 changed_paths_ref,
                                 root_file_ref,
                                 edition,
@@ -6430,6 +6583,7 @@ fn try_live_patch_root(
                                         let fallback_delta = match compile_delta_object(
                                             full_table_ref,
                                             &mut retry_cache,
+                                            prefix_to_path_ref,
                                             changed_paths_ref,
                                             root_file_ref,
                                             edition,

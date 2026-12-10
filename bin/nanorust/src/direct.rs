@@ -728,7 +728,14 @@ fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, Strin
     {
         let mut config = crate::config::Config::from_env();
         config.build_log = Some(log.to_path_buf());
-        if crate::wrapper::should_try_cold_front(&config, &invocation) {
+        let skip_large_cold_front = !config.no_rustc
+            && !config.trace_rustc
+            && !config.cold_front
+            && invocation.incremental.is_some()
+            && invocation.externs.len() >= crate::wrapper::SMALL_CRATE_EXTERNS_MAX;
+        if skip_large_cold_front {
+            cold_tried = true;
+        } else if crate::wrapper::should_try_cold_front(&config, &invocation) {
             cold_tried = true;
             match crate::wrapper::try_cold_front(&config, &invocation, &unit.argv[1..], &unit.cwd, &unit.argv[0]) {
                 crate::wrapper::ColdFrontOutcome::Compiled {
