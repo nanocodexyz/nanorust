@@ -995,6 +995,15 @@ fn lower_call_inner<'tcx>(
                 finish_call(fx, target);
                 return Ok(());
             }
+            InstanceKind::Item(item) if let Some(kernel) = crate::kernels::kernel_of(fx.tcx, item) => {
+                if is_tail {
+                    let next = fx.b.create_block();
+                    crate::kernels::lower_call(fx, kernel, args, dest, Some(next))?;
+                    fx.b.switch_to_block(next);
+                    return lower_return(fx);
+                }
+                return crate::kernels::lower_call(fx, kernel, args, dest, target);
+            }
             _ => {
                 let (c_variadic, is_rust_call, fixed) = fx.mcx.fn_sig_info(def_id);
                 let extra = if c_variadic && args.len() > fixed {

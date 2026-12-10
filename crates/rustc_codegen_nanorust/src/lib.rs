@@ -35,6 +35,7 @@ mod fncache;
 mod front;
 mod gate;
 mod intrinsics;
+mod kernels;
 mod lower;
 mod lto;
 mod ltocache;
@@ -119,6 +120,7 @@ impl CodegenBackend for NanorustBackend {
 
     fn provide(&self, providers: &mut Providers) {
         partition::provide(providers);
+        kernels::provide(providers);
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
