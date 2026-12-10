@@ -6,7 +6,7 @@ func f0 "memcmp" import default c (ptr, ptr, i64) -> (i32)
 ; CHECK-LABEL: func f1 "hoist_noalias_across_memcmp"
 ; CHECK: block0(
 ; CHECK: load.i64 [v0 + 8] align 8
-; CHECK: block1(
+; CHECK: block2(
 ; CHECK-NOT: load.i64 [v0 + 8] align 8
 ; CHECK: call f0(
 func f1 "hoist_noalias_across_memcmp" export default c (ptr noalias(16), ptr, i64) -> (i32) {
@@ -32,7 +32,7 @@ block3:
 ; CHECK-LABEL: func f2 "promote_deref_before_loop_store"
 ; CHECK: block2:
 ; CHECK-NOT: store {{.*}}, [v0 + 8] align 8
-; CHECK: jump block1(
+; CHECK: brif {{.*}}, block1(
 ; CHECK: store {{.*}}, [v0 + 8] align 8
 func f2 "promote_deref_before_loop_store" export default c (ptr noalias(16), ptr, i64) -> () {
 block0(v0: ptr, v1: ptr, v2: i64):
