@@ -2205,11 +2205,22 @@ fn note_identities(store: &Store, program: &Digest, action: &Action) {
 }
 
 fn launch_through_store(invocation: &Invocation, prepared: &Prepared, program: &Digest) {
-    if !invocation.is_build_script() || !invocation.links() || std::env::var("NANORUST_SCRIPTS").is_ok_and(|value| value == "0") {
+    let scripts_off = std::env::var("NANORUST_SCRIPTS").is_ok_and(|value| value == "0");
+    if !invocation.is_build_script() || !invocation.links() || (scripts_off && !crate::native::pipeline_on()) {
         return;
     }
     let script = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir)).join(invocation.stem());
-    if let Err(error) = crate::buildscript::install_launcher(&script, program) {
+    if let Err(error) = crate::buildscript::install_launcher(&script, Some(program)) {
+        eprintln!("nanorust: warning: cannot wrap build script {}: {error}", script.display());
+    }
+}
+
+fn launch_unstored(invocation: &Invocation, cwd: &str) {
+    if !invocation.is_build_script() || !invocation.links() || !crate::native::pipeline_on() {
+        return;
+    }
+    let script = PathBuf::from(absolute(cwd, &invocation.out_dir)).join(invocation.stem());
+    if let Err(error) = crate::buildscript::install_launcher(&script, None) {
         eprintln!("nanorust: warning: cannot wrap build script {}: {error}", script.display());
     }
 }
@@ -2947,6 +2958,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 &remember_reason,
             );
             remember(&compiled);
+            if compiled.code == 0 {
+                launch_unstored(&invocation, cold_cwd);
+            }
             let elapsed = clock.elapsed().as_millis();
             let event = if compiled.code == 0 { "uncacheable" } else { "failed" };
             let fallback = format!(" {}", fallback_detail(&invocation, &compiled, backend_active));

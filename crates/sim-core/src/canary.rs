@@ -189,6 +189,7 @@ pub enum Canary {
     X86PreserveNoneNarrowArgs,
     PreserveMostSaves,
     X86PreserveMostReturnSaved,
+    NativeLateFailureSkipsRerun,
 }
 
 impl Check {
@@ -403,6 +404,7 @@ impl Canary {
         Canary::X86PreserveNoneNarrowArgs,
         Canary::PreserveMostSaves,
         Canary::X86PreserveMostReturnSaved,
+        Canary::NativeLateFailureSkipsRerun,
     ];
 
     pub fn name(self) -> &'static str {
@@ -576,6 +578,7 @@ impl Canary {
             Canary::X86PreserveNoneNarrowArgs => "x86-preserve-none-narrow-args",
             Canary::PreserveMostSaves => "preserve-most-saves",
             Canary::X86PreserveMostReturnSaved => "x86-preserve-most-return-saved",
+            Canary::NativeLateFailureSkipsRerun => "native-late-failure-skips-rerun",
         }
     }
 
@@ -703,7 +706,8 @@ impl Canary {
             | Canary::DirectSkipsDependents
             | Canary::WorktreeKeepsUnits
             | Canary::RunIgnoresShape
-            | Canary::IncrMultiCrateDepGraph => Check::Incremental,
+            | Canary::IncrMultiCrateDepGraph
+            | Canary::NativeLateFailureSkipsRerun => Check::Incremental,
             Canary::AssertIgnoresUnwind
             | Canary::BecomePlainCall
             | Canary::DarwinCompactLsdaBit
@@ -786,7 +790,9 @@ impl Canary {
             | Canary::MergedBranchSkipsAddend
             | Canary::X86PreserveNoneNarrowArgs
             | Canary::X86PreserveMostReturnSaved => (!cfg!(all(target_arch = "x86_64", target_os = "linux"))).then_some("x86_64 Linux"),
-            Canary::DirectSkipsDependents | Canary::WorktreeKeepsUnits => (!cfg!(target_os = "linux")).then_some("Linux"),
+            Canary::DirectSkipsDependents | Canary::WorktreeKeepsUnits | Canary::NativeLateFailureSkipsRerun => {
+                (!cfg!(target_os = "linux")).then_some("Linux")
+            }
             _ => None,
         }
     }

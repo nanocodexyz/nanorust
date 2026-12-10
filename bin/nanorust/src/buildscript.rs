@@ -26,7 +26,8 @@ fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-pub fn install_launcher(script: &Path, program: &Digest) -> std::io::Result<()> {
+pub fn install_launcher(script: &Path, program: Option<&Digest>) -> std::io::Result<()> {
+    let program = program.map_or_else(|| "-".to_string(), Digest::hex);
     let exe = std::env::current_exe()?;
     let parent = script.parent().expect("build script has a directory");
     let name = script.file_name().expect("build script has a file name");
@@ -140,7 +141,9 @@ fn exec_real(real: &str, args: &[String]) -> i32 {
                 let out_path = Path::new(&out_dir);
                 if has_pending(out_path) || has_failed(out_path) || missing_static_lib(&stdout, out_path).is_some() {
                     wait_pending(out_path, None);
-                    if has_failed(out_path) || missing_static_lib(&stdout, out_path).is_some() {
+                    if (has_failed(out_path) || missing_static_lib(&stdout, out_path).is_some())
+                        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::NativeLateFailureSkipsRerun)
+                    {
                         clear_native_markers(out_path);
                         return match run_real_sync(real, args, None, None) {
                             Ok((sync_code, _, _)) => sync_code,
@@ -842,6 +845,9 @@ fn log(config: &Config, context: Option<&Context>, event: &str, ms: u128, detail
 }
 
 pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
+    if program == "-" {
+        return exec_real(real, args);
+    }
     let config = Config::from_env();
     let Some(program) = Digest::from_hex(program) else {
         eprintln!("nanorust: build script launcher names no program digest");
@@ -1018,7 +1024,9 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
         }
         if pending && native_pipeline {
             wait_pending(out_path, Some(&context.store));
-            if has_failed(out_path) || missing_static_lib(&stdout, out_path).is_some() {
+            if (has_failed(out_path) || missing_static_lib(&stdout, out_path).is_some())
+                && !nanorust_sim_core::armed(nanorust_sim_core::Canary::NativeLateFailureSkipsRerun)
+            {
                 clear_native_markers(out_path);
                 match run_real_sync(real, args, Some(&context.roots), rewrite) {
                     Ok((sync_code, sync_out, sync_err)) => {
@@ -1272,7 +1280,9 @@ pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
     }
     let mut final_stdout = stdout.to_vec();
     let mut final_stderr = stderr.to_vec();
-    if has_failed(out_dir) || missing_static_lib(stdout, out_dir).is_some() {
+    if (has_failed(out_dir) || missing_static_lib(stdout, out_dir).is_some())
+        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::NativeLateFailureSkipsRerun)
+    {
         if real.is_empty() {
             return 1;
         }
