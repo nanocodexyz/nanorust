@@ -35,8 +35,8 @@ pub struct Items {
     pub prefixes: Vec<String>,
     pub keys: Vec<FastMap<u32, String>>,
     pub cfg: Option<Vec<(String, Option<String>)>>,
-    pub lazy_only: Option<std::collections::HashSet<String>>,
-    pub referenced_idents: std::collections::HashSet<String>,
+    pub lazy_only: Option<std::collections::BTreeSet<String>>,
+    pub referenced_idents: std::collections::BTreeSet<String>,
     pub skip_keys: bool,
     pub body_scopes: FastMap<u32, Vec<(u32, u32, bool)>>,
     pub body_item_defs: FastMap<u32, u32>,
@@ -557,7 +557,7 @@ fn record_lazy_refs(items: &mut Items, file: u32) {
     for r in refs {
         items.referenced_idents.insert(r);
     }
-    fn walk_use_tree(src: &Src, tree: u32, prefix: &mut Vec<String>, refs: &std::collections::HashSet<String>, extra: &mut Vec<String>) {
+    fn walk_use_tree(src: &Src, tree: u32, prefix: &mut Vec<String>, refs: &std::collections::BTreeSet<String>, extra: &mut Vec<String>) {
         let children = src.children(tree);
         let nested: Vec<u32> = children.iter().copied().filter(|c| src.kind(*c) == N::UseTree).collect();
         let path_node = children.iter().copied().find(|c| src.kind(*c) == N::Path);
@@ -1616,9 +1616,9 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
     if world.def_kind.len() > 500
         && let Some(ref only_set) = items.lazy_only
     {
-        let only_names: std::collections::HashSet<&str> = only_set.iter().map(|k| key_item_name(k)).collect();
-        let mut keep_impls: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut keep_defs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let only_names: std::collections::BTreeSet<&str> = only_set.iter().map(|k| key_item_name(k)).collect();
+        let mut keep_impls: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut keep_defs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for &(def, file) in &pending {
             let kind = world.kind(def);
             if kind == DefKind::Impl {

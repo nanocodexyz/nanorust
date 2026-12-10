@@ -1,5 +1,5 @@
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1603,7 +1603,7 @@ struct SuiteBuilder<'a, 's, 'i> {
     archive_raw: Vec<&'a [u8]>,
     archive_labels: Vec<String>,
     dep_index: Option<&'i PersistentDepIndex>,
-    pulled_by_index: HashSet<(usize, u32)>,
+    pulled_by_index: BTreeSet<(usize, u32)>,
     shared_libs: Vec<PathBuf>,
     pulled_archive_units: Vec<usize>,
     pulled_count: usize,
@@ -1976,7 +1976,7 @@ fn discover_rustc_tests_all(units: &[Unit<'_>], object_count: usize, defs: &StrM
         sec_func_syms.push(table);
     }
 
-    let mut visited_data: HashSet<Node> = HashSet::new();
+    let mut visited_data: BTreeSet<Node> = BTreeSet::new();
     let mut queue: VecDeque<(Node, u8)> = VecDeque::new();
     for (u, s) in main_nodes {
         let _: Result<(), ()> = units[u as usize].for_each_section_rela(s as usize, |rela| {
@@ -2049,7 +2049,7 @@ impl<'a> ElfTestSuite<'a> {
             archive_raw: archives.iter().map(|&(_, b)| b).collect(),
             archive_labels: archives.iter().map(|&(l, _)| l.to_string()).collect(),
             dep_index,
-            pulled_by_index: HashSet::new(),
+            pulled_by_index: BTreeSet::new(),
             shared_libs: shared_libs.to_vec(),
             pulled_archive_units: Vec::new(),
             pulled_count: 0,

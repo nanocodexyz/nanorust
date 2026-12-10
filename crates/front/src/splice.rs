@@ -7,12 +7,12 @@ use crate::world::{DefKind, World};
 use crate::{Error, R};
 use nanorust_ir::{Body, DataId, FuncId, InstData, Linkage, Module, Signature, Visibility};
 use nanorust_syntax::crate_table::{FILE_KEY, Sources, Table};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Splice {
     pub module: Module,
-    pub bodies: HashMap<String, FuncId>,
-    pub keys: HashMap<String, String>,
+    pub bodies: BTreeMap<String, FuncId>,
+    pub keys: BTreeMap<String, String>,
     pub refused: Vec<(String, Error)>,
     pub stats: ImportStats,
     pub phases: Vec<(&'static str, std::time::Instant, f64)>,
@@ -47,7 +47,7 @@ fn read_source(
     edition: nanorust_syntax::Edition,
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
-    only_fns: Option<&HashSet<&str>>,
+    only_fns: Option<&BTreeSet<&str>>,
     library: Option<&nanorust_syntax::expand::Library>,
 ) -> Option<SourceFile> {
     let text = String::from_utf8(sources.read(path)?).ok()?;
@@ -89,12 +89,12 @@ fn read_source(
 pub struct Target {
     pub record: &'static [u8],
     pub deps: Vec<&'static [u8]>,
-    pub panic_symbols: HashMap<String, (String, Signature)>,
+    pub panic_symbols: BTreeMap<String, (String, Signature)>,
     pub overflow_checks: bool,
     pub cfg: Option<Vec<(String, Option<String>)>>,
 }
 
-pub fn compile_bodies(table: &Table, sources: &mut dyn Sources, target: Target, only: Option<&HashSet<String>>) -> R<Splice> {
+pub fn compile_bodies(table: &Table, sources: &mut dyn Sources, target: Target, only: Option<&BTreeSet<String>>) -> R<Splice> {
     compile_bodies_with_upstream(table, sources, target, Vec::new(), only)
 }
 
@@ -103,9 +103,9 @@ pub fn compile_bodies_with_upstream(
     sources: &mut dyn Sources,
     target: Target,
     upstream_shard_dirs: Vec<std::path::PathBuf>,
-    only: Option<&HashSet<String>>,
+    only: Option<&BTreeSet<String>>,
 ) -> R<Splice> {
-    let mut files: HashMap<&str, &str> = HashMap::new();
+    let mut files: BTreeMap<&str, &str> = BTreeMap::new();
     for entry in &table.entries {
         let Some(prefix) = entry.key.strip_suffix(FILE_KEY) else { continue };
         let Some(file) = table.files.get(entry.file as usize).filter(|file| file.present) else {
@@ -116,8 +116,8 @@ pub fn compile_bodies_with_upstream(
     let edition = table.edition;
     let overflow = target.overflow_checks;
     let cfg = target.cfg.clone();
-    let expand_files: Option<HashSet<&str>> = only.map(|set| {
-        let mut out = HashSet::new();
+    let expand_files: Option<BTreeSet<&str>> = only.map(|set| {
+        let mut out = BTreeSet::new();
         for entry in &table.entries {
             if set.contains(&entry.key)
                 && let Some(file) = table.files.get(entry.file as usize)
@@ -128,7 +128,7 @@ pub fn compile_bodies_with_upstream(
         }
         out
     });
-    let fallback_expand = only.is_some_and(|set| !set.is_empty()) && expand_files.as_ref().is_some_and(HashSet::is_empty);
+    let fallback_expand = only.is_some_and(|set| !set.is_empty()) && expand_files.as_ref().is_some_and(BTreeSet::is_empty);
     let mut macro_lib = nanorust_syntax::expand::Library::default();
     let root_dir = std::path::Path::new(&table.root).parent();
     for file in &table.files {
@@ -152,7 +152,7 @@ pub fn compile_bodies_with_upstream(
         macro_lib.add_crate_source_edition("crate", &module, text, edition);
     }
     let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
-    let only_fn_names: Option<HashSet<&str>> = only.map(|set| set.iter().map(|k| crate::collect::key_item_name(k)).collect());
+    let only_fn_names: Option<BTreeSet<&str>> = only.map(|set| set.iter().map(|k| crate::collect::key_item_name(k)).collect());
     let root_expand = fallback_expand || expand_files.as_ref().is_none_or(|f| f.contains(table.root.as_str()));
     let root = if root_expand {
         read_source(
@@ -186,7 +186,7 @@ pub fn splice_crate(
     root: SourceFile,
     load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
     target: Target,
-    only: Option<&HashSet<String>>,
+    only: Option<&BTreeSet<String>>,
 ) -> R<Splice> {
     splice_crate_with_upstream(root, load, target, Vec::new(), only)
 }
@@ -196,7 +196,7 @@ pub fn splice_crate_with_upstream(
     load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
     target: Target,
     upstream_shard_dirs: Vec<std::path::PathBuf>,
-    only: Option<&HashSet<String>>,
+    only: Option<&BTreeSet<String>>,
 ) -> R<Splice> {
     let mut phases = vec![("start", std::time::Instant::now(), 0.0)];
     let mut world = World::new();
@@ -220,7 +220,7 @@ pub fn splice_crate_with_upstream(
     lap(&mut phases, "import local");
     let mut checked: Vec<Typeck> = Vec::new();
     let mut refused = Vec::new();
-    let only_names: Option<HashSet<&str>> = only.map(|set| set.iter().map(|key| crate::collect::key_item_name(key)).collect());
+    let only_names: Option<BTreeSet<&str>> = only.map(|set| set.iter().map(|key| crate::collect::key_item_name(key)).collect());
     let wanted = |world: &World, items: &Items, def: u32| match only {
         Some(only) => {
             only_names.as_ref().is_none_or(|names| names.contains(world.name(def)))
@@ -286,8 +286,8 @@ pub fn splice_crate_with_upstream(
         );
     }
     lap(&mut phases, "declare");
-    let mut bodies = HashMap::new();
-    let mut keys = HashMap::new();
+    let mut bodies = BTreeMap::new();
+    let mut keys = BTreeMap::new();
     let mut lower_scratch = LowerScratch::default();
     for t in &checked {
         let file = items.def_file[&t.def];
@@ -347,7 +347,7 @@ pub fn splice_crate_with_upstream(
         }
     }
     lap(&mut phases, "lower");
-    let mut verified = HashMap::new();
+    let mut verified = BTreeMap::new();
     let mut verify_scratch = nanorust_ir::VerifyScratch::default();
     for (name, func) in bodies {
         match nanorust_ir::verify_function_scratch(&module, func, &mut verify_scratch) {
@@ -361,7 +361,7 @@ pub fn splice_crate_with_upstream(
         }
     }
     lap(&mut phases, "verify");
-    let mut by_path: HashMap<String, u32> = HashMap::new();
+    let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
     for def in items.bodies.iter().rev() {
         by_path.insert(world.path(*def), *def);
     }
@@ -423,8 +423,8 @@ impl Sink for Module {
 
 pub fn transplant(src: &Module, func: FuncId, dst: &mut dyn Sink, prefix: &str) -> Body {
     let mut body = src.func(func).body.clone().expect("a spliced function has a body");
-    let mut funcs: HashMap<FuncId, FuncId> = HashMap::new();
-    let mut datas: HashMap<DataId, DataId> = HashMap::new();
+    let mut funcs: BTreeMap<FuncId, FuncId> = BTreeMap::new();
+    let mut datas: BTreeMap<DataId, DataId> = BTreeMap::new();
     for inst in body.insts.iter_mut() {
         match inst {
             InstData::FuncAddr { func } => *func = map_func(src, dst, &mut funcs, *func),
@@ -441,7 +441,7 @@ pub fn transplant(src: &Module, func: FuncId, dst: &mut dyn Sink, prefix: &str) 
     body
 }
 
-fn map_func(src: &Module, dst: &mut dyn Sink, funcs: &mut HashMap<FuncId, FuncId>, func: FuncId) -> FuncId {
+fn map_func(src: &Module, dst: &mut dyn Sink, funcs: &mut BTreeMap<FuncId, FuncId>, func: FuncId) -> FuncId {
     if let Some(found) = funcs.get(&func) {
         return *found;
     }
@@ -454,8 +454,8 @@ fn map_func(src: &Module, dst: &mut dyn Sink, funcs: &mut HashMap<FuncId, FuncId
 fn map_data(
     src: &Module,
     dst: &mut dyn Sink,
-    datas: &mut HashMap<DataId, DataId>,
-    funcs: &mut HashMap<FuncId, FuncId>,
+    datas: &mut BTreeMap<DataId, DataId>,
+    funcs: &mut BTreeMap<FuncId, FuncId>,
     data: DataId,
     prefix: &str,
 ) -> DataId {

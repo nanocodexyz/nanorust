@@ -148,7 +148,7 @@ fn main() -> ExitCode {
                 }
             }
             let panics_path = session_dir.join("nanorust-panics.txt");
-            let mut panic_symbols = std::collections::HashMap::new();
+            let mut panic_symbols = std::collections::BTreeMap::new();
             if let Ok(text) = std::fs::read_to_string(&panics_path) {
                 for line in text.lines() {
                     let mut parts = line.splitn(3, '\t');
@@ -167,7 +167,7 @@ fn main() -> ExitCode {
                 }
             };
             let wanted: Vec<&str> = changed_csv.split(',').filter(|s| !s.is_empty()).collect();
-            let mut only = std::collections::HashSet::new();
+            let mut only = std::collections::BTreeSet::new();
             for entry in &table.entries {
                 let tail = entry.key.rsplit("::").next().unwrap_or(&entry.key);
                 let fn_name = tail.strip_prefix("fn ").unwrap_or(tail);
@@ -314,7 +314,7 @@ fn main() -> ExitCode {
             let started = Instant::now();
             let table = nanorust_syntax::crate_table::build(&path, Edition::E2024, "", &mut nanorust_front::splice::DiskSources)
                 .expect("crate table");
-            let only: Option<std::collections::HashSet<String>> = std::env::var("NANORUST_FRONT_ONLY")
+            let only: Option<std::collections::BTreeSet<String>> = std::env::var("NANORUST_FRONT_ONLY")
                 .ok()
                 .map(|keys| keys.split(',').map(str::to_string).collect());
             let mut cfg: Vec<(String, Option<String>)> = ["unix", "debug_assertions", "overflow_checks"]
@@ -1007,8 +1007,8 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         }
     }
     let mut ws_roots: Vec<Option<SourceFile>> = (0..ws_raw.len()).map(|_| None).collect();
-    let mut ws_maps: Vec<std::collections::HashMap<std::path::PathBuf, SourceFile>> =
-        (0..ws_raw.len()).map(|_| std::collections::HashMap::new()).collect();
+    let mut ws_maps: Vec<std::collections::BTreeMap<std::path::PathBuf, SourceFile>> =
+        (0..ws_raw.len()).map(|_| std::collections::BTreeMap::new()).collect();
     if !ws_flat.is_empty() {
         let workers = if ws_flat.len() < 4 {
             1
@@ -1207,7 +1207,7 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         crate_name,
         cfg: Some(cfg),
         overflow_checks: true,
-        panic_symbols: std::collections::HashMap::new(),
+        panic_symbols: std::collections::BTreeMap::new(),
         workspace_deps,
     };
     match build_crate_with_deps_timed(root, &mut load, deps, config) {

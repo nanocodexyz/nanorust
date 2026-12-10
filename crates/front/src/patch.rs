@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::hash::Hasher;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -82,8 +82,8 @@ struct LocalSymtab {
     str_bytes: &'static [u8],
     entsize: usize,
     buckets: Vec<u32>,
-    cache: HashMap<Vec<u8>, Option<u64>>,
-    v0_cache: HashMap<(Vec<u8>, Vec<u8>), Vec<u64>>,
+    cache: BTreeMap<Vec<u8>, Option<u64>>,
+    v0_cache: BTreeMap<(Vec<u8>, Vec<u8>), Vec<u64>>,
 }
 
 impl LocalSymtab {
@@ -94,8 +94,8 @@ impl LocalSymtab {
             str_bytes: &[],
             entsize: 0,
             buckets: Vec::new(),
-            cache: HashMap::new(),
-            v0_cache: HashMap::new(),
+            cache: BTreeMap::new(),
+            v0_cache: BTreeMap::new(),
         }
     }
 
@@ -1126,7 +1126,7 @@ pub fn patch_binary_with(
         sec_data[idx] = Some(bytes);
     }
 
-    let mut local_defs: HashMap<&[u8], u64> = HashMap::new();
+    let mut local_defs: BTreeMap<&[u8], u64> = BTreeMap::new();
     let mut patched_funcs: Vec<(&[u8], u64)> = Vec::new();
     for sym in &syms {
         if sym.shndx != 0
@@ -1153,7 +1153,7 @@ pub fn patch_binary_with(
         return Err("delta object defines no functions to patch".to_string());
     }
 
-    let mut got_assigned: HashMap<(u64, u64), u32> = HashMap::new();
+    let mut got_assigned: BTreeMap<(u64, u64), u32> = BTreeMap::new();
     let mut new_got_slots: Vec<(u32, Resolved, u64)> = Vec::new();
     let mut dyn_relative: Vec<(u64, u64, i64)> = Vec::new();
     let mut dyn_symbolic: Vec<(u64, u64, i64)> = Vec::new();

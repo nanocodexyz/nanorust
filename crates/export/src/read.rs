@@ -394,7 +394,7 @@ impl<'a> Record<'a> {
             bodies: self.rows(S::MirDef),
             ..CoverageStats::default()
         };
-        let mut layout_tys: std::collections::HashSet<u32> = std::collections::HashSet::with_capacity(stats.layouts);
+        let mut layout_tys: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for row in 0..stats.layouts {
             layout_tys.insert(self.u32(S::LayTy, row));
         }

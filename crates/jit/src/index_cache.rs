@@ -1,7 +1,7 @@
 use crate::archive::{is_archive, is_elf_object, parse_archive};
 use crate::mem::MappedFile;
 use crate::{JitError, elf};
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -272,7 +272,7 @@ fn validate_index_bytes(raw: &[u8], expected_stamps: &[DepSourceStamp]) -> Optio
 fn build_index_bytes(sources: &[DepSource<'_>], stamps: &[DepSourceStamp]) -> Result<Vec<u8>, JitError> {
     let mut entries: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut strtab: Vec<u8> = Vec::new();
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
 
     for (src_idx, src) in sources.iter().enumerate() {
         let src_u32 = src_idx as u32;
@@ -349,7 +349,7 @@ fn collect_archive_symtab(
     src_idx: u32,
     entries: &mut Vec<(u32, u32, u32, u32)>,
     strtab: &mut Vec<u8>,
-    seen: &mut HashSet<Vec<u8>>,
+    seen: &mut BTreeSet<Vec<u8>>,
 ) -> bool {
     let mut pos = ARCHIVE_MAGIC_LEN;
     for _ in 0..3 {
@@ -440,7 +440,7 @@ fn collect_elf_defined_syms(
     member_off: u32,
     entries: &mut Vec<(u32, u32, u32, u32)>,
     strtab: &mut Vec<u8>,
-    seen: &mut HashSet<Vec<u8>>,
+    seen: &mut BTreeSet<Vec<u8>>,
 ) {
     let Ok(names) = elf::defined_global_symbols(obj_bytes) else {
         return;

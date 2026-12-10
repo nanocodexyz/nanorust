@@ -2254,19 +2254,19 @@ fn has_inline_always_for_fn(path: &str, fn_name: &str) -> bool {
     false
 }
 
-fn load_jit_panic_symbols(inc_dir: &Path) -> HashMap<String, (String, nanorust_ir::Signature)> {
+fn load_jit_panic_symbols(inc_dir: &Path) -> std::collections::BTreeMap<String, (String, nanorust_ir::Signature)> {
     let path = inc_dir.join("nanorust-panics.txt");
     let Ok(text) = fs::read_to_string(&path) else {
-        return HashMap::new();
+        return std::collections::BTreeMap::new();
     };
-    let mut table = HashMap::new();
+    let mut table = std::collections::BTreeMap::new();
     for line in text.lines() {
         let mut parts = line.splitn(3, '\t');
         let (Some(name), Some(symbol), Some(sig)) = (parts.next(), parts.next(), parts.next()) else {
-            return HashMap::new();
+            return std::collections::BTreeMap::new();
         };
         let Some(sig) = nanorust_front::import::parse_sig(sig) else {
-            return HashMap::new();
+            return std::collections::BTreeMap::new();
         };
         table.insert(name.to_string(), (symbol.to_string(), sig));
     }
@@ -2472,15 +2472,17 @@ fn try_jit_delta_compile(pkg: &JitPkgInfo, session: &JitSession, session_dir: &P
         overflow_checks: true,
         cfg: Some(default_jit_cfg(true)),
     };
-    let splice = match nanorust_front::splice::compile_bodies(&new_table, &mut nanorust_front::splice::DiskSources, target, Some(&only)) {
-        Ok(s) => s,
-        Err(err) => {
-            if std::env::var("NANORUST_DEBUG").is_ok_and(|v| v == "1") {
-                eprintln!("nanorust: debug: jit delta compile_bodies err: {err:?}");
+    let only_sorted: std::collections::BTreeSet<String> = only.iter().cloned().collect();
+    let splice =
+        match nanorust_front::splice::compile_bodies(&new_table, &mut nanorust_front::splice::DiskSources, target, Some(&only_sorted)) {
+            Ok(s) => s,
+            Err(err) => {
+                if std::env::var("NANORUST_DEBUG").is_ok_and(|v| v == "1") {
+                    eprintln!("nanorust: debug: jit delta compile_bodies err: {err:?}");
+                }
+                return DeltaCompileResult::RebuildNeeded;
             }
-            return DeltaCompileResult::RebuildNeeded;
-        }
-    };
+        };
     if !splice.refused.is_empty() || splice.bodies.is_empty() {
         if std::env::var("NANORUST_DEBUG").is_ok_and(|v| v == "1") {
             eprintln!(
@@ -2942,7 +2944,9 @@ fn try_nontest_lib_delta(pkg: &JitPkgInfo, lib_session_dir: &Path) -> DeltaCompi
         overflow_checks: true,
         cfg: Some(default_jit_cfg(false)),
     };
-    let Ok(splice) = nanorust_front::splice::compile_bodies(&new_table, &mut nanorust_front::splice::DiskSources, target, Some(&only))
+    let only_sorted: std::collections::BTreeSet<String> = only.iter().cloned().collect();
+    let Ok(splice) =
+        nanorust_front::splice::compile_bodies(&new_table, &mut nanorust_front::splice::DiskSources, target, Some(&only_sorted))
     else {
         return DeltaCompileResult::RebuildNeeded;
     };

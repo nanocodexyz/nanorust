@@ -4231,7 +4231,7 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         let dep_root_str = dep_root.to_string_lossy().into_owned();
         let dep_root_sf =
             nanorust_front::program::expand_file_with_library(&dep_root_str, &dep_root_src, edition, true, Some(&cfg), &menv, dep_lib_ref);
-        let mut dep_map = std::collections::HashMap::with_capacity(dep_files_raw.len());
+        let mut dep_map = std::collections::BTreeMap::new();
         for (path, text) in dep_files_raw {
             loaded_sources.push(path.clone());
             let path_str = path.to_string_lossy().into_owned();
@@ -4283,7 +4283,7 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         }
         None
     };
-    let mut panic_symbols = std::collections::HashMap::new();
+    let mut panic_symbols = std::collections::BTreeMap::new();
     if let Some(syslib) = sysroot_lib_dir(rustc, !config.no_rustc)
         && let Some(prefix) = cached_alloc_shim_prefix(&syslib)
     {

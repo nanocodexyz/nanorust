@@ -1175,7 +1175,7 @@ impl<'a> Cx<'a> {
         id
     }
 
-    fn remap_pat_locals(&mut self, node: u32, remap: &std::collections::HashMap<u32, u32>) {
+    fn remap_pat_locals(&mut self, node: u32, remap: &std::collections::BTreeMap<u32, u32>) {
         if let Res::Local(local) = self.t.res(node)
             && let Some(&target) = remap.get(&local)
         {
@@ -2083,7 +2083,7 @@ impl<'a> Cx<'a> {
                     if alt_bindings.len() != first_bindings.len() {
                         return unsupported("bindings inside or-patterns", pat);
                     }
-                    let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+                    let mut remap: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
                     for (name, alt_local) in alt_bindings {
                         let Some(&(_, first_local)) = first_bindings.iter().find(|(n, _)| *n == name) else {
                             return unsupported("bindings inside or-patterns", pat);

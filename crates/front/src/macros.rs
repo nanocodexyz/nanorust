@@ -1,6 +1,6 @@
 use nanorust_syntax::builtin::{ArgRef, Count, Piece, concat_piece, parse_template, string_literal, unescape};
 use nanorust_syntax::{Edition, File, N, T};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type FileReader<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
@@ -37,7 +37,7 @@ pub fn expand_only(
     edition: Edition,
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
-    only_fns: &HashSet<&str>,
+    only_fns: &BTreeSet<&str>,
 ) -> (String, File) {
     expand_inner(source, path, edition, overflow_checks, cfg, &MacroEnv::default(), Some(only_fns))
 }
@@ -49,7 +49,7 @@ pub fn expand_only_parsed(
     edition: Edition,
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
-    only_fns: &HashSet<&str>,
+    only_fns: &BTreeSet<&str>,
 ) -> (String, File) {
     let menv = MacroEnv::default();
     for _pass in 0..4 {
@@ -75,7 +75,7 @@ fn expand_inner(
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
     menv: &MacroEnv<'_>,
-    only_fns: Option<&HashSet<&str>>,
+    only_fns: Option<&BTreeSet<&str>>,
 ) -> (String, File) {
     let mut current = source.to_string();
     let mut file = File::default();
@@ -141,7 +141,7 @@ fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     out
 }
 
-fn selected_fn_ranges(source: &str, file: &File, only_fns: &HashSet<&str>) -> Vec<(u32, u32)> {
+fn selected_fn_ranges(source: &str, file: &File, only_fns: &BTreeSet<&str>) -> Vec<(u32, u32)> {
     let mut ranges = Vec::new();
     let count = file.ast.kind.len();
     for node in 0..count {
@@ -177,7 +177,7 @@ fn collect_edits(
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
     menv: &MacroEnv<'_>,
-    only_fns: Option<&HashSet<&str>>,
+    only_fns: Option<&BTreeSet<&str>>,
 ) -> Vec<(usize, usize, String)> {
     let mut edits = Vec::new();
     let ranges = only_fns.map(|set| selected_fn_ranges(source, file, set));

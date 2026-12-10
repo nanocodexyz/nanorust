@@ -446,19 +446,19 @@ pub struct LivePatchReport {
     pub patched_paths: Vec<PathBuf>,
 }
 
-fn panics(session: &Path) -> HashMap<String, (String, Signature)> {
+fn panics(session: &Path) -> std::collections::BTreeMap<String, (String, Signature)> {
     let path = session.join(PANICS_FILE);
     let Ok(text) = fs::read_to_string(&path) else {
-        return HashMap::new();
+        return std::collections::BTreeMap::new();
     };
-    let mut table = HashMap::new();
+    let mut table = std::collections::BTreeMap::new();
     for line in text.lines() {
         let mut parts = line.splitn(3, '\t');
         let (Some(name), Some(symbol), Some(sig)) = (parts.next(), parts.next(), parts.next()) else {
-            return HashMap::new();
+            return std::collections::BTreeMap::new();
         };
         let Some(sig) = nanorust_front::import::parse_sig(sig) else {
-            return HashMap::new();
+            return std::collections::BTreeMap::new();
         };
         table.insert(name.to_string(), (symbol.to_string(), sig));
     }
@@ -1348,7 +1348,7 @@ fn push_ident_tokens(text: &str, out: &mut Vec<u64>) {
 
 fn collect_body_seed_hashes(
     only: &HashSet<String>,
-    only_names: &HashSet<&str>,
+    only_names: &std::collections::BTreeSet<&str>,
     changed_files: &[String],
     parsed_cache: &HashMap<String, SourceFile>,
 ) -> (Vec<u64>, Vec<u64>) {
@@ -2717,7 +2717,7 @@ fn compile_delta_object(
     edition: Edition,
     local_static: &'static [u8],
     deps_static: Vec<&'static [u8]>,
-    panic_symbols: HashMap<String, (String, Signature)>,
+    panic_symbols: std::collections::BTreeMap<String, (String, Signature)>,
     cfg: Vec<(String, Option<String>)>,
     overflow_checks: bool,
     upstream_shard_dirs: Vec<PathBuf>,
@@ -2735,7 +2735,10 @@ fn compile_delta_object(
         overflow_checks,
     };
     let splice = match full_table {
-        Some(table) => compile_bodies_with_upstream(table, &mut DiskSources, target_cfg, upstream_shard_dirs, Some(only)),
+        Some(table) => {
+            let only_sorted: std::collections::BTreeSet<String> = only.iter().cloned().collect();
+            compile_bodies_with_upstream(table, &mut DiskSources, target_cfg, upstream_shard_dirs, Some(&only_sorted))
+        }
         None => {
             let only_fn_names = extract_only_fn_names(only);
             let expand_sf = |sf: SourceFile| -> SourceFile {
@@ -2808,7 +2811,10 @@ fn compile_delta_object(
                 }
                 None
             };
-            splice_crate_with_upstream(root_sf, &mut load, target_cfg, upstream_shard_dirs, Some(only))
+            {
+                let only_sorted: std::collections::BTreeSet<String> = only.iter().cloned().collect();
+                splice_crate_with_upstream(root_sf, &mut load, target_cfg, upstream_shard_dirs, Some(&only_sorted))
+            }
         }
     };
     let splice = match splice {
@@ -2919,7 +2925,7 @@ fn has_inline_always_near(source_path: &str, fn_name: &str) -> bool {
 
 type MappedSession = (Vec<&'static [u8]>, Option<(&'static [u8], u64)>, BTreeSet<String>);
 
-fn extract_only_fn_names(only: &HashSet<String>) -> HashSet<&str> {
+fn extract_only_fn_names(only: &HashSet<String>) -> std::collections::BTreeSet<&str> {
     only.iter()
         .filter_map(|key| {
             let name = last_segment(key).strip_prefix("fn ")?;
@@ -2928,7 +2934,7 @@ fn extract_only_fn_names(only: &HashSet<String>) -> HashSet<&str> {
         .collect()
 }
 
-fn matching_mono_symbols(bufs: &[&[u8]], local_krate: &[u8], only_names: &HashSet<&str>) -> BTreeSet<String> {
+fn matching_mono_symbols(bufs: &[&[u8]], local_krate: &[u8], only_names: &std::collections::BTreeSet<&str>) -> BTreeSet<String> {
     let mut symbols = BTreeSet::new();
     if only_names.is_empty() {
         return symbols;
@@ -8110,13 +8116,19 @@ pub fn dry_run(session: &Path, export_dir: &Path, root_file: &str, changed: &[St
         cfg: Some(cfg),
         overflow_checks,
     };
-    let result =
-        compile_bodies(&table, &mut DiskSources, target, if only.is_empty() { None } else { Some(&only) }).map_err(|e| format!("{e:?}"))?;
+    let only_sorted: std::collections::BTreeSet<String> = only.iter().cloned().collect();
+    let result = compile_bodies(
+        &table,
+        &mut DiskSources,
+        target,
+        if only_sorted.is_empty() { None } else { Some(&only_sorted) },
+    )
+    .map_err(|e| format!("{e:?}"))?;
     let changed_refused: Vec<String> = result.refused.iter().map(|r| format!("{}: {:?}", r.0, r.1)).collect();
     Ok(DryRun {
         accepted: result.bodies.len(),
         refused: result.refused.len(),
-        changed: only.len(),
+        changed: only_sorted.len(),
         changed_refused,
         millis: start.elapsed().as_millis(),
     })

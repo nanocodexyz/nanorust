@@ -9,7 +9,7 @@ use nanorust_export::{Builder as ExportBuilder, S as ExportSection, schema};
 use nanorust_ir::{
     Body, Callee, DataId, DataInit, FastMap, FastSet, FuncId, InstData, Linkage, Module, SigId, Signature, SymbolRef, Visibility,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static STRICT_NO_FALLBACK: AtomicBool = AtomicBool::new(false);
@@ -31,14 +31,14 @@ pub struct Program {
 pub struct WorkspaceDep {
     pub name: String,
     pub root: SourceFile,
-    pub files: HashMap<std::path::PathBuf, SourceFile>,
+    pub files: BTreeMap<std::path::PathBuf, SourceFile>,
 }
 
 pub struct ColdConfig {
     pub crate_name: String,
     pub cfg: Option<Vec<(String, Option<String>)>>,
     pub overflow_checks: bool,
-    pub panic_symbols: HashMap<String, (String, Signature)>,
+    pub panic_symbols: BTreeMap<String, (String, Signature)>,
     pub workspace_deps: Vec<WorkspaceDep>,
 }
 
@@ -61,7 +61,7 @@ impl Default for ColdConfig {
             crate_name: String::new(),
             cfg: None,
             overflow_checks: true,
-            panic_symbols: HashMap::new(),
+            panic_symbols: BTreeMap::new(),
             workspace_deps: Vec::new(),
         }
     }

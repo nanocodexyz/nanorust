@@ -519,7 +519,7 @@ fn compile_one_crate(
             &menv,
             dl,
         );
-        let mut files_map = HashMap::new();
+        let mut files_map = std::collections::BTreeMap::new();
         for (p, text) in dep_files {
             let ps = p.to_string_lossy().into_owned();
             let sf = if dl.is_none()
@@ -584,7 +584,7 @@ fn compile_one_crate(
         crate_name: target.name.clone(),
         cfg: Some(cfg),
         overflow_checks: true,
-        panic_symbols: HashMap::new(),
+        panic_symbols: std::collections::BTreeMap::new(),
         workspace_deps,
     };
     match build_crate_with_deps_timed(root, &mut load, shared_deps.to_vec(), config) {

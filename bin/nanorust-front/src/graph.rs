@@ -495,7 +495,7 @@ fn compile_graph_node(
         crate_name: node.crate_name.clone(),
         cfg: Some(cfg),
         overflow_checks: true,
-        panic_symbols: HashMap::new(),
+        panic_symbols: BTreeMap::new(),
         workspace_deps: Vec::new(),
     };
 

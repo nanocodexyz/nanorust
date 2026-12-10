@@ -5,7 +5,6 @@ use nanorust_syntax::Edition;
 use nanorust_syntax::crate_table;
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::def_id::LOCAL_CRATE;
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -122,9 +121,9 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
     }
 }
 
-fn panic_symbols(tcx: TyCtxt<'_>) -> HashMap<String, (String, Signature)> {
+fn panic_symbols(tcx: TyCtxt<'_>) -> std::collections::BTreeMap<String, (String, Signature)> {
     let mcx = ModuleCx::new(tcx);
-    let mut panics = HashMap::new();
+    let mut panics = std::collections::BTreeMap::new();
     for item_name in PANIC_LANG_ITEMS {
         let Some(item) = rustc_attr_ir::LangItem::from_name(rustc_span::Symbol::intern(item_name)) else {
             continue;

@@ -383,7 +383,7 @@ pub(crate) fn lower_thread_locals(object: &Object) -> Object {
     }
     let vars = lowered.add_section(THREAD_VARS, SectionKind::Data, 8);
     let bootstrap = lowered.import(TLV_BOOTSTRAP, SymbolKind::NoType);
-    let mut descriptors: std::collections::HashMap<(crate::SectionId, u64), u64> = std::collections::HashMap::new();
+    let mut descriptors: std::collections::BTreeMap<(crate::SectionId, u64), u64> = std::collections::BTreeMap::new();
     for index in tls {
         let original = object.symbols[index].clone();
         let at = if let Definition::Defined { section, offset_bytes, .. } = original.definition
