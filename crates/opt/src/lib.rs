@@ -454,7 +454,8 @@ fn late(
                 cyc = has_cycle(body);
             }
         }
-        if cyc && body.blocks.len() <= 256 && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
+        let thread_limit = if cyc { 2048 } else { 512 };
+        if body.blocks.len() <= thread_limit && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
@@ -539,6 +540,14 @@ fn late(
         }
         dse::run(module, body, noalias, nounwind);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+        if loop_changed && body.blocks.len() <= 1024 && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+            if step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            }
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+        }
         if step_ro(module, body, Pass::Cfg, observer, noalias, readonly) {
             if step_ro(module, body, Pass::Gvn, observer, noalias, readonly)
                 | step_ro(module, body, Pass::Fold, observer, noalias, readonly)

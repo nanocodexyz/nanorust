@@ -882,6 +882,140 @@ fn hoist_arm_insts(body: &mut Body, dst: Block, arm: Block) {
     body.blocks[dst.index()].insts.extend(moved);
 }
 
+fn safe_short_circuit_inst(data: InstData) -> bool {
+    match data {
+        InstData::Iconst { .. } | InstData::Icmp { .. } | InstData::Select { .. } | InstData::Cast { .. } => true,
+        InstData::Unary { op, .. } => !op.is_float(),
+        InstData::Binary { op, .. } => matches!(
+            op,
+            BinaryOp::Iadd
+                | BinaryOp::Isub
+                | BinaryOp::Band
+                | BinaryOp::Bor
+                | BinaryOp::Bxor
+                | BinaryOp::Ishl
+                | BinaryOp::Ushr
+                | BinaryOp::Sshr
+        ),
+        _ => false,
+    }
+}
+
+fn is_cold_dest(body: &Body, call: BlockCall) -> bool {
+    let b = body.block_call(call).block;
+    body.blocks[b.index()].cold
+        || matches!(
+            body.terminator(b).map(|i| body.insts[i.index()]),
+            Some(InstData::Trap | InstData::Unreachable)
+        )
+}
+
+fn simple_brif_arm(body: &Body, edges_in: &[usize], used_elsewhere: &[bool], block: Block) -> Option<(Value, BlockCall, BlockCall, bool)> {
+    if block == body.entry()
+        || edges_in[block.index()] != 1
+        || body.blocks[block.index()].cold
+        || body.blocks[block.index()].catch
+        || !body.blocks[block.index()].params.is_empty()
+        || used_elsewhere[block.index()]
+    {
+        return None;
+    }
+    let insts = &body.blocks[block.index()].insts;
+    let (term, rest) = insts.split_last()?;
+    if rest.len() > 2 {
+        return None;
+    }
+    for &inst in rest {
+        if !safe_short_circuit_inst(body.insts[inst.index()]) {
+            return None;
+        }
+    }
+    let InstData::Brif {
+        cond,
+        then_dest,
+        else_dest,
+    } = body.insts[term.index()]
+    else {
+        return None;
+    };
+    let tb = body.block_call(then_dest).block;
+    let eb = body.block_call(else_dest).block;
+    if tb == block || eb == block || tb == eb {
+        return None;
+    }
+    Some((cond, then_dest, else_dest, rest.is_empty()))
+}
+
+fn same_block_call(body: &Body, a: BlockCall, b: BlockCall) -> bool {
+    let ca = body.block_call(a);
+    let cb = body.block_call(b);
+    ca.block == cb.block && body.list(ca.args) == body.list(cb.args)
+}
+
+fn cond_to_bool(body: &mut Body, block: Block, cond: Value, invert: bool) -> Value {
+    if let Some(InstData::Icmp { cond: cc, args }) = crate::util::def_data(body, cond) {
+        if !invert {
+            return cond;
+        }
+        let inv = body.append_inst(
+            block,
+            InstData::Icmp {
+                cond: crate::fold::invert_cond(cc),
+                args,
+            },
+            &[Type::I8],
+        );
+        return body.inst_results(inv)[0];
+    }
+    if !invert && matches!(crate::util::def_data(body, cond), Some(InstData::Fcmp { .. })) {
+        return cond;
+    }
+    let ty = body.value_type(cond);
+    let zero_inst = body.append_inst(block, InstData::Iconst { ty, imm: 0 }, &[ty]);
+    let zero = body.inst_results(zero_inst)[0];
+    let cc = if invert { IntCC::Eq } else { IntCC::Ne };
+    let cmp = body.append_inst(
+        block,
+        InstData::Icmp {
+            cond: cc,
+            args: [cond, zero],
+        },
+        &[Type::I8],
+    );
+    body.inst_results(cmp)[0]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_short_circuit_brif(
+    body: &mut Body,
+    block: Block,
+    mid: Block,
+    c1: Value,
+    inv1: bool,
+    c2: Value,
+    inv2: bool,
+    use_or: bool,
+    then_dest: BlockCall,
+    else_dest: BlockCall,
+) {
+    let _term = body.blocks[block.index()].insts.pop().expect("brif terminator");
+    hoist_arm_insts(body, block, mid);
+    let b1 = cond_to_bool(body, block, c1, inv1);
+    let b2 = cond_to_bool(body, block, c2, inv2);
+    let op = if use_or { BinaryOp::Bor } else { BinaryOp::Band };
+    let comb = body.append_inst(block, InstData::Binary { op, args: [b1, b2] }, &[Type::I8]);
+    let comb_val = body.inst_results(comb)[0];
+    body.append_inst(
+        block,
+        InstData::Brif {
+            cond: comb_val,
+            then_dest,
+            else_dest,
+        },
+        &[],
+    );
+}
+
 fn emit_select_jump(
     body: &mut Body,
     block: Block,
@@ -1020,6 +1154,43 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
                 remove_block(body, tb);
                 remove_block(body, eb);
                 changed = true;
+                continue;
+            }
+        }
+        if !consumed[tb.index()]
+            && let Some((c2, m_then, m_else, mid_empty)) = simple_brif_arm(body, &edges_in, &used_elsewhere, tb)
+        {
+            if same_block_call(body, m_else, else_dest) && (mid_empty || !is_cold_dest(body, m_then) || is_cold_dest(body, else_dest)) {
+                emit_short_circuit_brif(body, block, tb, cond, false, c2, false, false, m_then, else_dest);
+                consumed[tb.index()] = true;
+                remove_block(body, tb);
+                changed = true;
+                continue;
+            }
+            if same_block_call(body, m_then, else_dest) && (mid_empty || !is_cold_dest(body, m_else) || is_cold_dest(body, else_dest)) {
+                emit_short_circuit_brif(body, block, tb, cond, false, c2, true, false, m_else, else_dest);
+                consumed[tb.index()] = true;
+                remove_block(body, tb);
+                changed = true;
+                continue;
+            }
+        }
+        if !consumed[eb.index()]
+            && let Some((c2, m_then, m_else, mid_empty)) = simple_brif_arm(body, &edges_in, &used_elsewhere, eb)
+        {
+            if same_block_call(body, m_then, then_dest) && (mid_empty || !is_cold_dest(body, m_else) || is_cold_dest(body, then_dest)) {
+                emit_short_circuit_brif(body, block, eb, cond, false, c2, false, true, then_dest, m_else);
+                consumed[eb.index()] = true;
+                remove_block(body, eb);
+                changed = true;
+                continue;
+            }
+            if same_block_call(body, m_else, then_dest) && (mid_empty || !is_cold_dest(body, m_then) || is_cold_dest(body, then_dest)) {
+                emit_short_circuit_brif(body, block, eb, cond, true, c2, false, false, m_then, then_dest);
+                consumed[eb.index()] = true;
+                remove_block(body, eb);
+                changed = true;
+                continue;
             }
         }
     }
@@ -1170,6 +1341,75 @@ fn local_result(body: &Body, block: Block, value: Value) -> bool {
     match body.values[value.index()].def {
         ValueDef::Result(inst, _) => body.blocks[block.index()].insts.contains(&inst),
         _ => false,
+    }
+}
+
+fn known_bits_of(body: &Body, value: Value, depth: u32) -> (u128, u128) {
+    if depth >= FACT_DEPTH_MAX {
+        return (0, 0);
+    }
+    let ty = body.value_type(value);
+    if !ty.is_int() {
+        return (0, 0);
+    }
+    let mask = ty.mask();
+    let Some(data) = crate::util::def_data(body, value) else {
+        return (0, 0);
+    };
+    match data {
+        InstData::Iconst { imm, .. } => (imm & mask, (!imm) & mask),
+        InstData::Binary { op: BinaryOp::Band, args } => {
+            let (a1, a0) = known_bits_of(body, args[0], depth + 1);
+            let (b1, b0) = known_bits_of(body, args[1], depth + 1);
+            ((a1 & b1) & mask, (a0 | b0) & mask)
+        }
+        InstData::Binary { op: BinaryOp::Bor, args } => {
+            let (a1, a0) = known_bits_of(body, args[0], depth + 1);
+            let (b1, b0) = known_bits_of(body, args[1], depth + 1);
+            ((a1 | b1) & mask, (a0 & b0) & mask)
+        }
+        InstData::Binary { op: BinaryOp::Bxor, args } => {
+            let (a1, a0) = known_bits_of(body, args[0], depth + 1);
+            let (b1, b0) = known_bits_of(body, args[1], depth + 1);
+            (((a1 & b0) | (a0 & b1)) & mask, ((a1 & b1) | (a0 & b0)) & mask)
+        }
+        InstData::Binary { op: BinaryOp::Ishl, args } => {
+            if let Some(k) = iconst_of(body, args[1]) {
+                let bits = ty.bits();
+                let shift = ((k & body.value_type(args[1]).mask()) % u128::from(bits)) as u32;
+                let (a1, a0) = known_bits_of(body, args[0], depth + 1);
+                let low_zeros = if shift == 0 { 0 } else { (1u128 << shift) - 1 };
+                ((a1.wrapping_shl(shift)) & mask, (a0.wrapping_shl(shift) | low_zeros) & mask)
+            } else {
+                (0, 0)
+            }
+        }
+        InstData::Binary { op: BinaryOp::Ushr, args } => {
+            if let Some(k) = iconst_of(body, args[1]) {
+                let bits = ty.bits();
+                let shift = ((k & body.value_type(args[1]).mask()) % u128::from(bits)) as u32;
+                let (a1, a0) = known_bits_of(body, args[0], depth + 1);
+                let hi_zeros = mask ^ (mask >> shift);
+                ((a1 >> shift) & mask, ((a0 >> shift) | hi_zeros) & mask)
+            } else {
+                (0, 0)
+            }
+        }
+        InstData::Cast { op: CastOp::Zext, arg, .. } => {
+            let from = body.value_type(arg);
+            if !from.is_int() {
+                return (0, 0);
+            }
+            let (a1, a0) = known_bits_of(body, arg, depth + 1);
+            (a1 & from.mask(), (a0 & from.mask()) | (mask ^ from.mask()))
+        }
+        InstData::Cast {
+            op: CastOp::Trunc, arg, ..
+        } => {
+            let (a1, a0) = known_bits_of(body, arg, depth + 1);
+            (a1 & mask, a0 & mask)
+        }
+        _ => (0, 0),
     }
 }
 
@@ -1363,24 +1603,42 @@ fn incoming(
                 _ => None,
             }
         }
-        InstData::Select { args } => {
-            let c = incoming(body, cfg, block, args[0], edge_args, edge, depth + 1)?;
-            match c {
-                Known::Const(k) => incoming(body, cfg, block, if k != 0 { args[1] } else { args[2] }, edge_args, edge, depth + 1),
-                Known::NonZero => incoming(body, cfg, block, args[1], edge_args, edge, depth + 1),
+        InstData::Select { args } => match incoming(body, cfg, block, args[0], edge_args, edge, depth + 1) {
+            Some(Known::Const(0)) => incoming(body, cfg, block, args[2], edge_args, edge, depth + 1),
+            Some(Known::Const(_)) | Some(Known::NonZero) => incoming(body, cfg, block, args[1], edge_args, edge, depth + 1),
+            None => {
+                let t = incoming(body, cfg, block, args[1], edge_args, edge, depth + 1)?;
+                let f = incoming(body, cfg, block, args[2], edge_args, edge, depth + 1)?;
+                if t == f { Some(t) } else { None }
             }
-        }
+        },
         InstData::Cast { op, to, arg } => {
             let from_ty = body.value_type(arg);
-            let inner = incoming(body, cfg, block, arg, edge_args, edge, depth + 1)?;
-            match (op, inner) {
-                (CastOp::Zext, Known::Const(v)) => Some(Known::Const(v & to.mask())),
-                (CastOp::Sext, Known::Const(v)) => Some(Known::Const(from_ty.sign_extend(v) as u128 & to.mask())),
-                (CastOp::Trunc, Known::Const(v)) => Some(Known::Const(v & to.mask())),
-                (CastOp::Bitcast, Known::Const(v)) if from_ty.is_int() && to.is_int() => Some(Known::Const(v & to.mask())),
-                (CastOp::Zext | CastOp::Sext, Known::NonZero) => Some(Known::NonZero),
-                _ => None,
+            if let Some(inner) = incoming(body, cfg, block, arg, edge_args, edge, depth + 1) {
+                return match (op, inner) {
+                    (CastOp::Zext, Known::Const(v)) => Some(Known::Const(v & to.mask())),
+                    (CastOp::Sext, Known::Const(v)) => Some(Known::Const(from_ty.sign_extend(v) as u128 & to.mask())),
+                    (CastOp::Trunc, Known::Const(v)) => Some(Known::Const(v & to.mask())),
+                    (CastOp::Bitcast, Known::Const(v)) if from_ty.is_int() && to.is_int() => Some(Known::Const(v & to.mask())),
+                    (CastOp::Zext | CastOp::Sext, Known::NonZero) => Some(Known::NonZero),
+                    _ => None,
+                };
             }
+            if op == CastOp::Trunc && from_ty.is_int() && to.is_int() {
+                let edge_val = match param_index(body, block, arg) {
+                    Some(index) => Some(edge_args[index]),
+                    None if !local_result(body, block, arg) => Some(arg),
+                    None => None,
+                };
+                if let Some(ev) = edge_val {
+                    let (ones, zeros) = known_bits_of(body, ev, 0);
+                    let tmask = to.mask();
+                    if ((ones | zeros) & tmask) == tmask {
+                        return Some(Known::Const(ones & tmask));
+                    }
+                }
+            }
+            None
         }
         InstData::Binary { op, args } => {
             let a = incoming(body, cfg, block, args[0], edge_args, edge, depth + 1)?;

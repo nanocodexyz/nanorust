@@ -1704,9 +1704,20 @@ impl Folder<'_> {
                     args: inner,
                 }) = def_data(body, a)
                     && let Some(k2) = iconst_of(body, inner[1])
-                    && (k2 >> amount) == 0
                 {
-                    return self.const_result(body, inst, ty, 0);
+                    if (k2 >> amount) == 0 {
+                        return self.const_result(body, inst, ty, 0);
+                    }
+                    if (k2 >> amount) == (mask >> amount) {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Ushr,
+                                args: [inner[0], b],
+                            },
+                        );
+                    }
                 }
                 if let Some(InstData::Binary {
                     op: BinaryOp::Ishl,
@@ -2422,6 +2433,9 @@ impl Folder<'_> {
                             },
                         );
                     }
+                    (BinaryOp::Isub | BinaryOp::Bxor, None, None) if k == 0 => {
+                        return self.mutate(body, inst, InstData::Icmp { cond, args: inner });
+                    }
                     _ => {}
                 }
             }
@@ -2483,7 +2497,13 @@ impl Folder<'_> {
                     op: BinaryOp::Bor,
                     args: inner,
                 }) => {
-                    if unsigned_bounds(body, inner[1], 0).0 & to.mask() == 0 {
+                    let tmask = to.mask();
+                    if iconst_of(body, inner[1]).is_some_and(|k| (k & tmask) == tmask)
+                        || iconst_of(body, inner[0]).is_some_and(|k| (k & tmask) == tmask)
+                    {
+                        return self.const_result(body, inst, to, tmask);
+                    }
+                    if unsigned_bounds(body, inner[1], 0).0 & tmask == 0 {
                         return self.mutate(
                             body,
                             inst,
@@ -2494,7 +2514,7 @@ impl Folder<'_> {
                             },
                         );
                     }
-                    if unsigned_bounds(body, inner[0], 0).0 & to.mask() == 0 {
+                    if unsigned_bounds(body, inner[0], 0).0 & tmask == 0 {
                         return self.mutate(
                             body,
                             inst,
@@ -2510,7 +2530,13 @@ impl Folder<'_> {
                     op: BinaryOp::Band,
                     args: inner,
                 }) => {
-                    if iconst_of(body, inner[1]).is_some_and(|k| (k & to.mask()) == to.mask()) {
+                    let tmask = to.mask();
+                    if iconst_of(body, inner[1]).is_some_and(|k| (k & tmask) == 0)
+                        || iconst_of(body, inner[0]).is_some_and(|k| (k & tmask) == 0)
+                    {
+                        return self.const_result(body, inst, to, 0);
+                    }
+                    if iconst_of(body, inner[1]).is_some_and(|k| (k & tmask) == tmask) {
                         return self.mutate(
                             body,
                             inst,

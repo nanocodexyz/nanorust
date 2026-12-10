@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub const AVAILABLE_MAX: usize = 64;
-const PHI_PROMOTE_MAX: usize = 16;
+const PHI_PROMOTE_MAX: usize = 8;
 const MEMSET_AVAIL_MAX: usize = 16;
 const MERGE_PREDS_MAX: usize = 8;
 const REGION_BLOCKS_MAX: usize = 64;
@@ -604,7 +604,7 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                         let loc_clean = !block_had_unknown
                             && !(block_had_call && memory.call_clobbers(loc))
                             && !st.block_writes.iter().any(|w| memory.may_alias(*w, loc));
-                        if loc_clean && phis_added < PHI_PROMOTE_MAX && join_preds {
+                        if loc_clean && phis_added < PHI_PROMOTE_MAX && body.blocks[block.index()].params.len() < 12 && join_preds {
                             let preds = cfg.preds(block);
                             let mut pred_vals = [Value(0); MERGE_PREDS_MAX];
                             let mut missing_idx: Option<usize> = None;

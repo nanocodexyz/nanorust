@@ -5,7 +5,7 @@ use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, Type,
 use nanorust_sim_core::{Canary, armed};
 
 pub const LOOP_BLOCKS_MAX: usize = 4096;
-pub const ROUNDS_MAX: u32 = 8;
+pub const ROUNDS_MAX: u32 = 16;
 
 struct Loop {
     header: Block,
@@ -324,7 +324,12 @@ fn select_candidates(
         let next_int = (live_int as isize + net_int).max(0) as usize;
         let next_float = (live_float as isize + net_float).max(0) as usize;
         let cheap_blocked = has_calls && is_cheap_alu(&root_data) && net_int > 0 && live_int >= CALL_CHEAP_HOIST_CAP;
-        let allow = !cheap_blocked && ((net_int <= 0 && net_float <= 0) || (next_int <= int_budget && next_float <= float_budget));
+        let load_int_budget = if matches!(root_data, InstData::Load { .. }) {
+            int_budget + 4
+        } else {
+            int_budget
+        };
+        let allow = !cheap_blocked && ((net_int <= 0 && net_float <= 0) || (next_int <= load_int_budget && next_float <= float_budget));
         if allow {
             for &c in &cone {
                 kept[c] = true;
@@ -373,10 +378,330 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
     run_with_facts(module, body, noalias, readonly, &[])
 }
 
+fn is_rotatable_inst(data: &InstData) -> bool {
+    matches!(
+        data,
+        InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::Unary { .. }
+            | InstData::Binary { .. }
+            | InstData::Overflow { .. }
+            | InstData::Cast { .. }
+            | InstData::Icmp { .. }
+            | InstData::Fcmp { .. }
+            | InstData::Select { .. }
+            | InstData::Splat { .. }
+            | InstData::ExtractLane { .. }
+            | InstData::InsertLane { .. }
+            | InstData::Movemask { .. }
+            | InstData::Shuffle { .. }
+            | InstData::Vector { .. }
+            | InstData::VectorShift { .. }
+    ) || matches!(data, InstData::Load { flags, .. } if !flags.volatile)
+}
+
+fn is_cold_exit(body: &Body, block: Block) -> bool {
+    body.blocks[block.index()].cold
+        || matches!(
+            body.terminator(block).map(|i| body.insts[i.index()]),
+            Some(InstData::Trap | InstData::Unreachable)
+        )
+}
+
+fn rotate_one_loop(body: &mut Body) -> bool {
+    if body.blocks.len() > 1024 {
+        return false;
+    }
+    let cfg = crate::cfg::borrow_cfg(body);
+    let loops = find_loops(body, &cfg);
+    if loops.is_empty() {
+        return false;
+    }
+    let incoming = incoming_edges(body);
+    for lp in &loops {
+        let header = lp.header;
+        if header == body.entry() || body.blocks[header.index()].catch {
+            continue;
+        }
+        let h_insts = &body.blocks[header.index()].insts;
+        if h_insts.is_empty() || h_insts.len() > 6 {
+            continue;
+        }
+        let Some((&term, prefix)) = h_insts.split_last() else {
+            continue;
+        };
+        let InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } = body.insts[term.index()]
+        else {
+            continue;
+        };
+        if !prefix.iter().all(|&inst| is_rotatable_inst(&body.insts[inst.index()])) {
+            continue;
+        }
+        let mut in_loop = vec![false; body.blocks.len()];
+        for &b in &lp.blocks {
+            in_loop[b.index()] = true;
+        }
+        let tb = body.block_call(then_dest).block;
+        let eb = body.block_call(else_dest).block;
+        if in_loop[tb.index()] == in_loop[eb.index()] {
+            continue;
+        }
+        let (body_is_then, body_call, body_block, exit_call, exit_block) = if in_loop[tb.index()] {
+            (true, then_dest, tb, else_dest, eb)
+        } else {
+            (false, else_dest, eb, then_dest, tb)
+        };
+        if body_block == header
+            || body_block == exit_block
+            || body.blocks[body_block.index()].catch
+            || !body.blocks[body_block.index()].params.is_empty()
+            || cfg.edges_in[body_block.index()] != 1
+            || is_cold_exit(body, exit_block)
+        {
+            continue;
+        }
+        let edges = &incoming[header.index()];
+        let mut outside_count = 0usize;
+        let mut latch_edges = Vec::new();
+        let mut bad_edge = false;
+        for edge in edges {
+            if edge.invoke {
+                bad_edge = true;
+                break;
+            }
+            if in_loop[edge.from.index()] {
+                if latch_edges
+                    .iter()
+                    .any(|&(from, _): &(Block, nanorust_ir::BlockCall)| from == edge.from)
+                {
+                    bad_edge = true;
+                    break;
+                }
+                let Some(lterm) = body.terminator(edge.from) else {
+                    bad_edge = true;
+                    break;
+                };
+                match body.insts[lterm.index()] {
+                    InstData::Jump { .. } => {}
+                    InstData::Brif {
+                        then_dest: lt,
+                        else_dest: le,
+                        ..
+                    } => {
+                        let ltb = body.block_call(lt).block;
+                        let leb = body.block_call(le).block;
+                        if !in_loop[ltb.index()] || !in_loop[leb.index()] {
+                            bad_edge = true;
+                            break;
+                        }
+                    }
+                    _ => {
+                        bad_edge = true;
+                        break;
+                    }
+                }
+                latch_edges.push((edge.from, edge.call));
+            } else {
+                outside_count += 1;
+            }
+        }
+        if bad_edge || outside_count == 0 || latch_edges.is_empty() || latch_edges.len() > 4 {
+            continue;
+        }
+        let header_params: Vec<Value> = body.blocks[header.index()].params.clone();
+        let prefix_insts: Vec<Inst> = prefix.to_vec();
+        let mut header_defs: Vec<Value> = Vec::with_capacity(header_params.len() + prefix_insts.len());
+        header_defs.extend_from_slice(&header_params);
+        for &inst in &prefix_insts {
+            header_defs.extend_from_slice(body.inst_results(inst));
+        }
+        let mut def_idx: Vec<u32> = vec![u32::MAX; body.values.len()];
+        for (i, &v) in header_defs.iter().enumerate() {
+            def_idx[v.index()] = i as u32;
+        }
+        let mut used_in_body = vec![false; header_defs.len()];
+        let mut used_in_exit = vec![false; header_defs.len()];
+        let mut bad_use = false;
+        for &b in &body.layout {
+            if b == header {
+                continue;
+            }
+            let dom_body = cfg.dominates(body_block, b);
+            let dom_exit = cfg.dominates(exit_block, b);
+            for &inst in &body.blocks[b.index()].insts {
+                body.for_each_arg(inst, |v| {
+                    let di = def_idx[v.index()];
+                    if di != u32::MAX {
+                        if dom_body {
+                            used_in_body[di as usize] = true;
+                        } else if dom_exit {
+                            used_in_exit[di as usize] = true;
+                        } else {
+                            bad_use = true;
+                        }
+                    }
+                });
+                if bad_use {
+                    break;
+                }
+            }
+            if bad_use {
+                break;
+            }
+        }
+        if bad_use {
+            continue;
+        }
+        let exit_used_count = used_in_exit.iter().filter(|&&u| u).count();
+        let body_used_count = used_in_body.iter().filter(|&&u| u).count();
+        if exit_used_count > 0 && (cfg.edges_in[exit_block.index()] != 1 || body.blocks[exit_block.index()].catch) {
+            continue;
+        }
+        if body_used_count > 16 || body.blocks[exit_block.index()].params.len() + exit_used_count > 16 {
+            continue;
+        }
+        let mut body_dom_blocks: Vec<Block> = Vec::new();
+        let mut exit_dom_blocks: Vec<Block> = Vec::new();
+        for &b in &body.layout {
+            if b == header {
+                continue;
+            }
+            if cfg.dominates(body_block, b) {
+                body_dom_blocks.push(b);
+            } else if exit_used_count > 0 && cfg.dominates(exit_block, b) {
+                exit_dom_blocks.push(b);
+            }
+        }
+        drop(cfg);
+        let orig_exit_args: Vec<Value> = body.block_call_args(exit_call).to_vec();
+        let mut body_pairs: Vec<(Value, Value)> = Vec::with_capacity(body_used_count);
+        let mut exit_pairs: Vec<(Value, Value)> = Vec::with_capacity(exit_used_count);
+        let mut guard_body_args: Vec<Value> = Vec::with_capacity(body_used_count);
+        let mut guard_exit_args: Vec<Value> = orig_exit_args.clone();
+        for (di, &v) in header_defs.iter().enumerate() {
+            if used_in_body[di] {
+                let ty = body.value_type(v);
+                let np = body.append_block_param(body_block, ty);
+                body_pairs.push((v, np));
+                guard_body_args.push(v);
+            }
+            if used_in_exit[di] {
+                let ty = body.value_type(v);
+                let np = body.append_block_param(exit_block, ty);
+                exit_pairs.push((v, np));
+                guard_exit_args.push(v);
+            }
+        }
+        let mut body_repl = crate::util::Repl::new(body);
+        for (v, np) in body_pairs {
+            body_repl.set(v, np);
+        }
+        let mut exit_repl = crate::util::Repl::new(body);
+        for (v, np) in exit_pairs {
+            exit_repl.set(v, np);
+        }
+        for &b in &body_dom_blocks {
+            let n = body.blocks[b.index()].insts.len();
+            for i in 0..n {
+                let inst = body.blocks[b.index()].insts[i];
+                body_repl.rewrite_inst(body, inst);
+            }
+        }
+        if exit_used_count > 0 {
+            for &b in &exit_dom_blocks {
+                let n = body.blocks[b.index()].insts.len();
+                for i in 0..n {
+                    let inst = body.blocks[b.index()].insts[i];
+                    exit_repl.rewrite_inst(body, inst);
+                }
+            }
+        }
+        let preheader = body.make_block();
+        let pre_call = body.make_block_call(body_block, &guard_body_args);
+        body.append_inst(preheader, InstData::Jump { dest: pre_call }, &[]);
+        let pos = body.layout.iter().position(|&b| b == body_block).expect("body_block placed");
+        body.layout.insert(pos, preheader);
+        set_call(body, body_call, preheader, &[]);
+        set_call(body, exit_call, exit_block, &guard_exit_args);
+        for (from, call) in latch_edges {
+            let back_args: Vec<Value> = body.block_call_args(call).to_vec();
+            let lterm = body.terminator(from).expect("latch terminator");
+            let dst = if matches!(body.insts[lterm.index()], InstData::Jump { .. }) {
+                body.blocks[from.index()].insts.pop();
+                from
+            } else {
+                let tramp = body.make_block();
+                let at = body.layout.iter().position(|&b| b == from).expect("latch placed");
+                body.layout.insert(at + 1, tramp);
+                set_call(body, call, tramp, &[]);
+                tramp
+            };
+            let mut vmap: Vec<Value> = (0..body.values.len()).map(|i| Value(i as u32)).collect();
+            for (i, &hp) in header_params.iter().enumerate() {
+                vmap[hp.index()] = back_args[i];
+            }
+            for &inst in &prefix_insts {
+                let mut data = body.insts[inst.index()];
+                Body::map_direct_args(&mut data, |v| vmap[v.index()]);
+                let rtypes: Vec<Type> = body.inst_results(inst).iter().map(|v| body.value_type(*v)).collect();
+                let old_res: Vec<Value> = body.inst_results(inst).to_vec();
+                let cloned = body.append_inst(dst, data, &rtypes);
+                let new_res: Vec<Value> = body.inst_results(cloned).to_vec();
+                while vmap.len() < body.values.len() {
+                    let idx = vmap.len() as u32;
+                    vmap.push(Value(idx));
+                }
+                for (o, n) in old_res.into_iter().zip(new_res) {
+                    vmap[o.index()] = n;
+                }
+            }
+            let c_cond = vmap[cond.index()];
+            let mut c_body_args: Vec<Value> = Vec::with_capacity(body_used_count);
+            let mut c_exit_args: Vec<Value> = orig_exit_args.iter().map(|v| vmap[v.index()]).collect();
+            for (di, &v) in header_defs.iter().enumerate() {
+                if used_in_body[di] {
+                    c_body_args.push(vmap[v.index()]);
+                }
+                if used_in_exit[di] {
+                    c_exit_args.push(vmap[v.index()]);
+                }
+            }
+            let c_body_call = body.make_block_call(body_block, &c_body_args);
+            let c_exit_call = body.make_block_call(exit_block, &c_exit_args);
+            let (nt, ne) = if body_is_then {
+                (c_body_call, c_exit_call)
+            } else {
+                (c_exit_call, c_body_call)
+            };
+            body.append_inst(
+                dst,
+                InstData::Brif {
+                    cond: c_cond,
+                    then_dest: nt,
+                    else_dest: ne,
+                },
+                &[],
+            );
+        }
+        return true;
+    }
+    false
+}
+
 pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool], nocapture: &[u64]) -> bool {
     remove_unreachable(body);
     let mut changed = false;
-    let max_rounds = if body.blocks.len() > 256 { 2 } else { ROUNDS_MAX };
+    for _ in 0..8 {
+        if !rotate_one_loop(body) {
+            break;
+        }
+        changed = true;
+    }
+    let max_rounds = if body.blocks.len() > 256 { 4 } else { ROUNDS_MAX };
     for _ in 0..max_rounds {
         let (round, restart) = round(module, body, noalias, readonly, nocapture);
         changed |= round;

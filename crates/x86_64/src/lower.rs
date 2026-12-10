@@ -877,6 +877,66 @@ impl<'a> Lower<'a> {
             }
             lower.s.inst_flags[band_inst.index()] |= INST_ABSORBED;
         }
+        for &(sa_inst, base, index, _, _, _) in &lower.s.scaled_adds {
+            if (lower.s.inst_flags[sa_inst as usize] & INST_SCALED_ADD) != 0 {
+                lower.s.val_flags[body.resolve(base).index()] |= VAL_PLAN_OPERAND;
+                lower.s.val_flags[body.resolve(index).index()] |= VAL_PLAN_OPERAND;
+            }
+        }
+        let mut dead_shift_uses: Vec<(u32, u32)> = Vec::new();
+        for (idx, &flags) in lower.s.inst_flags.iter().enumerate() {
+            if (flags & INST_ABSORBED) == 0 {
+                continue;
+            }
+            let InstData::Binary {
+                op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub,
+                args,
+            } = body.insts[idx]
+            else {
+                continue;
+            };
+            for arg in args {
+                let v = body.resolve(arg);
+                if lower.s.use_counts[v.index()] <= 1 || (lower.s.val_flags[v.index()] & (VAL_PLAN_OPERAND | VAL_ADDR_OVERFLOW)) != 0 {
+                    continue;
+                }
+                let ValueDef::Result(def_inst, 0) = body.values[v.index()].def else {
+                    continue;
+                };
+                if (lower.s.inst_flags[def_inst.index()] & INST_ABSORBED) != 0 {
+                    continue;
+                }
+                let is_scale_op = match body.insts[def_inst.index()] {
+                    InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Ishl,
+                        args: sargs,
+                    } => lower.const_of(sargs[1]).is_some_and(|a| (1..=3).contains(&a)),
+                    InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Imul,
+                        args: sargs,
+                    } => lower
+                        .const_of(sargs[1])
+                        .or_else(|| lower.const_of(sargs[0]))
+                        .is_some_and(|c| matches!(c, 2 | 4 | 8)),
+                    _ => false,
+                };
+                if is_scale_op {
+                    if let Some(entry) = dead_shift_uses.iter_mut().find(|(val, _)| *val == v.0) {
+                        entry.1 += 1;
+                    } else {
+                        dead_shift_uses.push((v.0, 1));
+                    }
+                }
+            }
+        }
+        for (v_raw, absorbed_count) in dead_shift_uses {
+            let v = Value(v_raw);
+            if absorbed_count == lower.s.use_counts[v.index()]
+                && let ValueDef::Result(def_inst, 0) = body.values[v.index()].def
+            {
+                lower.s.inst_flags[def_inst.index()] |= INST_ABSORBED;
+            }
+        }
         lower.s.cand_insts = cand_insts;
         if has_expensive_const && has_backedge {
             lower.mark_hoisted_constants();
