@@ -444,6 +444,9 @@ fn late(
     let mut cyc = has_cycle(body);
     let mut ran_thread_cleanup = false;
     let mut loop_changed = false;
+    if is_cold && cyc {
+        changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
+    }
     if !is_cold {
         if cyc {
             changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
