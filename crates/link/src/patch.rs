@@ -4,8 +4,9 @@ use crate::elf::{self, Sym, align_up, put_u32, put_u64};
 use crate::image::{
     R_X86_64_32, R_X86_64_32S, R_X86_64_64, R_X86_64_DTPOFF32, R_X86_64_DTPOFF64, R_X86_64_GLOB_DAT, R_X86_64_GOTOFF64, R_X86_64_GOTPC32,
     R_X86_64_GOTPC64, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_GOTTPOFF, R_X86_64_NONE, R_X86_64_PC32, R_X86_64_PC64,
-    R_X86_64_PLT32, R_X86_64_RELATIVE, R_X86_64_REX_GOTPCRELX, R_X86_64_TLSGD, R_X86_64_TLSLD, R_X86_64_TPOFF32, Relaxation, relax,
-    relaxation, relocation_bytes,
+    R_X86_64_PLT32, R_X86_64_RELATIVE, R_X86_64_REX_GOTPCRELX, R_X86_64_TLSGD, R_X86_64_TLSLD, R_X86_64_TPOFF32, Relaxation, TlsGdRelax,
+    TlsIeRelax, TlsLdRelax, is_tls_get_addr_symbol, relax, relax_tls_gd, relax_tls_ie, relax_tls_ld, relaxation, relocation_bytes,
+    tls_gd_relaxation, tls_ie_relaxation, tls_ld_relaxation,
 };
 use crate::input::Object;
 use crate::resolve::Linker;
@@ -192,9 +193,21 @@ impl Patcher<'_, '_> {
                 };
                 write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
             }
-            R_X86_64_DTPOFF32 => write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(self.header.tls_start as i64)),
+            R_X86_64_DTPOFF32 => {
+                let base = if !self.header.is_shared() && self.header.tls_ld == state::NONE {
+                    self.header.tp_base as i64
+                } else {
+                    self.header.tls_start as i64
+                };
+                write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(base))
+            }
             R_X86_64_DTPOFF64 => {
-                put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(self.header.tls_start as i64) as u64);
+                let base = if !self.header.is_shared() && self.header.tls_ld == state::NONE {
+                    self.header.tp_base as i64
+                } else {
+                    self.header.tls_start as i64
+                };
+                put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(base) as u64);
                 Some(())
             }
             R_X86_64_TPOFF32 if !shared && !self.header.is_shared() => {
@@ -766,7 +779,10 @@ impl<'s, 'a> Patcher<'s, 'a> {
         let bytes = &mut patch.data[offset..offset + len];
         let table = object.relocations(section);
         let writable = header.flags & elf::SHF_WRITE != 0;
-        for index in 0..table.len() / elf::RELA_BYTES {
+        let rela_count = table.len() / elf::RELA_BYTES;
+        let can_relax_tls = !self.header.is_shared();
+        let mut index = 0;
+        while index < rela_count {
             let rela = elf::rela_at(table, index);
             if rela
                 .offset
@@ -776,6 +792,52 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 return Err(format!("{}: relocation outside its section", entry.path));
             }
             let target = self.resolve(changed, definitions, cache, owner, rela.symbol)?;
+            if can_relax_tls {
+                if rela.kind == R_X86_64_TLSGD {
+                    if let Resolved::Address(sym_addr) = target.0 {
+                        let next = if index + 1 < rela_count {
+                            Some(elf::rela_at(table, index + 1))
+                        } else {
+                            None
+                        };
+                        let next_ok = next.is_some_and(|n| is_tls_get_addr_symbol(object, n.symbol));
+                        let kind = tls_gd_relaxation(raw, rela, next, next_ok);
+                        if kind != TlsGdRelax::None {
+                            let tpoff = (sym_addr as i64).wrapping_sub(self.header.tp_base as i64);
+                            relax_tls_gd(kind, bytes, rela.offset as usize, tpoff)
+                                .map_err(|()| format!("{}: TLS GD relaxation overflow", entry.path))?;
+                            index += 2;
+                            continue;
+                        }
+                    }
+                } else if rela.kind == R_X86_64_GOTTPOFF {
+                    if let Resolved::Address(sym_addr) = target.0 {
+                        let kind = tls_ie_relaxation(raw, rela);
+                        if kind != TlsIeRelax::None {
+                            let tpoff = (sym_addr as i64).wrapping_sub(self.header.tp_base as i64);
+                            relax_tls_ie(kind, bytes, rela.offset as usize, tpoff)
+                                .map_err(|()| format!("{}: TLS IE relaxation overflow", entry.path))?;
+                            index += 1;
+                            continue;
+                        }
+                    }
+                } else if rela.kind == R_X86_64_TLSLD && self.header.tls_ld == state::NONE {
+                    let next = if index + 1 < rela_count {
+                        Some(elf::rela_at(table, index + 1))
+                    } else {
+                        None
+                    };
+                    let next_ok = next.is_some_and(|n| is_tls_get_addr_symbol(object, n.symbol));
+                    let kind = tls_ld_relaxation(raw, rela, next, next_ok);
+                    if kind != TlsLdRelax::None {
+                        relax_tls_ld(kind, bytes, rela.offset as usize)
+                            .map_err(|()| format!("{}: TLS LD relaxation failed", entry.path))?;
+                        index += 2;
+                        continue;
+                    }
+                    return Err(format!("{}: unrelaxed TLS LD relocation requires full link", entry.path));
+                }
+            }
             let site = Site {
                 bytes,
                 at: rela.offset as usize,
@@ -784,6 +846,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             };
             self.apply(rela.kind, rela.addend, site, target, &mut patch.dynamics)
                 .ok_or_else(|| format!("{}: relocation {} cannot be patched", entry.path, rela.kind))?;
+            index += 1;
         }
         patch.writes.push((address, offset, len));
         Ok(())

@@ -217,6 +217,7 @@ pub struct Image<'l, 'a> {
     global_got_tlsgd: Vec<u32>,
     global_got_tpoff: Vec<u32>,
     tls_ld_slot: u32,
+    relax_tls_ld: bool,
     merge: MergeTable,
     merge_addr: u64,
     merge_out_index: u32,
@@ -457,6 +458,7 @@ impl<'l, 'a> Image<'l, 'a> {
             global_got_tlsgd: Vec::new(),
             global_got_tpoff: Vec::new(),
             tls_ld_slot: u32::MAX,
+            relax_tls_ld: false,
             merge: MergeTable::default(),
             merge_addr: 0,
             merge_out_index: u32::MAX,
@@ -901,12 +903,29 @@ impl<'l, 'a> Image<'l, 'a> {
         Ok(())
     }
 
+    fn scan_target(&self, object: u32, symbol: u32, global_targets: &[Target]) -> Target {
+        let file = &self.linker.objects[object as usize];
+        if symbol < file.first_global {
+            self.target(object, symbol)
+        } else if let Some(id) = file.global(symbol)
+            && id != u32::MAX
+        {
+            match global_targets[id as usize] {
+                Target::Undefined(_) if file.symbol(symbol).weak() => Target::Zero,
+                other => other,
+            }
+        } else {
+            self.target(object, symbol)
+        }
+    }
+
     fn scan_object(&self, object_index: usize, frames: &[u32], global_targets: &[Target]) -> Result<ScanOut, LinkError> {
         let linker = self.linker;
         let object = &linker.objects[object_index];
         let mut out = ScanOut::default();
         let count = object.symbol_count();
         let has_merge = self.merge.object_has(object_index as u32);
+        let can_relax_tls = !linker.options.shared;
         for section in 0..object.sections.len() {
             if object.state[section] != STATE_LIVE
                 || (has_merge && self.merge.is_merged(object_index as u32, section as u32))
@@ -920,7 +939,9 @@ impl<'l, 'a> Image<'l, 'a> {
             }
             let writable = object.sections[section].flags & elf::SHF_WRITE != 0;
             let data = object.data(section as u32);
-            for index in 0..table.len() / elf::RELA_BYTES {
+            let rela_count = table.len() / elf::RELA_BYTES;
+            let mut index = 0;
+            while index < rela_count {
                 let rela = elf::rela_at(table, index);
                 if rela.symbol >= count {
                     return Err(LinkError::Malformed {
@@ -928,7 +949,53 @@ impl<'l, 'a> Image<'l, 'a> {
                         what: "relocation symbol out of range".to_string(),
                     });
                 }
+                if can_relax_tls {
+                    if rela.kind == R_X86_64_TLSGD {
+                        if matches!(
+                            self.scan_target(object_index as u32, rela.symbol, global_targets),
+                            Target::Section { .. }
+                        ) {
+                            let next = if index + 1 < rela_count {
+                                Some(elf::rela_at(table, index + 1))
+                            } else {
+                                None
+                            };
+                            let next_ok = next.is_some_and(|n| is_tls_get_addr_symbol(object, n.symbol));
+                            if tls_gd_relaxation(data, rela, next, next_ok) != TlsGdRelax::None {
+                                index += 2;
+                                continue;
+                            }
+                        }
+                    } else if rela.kind == R_X86_64_GOTTPOFF {
+                        if matches!(
+                            self.scan_target(object_index as u32, rela.symbol, global_targets),
+                            Target::Section { .. }
+                        ) && tls_ie_relaxation(data, rela) != TlsIeRelax::None
+                        {
+                            index += 1;
+                            continue;
+                        }
+                    } else if rela.kind == R_X86_64_TLSLD {
+                        let next = if index + 1 < rela_count {
+                            Some(elf::rela_at(table, index + 1))
+                        } else {
+                            None
+                        };
+                        let next_ok = next.is_some_and(|n| is_tls_get_addr_symbol(object, n.symbol));
+                        if tls_ld_relaxation(data, rela, next, next_ok) != TlsLdRelax::None {
+                            out.saw_tls_ld = true;
+                            if let Some(next_rela) = next {
+                                out.tls_ld_skipped.push((object_index as u32, section as u32, next_rela));
+                            }
+                            index += 2;
+                            continue;
+                        } else {
+                            out.unrelaxed_tls_ld = true;
+                        }
+                    }
+                }
                 self.scan_rela(object_index as u32, rela, data, writable, global_targets, &mut out)?;
+                index += 1;
             }
         }
         for &frame_index in frames {
@@ -1123,8 +1190,14 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut seen_import = vec![false; symbol_count];
         let mut seen_plt = vec![false; symbol_count];
         let mut undefined: Vec<String> = Vec::new();
+        let mut any_saw_tls_ld = false;
+        let mut any_unrelaxed_tls_ld = false;
+        let mut skipped_tls_ld: Vec<(u32, u32, elf::Rela)> = Vec::new();
         for result in results {
             let out = result?;
+            any_saw_tls_ld |= out.saw_tls_ld;
+            any_unrelaxed_tls_ld |= out.unrelaxed_tls_ld;
+            skipped_tls_ld.extend(out.tls_ld_skipped);
             for &id in &out.imports {
                 if !seen_import[id as usize] {
                     seen_import[id as usize] = true;
@@ -1147,6 +1220,34 @@ impl<'l, 'a> Image<'l, 'a> {
                     undefined.push(format!("{name} (referenced from {from})"));
                 }
             }
+        }
+        if !self.linker.options.shared && any_saw_tls_ld && !any_unrelaxed_tls_ld {
+            self.relax_tls_ld = true;
+        } else if any_unrelaxed_tls_ld && !skipped_tls_ld.is_empty() {
+            let mut fallback = ScanOut::default();
+            for (obj, sec, next_rela) in skipped_tls_ld {
+                let file = &self.linker.objects[obj as usize];
+                let writable = file.sections[sec as usize].flags & elf::SHF_WRITE != 0;
+                let data = file.data(sec);
+                self.scan_rela(obj, next_rela, data, writable, &global_targets, &mut fallback)?;
+            }
+            for &id in &fallback.imports {
+                if !seen_import[id as usize] {
+                    seen_import[id as usize] = true;
+                    self.import(id);
+                }
+            }
+            for &id in &fallback.plt {
+                if !seen_plt[id as usize] {
+                    seen_plt[id as usize] = true;
+                    self.plt_index.insert(id, self.plt.len() as u32);
+                    self.plt.push(id);
+                }
+            }
+            for &key in &fallback.got {
+                self.got(key);
+            }
+            self.section_dynamic += fallback.dynamic;
         }
         if !undefined.is_empty() {
             if self.linker.options.shared {
@@ -1740,6 +1841,18 @@ impl<'l, 'a> Image<'l, 'a> {
     fn place_members(&mut self) {
         let linker = self.linker;
         let icf = &self.icf;
+        for out in &mut self.outputs {
+            if out.synthetic == Synthetic::None
+                && matches!(out.name, b".rodata" | b".data.rel.ro" | b".bss" | b".tbss")
+                && out.members.len() > 1
+            {
+                out.members.sort_by(|&(obj_a, sec_a), &(obj_b, sec_b)| {
+                    let align_a = icf.section_align(obj_a, sec_a, linker.objects[obj_a as usize].sections[sec_a as usize].align);
+                    let align_b = icf.section_align(obj_b, sec_b, linker.objects[obj_b as usize].sections[sec_b as usize].align);
+                    align_b.cmp(&align_a)
+                });
+            }
+        }
         let outputs = &self.outputs;
         let track_slots = !self.section_slots.is_empty();
         let planned: Vec<(u64, Vec<u64>, Vec<u64>)> = crate::par::map_unit(outputs.len(), |out_index| {
@@ -2103,14 +2216,21 @@ impl<'l, 'a> Image<'l, 'a> {
                         continue;
                     }
                     let vis = sym.other & 3;
-                    if (vis == elf::STV_HIDDEN || vis == elf::STV_INTERNAL)
-                        && sym.shndx != elf::SHN_ABS
+                    if sym.shndx != elf::SHN_ABS
                         && self.icf.is_folded(object, sym.shndx)
-                        && (self.growth.text == 0 || self.linker.is_member(file.file))
+                        && (self.growth.text == 0
+                            || self.linker.is_member(file.file)
+                            || file.sections[sym.shndx as usize].flags & elf::SHF_EXECINSTR == 0)
                     {
                         continue;
                     }
-                    if (vis == elf::STV_HIDDEN || vis == elf::STV_INTERNAL) && sym.kind() != elf::STT_FUNC && strip_anon {
+                    let unexported = all_syms[id as usize].flags & EXPORT == 0 && !self.linker.options.export_dynamic;
+                    if (vis == elf::STV_HIDDEN
+                        || vis == elf::STV_INTERNAL
+                        || (unexported && (self.growth.text == 0 || self.linker.is_member(file.file))))
+                        && sym.kind() != elf::STT_FUNC
+                        && strip_anon
+                    {
                         let name = file.symbol_name(&sym);
                         if name.starts_with(b"anon.")
                             || name.starts_with(b"str.")
@@ -2511,6 +2631,9 @@ struct ScanOut {
     imports: Vec<u32>,
     dynamic: u64,
     undefined: Vec<(String, String)>,
+    saw_tls_ld: bool,
+    unrelaxed_tls_ld: bool,
+    tls_ld_skipped: Vec<(u32, u32, elf::Rela)>,
 }
 
 impl ScanOut {
@@ -2582,6 +2705,207 @@ pub fn relaxation(kind: u32, data: &[u8], offset: u64, local: bool) -> Relaxatio
         Relaxation::Jump
     } else {
         Relaxation::None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TlsGdRelax {
+    None,
+    Le16,
+    Le15Lea,
+    Le15Call,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TlsLdRelax {
+    None,
+    Le12,
+    Le13,
+    Le15,
+    Le16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TlsIeRelax {
+    None,
+    Mov { rex: u8, reg: u8 },
+    Add { rex: u8, reg: u8 },
+}
+
+pub(crate) fn is_tls_get_addr_symbol(file: &crate::input::Object, symbol_index: u32) -> bool {
+    if symbol_index >= file.symbol_count() {
+        return false;
+    }
+    let sym = file.symbol(symbol_index);
+    file.symbol_name(&sym) == b"__tls_get_addr"
+}
+
+fn is_direct_call_rela(kind: u32) -> bool {
+    matches!(kind, R_X86_64_PLT32 | R_X86_64_PC32)
+}
+
+fn is_got_call_rela(kind: u32) -> bool {
+    matches!(kind, R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX)
+}
+
+pub(crate) fn tls_gd_relaxation(data: &[u8], rela: elf::Rela, next: Option<elf::Rela>, next_is_tls_get_addr: bool) -> TlsGdRelax {
+    if rela.kind != R_X86_64_TLSGD || rela.addend != -4 || !next_is_tls_get_addr {
+        return TlsGdRelax::None;
+    }
+    let Some(next) = next else {
+        return TlsGdRelax::None;
+    };
+    if next.addend != -4 {
+        return TlsGdRelax::None;
+    }
+    let at = rela.offset as usize;
+    if at >= 4 && at + 12 <= data.len() && data[at - 4..at] == [0x66, 0x48, 0x8d, 0x3d] {
+        let call = &data[at + 4..at + 8];
+        if next.offset == rela.offset + 8
+            && ((call == [0x66, 0x66, 0x48, 0xe8] && is_direct_call_rela(next.kind))
+                || (call == [0x66, 0x48, 0xff, 0x15] && is_got_call_rela(next.kind)))
+        {
+            return TlsGdRelax::Le16;
+        }
+    }
+    if at >= 3 && at + 12 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
+        let call = &data[at + 4..at + 8];
+        if next.offset == rela.offset + 8
+            && ((call == [0x66, 0x66, 0x48, 0xe8] && is_direct_call_rela(next.kind))
+                || (call == [0x66, 0x48, 0xff, 0x15] && is_got_call_rela(next.kind)))
+        {
+            return TlsGdRelax::Le15Lea;
+        }
+    }
+    if at >= 4 && at + 11 <= data.len() && data[at - 4..at] == [0x66, 0x48, 0x8d, 0x3d] {
+        let call = &data[at + 4..at + 7];
+        if next.offset == rela.offset + 7
+            && ((call == [0x66, 0x48, 0xe8] && is_direct_call_rela(next.kind))
+                || (call == [0x48, 0xff, 0x15] && is_got_call_rela(next.kind)))
+        {
+            return TlsGdRelax::Le15Call;
+        }
+    }
+    TlsGdRelax::None
+}
+
+pub(crate) fn relax_tls_gd(kind: TlsGdRelax, bytes: &mut [u8], at: usize, tpoff: i64) -> Result<(), ()> {
+    match kind {
+        TlsGdRelax::None => Err(()),
+        TlsGdRelax::Le16 => {
+            bytes[at - 4..at + 8].copy_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x81, 0xc0]);
+            write_i32(bytes, at + 8, tpoff)
+        }
+        TlsGdRelax::Le15Lea => {
+            bytes[at - 3..at + 8].copy_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x05]);
+            write_i32(bytes, at + 8, tpoff)
+        }
+        TlsGdRelax::Le15Call => {
+            bytes[at - 4..at + 7].copy_from_slice(&[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x48, 0x05]);
+            write_i32(bytes, at + 7, tpoff)
+        }
+    }
+}
+
+pub(crate) fn tls_ie_relaxation(data: &[u8], rela: elf::Rela) -> TlsIeRelax {
+    if rela.kind != R_X86_64_GOTTPOFF || rela.addend != -4 {
+        return TlsIeRelax::None;
+    }
+    let at = rela.offset as usize;
+    if at < 3 || at + 4 > data.len() {
+        return TlsIeRelax::None;
+    }
+    let (rex, op, modrm) = (data[at - 3], data[at - 2], data[at - 1]);
+    if (rex != 0x48 && rex != 0x4c) || (modrm & MODRM_RIP_MASK != MODRM_RIP) {
+        return TlsIeRelax::None;
+    }
+    let reg = (modrm >> 3) & 7;
+    let new_rex = 0x48 | ((rex & 0x04) >> 2);
+    match op {
+        0x8b => TlsIeRelax::Mov { rex: new_rex, reg },
+        0x03 => TlsIeRelax::Add { rex: new_rex, reg },
+        _ => TlsIeRelax::None,
+    }
+}
+
+pub(crate) fn relax_tls_ie(kind: TlsIeRelax, bytes: &mut [u8], at: usize, tpoff: i64) -> Result<(), ()> {
+    match kind {
+        TlsIeRelax::None => Err(()),
+        TlsIeRelax::Mov { rex, reg } => {
+            bytes[at - 3] = rex;
+            bytes[at - 2] = 0xc7;
+            bytes[at - 1] = 0xc0 | reg;
+            write_i32(bytes, at, tpoff)
+        }
+        TlsIeRelax::Add { rex, reg } => {
+            bytes[at - 3] = rex;
+            bytes[at - 2] = 0x81;
+            bytes[at - 1] = 0xc0 | reg;
+            write_i32(bytes, at, tpoff)
+        }
+    }
+}
+
+pub(crate) fn tls_ld_relaxation(data: &[u8], rela: elf::Rela, next: Option<elf::Rela>, next_is_tls_get_addr: bool) -> TlsLdRelax {
+    if rela.kind != R_X86_64_TLSLD || rela.addend != -4 || !next_is_tls_get_addr {
+        return TlsLdRelax::None;
+    }
+    let Some(next) = next else {
+        return TlsLdRelax::None;
+    };
+    if next.addend != -4 {
+        return TlsLdRelax::None;
+    }
+    let at = rela.offset as usize;
+    if at >= 3 && at + 9 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
+        if data[at + 4] == 0xe8 && next.offset == rela.offset + 5 && is_direct_call_rela(next.kind) {
+            return TlsLdRelax::Le12;
+        }
+    }
+    if at >= 3 && at + 10 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
+        let call = &data[at + 4..at + 6];
+        if next.offset == rela.offset + 6
+            && ((call == [0xff, 0x15] && is_got_call_rela(next.kind)) || (call == [0x67, 0xe8] && is_direct_call_rela(next.kind)))
+        {
+            return TlsLdRelax::Le13;
+        }
+    }
+    if at >= 3 && at + 12 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
+        if data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8] && next.offset == rela.offset + 8 && is_direct_call_rela(next.kind) {
+            return TlsLdRelax::Le15;
+        }
+    }
+    if at >= 4 && at + 12 <= data.len() && data[at - 4..at] == [0x66, 0x48, 0x8d, 0x3d] {
+        if data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8] && next.offset == rela.offset + 8 && is_direct_call_rela(next.kind) {
+            return TlsLdRelax::Le16;
+        }
+    }
+    TlsLdRelax::None
+}
+
+pub(crate) fn relax_tls_ld(kind: TlsLdRelax, bytes: &mut [u8], at: usize) -> Result<(), ()> {
+    match kind {
+        TlsLdRelax::None => Err(()),
+        TlsLdRelax::Le12 => {
+            bytes[at - 3..at + 9].copy_from_slice(&[0x66, 0x66, 0x66, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+            Ok(())
+        }
+        TlsLdRelax::Le13 => {
+            bytes[at - 3..at + 10].copy_from_slice(&[0x0f, 0x1f, 0x40, 0x00, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+            Ok(())
+        }
+        TlsLdRelax::Le15 => {
+            bytes[at - 3..at + 12].copy_from_slice(&[
+                0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+            ]);
+            Ok(())
+        }
+        TlsLdRelax::Le16 => {
+            bytes[at - 4..at + 12].copy_from_slice(&[
+                0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+            ]);
+            Ok(())
+        }
     }
 }
 
@@ -3077,9 +3401,13 @@ impl<'l, 'a> Image<'l, 'a> {
                 let got_entry = self.got_addr + self.tls_ld_slot as u64 * GOT_ENTRY_BYTES;
                 write_i32(bytes, at, (got_entry as i64).wrapping_add(a).wrapping_sub(p))
             }
-            R_X86_64_DTPOFF32 => write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(tls_start)),
+            R_X86_64_DTPOFF32 => {
+                let base = if self.relax_tls_ld { self.tp_base_addr as i64 } else { tls_start };
+                write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(base))
+            }
             R_X86_64_DTPOFF64 => {
-                put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(tls_start) as u64);
+                let base = if self.relax_tls_ld { self.tp_base_addr as i64 } else { tls_start };
+                put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(base) as u64);
                 Ok(())
             }
             R_X86_64_GOTTPOFF => {
@@ -3118,15 +3446,46 @@ impl<'l, 'a> Image<'l, 'a> {
         result.map(|()| s as u64).map_err(|()| self.overflow(object, rela))
     }
 
+    fn local_section_addr(&self, object: u32, symbol: u32) -> Option<u64> {
+        let file = &self.linker.objects[object as usize];
+        if symbol < file.first_global {
+            if symbol == 0 {
+                return None;
+            }
+            let (shndx, value) = file.symbol_shndx_value(symbol);
+            if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                let base = self.sec_addr(object, shndx);
+                if base != u64::MAX {
+                    return Some(base.wrapping_add(value));
+                }
+            }
+            None
+        } else if let Some(id) = file.global(symbol)
+            && id != u32::MAX
+        {
+            if self.global_kinds[id as usize] == GK_SECTION {
+                Some(self.global_values[id as usize])
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
     fn write_member(&self, object: u32, section: u32, bytes: &mut [u8], dynamics: &mut Dynamics) -> Result<(), LinkError> {
         let linker = self.linker;
         let file = &linker.objects[object as usize];
         let header = file.sections[section as usize];
         let address = self.sec_addr(object, section);
-        bytes.copy_from_slice(file.data(section));
+        let orig = file.data(section);
+        bytes.copy_from_slice(orig);
         let table = file.relocations(section);
-        for chunk in table.as_chunks::<{ elf::RELA_BYTES }>().0 {
-            let rela = elf::rela_at(chunk, 0);
+        let rela_count = table.len() / elf::RELA_BYTES;
+        let can_relax_tls = !linker.options.shared;
+        let mut index = 0;
+        while index < rela_count {
+            let rela = elf::rela_at(table, index);
             if rela
                 .offset
                 .checked_add(relocation_bytes(rela.kind) as u64)
@@ -3137,7 +3496,50 @@ impl<'l, 'a> Image<'l, 'a> {
                     what: format!("relocation offset {:#x} outside its section", rela.offset),
                 });
             }
+            if can_relax_tls {
+                if rela.kind == R_X86_64_TLSGD {
+                    if let Some(sym_addr) = self.local_section_addr(object, rela.symbol) {
+                        let next = if index + 1 < rela_count {
+                            Some(elf::rela_at(table, index + 1))
+                        } else {
+                            None
+                        };
+                        let next_ok = next.is_some_and(|n| is_tls_get_addr_symbol(file, n.symbol));
+                        let kind = tls_gd_relaxation(orig, rela, next, next_ok);
+                        if kind != TlsGdRelax::None {
+                            let tpoff = (sym_addr as i64).wrapping_sub(self.tp_base_addr as i64);
+                            relax_tls_gd(kind, bytes, rela.offset as usize, tpoff).map_err(|()| self.overflow(object, rela))?;
+                            index += 2;
+                            continue;
+                        }
+                    }
+                } else if rela.kind == R_X86_64_GOTTPOFF {
+                    if let Some(sym_addr) = self.local_section_addr(object, rela.symbol) {
+                        let kind = tls_ie_relaxation(orig, rela);
+                        if kind != TlsIeRelax::None {
+                            let tpoff = (sym_addr as i64).wrapping_sub(self.tp_base_addr as i64);
+                            relax_tls_ie(kind, bytes, rela.offset as usize, tpoff).map_err(|()| self.overflow(object, rela))?;
+                            index += 1;
+                            continue;
+                        }
+                    }
+                } else if rela.kind == R_X86_64_TLSLD && self.relax_tls_ld {
+                    let next = if index + 1 < rela_count {
+                        Some(elf::rela_at(table, index + 1))
+                    } else {
+                        None
+                    };
+                    let next_ok = next.is_some_and(|n| is_tls_get_addr_symbol(file, n.symbol));
+                    let kind = tls_ld_relaxation(orig, rela, next, next_ok);
+                    if kind != TlsLdRelax::None {
+                        relax_tls_ld(kind, bytes, rela.offset as usize).map_err(|()| self.overflow(object, rela))?;
+                        index += 2;
+                        continue;
+                    }
+                }
+            }
             self.relocate(object, rela, bytes, rela.offset as usize, address + rela.offset, dynamics)?;
+            index += 1;
         }
         Ok(())
     }
@@ -4503,7 +4905,11 @@ impl<'l, 'a> Image<'l, 'a> {
             for section in 0..file.sections.len() as u32 {
                 let header = file.sections[section as usize];
                 let address = self.sec_addr(object, section);
-                if address != u64::MAX && header.flags & elf::SHF_EXECINSTR == 0 && header.flags & elf::SHF_ALLOC != 0 {
+                if address != u64::MAX
+                    && header.flags & elf::SHF_EXECINSTR == 0
+                    && header.flags & elf::SHF_ALLOC != 0
+                    && !self.icf.is_shared(object, section)
+                {
                     placed.push(state::Placed {
                         name: state::hash_bytes(&[file.section_name(section)]),
                         section,
@@ -4632,7 +5038,11 @@ impl<'l, 'a> Image<'l, 'a> {
                 let slot = match symbol.state {
                     State::Defined { object, index } if gk == GK_SECTION => {
                         let (shndx, offset) = linker.objects[object as usize].symbol_shndx_value(index);
-                        self.slot_of(object, shndx).saturating_sub(offset)
+                        if self.icf.is_shared(object, shndx) {
+                            0
+                        } else {
+                            self.slot_of(object, shndx).saturating_sub(offset)
+                        }
                     }
                     _ => 0,
                 };

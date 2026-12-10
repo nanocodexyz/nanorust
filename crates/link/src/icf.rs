@@ -71,6 +71,7 @@ fn quick_lsda_sig(data: &[u8], relas: &[u8]) -> u64 {
 pub struct IcfMap {
     pub sec_base: Vec<usize>,
     pub folded: Vec<u64>,
+    pub shared: Vec<bool>,
     pub folded_list: Vec<(u32, u32, u32, u32)>,
     pub align: FastMap<(u32, u32), u64>,
 }
@@ -84,12 +85,16 @@ impl IcfMap {
         if self.folded.is_empty() {
             self.sec_base = sec_base.to_vec();
             self.folded = vec![0u64; total_sections];
+            self.shared = vec![false; total_sections];
         }
         let slot = self.sec_base[obj as usize] + sec as usize;
+        let rep_slot = self.sec_base[rep_obj as usize] + rep_sec as usize;
         if self.folded[slot] == 0 {
             self.folded_list.push((obj, sec, rep_obj, rep_sec));
         }
         self.folded[slot] = ((rep_obj as u64) << 32) | (rep_sec as u64 + 1);
+        self.shared[slot] = true;
+        self.shared[rep_slot] = true;
     }
 
     fn raise_align(&mut self, obj: u32, sec: u32, default: u64, align: u64) {
@@ -105,6 +110,14 @@ impl IcfMap {
             return false;
         }
         self.folded[self.sec_base[object as usize] + section as usize] != 0
+    }
+
+    #[inline]
+    pub fn is_shared(&self, object: u32, section: u32) -> bool {
+        if self.shared.is_empty() {
+            return false;
+        }
+        self.shared[self.sec_base[object as usize] + section as usize]
     }
 
     pub fn section_align(&self, object: u32, section: u32, default: u64) -> u64 {
@@ -478,14 +491,17 @@ fn is_drop_glue_name(name: &[u8]) -> bool {
         .or_else(|| name.strip_prefix(b".text.cold."))
         .or_else(|| name.strip_prefix(b".text.hot."))
         .or_else(|| name.strip_prefix(b".text."));
-    let Some(rest) = sym.and_then(|s| s.strip_prefix(b"_RINvNtCs")) else {
+    let Some(sym) = sym else {
         return false;
     };
-    let mut i = 0usize;
-    while i < rest.len() && rest[i].is_ascii_alphanumeric() {
-        i += 1;
+    if let Some(rest) = sym.strip_prefix(b"_RINvNtCs") {
+        let mut i = 0usize;
+        while i < rest.len() && rest[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        return i > 0 && (rest[i..].starts_with(b"_4core3ptr9drop_glue") || rest[i..].starts_with(b"_4core3ptr13drop_in_place"));
     }
-    i > 0 && (rest[i..].starts_with(b"_4core3ptr9drop_glue") || rest[i..].starts_with(b"_4core3ptr13drop_in_place"))
+    sym.starts_with(b"_ZN4core3ptr") && sym.windows(13).any(|w| w == b"drop_in_place")
 }
 
 fn is_safe_rodata_name(name: &[u8]) -> bool {
@@ -939,11 +955,9 @@ fn fold_lsdas(
     result: &mut IcfMap,
 ) {
     let obj_count = linker.objects.len();
+    let _ = skip_direct;
     let per_object = crate::par::map_unit(obj_count, |object_index| {
         let object = &linker.objects[object_index];
-        if skip_direct && !linker.is_member(object.file) {
-            return Vec::new();
-        }
         let base = sec_base[object_index];
         let flags = sec_flags.map(|sf| &sf[base..base + object.sections.len()]);
         let mut has_global: Vec<bool> = Vec::new();
@@ -1371,7 +1385,9 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 }
                 let exec = header.flags & elf::SHF_EXECINSTR != 0;
                 let data = if exec && is_x86 { object.data(section_index as u32) } else { &[] };
-                let is_rodata = !exec && header.flags & elf::SHF_WRITE == 0 && object.name_starts(section_index as u32, b".rodata.");
+                let is_rodata = !exec
+                    && header.flags & elf::SHF_WRITE == 0
+                    && (object.name_starts(section_index as u32, b".rodata.") || object.name_is(section_index as u32, b".rodata"));
                 for chunk in table.as_chunks::<{ elf::RELA_BYTES }>().0 {
                     let info = elf::u64_at(chunk, 8);
                     let kind = info as u32;
@@ -1452,9 +1468,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
     let has_synthetic_bounds = !synthetic_bounds.is_empty();
     let per_object: Vec<Vec<(Candidate, u64)>> = crate::par::map_unit(obj_count, |object_index| {
         let object = &linker.objects[object_index];
-        if skip_direct && !linker.is_member(object.file) {
-            return Vec::new();
-        }
+        let is_direct = skip_direct && !linker.is_member(object.file);
         let base = sec_base[object_index];
         let flags = &sec_flags[base..base + object.sections.len()];
         let lsdas = &lsda_of[base..base + object.sections.len()];
@@ -1479,11 +1493,14 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             if is_exec && is_write {
                 continue;
             }
+            if is_direct && (is_exec || (is_write && sec_flag & SEC_GLOBAL != 0)) {
+                continue;
+            }
             let is_taken = bit_is_set(&taken_bits, base + section_index);
             let kind_tag = if is_exec {
                 if mode == Icf::Safe && is_taken {
                     let name = object.section_name(section_index as u32);
-                    if !(!has_addrsig && is_drop_glue_name(name)) {
+                    if !is_drop_glue_name(name) {
                         continue;
                     }
                     if has_synthetic_bounds && synthetic_bounds.binary_search(&name).is_ok() {
