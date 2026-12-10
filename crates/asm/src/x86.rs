@@ -10,10 +10,24 @@ pub struct Mem {
     pub segment: Option<u8>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Decor {
+    mask: u8,
+    zero: bool,
+    broadcast: Option<u8>,
+}
+
+impl Decor {
+    fn is_empty(self) -> bool {
+        self.mask == 0 && !self.zero && self.broadcast.is_none()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arg {
     Reg(u8, u8),
     Vec(u8, u16),
+    Mask(u8),
     Imm(i64),
     Mem(Mem, Option<u8>),
 }
@@ -92,6 +106,10 @@ impl Asm {
     }
 
     pub fn modrm(&mut self, reg: u8, rm: Rm) -> Result<(), AsmError> {
+        self.modrm_scaled(reg, rm, 1)
+    }
+
+    fn modrm_scaled(&mut self, reg: u8, rm: Rm, disp8_scale: i32) -> Result<(), AsmError> {
         let mem = match rm {
             Rm::Reg(number) => {
                 self.out.push(0xc0 | ((reg & 7) << 3) | (number & 7));
@@ -133,12 +151,16 @@ impl Asm {
             return Ok(());
         };
         let needs_sib = mem.index.is_some() || base & 7 == 4;
-        let mode = if mem.disp == 0 && base & 7 != 5 {
-            0
-        } else if (-128..128).contains(&mem.disp) {
-            1
+        let (mode, disp8) = if mem.disp == 0 && base & 7 != 5 {
+            (0u8, 0i8)
+        } else if disp8_scale > 0 && mem.disp % disp8_scale == 0 {
+            if let Ok(scaled) = i8::try_from(mem.disp / disp8_scale) {
+                (1u8, scaled)
+            } else {
+                (2u8, 0i8)
+            }
         } else {
-            2
+            (2u8, 0i8)
         };
         let rm_field = if needs_sib { 4 } else { base & 7 };
         self.out.push((mode << 6) | ((reg & 7) << 3) | rm_field);
@@ -150,7 +172,7 @@ impl Asm {
             self.out.push((scale << 6) | (index_bits << 3) | (base & 7));
         }
         match mode {
-            1 => self.out.push(mem.disp as i8 as u8),
+            1 => self.out.push(disp8 as u8),
             2 => self.out.extend_from_slice(&mem.disp.to_le_bytes()),
             _ => {}
         }
@@ -199,6 +221,35 @@ impl Asm {
         }
         self.out.push(enc.opcode);
         self.modrm(enc.reg, enc.rm)
+    }
+
+    fn evex(&mut self, enc: Evex) -> Result<(), AsmError> {
+        assert!((1..=3).contains(&enc.map));
+        assert!(enc.pp <= 3);
+        assert!(enc.ll <= 2);
+        assert!(enc.aaa <= 7);
+        assert!(enc.reg < 32);
+        assert!(enc.vvvv < 32);
+        self.emit_prefixes(enc.rm);
+        let (x_bit, b_bit) = match enc.rm {
+            Rm::Reg(number) => {
+                assert!(number < 32);
+                (if number & 16 == 0 { 0x40 } else { 0 }, if number & 8 == 0 { 0x20 } else { 0 })
+            }
+            Rm::Mem(mem) => {
+                let index = mem.index.map_or(0, |(idx, _)| idx);
+                let base = mem.base.unwrap_or(0);
+                (if index & 8 == 0 { 0x40 } else { 0 }, if base & 8 == 0 { 0x20 } else { 0 })
+            }
+        };
+        let r_bit = if enc.reg & 8 == 0 { 0x80 } else { 0 };
+        let rp_bit = if enc.reg & 16 == 0 { 0x10 } else { 0 };
+        let p0 = r_bit | x_bit | b_bit | rp_bit | (enc.map & 0x03);
+        let p1 = (u8::from(enc.w) << 7) | ((!enc.vvvv & 0x0f) << 3) | 0x04 | (enc.pp & 0x03);
+        let vp_bit = if enc.vvvv & 16 == 0 { 0x08 } else { 0 };
+        let p2 = (u8::from(enc.z) << 7) | ((enc.ll & 0x03) << 5) | (u8::from(enc.b) << 4) | vp_bit | (enc.aaa & 0x07);
+        self.out.extend_from_slice(&[0x62, p0, p1, p2, enc.opcode]);
+        self.modrm_scaled(enc.reg, enc.rm, enc.disp8_scale)
     }
 
     fn int(&mut self, bytes: u8, opcode: &[u8], reg: u8, reg_gpr: bool, rm: Rm) -> Result<(), AsmError> {
@@ -299,6 +350,31 @@ impl Asm {
         })
     }
 
+    pub fn evex_vec_move(&mut self, store: bool, wide: bool, reg: u8, base: u8, disp: i32) -> Result<(), AsmError> {
+        let mem = Mem {
+            base: Some(base),
+            index: None,
+            disp,
+            rip: false,
+            symbol: None,
+            segment: None,
+        };
+        self.evex(Evex {
+            pp: PF3,
+            map: M0F,
+            w: false,
+            ll: u8::from(wide),
+            vvvv: 0,
+            opcode: if store { 0x7f } else { 0x6f },
+            reg,
+            rm: Rm::Mem(mem),
+            aaa: 0,
+            z: false,
+            b: false,
+            disp8_scale: if wide { 32 } else { 16 },
+        })
+    }
+
     pub fn add_rsp(&mut self, amount: i32) -> Result<(), AsmError> {
         self.int(8, &[0x81], 0, false, Rm::Reg(RSP))?;
         self.imm(i64::from(amount), 4);
@@ -325,6 +401,21 @@ struct Vex {
     opcode: u8,
     reg: u8,
     rm: Rm,
+}
+
+struct Evex {
+    pp: u8,
+    map: u8,
+    w: bool,
+    ll: u8,
+    vvvv: u8,
+    opcode: u8,
+    reg: u8,
+    rm: Rm,
+    aaa: u8,
+    z: bool,
+    b: bool,
+    disp8_scale: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -643,16 +734,68 @@ fn parse_mem(inner: &str, outer: &str, size: Option<u8>, segment: Option<u8>, sy
 }
 
 fn vec_by_name(name: &str) -> Option<(u8, u16)> {
-    let (digits, bits) = match name.strip_prefix("xmm") {
-        Some(digits) => (digits, 128),
-        None => (name.strip_prefix("ymm")?, 256),
+    let (digits, bits) = if let Some(digits) = name.strip_prefix("xmm") {
+        (digits, 128)
+    } else if let Some(digits) = name.strip_prefix("ymm") {
+        (digits, 256)
+    } else if let Some(digits) = name.strip_prefix("zmm") {
+        (digits, 512)
+    } else {
+        return None;
     };
     let number = digits.parse::<u8>().ok()?;
-    (number < 16).then_some((number, bits))
+    (number < 32).then_some((number, bits))
 }
 
-fn parse_arg(text: &str, symbols: &[String]) -> Result<Arg, AsmError> {
-    let trimmed = text.trim();
+fn mask_by_name(name: &str) -> Option<u8> {
+    let digits = name.strip_prefix('k')?;
+    let number = digits.parse::<u8>().ok()?;
+    (number < 8).then_some(number)
+}
+
+fn strip_braces(text: &str) -> Result<(&str, Decor), AsmError> {
+    let mut rest = text.trim_end();
+    let mut decor = Decor::default();
+    let mut saw_mask = false;
+    while let Some(before_close) = rest.strip_suffix('}') {
+        let Some(open) = before_close.rfind('{') else {
+            return Err(AsmError::Syntax(format!("unmatched '}}' in '{text}'")));
+        };
+        let raw_tag = before_close[open + 1..].trim();
+        let tag = raw_tag.strip_prefix('%').unwrap_or(raw_tag).to_ascii_lowercase();
+        match tag.as_str() {
+            "z" => {
+                if decor.zero {
+                    return Err(AsmError::Syntax(format!("duplicate {{z}} in '{text}'")));
+                }
+                decor.zero = true;
+            }
+            "1to2" | "1to4" | "1to8" | "1to16" | "1to32" => {
+                if decor.broadcast.is_some() {
+                    return Err(AsmError::Syntax(format!("duplicate broadcast in '{text}'")));
+                }
+                let factor = tag[3..].parse::<u8>().expect("valid broadcast factor");
+                decor.broadcast = Some(factor);
+            }
+            other => {
+                if let Some(mask) = mask_by_name(other) {
+                    if saw_mask {
+                        return Err(AsmError::Syntax(format!("duplicate opmask in '{text}'")));
+                    }
+                    saw_mask = true;
+                    decor.mask = mask;
+                } else {
+                    return Err(AsmError::Unsupported(format!("decorator {{{raw_tag}}}")));
+                }
+            }
+        }
+        rest = before_close[..open].trim_end();
+    }
+    Ok((rest, decor))
+}
+
+fn parse_arg(text: &str, symbols: &[String]) -> Result<(Arg, Decor), AsmError> {
+    let (trimmed, decor) = strip_braces(text.trim())?;
     let lower = trimmed.to_ascii_lowercase();
     let sizes = [
         ("byte", 1u8),
@@ -662,6 +805,7 @@ fn parse_arg(text: &str, symbols: &[String]) -> Result<Arg, AsmError> {
         ("xmmword", 16),
         ("oword", 16),
         ("ymmword", 32),
+        ("zmmword", 64),
     ];
     let mut size = None;
     let mut rest = lower.as_str();
@@ -693,31 +837,37 @@ fn parse_arg(text: &str, symbols: &[String]) -> Result<Arg, AsmError> {
         if close < open || !rest[close + 1..].trim().is_empty() {
             return Err(AsmError::Syntax(format!("operand {text}")));
         }
-        return parse_mem(&original[open + 1..close], &rest[..open], size, segment, symbols);
+        return Ok((parse_mem(&original[open + 1..close], &rest[..open], size, segment, symbols)?, decor));
     }
     if let Some(seg) = segment {
         let lin = eval(original, symbols)?;
         let disp = i32::try_from(wrap_i64(constant_of(&lin)?)?).map_err(|_| AsmError::Syntax(format!("displacement in '{text}'")))?;
-        return Ok(Arg::Mem(
-            Mem {
-                base: None,
-                index: None,
-                disp,
-                rip: false,
-                symbol: None,
-                segment: Some(seg),
-            },
-            size,
+        return Ok((
+            Arg::Mem(
+                Mem {
+                    base: None,
+                    index: None,
+                    disp,
+                    rip: false,
+                    symbol: None,
+                    segment: Some(seg),
+                },
+                size,
+            ),
+            decor,
         ));
     }
     if let Some((gpr, bytes)) = crate::gpr_by_name(rest) {
-        return Ok(Arg::Reg(gpr.0, bytes));
+        return Ok((Arg::Reg(gpr.0, bytes), decor));
     }
     if let Some((number, bits)) = vec_by_name(rest) {
-        return Ok(Arg::Vec(number, bits));
+        return Ok((Arg::Vec(number, bits), decor));
+    }
+    if let Some(mask) = mask_by_name(rest) {
+        return Ok((Arg::Mask(mask), decor));
     }
     let lin = eval(rest, symbols)?;
-    Ok(Arg::Imm(wrap_i64(constant_of(&lin)?)?))
+    Ok((Arg::Imm(wrap_i64(constant_of(&lin)?)?), decor))
 }
 
 fn split_args(text: &str) -> Vec<String> {
@@ -726,8 +876,8 @@ fn split_args(text: &str) -> Vec<String> {
     let mut current = String::new();
     for c in text.chars() {
         match c {
-            '[' | '(' => depth += 1,
-            ']' | ')' => depth -= 1,
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
             ',' if depth == 0 => {
                 args.push(current.trim().to_string());
                 current.clear();
@@ -842,12 +992,77 @@ enum Form {
     Mr,
     MrI,
     RGpr,
+    RGprOnly,
     RGprI,
     GprR,
     GprMr,
     GprMrI,
     ShImm(u8),
     R4,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tuple {
+    Fv32,
+    Fv64,
+    Fvm,
+    T1s8,
+    T1s16,
+    T1s32,
+    T1s64,
+    T2,
+    T4,
+    T8,
+    Hv32,
+    Hvm,
+    Qvm,
+    Ovm,
+    M128,
+    Movddup,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EvexEntry {
+    name: &'static str,
+    pp: u8,
+    map: u8,
+    opcode: u8,
+    form: Form,
+    nds: bool,
+    w: bool,
+    tuple: Tuple,
+    min_bits: u16,
+    same_width: bool,
+}
+
+const fn ev(name: &'static str, pp: u8, map: u8, opcode: u8, form: Form, nds: bool, w: bool, tuple: Tuple) -> EvexEntry {
+    EvexEntry {
+        name,
+        pp,
+        map,
+        opcode,
+        form,
+        nds,
+        w,
+        tuple,
+        min_bits: 128,
+        same_width: true,
+    }
+}
+
+const fn ev_min(name: &'static str, pp: u8, map: u8, opcode: u8, form: Form, nds: bool, w: bool, tuple: Tuple, min_bits: u16) -> EvexEntry {
+    EvexEntry {
+        min_bits,
+        ..ev(name, pp, map, opcode, form, nds, w, tuple)
+    }
+}
+
+const fn ev_mix(name: &'static str, pp: u8, map: u8, opcode: u8, form: Form, nds: bool, w: bool, tuple: Tuple, min_bits: u16) -> EvexEntry {
+    EvexEntry {
+        min_bits,
+        same_width: false,
+        ..ev(name, pp, map, opcode, form, nds, w, tuple)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -906,7 +1121,7 @@ const M0F: u8 = 1;
 const M38: u8 = 2;
 const M3A: u8 = 3;
 
-use Form::{GprMr, GprMrI, GprR, Mr, MrI, R4, RGpr, RGprI, Rm as RmF, RmI, ShImm};
+use Form::{GprMr, GprMrI, GprR, Mr, MrI, R4, RGpr, RGprI, RGprOnly, Rm as RmF, RmI, ShImm};
 use VexKind::{Either, Nds, No, Only, OnlyTwo, Two};
 
 const TABLE: &[Entry] = &[
@@ -1174,6 +1389,294 @@ const TABLE: &[Entry] = &[
     e("vpblendvb", P66, M3A, 0x4c, R4, Only),
 ];
 
+use Tuple::{Fv32, Fv64, Fvm, Hv32, Hvm, M128, Movddup, Ovm, Qvm, T1s8, T1s16, T1s32, T1s64, T2, T4, T8};
+
+const EVEX_TABLE: &[EvexEntry] = &[
+    ev("vmovdqu8", PF2, M0F, 0x6f, RmF, false, false, Fvm),
+    ev("vmovdqu8", PF2, M0F, 0x7f, Mr, false, false, Fvm),
+    ev("vmovdqu16", PF2, M0F, 0x6f, RmF, false, true, Fvm),
+    ev("vmovdqu16", PF2, M0F, 0x7f, Mr, false, true, Fvm),
+    ev("vmovdqu32", PF3, M0F, 0x6f, RmF, false, false, Fvm),
+    ev("vmovdqu32", PF3, M0F, 0x7f, Mr, false, false, Fvm),
+    ev("vmovdqu64", PF3, M0F, 0x6f, RmF, false, true, Fvm),
+    ev("vmovdqu64", PF3, M0F, 0x7f, Mr, false, true, Fvm),
+    ev("vmovdqa32", P66, M0F, 0x6f, RmF, false, false, Fvm),
+    ev("vmovdqa32", P66, M0F, 0x7f, Mr, false, false, Fvm),
+    ev("vmovdqa64", P66, M0F, 0x6f, RmF, false, true, Fvm),
+    ev("vmovdqa64", P66, M0F, 0x7f, Mr, false, true, Fvm),
+    ev("vmovaps", 0, M0F, 0x28, RmF, false, false, Fvm),
+    ev("vmovaps", 0, M0F, 0x29, Mr, false, false, Fvm),
+    ev("vmovapd", P66, M0F, 0x28, RmF, false, true, Fvm),
+    ev("vmovapd", P66, M0F, 0x29, Mr, false, true, Fvm),
+    ev("vmovups", 0, M0F, 0x10, RmF, false, false, Fvm),
+    ev("vmovups", 0, M0F, 0x11, Mr, false, false, Fvm),
+    ev("vmovupd", P66, M0F, 0x10, RmF, false, true, Fvm),
+    ev("vmovupd", P66, M0F, 0x11, Mr, false, true, Fvm),
+    ev_mix("vmovss", PF3, M0F, 0x10, RmF, true, false, T1s32, 128),
+    ev_mix("vmovss", PF3, M0F, 0x10, RmF, false, false, T1s32, 128),
+    ev_mix("vmovss", PF3, M0F, 0x11, Mr, false, false, T1s32, 128),
+    ev_mix("vmovsd", PF2, M0F, 0x10, RmF, true, true, T1s64, 128),
+    ev_mix("vmovsd", PF2, M0F, 0x10, RmF, false, true, T1s64, 128),
+    ev_mix("vmovsd", PF2, M0F, 0x11, Mr, false, true, T1s64, 128),
+    ev_mix("vmovd", P66, M0F, 0x6e, RGpr, false, false, T1s32, 128),
+    ev_mix("vmovd", P66, M0F, 0x7e, GprMr, false, false, T1s32, 128),
+    ev_mix("vmovq", PF3, M0F, 0x7e, RmF, false, true, T1s64, 128),
+    ev_mix("vmovq", P66, M0F, 0xd6, Mr, false, true, T1s64, 128),
+    ev_mix("vmovq", P66, M0F, 0x6e, RGprOnly, false, true, T1s64, 128),
+    ev_mix("vmovq", P66, M0F, 0x7e, GprMr, false, true, T1s64, 128),
+    ev("vmovsldup", PF3, M0F, 0x12, RmF, false, false, Fvm),
+    ev("vmovshdup", PF3, M0F, 0x16, RmF, false, false, Fvm),
+    ev_mix("vmovddup", PF2, M0F, 0x12, RmF, false, true, Movddup, 128),
+    ev("vpaddb", P66, M0F, 0xfc, RmF, true, false, Fvm),
+    ev("vpaddw", P66, M0F, 0xfd, RmF, true, false, Fvm),
+    ev("vpaddd", P66, M0F, 0xfe, RmF, true, false, Fv32),
+    ev("vpaddq", P66, M0F, 0xd4, RmF, true, true, Fv64),
+    ev("vpsubb", P66, M0F, 0xf8, RmF, true, false, Fvm),
+    ev("vpsubw", P66, M0F, 0xf9, RmF, true, false, Fvm),
+    ev("vpsubd", P66, M0F, 0xfa, RmF, true, false, Fv32),
+    ev("vpsubq", P66, M0F, 0xfb, RmF, true, true, Fv64),
+    ev("vpaddsb", P66, M0F, 0xec, RmF, true, false, Fvm),
+    ev("vpaddsw", P66, M0F, 0xed, RmF, true, false, Fvm),
+    ev("vpaddusb", P66, M0F, 0xdc, RmF, true, false, Fvm),
+    ev("vpaddusw", P66, M0F, 0xdd, RmF, true, false, Fvm),
+    ev("vpsubsb", P66, M0F, 0xe8, RmF, true, false, Fvm),
+    ev("vpsubsw", P66, M0F, 0xe9, RmF, true, false, Fvm),
+    ev("vpsubusb", P66, M0F, 0xd8, RmF, true, false, Fvm),
+    ev("vpsubusw", P66, M0F, 0xd9, RmF, true, false, Fvm),
+    ev("vpmullw", P66, M0F, 0xd5, RmF, true, false, Fvm),
+    ev("vpmulhw", P66, M0F, 0xe5, RmF, true, false, Fvm),
+    ev("vpmulhuw", P66, M0F, 0xe4, RmF, true, false, Fvm),
+    ev("vpmulhrsw", P66, M38, 0x0b, RmF, true, false, Fvm),
+    ev("vpmuludq", P66, M0F, 0xf4, RmF, true, true, Fv64),
+    ev("vpmuldq", P66, M38, 0x28, RmF, true, true, Fv64),
+    ev("vpmulld", P66, M38, 0x40, RmF, true, false, Fv32),
+    ev("vpmullq", P66, M38, 0x40, RmF, true, true, Fv64),
+    ev("vpmaddwd", P66, M0F, 0xf5, RmF, true, false, Fvm),
+    ev("vpmaddubsw", P66, M38, 0x04, RmF, true, false, Fvm),
+    ev("vpsadbw", P66, M0F, 0xf6, RmF, true, false, Fvm),
+    ev("vpavgb", P66, M0F, 0xe0, RmF, true, false, Fvm),
+    ev("vpavgw", P66, M0F, 0xe3, RmF, true, false, Fvm),
+    ev("vpabsb", P66, M38, 0x1c, RmF, false, false, Fvm),
+    ev("vpabsw", P66, M38, 0x1d, RmF, false, false, Fvm),
+    ev("vpabsd", P66, M38, 0x1e, RmF, false, false, Fv32),
+    ev("vpabsq", P66, M38, 0x1f, RmF, false, true, Fv64),
+    ev("vpminsb", P66, M38, 0x38, RmF, true, false, Fvm),
+    ev("vpminsw", P66, M0F, 0xea, RmF, true, false, Fvm),
+    ev("vpminsd", P66, M38, 0x39, RmF, true, false, Fv32),
+    ev("vpminsq", P66, M38, 0x39, RmF, true, true, Fv64),
+    ev("vpminub", P66, M0F, 0xda, RmF, true, false, Fvm),
+    ev("vpminuw", P66, M38, 0x3a, RmF, true, false, Fvm),
+    ev("vpminud", P66, M38, 0x3b, RmF, true, false, Fv32),
+    ev("vpminuq", P66, M38, 0x3b, RmF, true, true, Fv64),
+    ev("vpmaxsb", P66, M38, 0x3c, RmF, true, false, Fvm),
+    ev("vpmaxsw", P66, M0F, 0xee, RmF, true, false, Fvm),
+    ev("vpmaxsd", P66, M38, 0x3d, RmF, true, false, Fv32),
+    ev("vpmaxsq", P66, M38, 0x3d, RmF, true, true, Fv64),
+    ev("vpmaxub", P66, M0F, 0xde, RmF, true, false, Fvm),
+    ev("vpmaxuw", P66, M38, 0x3e, RmF, true, false, Fvm),
+    ev("vpmaxud", P66, M38, 0x3f, RmF, true, false, Fv32),
+    ev("vpmaxuq", P66, M38, 0x3f, RmF, true, true, Fv64),
+    ev("vpandd", P66, M0F, 0xdb, RmF, true, false, Fv32),
+    ev("vpandq", P66, M0F, 0xdb, RmF, true, true, Fv64),
+    ev("vpandnd", P66, M0F, 0xdf, RmF, true, false, Fv32),
+    ev("vpandnq", P66, M0F, 0xdf, RmF, true, true, Fv64),
+    ev("vpord", P66, M0F, 0xeb, RmF, true, false, Fv32),
+    ev("vporq", P66, M0F, 0xeb, RmF, true, true, Fv64),
+    ev("vpxord", P66, M0F, 0xef, RmF, true, false, Fv32),
+    ev("vpxorq", P66, M0F, 0xef, RmF, true, true, Fv64),
+    ev("vpternlogd", P66, M3A, 0x25, RmI, true, false, Fv32),
+    ev("vpternlogq", P66, M3A, 0x25, RmI, true, true, Fv64),
+    ev("vandps", 0, M0F, 0x54, RmF, true, false, Fv32),
+    ev("vandpd", P66, M0F, 0x54, RmF, true, true, Fv64),
+    ev("vandnps", 0, M0F, 0x55, RmF, true, false, Fv32),
+    ev("vandnpd", P66, M0F, 0x55, RmF, true, true, Fv64),
+    ev("vorps", 0, M0F, 0x56, RmF, true, false, Fv32),
+    ev("vorpd", P66, M0F, 0x56, RmF, true, true, Fv64),
+    ev("vxorps", 0, M0F, 0x57, RmF, true, false, Fv32),
+    ev("vxorpd", P66, M0F, 0x57, RmF, true, true, Fv64),
+    ev("vprord", P66, M0F, 0x72, ShImm(0), true, false, Fv32),
+    ev("vprorq", P66, M0F, 0x72, ShImm(0), true, true, Fv64),
+    ev("vprold", P66, M0F, 0x72, ShImm(1), true, false, Fv32),
+    ev("vprolq", P66, M0F, 0x72, ShImm(1), true, true, Fv64),
+    ev("vpsrlw", P66, M0F, 0x71, ShImm(2), true, false, Fvm),
+    ev("vpsraw", P66, M0F, 0x71, ShImm(4), true, false, Fvm),
+    ev("vpsllw", P66, M0F, 0x71, ShImm(6), true, false, Fvm),
+    ev("vpsrld", P66, M0F, 0x72, ShImm(2), true, false, Fv32),
+    ev("vpsrad", P66, M0F, 0x72, ShImm(4), true, false, Fv32),
+    ev("vpsraq", P66, M0F, 0x72, ShImm(4), true, true, Fv64),
+    ev("vpslld", P66, M0F, 0x72, ShImm(6), true, false, Fv32),
+    ev("vpsrlq", P66, M0F, 0x73, ShImm(2), true, true, Fv64),
+    ev("vpsrldq", P66, M0F, 0x73, ShImm(3), true, false, Fvm),
+    ev("vpsllq", P66, M0F, 0x73, ShImm(6), true, true, Fv64),
+    ev("vpslldq", P66, M0F, 0x73, ShImm(7), true, false, Fvm),
+    ev_mix("vpsrlw", P66, M0F, 0xd1, RmF, true, false, M128, 128),
+    ev_mix("vpsrld", P66, M0F, 0xd2, RmF, true, false, M128, 128),
+    ev_mix("vpsrlq", P66, M0F, 0xd3, RmF, true, true, M128, 128),
+    ev_mix("vpsraw", P66, M0F, 0xe1, RmF, true, false, M128, 128),
+    ev_mix("vpsrad", P66, M0F, 0xe2, RmF, true, false, M128, 128),
+    ev_mix("vpsraq", P66, M0F, 0xe2, RmF, true, true, M128, 128),
+    ev_mix("vpsllw", P66, M0F, 0xf1, RmF, true, false, M128, 128),
+    ev_mix("vpslld", P66, M0F, 0xf2, RmF, true, false, M128, 128),
+    ev_mix("vpsllq", P66, M0F, 0xf3, RmF, true, true, M128, 128),
+    ev("vprorvd", P66, M38, 0x14, RmF, true, false, Fv32),
+    ev("vprorvq", P66, M38, 0x14, RmF, true, true, Fv64),
+    ev("vprolvd", P66, M38, 0x15, RmF, true, false, Fv32),
+    ev("vprolvq", P66, M38, 0x15, RmF, true, true, Fv64),
+    ev("vpsrlvw", P66, M38, 0x10, RmF, true, true, Fvm),
+    ev("vpsravw", P66, M38, 0x11, RmF, true, true, Fvm),
+    ev("vpsllvw", P66, M38, 0x12, RmF, true, true, Fvm),
+    ev("vpsrlvd", P66, M38, 0x45, RmF, true, false, Fv32),
+    ev("vpsrlvq", P66, M38, 0x45, RmF, true, true, Fv64),
+    ev("vpsravd", P66, M38, 0x46, RmF, true, false, Fv32),
+    ev("vpsravq", P66, M38, 0x46, RmF, true, true, Fv64),
+    ev("vpsllvd", P66, M38, 0x47, RmF, true, false, Fv32),
+    ev("vpsllvq", P66, M38, 0x47, RmF, true, true, Fv64),
+    ev("vpunpcklbw", P66, M0F, 0x60, RmF, true, false, Fvm),
+    ev("vpunpcklwd", P66, M0F, 0x61, RmF, true, false, Fvm),
+    ev("vpunpckldq", P66, M0F, 0x62, RmF, true, false, Fv32),
+    ev("vpunpcklqdq", P66, M0F, 0x6c, RmF, true, true, Fv64),
+    ev("vpunpckhbw", P66, M0F, 0x68, RmF, true, false, Fvm),
+    ev("vpunpckhwd", P66, M0F, 0x69, RmF, true, false, Fvm),
+    ev("vpunpckhdq", P66, M0F, 0x6a, RmF, true, false, Fv32),
+    ev("vpunpckhqdq", P66, M0F, 0x6d, RmF, true, true, Fv64),
+    ev("vunpcklps", 0, M0F, 0x14, RmF, true, false, Fv32),
+    ev("vunpckhps", 0, M0F, 0x15, RmF, true, false, Fv32),
+    ev("vunpcklpd", P66, M0F, 0x14, RmF, true, true, Fv64),
+    ev("vunpckhpd", P66, M0F, 0x15, RmF, true, true, Fv64),
+    ev("vpacksswb", P66, M0F, 0x63, RmF, true, false, Fvm),
+    ev("vpackuswb", P66, M0F, 0x67, RmF, true, false, Fvm),
+    ev("vpackssdw", P66, M0F, 0x6b, RmF, true, false, Fv32),
+    ev("vpackusdw", P66, M38, 0x2b, RmF, true, false, Fv32),
+    ev("vpshufb", P66, M38, 0x00, RmF, true, false, Fvm),
+    ev("vpshufd", P66, M0F, 0x70, RmI, false, false, Fv32),
+    ev("vpshufhw", PF3, M0F, 0x70, RmI, false, false, Fvm),
+    ev("vpshuflw", PF2, M0F, 0x70, RmI, false, false, Fvm),
+    ev_min("vshufi32x4", P66, M3A, 0x43, RmI, true, false, Fv32, 256),
+    ev_min("vshufi64x2", P66, M3A, 0x43, RmI, true, true, Fv64, 256),
+    ev_min("vshuff32x4", P66, M3A, 0x23, RmI, true, false, Fv32, 256),
+    ev_min("vshuff64x2", P66, M3A, 0x23, RmI, true, true, Fv64, 256),
+    ev("vshufps", 0, M0F, 0xc6, RmI, true, false, Fv32),
+    ev("vshufpd", P66, M0F, 0xc6, RmI, true, true, Fv64),
+    ev("vpalignr", P66, M3A, 0x0f, RmI, true, false, Fvm),
+    ev("valignd", P66, M3A, 0x03, RmI, true, false, Fv32),
+    ev("valignq", P66, M3A, 0x03, RmI, true, true, Fv64),
+    ev("vpermb", P66, M38, 0x8d, RmF, true, false, Fvm),
+    ev("vpermw", P66, M38, 0x8d, RmF, true, true, Fvm),
+    ev_min("vpermd", P66, M38, 0x36, RmF, true, false, Fv32, 256),
+    ev_min("vpermps", P66, M38, 0x16, RmF, true, false, Fv32, 256),
+    ev_min("vpermq", P66, M3A, 0x00, RmI, false, true, Fv64, 256),
+    ev_min("vpermq", P66, M38, 0x36, RmF, true, true, Fv64, 256),
+    ev_min("vpermpd", P66, M3A, 0x01, RmI, false, true, Fv64, 256),
+    ev_min("vpermpd", P66, M38, 0x16, RmF, true, true, Fv64, 256),
+    ev("vpermt2b", P66, M38, 0x7d, RmF, true, false, Fvm),
+    ev("vpermt2w", P66, M38, 0x7d, RmF, true, true, Fvm),
+    ev("vpermt2d", P66, M38, 0x7e, RmF, true, false, Fv32),
+    ev("vpermt2q", P66, M38, 0x7e, RmF, true, true, Fv64),
+    ev("vpermt2ps", P66, M38, 0x7f, RmF, true, false, Fv32),
+    ev("vpermt2pd", P66, M38, 0x7f, RmF, true, true, Fv64),
+    ev("vpermi2b", P66, M38, 0x75, RmF, true, false, Fvm),
+    ev("vpermi2w", P66, M38, 0x75, RmF, true, true, Fvm),
+    ev("vpermi2d", P66, M38, 0x76, RmF, true, false, Fv32),
+    ev("vpermi2q", P66, M38, 0x76, RmF, true, true, Fv64),
+    ev("vpermi2ps", P66, M38, 0x77, RmF, true, false, Fv32),
+    ev("vpermi2pd", P66, M38, 0x77, RmF, true, true, Fv64),
+    ev_mix("vpbroadcastb", P66, M38, 0x78, RmF, false, false, T1s8, 128),
+    ev_mix("vpbroadcastb", P66, M38, 0x7a, RGprOnly, false, false, T1s8, 128),
+    ev_mix("vpbroadcastw", P66, M38, 0x79, RmF, false, false, T1s16, 128),
+    ev_mix("vpbroadcastw", P66, M38, 0x7b, RGprOnly, false, false, T1s16, 128),
+    ev_mix("vpbroadcastd", P66, M38, 0x58, RmF, false, false, T1s32, 128),
+    ev_mix("vpbroadcastd", P66, M38, 0x7c, RGprOnly, false, false, T1s32, 128),
+    ev_mix("vpbroadcastq", P66, M38, 0x59, RmF, false, true, T1s64, 128),
+    ev_mix("vpbroadcastq", P66, M38, 0x7c, RGprOnly, false, true, T1s64, 128),
+    ev_mix("vbroadcastss", P66, M38, 0x18, RmF, false, false, T1s32, 128),
+    ev_mix("vbroadcastsd", P66, M38, 0x19, RmF, false, true, T1s64, 256),
+    ev_mix("vbroadcasti32x2", P66, M38, 0x59, RmF, false, false, T2, 128),
+    ev_mix("vbroadcastf32x2", P66, M38, 0x19, RmF, false, false, T2, 256),
+    ev_mix("vbroadcasti32x4", P66, M38, 0x5a, RmF, false, false, T4, 256),
+    ev_mix("vbroadcasti64x2", P66, M38, 0x5a, RmF, false, true, T4, 256),
+    ev_mix("vbroadcastf32x4", P66, M38, 0x1a, RmF, false, false, T4, 256),
+    ev_mix("vbroadcastf64x2", P66, M38, 0x1a, RmF, false, true, T4, 256),
+    ev_mix("vbroadcasti32x8", P66, M38, 0x5b, RmF, false, false, T8, 512),
+    ev_mix("vbroadcasti64x4", P66, M38, 0x5b, RmF, false, true, T8, 512),
+    ev_mix("vbroadcastf32x8", P66, M38, 0x1b, RmF, false, false, T8, 512),
+    ev_mix("vbroadcastf64x4", P66, M38, 0x1b, RmF, false, true, T8, 512),
+    ev_mix("vinserti32x4", P66, M3A, 0x38, RmI, true, false, T4, 256),
+    ev_mix("vinserti64x2", P66, M3A, 0x38, RmI, true, true, T4, 256),
+    ev_mix("vinserti32x8", P66, M3A, 0x3a, RmI, true, false, T8, 512),
+    ev_mix("vinserti64x4", P66, M3A, 0x3a, RmI, true, true, T8, 512),
+    ev_mix("vinsertf32x4", P66, M3A, 0x18, RmI, true, false, T4, 256),
+    ev_mix("vinsertf64x2", P66, M3A, 0x18, RmI, true, true, T4, 256),
+    ev_mix("vinsertf32x8", P66, M3A, 0x1a, RmI, true, false, T8, 512),
+    ev_mix("vinsertf64x4", P66, M3A, 0x1a, RmI, true, true, T8, 512),
+    ev_mix("vextracti32x4", P66, M3A, 0x39, MrI, false, false, T4, 256),
+    ev_mix("vextracti64x2", P66, M3A, 0x39, MrI, false, true, T4, 256),
+    ev_mix("vextracti32x8", P66, M3A, 0x3b, MrI, false, false, T8, 512),
+    ev_mix("vextracti64x4", P66, M3A, 0x3b, MrI, false, true, T8, 512),
+    ev_mix("vextractf32x4", P66, M3A, 0x19, MrI, false, false, T4, 256),
+    ev_mix("vextractf64x2", P66, M3A, 0x19, MrI, false, true, T4, 256),
+    ev_mix("vextractf32x8", P66, M3A, 0x1b, MrI, false, false, T8, 512),
+    ev_mix("vextractf64x4", P66, M3A, 0x1b, MrI, false, true, T8, 512),
+    ev_mix("vpmovsxbw", P66, M38, 0x20, RmF, false, false, Hvm, 128),
+    ev_mix("vpmovsxbd", P66, M38, 0x21, RmF, false, false, Qvm, 128),
+    ev_mix("vpmovsxbq", P66, M38, 0x22, RmF, false, false, Ovm, 128),
+    ev_mix("vpmovsxwd", P66, M38, 0x23, RmF, false, false, Hvm, 128),
+    ev_mix("vpmovsxwq", P66, M38, 0x24, RmF, false, false, Qvm, 128),
+    ev_mix("vpmovsxdq", P66, M38, 0x25, RmF, false, false, Hvm, 128),
+    ev_mix("vpmovzxbw", P66, M38, 0x30, RmF, false, false, Hvm, 128),
+    ev_mix("vpmovzxbd", P66, M38, 0x31, RmF, false, false, Qvm, 128),
+    ev_mix("vpmovzxbq", P66, M38, 0x32, RmF, false, false, Ovm, 128),
+    ev_mix("vpmovzxwd", P66, M38, 0x33, RmF, false, false, Hvm, 128),
+    ev_mix("vpmovzxwq", P66, M38, 0x34, RmF, false, false, Qvm, 128),
+    ev_mix("vpmovzxdq", P66, M38, 0x35, RmF, false, false, Hvm, 128),
+    ev("vplzcntd", P66, M38, 0x44, RmF, false, false, Fv32),
+    ev("vplzcntq", P66, M38, 0x44, RmF, false, true, Fv64),
+    ev("vpopcntb", P66, M38, 0x54, RmF, false, false, Fvm),
+    ev("vpopcntw", P66, M38, 0x54, RmF, false, true, Fvm),
+    ev("vpopcntd", P66, M38, 0x55, RmF, false, false, Fv32),
+    ev("vpopcntq", P66, M38, 0x55, RmF, false, true, Fv64),
+    ev("vaesenc", P66, M38, 0xdc, RmF, true, false, Fvm),
+    ev("vaesenclast", P66, M38, 0xdd, RmF, true, false, Fvm),
+    ev("vaesdec", P66, M38, 0xde, RmF, true, false, Fvm),
+    ev("vaesdeclast", P66, M38, 0xdf, RmF, true, false, Fvm),
+    ev("vpclmulqdq", P66, M3A, 0x44, RmI, true, false, Fvm),
+    ev("vgf2p8affineqb", P66, M3A, 0xce, RmI, true, true, Fv64),
+    ev("vgf2p8affineinvqb", P66, M3A, 0xcf, RmI, true, true, Fv64),
+    ev("vgf2p8mulb", P66, M38, 0xcf, RmF, true, false, Fvm),
+    ev("vaddps", 0, M0F, 0x58, RmF, true, false, Fv32),
+    ev("vaddpd", P66, M0F, 0x58, RmF, true, true, Fv64),
+    ev_mix("vaddss", PF3, M0F, 0x58, RmF, true, false, T1s32, 128),
+    ev_mix("vaddsd", PF2, M0F, 0x58, RmF, true, true, T1s64, 128),
+    ev("vsubps", 0, M0F, 0x5c, RmF, true, false, Fv32),
+    ev("vsubpd", P66, M0F, 0x5c, RmF, true, true, Fv64),
+    ev_mix("vsubss", PF3, M0F, 0x5c, RmF, true, false, T1s32, 128),
+    ev_mix("vsubsd", PF2, M0F, 0x5c, RmF, true, true, T1s64, 128),
+    ev("vmulps", 0, M0F, 0x59, RmF, true, false, Fv32),
+    ev("vmulpd", P66, M0F, 0x59, RmF, true, true, Fv64),
+    ev_mix("vmulss", PF3, M0F, 0x59, RmF, true, false, T1s32, 128),
+    ev_mix("vmulsd", PF2, M0F, 0x59, RmF, true, true, T1s64, 128),
+    ev("vdivps", 0, M0F, 0x5e, RmF, true, false, Fv32),
+    ev("vdivpd", P66, M0F, 0x5e, RmF, true, true, Fv64),
+    ev_mix("vdivss", PF3, M0F, 0x5e, RmF, true, false, T1s32, 128),
+    ev_mix("vdivsd", PF2, M0F, 0x5e, RmF, true, true, T1s64, 128),
+    ev("vminps", 0, M0F, 0x5d, RmF, true, false, Fv32),
+    ev("vminpd", P66, M0F, 0x5d, RmF, true, true, Fv64),
+    ev_mix("vminss", PF3, M0F, 0x5d, RmF, true, false, T1s32, 128),
+    ev_mix("vminsd", PF2, M0F, 0x5d, RmF, true, true, T1s64, 128),
+    ev("vmaxps", 0, M0F, 0x5f, RmF, true, false, Fv32),
+    ev("vmaxpd", P66, M0F, 0x5f, RmF, true, true, Fv64),
+    ev_mix("vmaxss", PF3, M0F, 0x5f, RmF, true, false, T1s32, 128),
+    ev_mix("vmaxsd", PF2, M0F, 0x5f, RmF, true, true, T1s64, 128),
+    ev("vsqrtps", 0, M0F, 0x51, RmF, false, false, Fv32),
+    ev("vsqrtpd", P66, M0F, 0x51, RmF, false, true, Fv64),
+    ev_mix("vsqrtss", PF3, M0F, 0x51, RmF, true, false, T1s32, 128),
+    ev_mix("vsqrtsd", PF2, M0F, 0x51, RmF, true, true, T1s64, 128),
+    ev_mix("vcvtps2pd", 0, M0F, 0x5a, RmF, false, false, Hv32, 128),
+    ev_mix("vcvtdq2pd", PF3, M0F, 0xe6, RmF, false, false, Hv32, 128),
+    ev("vcvtdq2ps", 0, M0F, 0x5b, RmF, false, false, Fv32),
+    ev("vcvtps2dq", P66, M0F, 0x5b, RmF, false, false, Fv32),
+    ev("vcvttps2dq", PF3, M0F, 0x5b, RmF, false, false, Fv32),
+];
+
 fn fma_opcode(mnemonic: &str) -> Option<(u8, bool)> {
     let rest = mnemonic.strip_prefix("vf")?;
     let (kind, rest) = ["nmadd", "nmsub", "madd", "msub"]
@@ -1398,8 +1901,330 @@ fn legacy_entry(asm: &mut Asm, entry: &Entry, args: &[Arg]) -> Result<bool, AsmE
     Ok(true)
 }
 
-fn vector(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<bool, AsmError> {
+fn check_decors(args: &[Arg], decors: &[Decor]) -> Result<(u8, bool, Option<(usize, u8)>), AsmError> {
+    let mut mask = 0u8;
+    let mut zero = false;
+    let mut broadcast: Option<(usize, u8)> = None;
+    for (i, decor) in decors.iter().enumerate() {
+        if decor.mask != 0 || decor.zero {
+            if i != 0 {
+                return Err(AsmError::Syntax("opmask only allowed on destination operand".to_string()));
+            }
+            if decor.zero && decor.mask == 0 {
+                return Err(AsmError::Syntax("zeroing requires an opmask register".to_string()));
+            }
+            if decor.zero && matches!(args.first(), Some(Arg::Mem(..))) {
+                return Err(AsmError::Syntax("zeroing not allowed on memory destination".to_string()));
+            }
+            mask = decor.mask;
+            zero = decor.zero;
+        }
+        if let Some(factor) = decor.broadcast {
+            if broadcast.is_some() {
+                return Err(AsmError::Syntax("multiple broadcast decorators".to_string()));
+            }
+            if !matches!(args.get(i), Some(Arg::Mem(..))) {
+                return Err(AsmError::Syntax("broadcast only allowed on memory operand".to_string()));
+            }
+            broadcast = Some((i, factor));
+        }
+    }
+    Ok((mask, zero, broadcast))
+}
+
+fn evex_disp8_scale(tuple: Tuple, vec_bits: u16, broadcast: Option<u8>) -> Option<i32> {
+    let vec_bytes = i32::from(vec_bits / 8);
+    if let Some(factor) = broadcast {
+        return match tuple {
+            Tuple::Fv32 if u16::from(factor) == vec_bits / 32 => Some(4),
+            Tuple::Fv64 if u16::from(factor) == vec_bits / 64 => Some(8),
+            Tuple::Hv32 if u16::from(factor) == vec_bits / 64 => Some(4),
+            _ => None,
+        };
+    }
+    Some(match tuple {
+        Tuple::Fv32 | Tuple::Fv64 | Tuple::Fvm => vec_bytes,
+        Tuple::T1s8 => 1,
+        Tuple::T1s16 => 2,
+        Tuple::T1s32 => 4,
+        Tuple::T1s64 | Tuple::T2 => 8,
+        Tuple::T4 | Tuple::M128 => 16,
+        Tuple::T8 => 32,
+        Tuple::Hv32 | Tuple::Hvm => vec_bytes / 2,
+        Tuple::Qvm => vec_bytes / 4,
+        Tuple::Ovm => vec_bytes / 8,
+        Tuple::Movddup => {
+            if vec_bits == 128 {
+                8
+            } else {
+                vec_bytes
+            }
+        }
+    })
+}
+
+fn evex_entry(
+    asm: &mut Asm,
+    entry: &EvexEntry,
+    args: &[Arg],
+    mask: u8,
+    zero: bool,
+    broadcast: Option<(usize, u8)>,
+) -> Result<bool, AsmError> {
+    let mut vec_bits: Option<u16> = None;
+    for arg in args {
+        if let Arg::Vec(_, bits) = *arg {
+            if entry.same_width {
+                if let Some(prev) = vec_bits
+                    && prev != bits
+                {
+                    return Ok(false);
+                }
+                vec_bits = Some(bits);
+            } else {
+                vec_bits = Some(vec_bits.map_or(bits, |prev| prev.max(bits)));
+            }
+        }
+    }
+    let Some(vec_bits) = vec_bits else {
+        return Ok(false);
+    };
+    if vec_bits < entry.min_bits {
+        return Ok(false);
+    }
+    let ll = match vec_bits {
+        128 => 0u8,
+        256 => 1u8,
+        512 => 2u8,
+        _ => return Ok(false),
+    };
+    let Some(disp8_scale) = evex_disp8_scale(entry.tuple, vec_bits, broadcast.map(|(_, f)| f)) else {
+        return Ok(false);
+    };
+    for (idx, arg) in args.iter().enumerate() {
+        if let Arg::Mem(_, Some(sz)) = *arg {
+            if broadcast.is_some_and(|(b_idx, _)| b_idx == idx) {
+                if i32::from(sz) != disp8_scale {
+                    return Ok(false);
+                }
+            } else if entry.same_width && u16::from(sz) * 8 != vec_bits {
+                return Ok(false);
+            }
+        }
+    }
+    if let Form::ShImm(digit) = entry.form {
+        let [Arg::Vec(dst, _), src, imm] = args else {
+            return Ok(false);
+        };
+        let (Some(rm), Some(imm)) = (vec_rm(src), imm8(imm)) else {
+            return Ok(false);
+        };
+        if broadcast.is_some_and(|(b_idx, _)| b_idx != 1) {
+            return Ok(false);
+        }
+        asm.evex(Evex {
+            pp: entry.pp,
+            map: entry.map,
+            w: entry.w,
+            ll,
+            vvvv: *dst,
+            opcode: entry.opcode,
+            reg: digit,
+            rm,
+            aaa: mask,
+            z: zero,
+            b: broadcast.is_some(),
+            disp8_scale,
+        })?;
+        asm.out.push(imm);
+        return Ok(true);
+    }
+    let (vvvv, rest, rm_arg_idx): (u8, Vec<Arg>, usize) = if entry.nds {
+        let [dst, Arg::Vec(src1, _), tail @ ..] = args else {
+            return Ok(false);
+        };
+        let mut list = vec![*dst];
+        list.extend_from_slice(tail);
+        (*src1, list, 2)
+    } else {
+        let rm_idx = match entry.form {
+            Form::Mr | Form::MrI | Form::GprMr => 0,
+            _ => 1,
+        };
+        (0, args.to_vec(), rm_idx)
+    };
+    let (reg, rm, imm) = match (entry.form, rest.as_slice()) {
+        (Form::Rm, [Arg::Vec(dst, _), src]) => {
+            if matches!(entry.name, "vmovss" | "vmovsd") && !entry.nds && !matches!(src, Arg::Mem(..)) {
+                return Ok(false);
+            }
+            let Some(rm) = vec_rm(src) else {
+                return Ok(false);
+            };
+            (*dst, rm, None)
+        }
+        (Form::RmI, [Arg::Vec(dst, _), src, imm]) => {
+            let (Some(rm), Some(imm)) = (vec_rm(src), imm8(imm)) else {
+                return Ok(false);
+            };
+            (*dst, rm, Some(imm))
+        }
+        (Form::Mr, [Arg::Mem(mem, _), Arg::Vec(src, _)]) => (*src, Rm::Mem(*mem), None),
+        (Form::MrI, [dst, Arg::Vec(src, _), imm]) => {
+            let (Some(rm), Some(imm)) = (vec_rm(dst), imm8(imm)) else {
+                return Ok(false);
+            };
+            (*src, rm, Some(imm))
+        }
+        (Form::RGpr, [Arg::Vec(dst, _), src]) => {
+            let expected = if entry.w { 8 } else { 4 };
+            if let Arg::Reg(_, bytes) = src
+                && *bytes != expected
+            {
+                return Ok(false);
+            }
+            let Some((rm, _)) = gpr_rm(src) else {
+                return Ok(false);
+            };
+            (*dst, rm, None)
+        }
+        (Form::RGprOnly, [Arg::Vec(dst, _), Arg::Reg(src, bytes)]) => {
+            let expected = if entry.w { 8 } else { 4 };
+            if *bytes != expected {
+                return Ok(false);
+            }
+            (*dst, Rm::Reg(*src), None)
+        }
+        (Form::GprMr, [dst, Arg::Vec(src, _)]) => {
+            let expected = if entry.w { 8 } else { 4 };
+            if let Arg::Reg(_, bytes) = dst
+                && *bytes != expected
+            {
+                return Ok(false);
+            }
+            let Some((rm, _)) = gpr_rm(dst) else {
+                return Ok(false);
+            };
+            (*src, rm, None)
+        }
+        _ => return Ok(false),
+    };
+    if broadcast.is_some_and(|(b_idx, _)| b_idx != rm_arg_idx || !matches!(rm, Rm::Mem(_))) {
+        return Ok(false);
+    }
+    asm.evex(Evex {
+        pp: entry.pp,
+        map: entry.map,
+        w: entry.w,
+        ll,
+        vvvv,
+        opcode: entry.opcode,
+        reg,
+        rm,
+        aaa: mask,
+        z: zero,
+        b: broadcast.is_some(),
+        disp8_scale,
+    })?;
+    if let Some(imm) = imm {
+        asm.out.push(imm);
+    }
+    Ok(true)
+}
+
+fn evex_fma(
+    asm: &mut Asm,
+    mnemonic: &str,
+    opcode: u8,
+    w: bool,
+    args: &[Arg],
+    mask: u8,
+    zero: bool,
+    broadcast: Option<(usize, u8)>,
+) -> Result<bool, AsmError> {
+    let [Arg::Vec(dst, dst_bits), Arg::Vec(src1, src1_bits), src2] = args else {
+        return Ok(false);
+    };
+    if dst_bits != src1_bits {
+        return Ok(false);
+    }
+    let scalar = mnemonic.ends_with("ss") || mnemonic.ends_with("sd");
+    if scalar && *dst_bits != 128 {
+        return Ok(false);
+    }
+    if let Arg::Vec(_, src2_bits) = src2
+        && src2_bits != dst_bits
+    {
+        return Ok(false);
+    }
+    let Some(rm) = vec_rm(src2) else {
+        return Ok(false);
+    };
+    if broadcast.is_some_and(|(b_idx, _)| b_idx != 2 || !matches!(rm, Rm::Mem(_))) {
+        return Ok(false);
+    }
+    let tuple = match (scalar, w) {
+        (true, false) => Tuple::T1s32,
+        (true, true) => Tuple::T1s64,
+        (false, false) => Tuple::Fv32,
+        (false, true) => Tuple::Fv64,
+    };
+    let Some(disp8_scale) = evex_disp8_scale(tuple, *dst_bits, broadcast.map(|(_, f)| f)) else {
+        return Ok(false);
+    };
+    if let Arg::Mem(_, Some(sz)) = src2 {
+        if broadcast.is_some() {
+            if i32::from(*sz) != disp8_scale {
+                return Ok(false);
+            }
+        } else if !scalar && u16::from(*sz) * 8 != *dst_bits {
+            return Ok(false);
+        }
+    }
+    let ll = match *dst_bits {
+        128 => 0u8,
+        256 => 1u8,
+        512 => 2u8,
+        _ => return Ok(false),
+    };
+    asm.evex(Evex {
+        pp: P66,
+        map: M38,
+        w,
+        ll,
+        vvvv: *src1,
+        opcode,
+        reg: *dst,
+        rm,
+        aaa: mask,
+        z: zero,
+        b: broadcast.is_some(),
+        disp8_scale,
+    })?;
+    Ok(true)
+}
+
+fn vector(asm: &mut Asm, mnemonic: &str, args: &[Arg], decors: &[Decor], line: &str) -> Result<bool, AsmError> {
     let unsupported = || AsmError::Unsupported(format!("instruction '{line}'"));
+    let has_zmm = args.iter().any(|arg| matches!(arg, Arg::Vec(_, 512) | Arg::Mem(_, Some(64))));
+    let has_high_reg = args.iter().any(|arg| matches!(arg, Arg::Vec(number, _) if *number >= 16));
+    let has_decor = decors.iter().any(|d| !d.is_empty());
+    let needs_evex = has_zmm || has_high_reg || has_decor;
+    let (mask, zero, broadcast) = if has_decor { check_decors(args, decors)? } else { (0, false, None) };
+    if needs_evex {
+        if let Some((opcode, w)) = fma_opcode(mnemonic) {
+            if evex_fma(asm, mnemonic, opcode, w, args, mask, zero, broadcast)? {
+                return Ok(true);
+            }
+            return Err(unsupported());
+        }
+        for entry in EVEX_TABLE.iter().filter(|entry| entry.name == mnemonic) {
+            if evex_entry(asm, entry, args, mask, zero, broadcast)? {
+                return Ok(true);
+            }
+        }
+        return Err(unsupported());
+    }
     let wide = args.iter().any(|arg| matches!(arg, Arg::Vec(_, 256) | Arg::Mem(_, Some(32))));
     if let Some((opcode, w)) = fma_opcode(mnemonic) {
         let [Arg::Vec(dst, _), Arg::Vec(src1, _), src2] = args else {
@@ -1462,6 +2287,12 @@ fn vector(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
             if vex_entry(asm, entry, args, wide)? {
                 return Ok(true);
             }
+        }
+    }
+    for entry in EVEX_TABLE.iter().filter(|entry| entry.name == mnemonic) {
+        matched = true;
+        if evex_entry(asm, entry, args, 0, false, None)? {
+            return Ok(true);
         }
     }
     if matched { Err(unsupported()) } else { Ok(false) }
@@ -1920,11 +2751,13 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
         return Ok(());
     }
     let symbols = std::mem::take(&mut asm.symbols);
-    let parsed: Result<Vec<Arg>, AsmError> = split_args(&rest).iter().map(|arg| parse_arg(arg, &symbols)).collect();
+    let parsed: Result<Vec<(Arg, Decor)>, AsmError> = split_args(&rest).iter().map(|arg| parse_arg(arg, &symbols)).collect();
     asm.symbols = symbols;
-    let args = parsed?;
+    let pairs = parsed?;
+    let args: Vec<Arg> = pairs.iter().map(|(arg, _)| *arg).collect();
+    let decors: Vec<Decor> = pairs.iter().map(|(_, decor)| *decor).collect();
     asm.pending_prefix = prefix;
-    let done = vector(asm, &mnemonic, &args, line)? || bmi(asm, &mnemonic, &args, line)?;
+    let done = vector(asm, &mnemonic, &args, &decors, line)? || bmi(asm, &mnemonic, &args, line)?;
     if !done {
         integer(asm, &mnemonic, &args, line)?;
     }
@@ -1965,9 +2798,12 @@ fn att_mem_to_intel(arg: &str) -> Result<Option<String>, AsmError> {
         let close = rest
             .rfind(')')
             .ok_or_else(|| AsmError::Syntax(format!("unclosed '(' in '{arg}'")))?;
-        if !rest[close + 1..].trim().is_empty() {
+        let trailing = rest[close + 1..].trim();
+        let (trailing_left, _) = strip_braces(trailing)?;
+        if !trailing_left.is_empty() {
             return Err(AsmError::Syntax(format!("trailing tokens in '{arg}'")));
         }
+        let brace_suffix = trailing.replace("{%", "{");
         let disp = rest[..open].trim();
         let inner = rest[open + 1..close].trim();
         let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
@@ -1994,7 +2830,7 @@ fn att_mem_to_intel(arg: &str) -> Result<Option<String>, AsmError> {
         if expr.is_empty() {
             return Err(AsmError::Syntax(format!("empty memory operand '{arg}'")));
         }
-        let bracketed = format!("[{}]", expr.join(" + "));
+        let bracketed = format!("[{}]{brace_suffix}", expr.join(" + "));
         return Ok(Some(match seg {
             Some(s) => format!("{s}:{bracketed}"),
             None => bracketed,
@@ -2058,7 +2894,12 @@ fn att_strip_suffix(mnemonic: &str) -> (&str, Option<&'static str>) {
             | "pop"
     ) {
         (base, Some(ptr))
-    } else if matches!(last, b'q' | b'l') {
+    } else if matches!(last, b'q' | b'l')
+        && !EVEX_TABLE.iter().any(|e| e.name == mnemonic)
+        && !TABLE
+            .iter()
+            .any(|e| e.name == mnemonic || mnemonic.strip_prefix('v') == Some(e.name))
+    {
         (base, None)
     } else {
         (mnemonic, None)
@@ -2098,7 +2939,7 @@ fn att_to_intel(line: &str) -> Result<String, AsmError> {
                 args.push(mem);
             }
         } else if let Some(reg) = arg.strip_prefix('%') {
-            args.push(reg.to_string());
+            args.push(reg.replace("{%", "{"));
         } else {
             args.push(arg.to_string());
         }

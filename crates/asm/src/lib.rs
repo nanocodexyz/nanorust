@@ -237,10 +237,18 @@ fn wide(operand: &Operand) -> bool {
     }
 }
 
-fn xmm_by_name(name: &str) -> Option<u8> {
-    let digits = name.strip_prefix("xmm").or_else(|| name.strip_prefix("ymm"))?;
+fn vec_reg_by_name(name: &str) -> Option<(u8, u16)> {
+    let (digits, bits) = if let Some(digits) = name.strip_prefix("xmm") {
+        (digits, 128)
+    } else if let Some(digits) = name.strip_prefix("ymm") {
+        (digits, 256)
+    } else if let Some(digits) = name.strip_prefix("zmm") {
+        (digits, 512)
+    } else {
+        return None;
+    };
     let number = digits.parse::<u8>().ok()?;
-    (number < 16).then_some(number)
+    (number < 32).then_some((number, bits))
 }
 
 pub fn assign(block: &Block) -> Result<Vec<Option<Gpr>>, AsmError> {
@@ -251,7 +259,10 @@ pub fn assign(block: &Block) -> Result<Vec<Option<Gpr>>, AsmError> {
     let mut assigned: Vec<Option<Gpr>> = vec![None; block.operands.len()];
     for (index, operand) in block.operands.iter().enumerate() {
         if let Constraint::Explicit(name) = &operand.constraint {
-            if let Some(number) = xmm_by_name(name) {
+            if let Some((number, bits)) = vec_reg_by_name(name) {
+                if bits == 512 && (operand.input || !operand.clobber_only) {
+                    return Err(AsmError::Unsupported(format!("register {name}")));
+                }
                 taken.push(Gpr(XMM_BASE + number));
                 assigned[index] = Some(Gpr(XMM_BASE + number));
                 continue;
@@ -314,16 +325,23 @@ pub fn render(block: &Block, assigned: &[Option<Gpr>]) -> Result<String, AsmErro
                     return Err(AsmError::Syntax(format!("operand {operand} has no register")));
                 };
                 if is_xmm(gpr) {
-                    let ymm = match modifier {
-                        None => wide(spec),
-                        Some('x') => false,
-                        Some('y') => true,
+                    let prefix = match modifier {
+                        None => {
+                            if wide(spec) {
+                                'y'
+                            } else {
+                                'x'
+                            }
+                        }
+                        Some('x') => 'x',
+                        Some('y') => 'y',
+                        Some('z') => 'z',
                         Some(other) => return Err(AsmError::Unsupported(format!("vector modifier {other}"))),
                     };
                     if block.att_syntax {
                         text.push('%');
                     }
-                    text.push_str(&format!("{}mm{}", if ymm { 'y' } else { 'x' }, gpr.0 - XMM_BASE));
+                    text.push_str(&format!("{prefix}mm{}", gpr.0 - XMM_BASE));
                     continue;
                 }
                 let byte_class = spec.constraint == Constraint::Class(Class::RegByte);
@@ -392,10 +410,15 @@ pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
             continue;
         }
         let reg = assigned[index].ok_or_else(|| AsmError::Registers(format!("input {index}")))?;
-        if is_xmm(reg) && wide(operand) {
-            asm.ymm_move(false, reg.0 - XMM_BASE, RAX.0, slot(index))?;
-        } else if is_xmm(reg) {
-            asm.vec_move(0x6f, reg.0 - XMM_BASE, RAX.0, slot(index))?;
+        if is_xmm(reg) {
+            let num = reg.0 - XMM_BASE;
+            if num >= 16 {
+                asm.evex_vec_move(false, wide(operand), num, RAX.0, slot(index))?;
+            } else if wide(operand) {
+                asm.ymm_move(false, num, RAX.0, slot(index))?;
+            } else {
+                asm.vec_move(0x6f, num, RAX.0, slot(index))?;
+            }
         }
     }
     for (index, operand) in block.operands.iter().enumerate() {
@@ -446,10 +469,13 @@ pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
         asm.mov_store(RAX.0, slot(*index), RCX.0)?;
     }
     for (index, reg) in &xmm_outputs {
-        if wide(&block.operands[*index]) {
-            asm.ymm_move(true, reg.0 - XMM_BASE, RAX.0, slot(*index))?;
+        let num = reg.0 - XMM_BASE;
+        if num >= 16 {
+            asm.evex_vec_move(true, wide(&block.operands[*index]), num, RAX.0, slot(*index))?;
+        } else if wide(&block.operands[*index]) {
+            asm.ymm_move(true, num, RAX.0, slot(*index))?;
         } else {
-            asm.vec_move(0x7f, reg.0 - XMM_BASE, RAX.0, slot(*index))?;
+            asm.vec_move(0x7f, num, RAX.0, slot(*index))?;
         }
     }
     asm.add_rsp((count * 8 + 16) as i32)?;
