@@ -103,7 +103,7 @@ fn rust_remap_flags(roots: Option<&Roots>) -> Vec<String> {
 fn run_real(real: &str, args: &[String], roots: Option<&Roots>, rewrite: Option<(&str, &str)>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let real = Path::new(real);
     let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
-    run_teed(real, &name, args, roots, rewrite, false)
+    run_teed(real, &name, args, roots, rewrite, false, false)
 }
 
 fn run_real_sync(
@@ -114,12 +114,46 @@ fn run_real_sync(
 ) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let real = Path::new(real);
     let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
-    run_teed(real, &name, args, roots, rewrite, true)
+    run_teed(real, &name, args, roots, rewrite, true, false)
+}
+
+fn run_real_sync_quiet(
+    real: &str,
+    args: &[String],
+    roots: Option<&Roots>,
+    rewrite: Option<(&str, &str)>,
+) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    let real = Path::new(real);
+    let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
+    run_teed(real, &name, args, roots, rewrite, true, true)
 }
 
 fn exec_real(real: &str, args: &[String]) -> i32 {
     match run_real(real, args, None, None) {
-        Ok((code, _, _)) => code,
+        Ok((code, stdout, _)) => {
+            let native_pipeline = std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|value| value == "1");
+            if code == 0
+                && native_pipeline
+                && let Ok(out_dir) = std::env::var("OUT_DIR")
+                && !out_dir.is_empty()
+            {
+                let out_path = Path::new(&out_dir);
+                if has_pending(out_path) || has_failed(out_path) || missing_static_lib(&stdout, out_path).is_some() {
+                    wait_pending(out_path, None);
+                    if has_failed(out_path) || missing_static_lib(&stdout, out_path).is_some() {
+                        clear_native_markers(out_path);
+                        return match run_real_sync(real, args, None, None) {
+                            Ok((sync_code, _, _)) => sync_code,
+                            Err(error) => {
+                                eprintln!("nanorust: cannot re-run build script {real} synchronously: {error}");
+                                1
+                            }
+                        };
+                    }
+                }
+            }
+            code
+        }
         Err(error) => {
             eprintln!("nanorust: cannot run build script {real}: {error}");
             1
@@ -330,11 +364,7 @@ fn walk_out_dir(root: &Path, relative: &str, directories: &mut Vec<String>, file
 }
 
 fn is_native_transient(name: &str) -> bool {
-    name.ends_with(crate::native::PENDING)
-        || name.ends_with(crate::native::COMPILING)
-        || name.ends_with(".nanorust-queue")
-        || name.ends_with(".nanorust-tmp.a")
-        || name.ends_with(".nanorust-tmp.o")
+    crate::native::is_transient_name(name)
 }
 
 fn missing_static_lib(stdout: &[u8], out_dir: &Path) -> Option<String> {
@@ -397,6 +427,9 @@ fn missing_static_lib(stdout: &[u8], out_dir: &Path) -> Option<String> {
 
 fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) -> Result<String, String> {
     let out_dir = Path::new(&context.out_dir);
+    if has_failed(out_dir) {
+        return Err("OUT_DIR holds failed native marker".to_string());
+    }
     if let Some(missing) = missing_static_lib(stdout, out_dir) {
         return Err(format!("OUT_DIR missing static library {missing}"));
     }
@@ -680,6 +713,7 @@ fn run_teed(
     roots: Option<&Roots>,
     rewrite: Option<(&str, &str)>,
     synchronous_native: bool,
+    quiet: bool,
 ) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(program);
@@ -730,6 +764,7 @@ fn run_teed(
             .env("CC", &real_cc)
             .env("CXX", &real_cxx)
             .env("AR", &real_ar)
+            .env("NANORUST_NATIVE_BG", "0")
             .env("NANORUST_NATIVE_PIPELINE", "0")
             .env_remove("NANORUST_NATIVE_PENDING");
         if let Ok(target) = std::env::var("TARGET")
@@ -761,7 +796,9 @@ fn run_teed(
                 Some((from, to)) => replace_bytes(&line, from, to),
                 None => line.clone(),
             };
-            let _ = std::io::stderr().write_all(&chunk);
+            if !quiet {
+                let _ = std::io::stderr().write_all(&chunk);
+            }
             all.extend_from_slice(&chunk);
         }
         all
@@ -779,7 +816,9 @@ fn run_teed(
             Some((from, to)) => replace_bytes(&line, from.as_bytes(), to.as_bytes()),
             None => line.clone(),
         };
-        let _ = std::io::stdout().write_all(&chunk);
+        if !quiet {
+            let _ = std::io::stdout().write_all(&chunk);
+        }
         stdout.extend_from_slice(&chunk);
     }
     let _ = std::io::stdout().flush();
@@ -912,6 +951,9 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
     let mut pending = code == 0 && has_pending(out_path);
     let native_pipeline = std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|value| value == "1");
     if code == 0 && native_pipeline && (has_failed(out_path) || (!pending && missing_static_lib(&stdout, out_path).is_some())) {
+        if pending {
+            wait_pending(out_path, Some(&context.store));
+        }
         clear_native_markers(out_path);
         match run_real_sync(real, args, Some(&context.roots), rewrite) {
             Ok((sync_code, sync_out, sync_err)) => {
@@ -931,25 +973,113 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
         log(&config, Some(&context), "failed", elapsed, "");
         return code;
     }
+    if has_failed(out_path) {
+        log(&config, Some(&context), "failed", elapsed, "native compile failed");
+        return 1;
+    }
     let detach_large = std::env::var("NANORUST_DETACHED_RECORD").map_or(true, |value| value != "0")
         && out_dir_bytes_at_least(out_path, DETACHED_SCRIPT_BYTES_MIN);
     if pending || detach_large {
-        defer_record(
+        let finalizing = if pending && native_pipeline {
+            let marker = out_path.join(format!("buildscript{}", crate::native::FINALIZING));
+            if fs::write(
+                &marker,
+                format!(
+                    "{}
+",
+                    std::process::id()
+                ),
+            )
+            .is_ok()
+            {
+                Some(marker)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let spawned = defer_record(
             &context,
             &program,
             &stdout,
             &stderr,
+            if pending && native_pipeline { Some((real, args)) } else { None },
+            finalizing.as_deref(),
             started,
             if pending { 0 } else { elapsed },
             lease.as_mut(),
         );
-        return 0;
+        if spawned {
+            return 0;
+        }
+        if let Some(marker) = finalizing {
+            let _ = fs::remove_file(marker);
+        }
+        if pending && native_pipeline {
+            wait_pending(out_path, Some(&context.store));
+            if has_failed(out_path) || missing_static_lib(&stdout, out_path).is_some() {
+                clear_native_markers(out_path);
+                match run_real_sync(real, args, Some(&context.roots), rewrite) {
+                    Ok((sync_code, sync_out, sync_err)) => {
+                        if sync_code != 0 || has_failed(out_path) {
+                            log(&config, Some(&context), "failed", clock.elapsed().as_millis(), "");
+                            return if sync_code != 0 { sync_code } else { 1 };
+                        }
+                        stdout = sync_out;
+                        stderr = sync_err;
+                    }
+                    Err(error) => {
+                        eprintln!("nanorust: cannot re-run build script {real} synchronously: {error}");
+                        return 1;
+                    }
+                }
+            }
+        }
     }
     match record(&context, &stdout, &stderr, started) {
         Ok(detail) => log(&config, Some(&context), "miss", elapsed, &format!("{detail}{flight_detail}")),
         Err(reason) => log(&config, Some(&context), "unstored", elapsed, &reason),
     }
     0
+}
+
+struct FinalizingGuard(PathBuf);
+
+impl FinalizingGuard {
+    fn new(path: PathBuf) -> Self {
+        let _ = fs::write(
+            &path,
+            format!(
+                "{}
+",
+                std::process::id()
+            ),
+        );
+        Self(path)
+    }
+}
+
+impl Drop for FinalizingGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn wait_pending(directory: &Path, store: Option<&Store>) -> bool {
+    let clock = std::time::Instant::now();
+    while has_pending(directory) {
+        if let Some(store) = store
+            && !store.root_intact()
+        {
+            return false;
+        }
+        if clock.elapsed().as_secs() >= crate::native::WAIT_SECONDS_DEFAULT {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
 }
 
 fn has_failed(directory: &Path) -> bool {
@@ -976,6 +1106,9 @@ fn clear_native_markers(directory: &Path) {
         for entry in entries.filter_map(Result::ok) {
             let name = entry.file_name();
             let text = name.to_string_lossy();
+            if text.ends_with(crate::native::FINALIZING) {
+                continue;
+            }
             if text.ends_with(crate::native::FAILED) || is_native_transient(&text) {
                 let _ = fs::remove_file(entry.path());
             } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -1003,27 +1136,60 @@ fn has_pending(directory: &Path) -> bool {
     false
 }
 
+fn put_bytes(out: &mut Vec<u8>, slice: &[u8]) {
+    out.extend_from_slice(&(slice.len() as u64).to_le_bytes());
+    out.extend_from_slice(slice);
+}
+
+fn take_bytes<'a>(input: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(8)?;
+    if end > input.len() {
+        return None;
+    }
+    let len = usize::try_from(u64::from_le_bytes(input[*pos..end].try_into().ok()?)).ok()?;
+    let data_end = end.checked_add(len)?;
+    if data_end > input.len() {
+        return None;
+    }
+    *pos = data_end;
+    Some(&input[end..data_end])
+}
+
+#[allow(clippy::too_many_arguments)]
 fn defer_record(
     context: &Context,
     program: &Digest,
     stdout: &[u8],
     stderr: &[u8],
+    rerun: Option<(&str, &[String])>,
+    finalizing: Option<&Path>,
     started: SystemTime,
     elapsed: u128,
     lease: Option<&mut crate::lease::Lease>,
-) {
+) -> bool {
     use std::os::unix::process::CommandExt;
     let temporary = context.store.layout.tmp().join(temporary_name("script-output"));
-    let mut bytes = (stdout.len() as u64).to_le_bytes().to_vec();
-    bytes.extend_from_slice(stdout);
-    bytes.extend_from_slice(stderr);
+    let mut bytes = Vec::new();
+    put_bytes(&mut bytes, stdout);
+    put_bytes(&mut bytes, stderr);
+    let (real, script_args) = rerun.unwrap_or(("", &[]));
+    put_bytes(&mut bytes, real.as_bytes());
+    let finalizing_text = finalizing.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+    put_bytes(&mut bytes, finalizing_text.as_bytes());
+    bytes.extend_from_slice(&(script_args.len() as u64).to_le_bytes());
+    for arg in script_args {
+        put_bytes(&mut bytes, arg.as_bytes());
+    }
     if write_atomic(&temporary, &bytes, 0o644).is_err() {
-        return;
+        return false;
     }
     let nanos = started
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    };
     let mut command = Command::new(exe);
     if let Some(lease) = &lease {
         lease.pass_to(&mut command);
@@ -1051,6 +1217,11 @@ fn defer_record(
     {
         lease.handed_off();
     }
+    if spawned.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return false;
+    }
+    true
 }
 
 pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
@@ -1060,38 +1231,83 @@ pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
         return 2;
     };
     let elapsed = rest.get(1).and_then(|text| text.parse::<u128>().ok()).unwrap_or(0);
-    let config = Config::from_env();
-    let Ok(context) = prepare_with(&config, &program, true) else {
-        let _ = fs::remove_file(temporary);
-        return 1;
-    };
     let Ok(bytes) = fs::read(temporary) else { return 1 };
     let _ = fs::remove_file(temporary);
-    if bytes.len() < 8 {
+    let mut pos = 0usize;
+    let (Some(stdout), Some(stderr)) = (take_bytes(&bytes, &mut pos), take_bytes(&bytes, &mut pos)) else {
         return 1;
+    };
+    let real = take_bytes(&bytes, &mut pos)
+        .and_then(|slice| std::str::from_utf8(slice).ok())
+        .unwrap_or("")
+        .to_string();
+    let finalizing = take_bytes(&bytes, &mut pos)
+        .and_then(|slice| std::str::from_utf8(slice).ok())
+        .filter(|text| !text.is_empty())
+        .map(PathBuf::from);
+    let mut script_args: Vec<String> = Vec::new();
+    if pos + 8 <= bytes.len() {
+        let count = usize::try_from(u64::from_le_bytes(bytes[pos..pos + 8].try_into().expect("8 bytes"))).unwrap_or(0);
+        pos += 8;
+        for _ in 0..count {
+            let Some(arg_bytes) = take_bytes(&bytes, &mut pos) else {
+                break;
+            };
+            if let Ok(text) = std::str::from_utf8(arg_bytes) {
+                script_args.push(text.to_string());
+            }
+        }
     }
-    let split = 8 + usize::try_from(u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")))
-        .unwrap_or(usize::MAX)
-        .min(bytes.len() - 8);
-    let (stdout, stderr) = (&bytes[8..split], &bytes[split..]);
-    let clock = std::time::Instant::now();
-    while has_pending(Path::new(&context.out_dir)) {
-        if !context.store.root_intact() {
-            return 0;
-        }
-        if clock.elapsed().as_secs() >= crate::native::WAIT_SECONDS_DEFAULT {
-            return 1;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut guard = finalizing.map(FinalizingGuard::new);
+    let config = Config::from_env();
+    let Ok(context) = prepare_with(&config, &program, true) else {
+        return 1;
+    };
+    let out_dir = Path::new(&context.out_dir);
+    if !wait_pending(out_dir, Some(&context.store)) {
+        return if context.store.root_intact() { 1 } else { 0 };
     }
     if !context.store.root_intact() {
         return 0;
     }
-    if has_failed(Path::new(&context.out_dir)) {
+    let mut final_stdout = stdout.to_vec();
+    let mut final_stderr = stderr.to_vec();
+    if has_failed(out_dir) || missing_static_lib(stdout, out_dir).is_some() {
+        if real.is_empty() {
+            return 1;
+        }
+        clear_native_markers(out_dir);
+        let ws_rewrite = context
+            .roots
+            .get(Root::Ws)
+            .filter(|ws| context.store.ws_alias_allowed(ws, context.roots.get(Root::Target)))
+            .map(|ws| (context.store.ws_alias_path(ws), ws));
+        let rewrite = ws_rewrite.as_ref().map(|(alias, ws)| (alias.as_str(), *ws));
+        match run_real_sync_quiet(&real, &script_args, Some(&context.roots), rewrite) {
+            Ok((sync_code, sync_out, sync_err))
+                if sync_code == 0 && !has_failed(out_dir) && missing_static_lib(&sync_out, out_dir).is_none() =>
+            {
+                final_stdout = sync_out;
+                final_stderr = sync_err;
+            }
+            Ok((_, _, sync_err)) => {
+                let failure_path = out_dir.join(format!("buildscript{}", crate::native::FAILED));
+                let _ = fs::write(failure_path, &sync_err);
+                return 1;
+            }
+            Err(error) => {
+                let failure_path = out_dir.join(format!("buildscript{}", crate::native::FAILED));
+                let _ = fs::write(failure_path, error.to_string());
+                return 1;
+            }
+        }
+    }
+    drop(guard.take());
+    if has_failed(out_dir) {
         return 1;
     }
     let started = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-    match record(&context, stdout, stderr, started) {
+    match record(&context, &final_stdout, &final_stderr, started) {
         Ok(detail) => log(&config, Some(&context), "miss", elapsed, &format!("deferred {detail}")),
         Err(reason) => log(&config, Some(&context), "unstored", elapsed, &format!("deferred {reason}")),
     }

@@ -9,6 +9,21 @@ pub const PENDING: &str = ".nanorust-pending";
 pub const COMPILING: &str = ".nanorust-compiling";
 pub const FAILED: &str = ".nanorust-failed";
 pub const QUEUE: &str = ".nanorust-queue";
+pub const FINALIZING: &str = ".nanorust-finalizing";
+
+pub fn is_transient_name(name: &str) -> bool {
+    name.ends_with(PENDING)
+        || name.ends_with(COMPILING)
+        || name.ends_with(QUEUE)
+        || name.ends_with(FINALIZING)
+        || name.ends_with(".nanorust-tmp.o")
+        || name.ends_with(".nanorust-tmp.a")
+}
+
+fn background_disabled() -> bool {
+    std::env::var("NANORUST_NATIVE_BG").is_ok_and(|value| value == "0")
+        || std::env::var("NANORUST_NATIVE_PIPELINE").is_ok_and(|value| value == "0")
+}
 pub const POLL: Duration = Duration::from_millis(20);
 pub const WAIT_SECONDS_DEFAULT: u64 = 1800;
 pub const SOURCE_EXTENSIONS: [&str; 7] = ["c", "cc", "cpp", "cxx", "S", "s", "C"];
@@ -66,6 +81,9 @@ pub fn cc(invoked: &str, args: &[String]) -> i32 {
     } else {
         real("NANORUST_REAL_CC", "cc")
     };
+    if background_disabled() {
+        return exec(&compiler, args);
+    }
     let Some((index, output)) = backgroundable(args) else {
         if !args.iter().any(|arg| arg == "-c" || arg == "-E" || arg == "-S")
             && let Some(out_dir) = std::env::var_os("OUT_DIR")
@@ -146,6 +164,9 @@ fn archive_of(args: &[String]) -> Option<PathBuf> {
 
 pub fn ar(args: &[String]) -> i32 {
     let archiver = real("NANORUST_REAL_AR", "ar");
+    if background_disabled() {
+        return exec(&archiver, args);
+    }
     let Some(archive) = archive_of(args) else {
         return exec(&archiver, args);
     };
@@ -272,19 +293,76 @@ fn run_commands(archiver: &str, commands: &[Vec<String>], archive: &str, tempora
     ok
 }
 
+fn finalizing_alive(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    match text.trim().parse::<u32>() {
+        Ok(pid) => alive(pid),
+        Err(_) => true,
+    }
+}
+
 pub fn pending_in(directories: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for directory in directories {
-        let Ok(entries) = fs::read_dir(directory) else { continue };
+    let mut stack: Vec<PathBuf> = directories.to_vec();
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else { continue };
         for entry in entries.filter_map(Result::ok) {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.ends_with(PENDING) || name.ends_with(COMPILING) {
                 out.push(entry.path());
+            } else if name.ends_with(FINALIZING) {
+                let path = entry.path();
+                if finalizing_alive(&path) {
+                    out.push(path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(entry.path());
             }
         }
     }
+    out.sort();
     out
+}
+
+pub fn find_failure_in(directories: &[PathBuf]) -> Option<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack: Vec<PathBuf> = directories.to_vec();
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(FAILED) {
+                found.push(entry.path());
+            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().next()
+}
+
+pub fn has_transient_in(directories: &[PathBuf]) -> bool {
+    let mut stack: Vec<PathBuf> = directories.to_vec();
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.ends_with(FAILED) || is_transient_name(&text) {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
 }
 
 fn compiling_under(directory: &Path) -> bool {

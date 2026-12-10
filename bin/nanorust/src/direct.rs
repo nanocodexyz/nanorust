@@ -736,6 +736,7 @@ fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, Strin
                     bodies,
                     lowered,
                     monomorphized,
+                    ..
                 } => {
                     let detail = format!("cold-front bodies={bodies} lowered={lowered} mono={monomorphized}");
                     crate::wrapper::log_event_backend(&config, None, "direct", &invocation.crate_name, "cold-front", elapsed_ms, &detail);

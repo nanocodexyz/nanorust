@@ -10989,9 +10989,8 @@ impl<'a> Lower<'a> {
             }
             let _ = node;
             return Err(Error::Missing(format!(
-                "callee instance missing from the previous build and its dependencies: {}{}",
-                self.world.path(def),
-                self.world.ty_name(args)
+                "callee instance missing from the previous build and its dependencies: {}",
+                self.format_missing_callee(def, args, orig_def, orig_args)
             )));
         };
         let mono = self.world.mono[mono as usize].clone();
@@ -11012,6 +11011,76 @@ impl<'a> Lower<'a> {
             self.ctx.mono_fns.insert((orig_def, orig_args), std::rc::Rc::clone(&abi));
         }
         Ok(abi)
+    }
+
+    fn format_missing_ty(&self, ty: Ty) -> String {
+        match self.world.tys.kind(ty) {
+            K::Dyn => {
+                let idx = self.world.tys.a(ty) as usize;
+                if let Some(preds) = self.world.ext.dyn_preds.get(idx) {
+                    let mut parts: Vec<String> = Vec::new();
+                    for pred in preds {
+                        if let Some(&trait_def) = self.world.ext.def_of_hash.get(&pred.1) {
+                            let path = self.world.path(trait_def);
+                            if !path.is_empty() && !parts.contains(&path) {
+                                parts.push(path);
+                            }
+                        }
+                    }
+                    if !parts.is_empty() {
+                        return format!("dyn {}", parts.join(" + "));
+                    }
+                }
+                "Dyn".to_string()
+            }
+            K::Tuple => {
+                let items: Vec<String> = self
+                    .world
+                    .tys
+                    .args_of(ty)
+                    .iter()
+                    .map(|&item| self.format_missing_ty(item))
+                    .collect();
+                format!("({})", items.join(", "))
+            }
+            K::Adt => {
+                let path = self.world.path(self.world.tys.a(ty));
+                let args = self.world.tys.args_of(ty);
+                if args.is_empty() {
+                    path
+                } else {
+                    let items: Vec<String> = args.iter().map(|&item| self.format_missing_ty(item)).collect();
+                    format!("{path}<{}>", items.join(", "))
+                }
+            }
+            K::Ref => {
+                let m = if self.world.tys.b(ty) != 0 { "mut " } else { "" };
+                format!("&{m}{}", self.format_missing_ty(self.world.tys.inner(ty)))
+            }
+            K::Ptr => {
+                let m = if self.world.tys.b(ty) != 0 { "mut " } else { "const " };
+                format!("*{m}{}", self.format_missing_ty(self.world.tys.inner(ty)))
+            }
+            K::Slice => format!("[{}]", self.format_missing_ty(self.world.tys.inner(ty))),
+            K::Array => format!("[{}; {}]", self.format_missing_ty(self.world.tys.inner(ty)), self.world.tys.b(ty)),
+            _ => self.world.ty_name(ty),
+        }
+    }
+
+    fn format_missing_callee(&self, def: u32, args: Ty, orig_def: u32, orig_args: Ty) -> String {
+        let path = self.world.path(def);
+        if path.contains("::::") && orig_def != def {
+            let orig_path = self.world.path(orig_def);
+            let method = path.rsplit("::").next().unwrap_or("");
+            let trait_path = orig_path.rsplit_once("::").map_or(orig_path.as_str(), |(t, _)| t);
+            let orig_list = self.world.tys.args_of(orig_args);
+            if let Some(&self_ty) = orig_list.first() {
+                let self_name = self.format_missing_ty(self_ty);
+                let args_name = self.format_missing_ty(args);
+                return format!("<{self_name} as {trait_path}>::{method}{args_name}");
+            }
+        }
+        format!("{path}{}", self.format_missing_ty(args))
     }
 
     fn cond(&mut self, cond: u32, fail: Block) -> R<()> {

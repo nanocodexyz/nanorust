@@ -2477,21 +2477,21 @@ impl<'l, 'a> Image<'l, 'a> {
 
 const WRITE_JOB_BYTES: u64 = 128 << 10;
 const GROWTH_ALIGN_BYTES: u64 = 4096;
-const GROWTH_FACTOR: u64 = 1;
-const GROWTH_TOTAL_DIVISOR: u64 = 32;
-const GROWTH_TEXT_MIN_BYTES: u64 = 32 << 10;
-const GROWTH_RODATA_MIN_BYTES: u64 = 16 << 10;
-const GROWTH_DATA_MIN_BYTES: u64 = 16 << 10;
-const GROWTH_TEXT_MAX_BYTES: u64 = 2 << 20;
-const GROWTH_RODATA_MAX_BYTES: u64 = 512 << 10;
-const GROWTH_DATA_MAX_BYTES: u64 = 256 << 10;
-const GROWTH_FDES_MIN: u64 = 64;
-const GROWTH_FDES_MAX: u64 = 1024;
-const GROWTH_RELAS_MIN: u64 = 64;
-const GROWTH_RELAS_MAX: u64 = 2048;
-const GROWTH_GOT_MIN: u32 = 64;
-const GROWTH_GOT_MAX: u32 = 1024;
-const GROWTH_GOT_DIVISOR: u32 = 32;
+const GROWTH_FACTOR: u64 = 4;
+const GROWTH_TOTAL_DIVISOR: u64 = 8;
+const GROWTH_TEXT_MIN_BYTES: u64 = 128 << 10;
+const GROWTH_RODATA_MIN_BYTES: u64 = 64 << 10;
+const GROWTH_DATA_MIN_BYTES: u64 = 64 << 10;
+const GROWTH_TEXT_MAX_BYTES: u64 = 16 << 20;
+const GROWTH_RODATA_MAX_BYTES: u64 = 8 << 20;
+const GROWTH_DATA_MAX_BYTES: u64 = 4 << 20;
+const GROWTH_FDES_MIN: u64 = 256;
+const GROWTH_FDES_MAX: u64 = 4096;
+const GROWTH_RELAS_MIN: u64 = 256;
+const GROWTH_RELAS_MAX: u64 = 8192;
+const GROWTH_GOT_MIN: u32 = 256;
+const GROWTH_GOT_MAX: u32 = 4096;
+const GROWTH_GOT_DIVISOR: u32 = 8;
 
 #[derive(Clone, Copy, Default)]
 struct Growth {

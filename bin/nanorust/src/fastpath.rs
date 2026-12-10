@@ -472,6 +472,7 @@ pub fn latest_session(incremental: &Path, crate_name: &str) -> Option<PathBuf> {
 struct IncDirCache {
     dirs: HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>,
     sessions: HashMap<(PathBuf, String), Option<PathBuf>>,
+    all_sessions: HashMap<(PathBuf, String), Vec<PathBuf>>,
 }
 
 impl IncDirCache {
@@ -479,6 +480,7 @@ impl IncDirCache {
         IncDirCache {
             dirs: HashMap::new(),
             sessions: HashMap::new(),
+            all_sessions: HashMap::new(),
         }
     }
 }
@@ -569,6 +571,27 @@ fn find_latest_session(crate_dirs: &[PathBuf], norm_root: Option<&str>) -> Optio
         }
     }
     best_match.or(best_any).map(|(_, dir)| dir)
+}
+
+fn find_latest_sessions_per_dir(crate_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for crate_dir in crate_dirs {
+        let Ok(sessions) = fs::read_dir(crate_dir) else { continue };
+        let mut best: Option<(SystemTime, PathBuf)> = None;
+        for session in sessions.flatten() {
+            let dir = session.path();
+            let record = dir.join(SESSION_RECORD);
+            let Ok(meta) = fs::metadata(&record) else { continue };
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
+                best = Some((modified, dir));
+            }
+        }
+        if let Some((_, dir)) = best {
+            out.push(dir);
+        }
+    }
+    out
 }
 
 fn find_latest_rustc_session(crate_dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -1146,7 +1169,7 @@ fn matching_uplifts(unit: &Unit, bin_out: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-const SHARD_IDX_MAGIC: [u8; 8] = *b"NRSI0010";
+const SHARD_IDX_MAGIC: [u8; 8] = *b"NRSI0011";
 const SHARD_PRUNE_MIN: usize = 4;
 const SHARD_SEED_FANOUT_MAX: usize = 12;
 const STD_TAG_FANOUT_CAP: usize = 2;
@@ -1702,18 +1725,55 @@ fn query_shard_index_v9(
         }
     }
     let mut missed_tags = Vec::new();
+    let mut high_fanout_hits: Vec<u16> = Vec::new();
+    let mut high_fanout_ranges: Vec<(usize, usize)> = Vec::new();
     for &tag in capped_tags {
         let (lo, end) = shard_idx_lookup(pairs, pairs_n, tag);
         if lo == end {
             missed_tags.push(tag);
             continue;
         }
-        let limit = if tag_cap > 0 { (lo + tag_cap).min(end) } else { end };
-        for pos in lo..limit {
-            let off = pos * 10;
-            let idx = u16::from_le_bytes([pairs[off + 8], pairs[off + 9]]) as usize;
-            if idx < count {
-                selected[idx] = true;
+        if tag_cap == 0 || end - lo <= tag_cap {
+            for pos in lo..end {
+                let off = pos * 10;
+                let idx = u16::from_le_bytes([pairs[off + 8], pairs[off + 9]]) as usize;
+                if idx < count {
+                    selected[idx] = true;
+                }
+            }
+        } else {
+            if high_fanout_hits.is_empty() {
+                high_fanout_hits.resize(count, 0);
+            }
+            for pos in lo..end {
+                let off = pos * 10;
+                let idx = u16::from_le_bytes([pairs[off + 8], pairs[off + 9]]) as usize;
+                if idx < count {
+                    high_fanout_hits[idx] = high_fanout_hits[idx].saturating_add(1);
+                }
+            }
+            high_fanout_ranges.push((lo, end));
+        }
+    }
+    if !high_fanout_ranges.is_empty() {
+        let mut ranked: Vec<(u16, usize)> = high_fanout_hits
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &hits)| (hits >= 2 && !selected[idx]).then_some((hits, idx)))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let multi_budget = (tag_cap.saturating_mul(2)).max(4);
+        for &(_, idx) in ranked.iter().take(multi_budget) {
+            selected[idx] = true;
+        }
+        for (lo, end) in high_fanout_ranges {
+            let limit = (lo + tag_cap).min(end);
+            for pos in lo..limit {
+                let off = pos * 10;
+                let idx = u16::from_le_bytes([pairs[off + 8], pairs[off + 9]]) as usize;
+                if idx < count {
+                    selected[idx] = true;
+                }
             }
         }
     }
@@ -1827,6 +1887,15 @@ fn build_shard_index_v9(session_dir: &Path, mtime: i64, ctime: i64, idx_path: &P
                                     if sym.contains("4bool") {
                                         local.push((fnv1a_bytes(b"__fmt_disp_bool"), shard_idx));
                                     }
+                                    if sym.contains("5boxed3Box") || sym.contains("3Box") {
+                                        local.push((fnv1a_bytes(b"__fmt_disp_box"), shard_idx));
+                                        if sym.contains("5Error") {
+                                            local.push((fnv1a_bytes(b"__fmt_disp_box_error"), shard_idx));
+                                        }
+                                    }
+                                    if sym.contains("5Error") {
+                                        local.push((fnv1a_bytes(b"__fmt_disp_error"), shard_idx));
+                                    }
                                 }
                                 if is_debug {
                                     local.push((fnv1a_bytes(b"__fmt_debug"), shard_idx));
@@ -1838,6 +1907,12 @@ fn build_shard_index_v9(session_dir: &Path, mtime: i64, ctime: i64, idx_path: &P
                                     }
                                     if sym.contains("3num") {
                                         local.push((fnv1a_bytes(b"__fmt_dbg_int"), shard_idx));
+                                    }
+                                    if sym.contains("5boxed3Box") || sym.contains("3Box") {
+                                        local.push((fnv1a_bytes(b"__fmt_dbg_box"), shard_idx));
+                                    }
+                                    if sym.contains("5Error") {
+                                        local.push((fnv1a_bytes(b"__fmt_dbg_error"), shard_idx));
                                     }
                                 }
                                 if sym.contains("alloc") || sym.contains("core") || sym.contains("std") {
@@ -2115,33 +2190,33 @@ fn resolve_upstream_shard_dirs(pending_lookups: &[(PathBuf, String)], inc_cache:
         return Vec::new();
     }
     let mut to_resolve: Vec<(usize, Vec<PathBuf>)> = Vec::new();
-    let mut resolved: Vec<Option<PathBuf>> = vec![None; pending_lookups.len()];
+    let mut resolved: Vec<Vec<PathBuf>> = vec![Vec::new(); pending_lookups.len()];
     for (pos, (inc_path, name)) in pending_lookups.iter().enumerate() {
         let key = (inc_path.clone(), name.clone());
-        if let Some(cached) = inc_cache.sessions.get(&key) {
+        if let Some(cached) = inc_cache.all_sessions.get(&key) {
             resolved[pos] = cached.clone();
         } else if let Some(crate_dirs) = cached_inc_dirs(inc_cache, inc_path).get(name) {
             to_resolve.push((pos, crate_dirs.clone()));
         } else {
-            inc_cache.sessions.insert(key, None);
+            inc_cache.all_sessions.insert(key, Vec::new());
         }
     }
     if to_resolve.len() < 8 {
         for (pos, crate_dirs) in to_resolve {
-            let found = find_latest_session(&crate_dirs, None);
-            inc_cache.sessions.insert(pending_lookups[pos].clone(), found.clone());
+            let found = find_latest_sessions_per_dir(&crate_dirs);
+            inc_cache.all_sessions.insert(pending_lookups[pos].clone(), found.clone());
             resolved[pos] = found;
         }
     } else {
         let threads = crate::noop::parallelism().min(16).min(to_resolve.len().div_ceil(4)).max(1);
         let chunk = to_resolve.len().div_ceil(threads);
-        let parts: Vec<Vec<(usize, Option<PathBuf>)>> = std::thread::scope(|scope| {
+        let parts: Vec<Vec<(usize, Vec<PathBuf>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for slice in to_resolve.chunks(chunk) {
                 handles.push(scope.spawn(move || {
                     slice
                         .iter()
-                        .map(|(pos, crate_dirs)| (*pos, find_latest_session(crate_dirs, None)))
+                        .map(|(pos, crate_dirs)| (*pos, find_latest_sessions_per_dir(crate_dirs)))
                         .collect()
                 }));
             }
@@ -2149,16 +2224,18 @@ fn resolve_upstream_shard_dirs(pending_lookups: &[(PathBuf, String)], inc_cache:
         });
         for part in parts {
             for (pos, found) in part {
-                inc_cache.sessions.insert(pending_lookups[pos].clone(), found.clone());
+                inc_cache.all_sessions.insert(pending_lookups[pos].clone(), found.clone());
                 resolved[pos] = found;
             }
         }
     }
     let mut dirs = Vec::new();
     let mut seen_dirs = BTreeSet::new();
-    for sess in resolved.into_iter().flatten() {
-        if seen_dirs.insert(sess.clone()) {
-            dirs.push(sess);
+    for list in resolved {
+        for sess in list {
+            if seen_dirs.insert(sess.clone()) {
+                dirs.push(sess);
+            }
         }
     }
     dirs
@@ -2196,11 +2273,36 @@ fn extract_missing_callee_hints(missing_msgs: &[String]) -> (HashSet<String>, Ve
             if target.contains("bool") {
                 hashes.push(fnv1a_bytes(b"__fmt_disp_bool"));
             }
+            if target.contains("boxed") || target.contains("Box") {
+                if !target.contains("Debug") {
+                    hashes.push(fnv1a_bytes(b"__fmt_disp_box"));
+                    if target.contains("Error") {
+                        hashes.push(fnv1a_bytes(b"__fmt_disp_box_error"));
+                    }
+                }
+                if !target.contains("Display") {
+                    hashes.push(fnv1a_bytes(b"__fmt_dbg_box"));
+                }
+            }
+            if target.contains("Error") {
+                if !target.contains("Debug") {
+                    hashes.push(fnv1a_bytes(b"__fmt_disp_error"));
+                }
+                if !target.contains("Display") {
+                    hashes.push(fnv1a_bytes(b"__fmt_dbg_error"));
+                }
+            }
             if target.contains("alloc") || target.contains("core") || target.contains("std") {
                 hashes.push(fnv1a_bytes(b"__fmt_std"));
             }
-            hashes.push(fnv1a_bytes(b"__fmt_display"));
-            hashes.push(fnv1a_bytes(b"__fmt_debug"));
+            if target.contains("Display") {
+                hashes.push(fnv1a_bytes(b"__fmt_display"));
+            } else if target.contains("Debug") {
+                hashes.push(fnv1a_bytes(b"__fmt_debug"));
+            } else {
+                hashes.push(fnv1a_bytes(b"__fmt_display"));
+                hashes.push(fnv1a_bytes(b"__fmt_debug"));
+            }
         }
         let last_fn = target.split('(').next().unwrap_or("").rsplit("::").next().unwrap_or("").trim();
         if !first_seg.is_empty() && !last_fn.is_empty() {
@@ -9834,15 +9936,26 @@ mod elf_patch {
                         Some((Resolved::Absolute(sym.value), None))
                     } else if let Some(base) = sec_addrs.get(sym.shndx as usize).copied().flatten() {
                         Some((Resolved::Address(base + sym.value), None))
+                    } else if let Some(sec) = obj.sections.get(sym.shndx as usize)
+                        && (sec.flags & SHF_ALLOC) != 0
+                        && sec.size == 0
+                    {
+                        let region = if sec.flags & SHF_EXECINSTR != 0 {
+                            header.grow_text
+                        } else if sec.flags & SHF_WRITE == 0 {
+                            header.grow_rodata
+                        } else {
+                            header.grow_data
+                        };
+                        Some((Resolved::Address(region[0] + region[2] + sym.value), None))
                     } else {
                         return Err("relocation references unplaced local section".to_string());
                     }
-                } else if sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS {
-                    if let Some(base) = sec_addrs.get(sym.shndx as usize).copied().flatten() {
-                        Some((Resolved::Address(base + sym.value), None))
-                    } else {
-                        return Err("relocation references unplaced defined symbol".to_string());
-                    }
+                } else if sym.shndx != SHN_UNDEF
+                    && sym.shndx != SHN_ABS
+                    && let Some(base) = sec_addrs.get(sym.shndx as usize).copied().flatten()
+                {
+                    Some((Resolved::Address(base + sym.value), None))
                 } else {
                     let (base_name, version) = split_version(sym.name);
                     if version.is_empty()

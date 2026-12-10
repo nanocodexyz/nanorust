@@ -1702,8 +1702,22 @@ impl Store {
         Ok(digest)
     }
 
-    pub fn ws_alias_allowed(&self, _ws: &str, _target: Option<&str>) -> bool {
-        false
+    pub fn ws_alias_allowed(&self, ws: &str, target: Option<&str>) -> bool {
+        if std::env::var("NANORUST_NO_WS_ALIAS").is_ok_and(|value| value == "1") {
+            return false;
+        }
+        let alias = self.ws_alias_path(ws);
+        let plain_ws = nanorust::roots::plain(ws);
+        if alias.len() != self.ws_sentinel().len() {
+            return false;
+        }
+        if target.is_some_and(|dir| {
+            let plain_target = nanorust::roots::plain(dir);
+            plain_target == plain_ws || plain_target.starts_with(&format!("{plain_ws}/"))
+        }) {
+            return false;
+        }
+        true
     }
 
     pub fn ws_alias_path(&self, ws: &str) -> String {

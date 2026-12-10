@@ -607,34 +607,11 @@ fn requested_static_libs(args: &[String]) -> Vec<String> {
 }
 
 fn has_native_transient(dirs: &[PathBuf]) -> bool {
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir) else { continue };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let text = name.to_string_lossy();
-            if text.ends_with(".nanorust-tmp.a")
-                || text.ends_with(".nanorust-queue")
-                || text.ends_with(crate::native::PENDING)
-                || text.ends_with(crate::native::COMPILING)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    crate::native::has_transient_in(dirs)
 }
 
 fn find_native_failure(dirs: &[PathBuf]) -> Option<PathBuf> {
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir) else { continue };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().ends_with(crate::native::FAILED) {
-                return Some(entry.path());
-            }
-        }
-    }
-    None
+    crate::native::find_failure_in(dirs)
 }
 
 fn static_lib_present(dirs: &[PathBuf], name: &str) -> bool {
@@ -667,6 +644,12 @@ fn wait_native(args: &[String]) {
     }
     if let Some(failed) = find_native_failure(&dirs) {
         eprintln!("nanorust: warning: background native compile failed: {}", failed.display());
+        if let Ok(detail) = fs::read_to_string(&failed) {
+            let trimmed = detail.trim();
+            if !trimmed.is_empty() {
+                eprintln!("{trimmed}");
+            }
+        }
     }
 }
 
@@ -1769,6 +1752,9 @@ fn record(
     if let Some(name) = fresh_record(invocation, &out_dir, started) {
         produced.push((Emit::Metadata, name));
     }
+    for name in collect_split_dwo_outputs(invocation, &out_dir) {
+        produced.push((Emit::Metadata, name));
+    }
     for (emit, name) in produced {
         let path = out_dir.join(&name);
         if emit == Emit::DepInfo {
@@ -1776,11 +1762,15 @@ fn record(
             continue;
         }
         let metadata = fs::metadata(&path).map_err(|error| io_at(&path)(error).to_string())?;
-        let ws_alias = prepared
-            .roots
-            .get(Root::Ws)
-            .filter(|ws| store.ws_alias_allowed(ws, prepared.roots.get(Root::Target)))
-            .map(|ws| store.ws_alias_path(ws));
+        let ws_alias = (!invocation.test)
+            .then(|| {
+                prepared
+                    .roots
+                    .get(Root::Ws)
+                    .filter(|ws| store.ws_alias_allowed(ws, prepared.roots.get(Root::Target)))
+                    .map(|ws| store.ws_alias_path(ws))
+            })
+            .flatten();
         let (digest, bytes) = store
             .ingest_relocating(&path, &prepared.roots, &mut held, ws_alias.as_deref())
             .map_err(|error| error.to_string())?;
@@ -1863,6 +1853,33 @@ pub const DETACHED_RECORD_HINT: &str = "nanorust-record";
 pub const DETACHED_RECORD_SCHEMA: &str = "nanorust-detached-record-v1";
 pub const DETACHED_OUTPUTS_MAX: usize = 64;
 
+fn collect_split_dwo_outputs(invocation: &Invocation, out_dir: &Path) -> Vec<String> {
+    if invocation.split_debuginfo.as_deref() != Some("unpacked") || invocation.os() != invocation::Os::Linux {
+        return Vec::new();
+    }
+    let prefix = format!("{}.", invocation.stem());
+    let Ok(entries) = fs::read_dir(out_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with(&prefix) && name.ends_with(".dwo") && plain_file_name(&name) {
+            found.push(name);
+        }
+    }
+    found.sort();
+    found
+}
+
 fn detachable(invocation: &Invocation, prepared: &Prepared) -> bool {
     let setting = std::env::var("NANORUST_DETACHED_RECORD").unwrap_or_default();
     if invocation.is_build_script() || setting == "0" {
@@ -1872,13 +1889,18 @@ fn detachable(invocation: &Invocation, prepared: &Prepared) -> bool {
         return true;
     }
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
-    let bytes: u64 = invocation
+    let mut bytes: u64 = invocation
         .outputs()
         .iter()
         .filter(|(emit, _)| *emit != Emit::DepInfo)
         .filter_map(|(_, name)| fs::metadata(out_dir.join(name)).ok())
         .map(|metadata| metadata.len())
         .sum();
+    for name in collect_split_dwo_outputs(invocation, &out_dir) {
+        if let Ok(metadata) = fs::metadata(out_dir.join(name)) {
+            bytes = bytes.saturating_add(metadata.len());
+        }
+    }
     bytes >= DETACHED_RECORD_BYTES_MIN
 }
 
@@ -1975,6 +1997,9 @@ fn detach_record(
         let mut dep_info = false;
         let mut produced = invocation.outputs();
         if let Some(name) = fresh_record(invocation, &out_dir, started) {
+            produced.push((Emit::Metadata, name));
+        }
+        for name in collect_split_dwo_outputs(invocation, &out_dir) {
             produced.push((Emit::Metadata, name));
         }
         for (emit, name) in produced {
@@ -2679,6 +2704,15 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 invocation.incremental.as_deref(),
                 &prepared.cwd,
             );
+            let ws_alias = (!invocation.test)
+                .then(|| {
+                    prepared
+                        .roots
+                        .get(Root::Ws)
+                        .filter(|ws| store.ws_alias_allowed(ws, prepared.roots.get(Root::Target)))
+                        .and_then(|ws| store.ensure_ws_alias(ws).ok().map(|alias| (ws.to_string(), alias)))
+                })
+                .flatten();
             let mut extra_env: Vec<(&str, String)> = Vec::new();
             if disable_incremental_linker(&invocation) {
                 extra_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
@@ -2689,6 +2723,17 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             if lease.is_some() || remote_scope.is_some() {
                 extra_env.push((crate::lease::ENV_LEASE_HELD, "1".to_string()));
             }
+            let mut compile_extra = extra.clone();
+            if let Some((ws, alias)) = &ws_alias {
+                compile_extra.push(format!("--remap-path-prefix={alias}={REMAPPED_WS}"));
+                for name in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {
+                    if let Ok(value) = std::env::var(name)
+                        && under(&value, ws)
+                    {
+                        extra_env.push((name, format!("{alias}{}", &value[ws.len()..])));
+                    }
+                }
+            }
             if should_try_cold_front(&config, &invocation) {
                 match try_cold_front(&config, &invocation, args, &prepared.cwd, rustc) {
                     ColdFrontOutcome::Compiled {
@@ -2696,20 +2741,52 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         bodies,
                         lowered,
                         monomorphized,
+                        stderr,
                     } => {
                         if !prepared.syntax.is_empty() {
                             let _ = write_atomic(&tables, &prepared.syntax, 0o644);
                         }
-                        let detail = format!("cold-front bodies={bodies} lowered={lowered} mono={monomorphized}{edit_detail}");
-                        log_event_backend(
-                            &config,
-                            Some(store),
-                            "unstored",
-                            &invocation.crate_name,
-                            "cold-front",
-                            elapsed_ms,
-                            &detail,
-                        );
+                        let cold_compiled = Compiled {
+                            code: 0,
+                            stdout: Vec::new(),
+                            stderr,
+                            backend: Backend::Nanorust,
+                            fallback: None,
+                        };
+                        let recorded = record(store, &invocation, prepared, &cold_compiled, started);
+                        if let Ok((_, program, manifest)) = &recorded {
+                            launch_through_store(&invocation, prepared, program);
+                            crate::mirror::spawn_push(&prepared.pre_key, manifest);
+                        }
+                        match recorded {
+                            Ok((store_detail, _, _)) => {
+                                let detail = format!(
+                                    "{store_detail} cold-front bodies={bodies} lowered={lowered} mono={monomorphized}{edit_detail}"
+                                );
+                                log_event_backend(
+                                    &config,
+                                    Some(store),
+                                    "miss",
+                                    &invocation.crate_name,
+                                    "cold-front",
+                                    elapsed_ms,
+                                    &detail,
+                                );
+                            }
+                            Err(reason) => {
+                                let detail =
+                                    format!("{reason} cold-front bodies={bodies} lowered={lowered} mono={monomorphized}{edit_detail}");
+                                log_event_backend(
+                                    &config,
+                                    Some(store),
+                                    "unstored",
+                                    &invocation.crate_name,
+                                    "cold-front",
+                                    elapsed_ms,
+                                    &detail,
+                                );
+                            }
+                        }
                         return 0;
                     }
                     ColdFrontOutcome::Skipped {
@@ -2721,13 +2798,14 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
+            let rewrite = ws_alias.as_ref().map(|(ws, alias)| (alias.as_str(), ws.as_str()));
             let compiled = compile(
                 rustc,
                 args,
                 &llvm_args,
-                &extra,
+                &compile_extra,
                 &extra_env,
-                None,
+                rewrite,
                 &choice,
                 backend_argument.as_deref(),
                 &invocation,
@@ -2737,6 +2815,22 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 config.no_rustc,
                 &remember_reason,
             );
+            if compiled.code == 0
+                && let Some((ws, alias)) = &ws_alias
+            {
+                let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
+                for (emit, name) in invocation.outputs() {
+                    if emit == Emit::DepInfo {
+                        let dep_path = out_dir.join(&name);
+                        if let Ok(text) = fs::read_to_string(&dep_path)
+                            && text.contains(alias.as_str())
+                        {
+                            let cleaned = text.replace(alias.as_str(), ws.as_str());
+                            let _ = write_atomic(&dep_path, cleaned.as_bytes(), 0o644);
+                        }
+                    }
+                }
+            }
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
             if let Some(lineage) = &lineage
@@ -2806,6 +2900,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         bodies,
                         lowered,
                         monomorphized,
+                        ..
                     } => {
                         let detail = format!("cold-front bodies={bodies} lowered={lowered} mono={monomorphized} {reason}");
                         log_event_backend(
@@ -2880,6 +2975,7 @@ pub(crate) enum ColdFrontOutcome {
         bodies: usize,
         lowered: usize,
         monomorphized: usize,
+        stderr: Vec<u8>,
     },
     Skipped {
         crate_name: String,
@@ -3939,14 +4035,16 @@ fn link_cold_binary(
     Ok(())
 }
 
-fn emit_cargo_artifact_json(args: &[String], path: &Path, emit: &str) {
+fn emit_cargo_artifact_json(args: &[String], path: &Path, emit: &str) -> Option<String> {
     let wants_json = args.iter().any(|arg| arg.starts_with("--json=") && arg.contains("artifacts"));
     if !wants_json {
-        return;
+        return None;
     }
     let raw = path.to_string_lossy();
     let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
-    eprintln!("{{\"$message_type\":\"artifact\",\"artifact\":\"{escaped}\",\"emit\":\"{emit}\"}}");
+    let line = format!("{{\"$message_type\":\"artifact\",\"artifact\":\"{escaped}\",\"emit\":\"{emit}\"}}");
+    eprintln!("{line}");
+    Some(line)
 }
 
 fn write_cold_dep_info(dep_path: &Path, primary_out: &Path, sources: &[PathBuf]) -> Result<(), String> {
@@ -4341,13 +4439,18 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
             emitted_artifacts.push((dep_path, "dep-info"));
         }
     }
+    let mut stderr = Vec::new();
     for (path, emit) in &emitted_artifacts {
-        emit_cargo_artifact_json(args, path, emit);
+        if let Some(line) = emit_cargo_artifact_json(args, path, emit) {
+            stderr.extend_from_slice(line.as_bytes());
+            stderr.push(b'\n');
+        }
     }
     ColdFrontOutcome::Compiled {
         elapsed_ms: started.elapsed().as_millis(),
         bodies: program.bodies,
         lowered: program.lowered,
         monomorphized: program.monomorphized,
+        stderr,
     }
 }

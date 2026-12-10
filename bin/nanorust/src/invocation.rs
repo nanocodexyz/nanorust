@@ -77,6 +77,7 @@ pub struct Invocation {
     pub bitcode_only: bool,
     pub embed_bitcode: bool,
     pub incremental: Option<String>,
+    pub split_debuginfo: Option<String>,
     pub test: bool,
     pub codegen_backend: Option<String>,
     pub uncacheable: Option<Uncacheable>,
@@ -242,6 +243,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, Probe> {
         bitcode_only: false,
         embed_bitcode: true,
         incremental: None,
+        split_debuginfo: None,
         test: false,
         codegen_backend: None,
         uncacheable: None,
@@ -300,7 +302,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, Probe> {
                 "linker-plugin-lto" => invocation.bitcode_only = !matches!(setting, "off" | "no" | "n" | "false"),
                 "pre-link-arg" | "pre-link-args" => note(Uncacheable::LinkArguments),
                 "profile-use" | "profile-generate" => note(Uncacheable::ProfileInput(name.to_string())),
-                "split-debuginfo" if setting != "off" => note(Uncacheable::SplitDebugInfo),
+                "split-debuginfo" => invocation.split_debuginfo = Some(setting.to_string()),
                 _ => {}
             }
         } else if let Some(value) = split_value(args, &mut index, "-Z", Some("-Z")) {
@@ -368,6 +370,12 @@ pub fn parse(args: &[String]) -> Result<Invocation, Probe> {
     }
     if !invocation.emits.contains(&Emit::DepInfo) {
         note(Uncacheable::NoDepInfo);
+    }
+    if let Some(setting) = invocation.split_debuginfo.as_deref()
+        && setting != "off"
+        && !(setting == "unpacked" && invocation.os() == Os::Linux)
+    {
+        note(Uncacheable::SplitDebugInfo);
     }
     if invocation.externs.len() > EXTERN_COUNT_MAX {
         note(Uncacheable::TooManyExterns);
