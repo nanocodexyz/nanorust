@@ -2199,6 +2199,106 @@ impl Folder<'_> {
                     );
                 }
             }
+            if matches!(cond, IntCC::Eq | IntCC::Ne)
+                && let Some(InstData::Select {
+                    args: [sel_c, sel_t, sel_f],
+                }) = def_data(body, args[0])
+            {
+                let t_never = iconst_of(body, sel_t).is_some_and(|tv| (tv & ty.mask()) != k) || unsigned_bounds(body, sel_t, 0).1 < k;
+                let f_never = iconst_of(body, sel_f).is_some_and(|fv| (fv & ty.mask()) != k) || unsigned_bounds(body, sel_f, 0).1 < k;
+                let sel_ty = body.value_type(sel_c);
+                let sel_bool = sel_ty == Type::I8 && unsigned_bounds(body, sel_c, 0).1 <= 1;
+                if t_never && !f_never && matches!(def_data(body, sel_f), Some(InstData::Select { .. })) {
+                    let sel_flag = if cond == IntCC::Eq {
+                        let zero = iconst(body, out, sel_ty, 0);
+                        crate::util::new_value(
+                            body,
+                            out,
+                            InstData::Icmp {
+                                cond: IntCC::Eq,
+                                args: [sel_c, zero],
+                            },
+                            Type::I8,
+                        )
+                    } else if sel_bool {
+                        sel_c
+                    } else {
+                        let zero = iconst(body, out, sel_ty, 0);
+                        crate::util::new_value(
+                            body,
+                            out,
+                            InstData::Icmp {
+                                cond: IntCC::Ne,
+                                args: [sel_c, zero],
+                            },
+                            Type::I8,
+                        )
+                    };
+                    let arm_cmp = crate::util::new_value(
+                        body,
+                        out,
+                        InstData::Icmp {
+                            cond,
+                            args: [sel_f, args[1]],
+                        },
+                        Type::I8,
+                    );
+                    let op = if cond == IntCC::Eq { BinaryOp::Band } else { BinaryOp::Bor };
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op,
+                            args: [sel_flag, arm_cmp],
+                        },
+                    );
+                }
+                if f_never && !t_never && matches!(def_data(body, sel_t), Some(InstData::Select { .. })) {
+                    let sel_flag = if cond == IntCC::Ne {
+                        let zero = iconst(body, out, sel_ty, 0);
+                        crate::util::new_value(
+                            body,
+                            out,
+                            InstData::Icmp {
+                                cond: IntCC::Eq,
+                                args: [sel_c, zero],
+                            },
+                            Type::I8,
+                        )
+                    } else if sel_bool {
+                        sel_c
+                    } else {
+                        let zero = iconst(body, out, sel_ty, 0);
+                        crate::util::new_value(
+                            body,
+                            out,
+                            InstData::Icmp {
+                                cond: IntCC::Ne,
+                                args: [sel_c, zero],
+                            },
+                            Type::I8,
+                        )
+                    };
+                    let arm_cmp = crate::util::new_value(
+                        body,
+                        out,
+                        InstData::Icmp {
+                            cond,
+                            args: [sel_t, args[1]],
+                        },
+                        Type::I8,
+                    );
+                    let op = if cond == IntCC::Eq { BinaryOp::Band } else { BinaryOp::Bor };
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op,
+                            args: [sel_flag, arm_cmp],
+                        },
+                    );
+                }
+            }
             let (_, u_max) = unsigned_bounds(body, args[0], 0);
             if let Some(folded) = fold_icmp_umax(ty, cond, u_max, k) {
                 return self.const_result(body, inst, Type::I8, u128::from(folded));

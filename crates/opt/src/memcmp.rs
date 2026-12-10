@@ -1,7 +1,8 @@
 use crate::util::def_data;
-use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, Inst, InstData, IntCC, Linkage, MemFlags, Module, Type, Value};
+use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, Inst, InstData, IntCC, Linkage, MemFlags, Module, Type, UnaryOp, Value};
 
-pub const MEMCMP_INLINE_BYTES_MAX: u64 = 32;
+pub const MEMCMP_INLINE_BYTES_MAX: u64 = 64;
+pub const MEMCMP_ORDER_INLINE_BYTES_MAX: u64 = 8;
 
 fn iconst_of(body: &Body, v: Value) -> Option<u64> {
     match def_data(body, v)? {
@@ -25,7 +26,7 @@ struct MemcmpSite {
     a: Value,
     b: Value,
     len: u64,
-    cmps: Vec<Inst>,
+    cmps: Option<Vec<Inst>>,
 }
 
 fn is_memcmp_call(module: &Module, body: &Body, inst: Inst) -> Option<(Value, Value, Value, u64)> {
@@ -212,10 +213,225 @@ fn expand_site(body: &mut Body, site: &MemcmpSite) {
     let block_insts = &mut body.blocks[site.block.index()].insts;
     let pos = block_insts.iter().position(|&i| i == site.inst).expect("memcmp call in block");
     block_insts.splice(pos..=pos, inserted);
-    for &cmp_inst in &site.cmps {
+    for &cmp_inst in site.cmps.as_deref().unwrap_or(&[]) {
         if let InstData::Icmp { cond, .. } = body.insts[cmp_inst.index()] {
             body.insts[cmp_inst.index()] = InstData::Icmp { cond, args: [acc, zero] };
         }
+    }
+}
+
+fn expand_order_site(body: &mut Body, site: &MemcmpSite) {
+    assert!(matches!(site.len, 0 | 1 | 2 | 4 | 8));
+    let mut inserted = Vec::new();
+    let flags = MemFlags::aligned(1);
+    let final_data = match site.len {
+        0 => InstData::Iconst { ty: Type::I32, imm: 0 },
+        1 => {
+            let (la_i, la) = make_inst_unplaced(
+                body,
+                InstData::Load {
+                    ty: Type::I8,
+                    flags,
+                    offset: 0,
+                    addr: site.a,
+                },
+                &[Type::I8],
+            );
+            inserted.push(la_i);
+            let (lb_i, lb) = make_inst_unplaced(
+                body,
+                InstData::Load {
+                    ty: Type::I8,
+                    flags,
+                    offset: 0,
+                    addr: site.b,
+                },
+                &[Type::I8],
+            );
+            inserted.push(lb_i);
+            let (za_i, za) = make_inst_unplaced(
+                body,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I32,
+                    arg: la,
+                },
+                &[Type::I32],
+            );
+            inserted.push(za_i);
+            let (zb_i, zb) = make_inst_unplaced(
+                body,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I32,
+                    arg: lb,
+                },
+                &[Type::I32],
+            );
+            inserted.push(zb_i);
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [za, zb],
+            }
+        }
+        2 => {
+            let (la_i, la) = make_inst_unplaced(
+                body,
+                InstData::Load {
+                    ty: Type::I16,
+                    flags,
+                    offset: 0,
+                    addr: site.a,
+                },
+                &[Type::I16],
+            );
+            inserted.push(la_i);
+            let (lb_i, lb) = make_inst_unplaced(
+                body,
+                InstData::Load {
+                    ty: Type::I16,
+                    flags,
+                    offset: 0,
+                    addr: site.b,
+                },
+                &[Type::I16],
+            );
+            inserted.push(lb_i);
+            let (ba_i, ba) = make_inst_unplaced(
+                body,
+                InstData::Unary {
+                    op: UnaryOp::Bswap,
+                    arg: la,
+                },
+                &[Type::I16],
+            );
+            inserted.push(ba_i);
+            let (bb_i, bb) = make_inst_unplaced(
+                body,
+                InstData::Unary {
+                    op: UnaryOp::Bswap,
+                    arg: lb,
+                },
+                &[Type::I16],
+            );
+            inserted.push(bb_i);
+            let (za_i, za) = make_inst_unplaced(
+                body,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I32,
+                    arg: ba,
+                },
+                &[Type::I32],
+            );
+            inserted.push(za_i);
+            let (zb_i, zb) = make_inst_unplaced(
+                body,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I32,
+                    arg: bb,
+                },
+                &[Type::I32],
+            );
+            inserted.push(zb_i);
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [za, zb],
+            }
+        }
+        4 | 8 => {
+            let ty = if site.len == 4 { Type::I32 } else { Type::I64 };
+            let (la_i, la) = make_inst_unplaced(
+                body,
+                InstData::Load {
+                    ty,
+                    flags,
+                    offset: 0,
+                    addr: site.a,
+                },
+                &[ty],
+            );
+            inserted.push(la_i);
+            let (lb_i, lb) = make_inst_unplaced(
+                body,
+                InstData::Load {
+                    ty,
+                    flags,
+                    offset: 0,
+                    addr: site.b,
+                },
+                &[ty],
+            );
+            inserted.push(lb_i);
+            let (ba_i, ba) = make_inst_unplaced(
+                body,
+                InstData::Unary {
+                    op: UnaryOp::Bswap,
+                    arg: la,
+                },
+                &[ty],
+            );
+            inserted.push(ba_i);
+            let (bb_i, bb) = make_inst_unplaced(
+                body,
+                InstData::Unary {
+                    op: UnaryOp::Bswap,
+                    arg: lb,
+                },
+                &[ty],
+            );
+            inserted.push(bb_i);
+            let (gt_i, gt) = make_inst_unplaced(
+                body,
+                InstData::Icmp {
+                    cond: IntCC::Ugt,
+                    args: [ba, bb],
+                },
+                &[Type::I8],
+            );
+            inserted.push(gt_i);
+            let (lt_i, lt) = make_inst_unplaced(
+                body,
+                InstData::Icmp {
+                    cond: IntCC::Ult,
+                    args: [ba, bb],
+                },
+                &[Type::I8],
+            );
+            inserted.push(lt_i);
+            let (zgt_i, zgt) = make_inst_unplaced(
+                body,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I32,
+                    arg: gt,
+                },
+                &[Type::I32],
+            );
+            inserted.push(zgt_i);
+            let (zlt_i, zlt) = make_inst_unplaced(
+                body,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I32,
+                    arg: lt,
+                },
+                &[Type::I32],
+            );
+            inserted.push(zlt_i);
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [zgt, zlt],
+            }
+        }
+        _ => unreachable!(),
+    };
+    body.insts[site.inst.index()] = final_data;
+    if !inserted.is_empty() {
+        let block_insts = &mut body.blocks[site.block.index()].insts;
+        let pos = block_insts.iter().position(|&i| i == site.inst).expect("memcmp call in block");
+        block_insts.splice(pos..pos, inserted);
     }
 }
 
@@ -226,24 +442,36 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
             let Some((dst, a, b, len)) = is_memcmp_call(module, body, inst) else {
                 continue;
             };
-            let Some(cmps) = collect_zero_cmps(body, dst) else {
-                continue;
-            };
-            sites.push(MemcmpSite {
-                block,
-                inst,
-                a,
-                b,
-                len,
-                cmps,
-            });
+            if let Some(cmps) = collect_zero_cmps(body, dst) {
+                sites.push(MemcmpSite {
+                    block,
+                    inst,
+                    a,
+                    b,
+                    len,
+                    cmps: Some(cmps),
+                });
+            } else if len <= MEMCMP_ORDER_INLINE_BYTES_MAX && matches!(len, 0 | 1 | 2 | 4 | 8) {
+                sites.push(MemcmpSite {
+                    block,
+                    inst,
+                    a,
+                    b,
+                    len,
+                    cmps: None,
+                });
+            }
         }
     }
     if sites.is_empty() {
         return false;
     }
     for site in &sites {
-        expand_site(body, site);
+        if site.cmps.is_some() {
+            expand_site(body, site);
+        } else {
+            expand_order_site(body, site);
+        }
     }
     true
 }

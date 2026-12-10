@@ -16,7 +16,7 @@ enum DirectArg {
 
 pub const INLINE_COPY_BYTES_MAX: u64 = 128;
 pub const INLINE_FILL_BYTES_MAX: u64 = 256;
-pub(crate) const INLINE_UNROLL_BYTES_MAX: u64 = 64;
+pub(crate) const INLINE_UNROLL_BYTES_MAX: u64 = 128;
 pub const JUMP_TABLE_DENSITY: u128 = 4;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
@@ -2387,7 +2387,7 @@ impl Lower<'_> {
         let fill_unroll_limit = if self.s.cold_blocks.last().copied().unwrap_or(false) {
             24
         } else {
-            96
+            128
         };
         if len > fill_unroll_limit {
             if u64::from(len) <= INLINE_UNROLL_BYTES_MAX {
@@ -2531,7 +2531,7 @@ impl Lower<'_> {
         let src_base = self.amode(copy.src_addr, copy.src_off)?;
         let dst_base = self.amode(copy.dst_addr, copy.dst_off)?;
         let rep_threshold = if self.in_cold_block() { 48 } else { 128 };
-        if copy.disjoint && copy.len >= rep_threshold {
+        if copy.disjoint && copy.len > rep_threshold {
             let dst_reg = self.int();
             self.push(MInst::Lea {
                 dst: virt(dst_reg),

@@ -494,6 +494,32 @@ impl Facts {
                     Range::full(ty)
                 }
             }
+            InstData::Binary { op: BinaryOp::Imul, args } => {
+                let (other, k) = if let Some(k) = iconst_of(body, args[1]) {
+                    (args[0], Some(k & mask))
+                } else if let Some(k) = iconst_of(body, args[0]) {
+                    (args[1], Some(k & mask))
+                } else {
+                    (args[0], None)
+                };
+                if let Some(k) = k {
+                    if let Some(limit) = mask.checked_div(k) {
+                        let ra = self.eval_range(body, other, depth + 1);
+                        if ra.is_valid() && ra.hi <= limit {
+                            Range {
+                                lo: ra.lo * k,
+                                hi: ra.hi * k,
+                            }
+                        } else {
+                            Range::full(ty)
+                        }
+                    } else {
+                        Range { lo: 0, hi: 0 }
+                    }
+                } else {
+                    Range::full(ty)
+                }
+            }
             InstData::Binary { op: BinaryOp::Udiv, args } => {
                 let ra = self.eval_range(body, args[0], depth + 1);
                 let rb = self.eval_range(body, args[1], depth + 1);
@@ -580,6 +606,77 @@ impl Facts {
 
     fn is_nonzero(&self, value: Value) -> bool {
         self.nonzero.get(value.index()).copied().unwrap_or(false)
+    }
+
+    fn stack_base_offset(body: &Body, mut v: Value) -> Option<(u32, i128)> {
+        let mut const_off = 0i128;
+        for _ in 0..4 {
+            v = body.resolve(v);
+            match def_data(body, v)? {
+                InstData::StackAddr { slot, offset } => {
+                    return Some((slot.0, const_off.checked_add(i128::from(offset))?));
+                }
+                InstData::Cast {
+                    op: CastOp::Bitcast, arg, ..
+                } => {
+                    v = arg;
+                }
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [x, y],
+                } => {
+                    if let Some(k) = iconst_of(body, y) {
+                        const_off = const_off.checked_add(i128::from(k as i64))?;
+                        v = x;
+                    } else {
+                        let k = iconst_of(body, x)?;
+                        const_off = const_off.checked_add(i128::from(k as i64))?;
+                        v = y;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_nonnull_stack_ptr(&self, body: &Body, v: Value) -> bool {
+        let mut cur = body.resolve(v);
+        for _ in 0..2 {
+            if let Some(InstData::Cast {
+                op: CastOp::Bitcast, arg, ..
+            }) = def_data(body, cur)
+            {
+                cur = body.resolve(arg);
+            } else {
+                break;
+            }
+        }
+        if let Some((slot, off)) = Self::stack_base_offset(body, cur) {
+            let sz = body.slots[slot as usize].size;
+            return sz > 0 && off >= 0 && (off as u128) <= u128::from(sz);
+        }
+        if let Some(InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [x, y],
+        }) = def_data(body, cur)
+        {
+            for (base_cand, off_cand) in [(x, y), (y, x)] {
+                if let Some((slot, base_off)) = Self::stack_base_offset(body, base_cand) {
+                    let sz = body.slots[slot as usize].size;
+                    if sz > 0 && base_off >= 0 {
+                        let r = self.eval_range(body, off_cand, 0);
+                        if r.is_valid()
+                            && let Some(end) = (base_off as u128).checked_add(r.hi)
+                            && end <= u128::from(sz)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn query_transitive(&self, cond: IntCC, a: Value, b: Value) -> Option<bool> {
@@ -755,6 +852,14 @@ impl Facts {
                         return Some(eval_icmp(ty, q, k, imm));
                     }
                 }
+            }
+        }
+        if matches!(cond, IntCC::Eq | IntCC::Ne) {
+            if b_imm == Some(0) && self.is_nonnull_stack_ptr(body, a) {
+                return Some(cond == IntCC::Ne);
+            }
+            if a_imm == Some(0) && self.is_nonnull_stack_ptr(body, b) {
+                return Some(cond == IntCC::Ne);
             }
         }
         let ty = body.value_type(a);

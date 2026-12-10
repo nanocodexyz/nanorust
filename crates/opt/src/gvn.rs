@@ -1,13 +1,13 @@
 use crate::alias::{Loc, Memory, is_readonly_call, root_of};
 use crate::cfg::Cfg;
 use crate::util::{Repl, can_trap, iconst_of, is_pure, remove_unreachable, set_call};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, Module, Type, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, MemFlags, Module, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub const AVAILABLE_MAX: usize = 64;
-const PHI_PROMOTE_MAX: usize = 4;
+const PHI_PROMOTE_MAX: usize = 16;
 const MEMSET_AVAIL_MAX: usize = 16;
 const MERGE_PREDS_MAX: usize = 8;
 const REGION_BLOCKS_MAX: usize = 64;
@@ -43,6 +43,47 @@ fn find_avail(list: &[Avail], loc: Loc, ty: Type) -> Option<Value> {
         .rev()
         .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
         .map(|entry| entry.value)
+}
+
+fn block_anticipates_load(body: &Body, block: Block, ty: Type, offset: i32, addr: Value) -> Option<MemFlags> {
+    let target_addr = body.resolve(addr);
+    for &inst in &body.blocks[block.index()].insts {
+        let data = body.insts[inst.index()];
+        if let InstData::Load {
+            ty: lty,
+            flags: lflags,
+            offset: loff,
+            addr: laddr,
+        } = data
+        {
+            if !lflags.volatile && lty == ty && loff == offset && body.resolve(laddr) == target_addr {
+                return Some(lflags);
+            }
+            return None;
+        }
+        if can_trap(body, &data)
+            || matches!(
+                data,
+                InstData::Store { .. }
+                    | InstData::Memcpy { .. }
+                    | InstData::Memmove { .. }
+                    | InstData::Memset { .. }
+                    | InstData::Call { .. }
+                    | InstData::TailCall { .. }
+                    | InstData::Invoke { .. }
+                    | InstData::AtomicLoad { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Fence { .. }
+                    | InstData::Trap
+                    | InstData::Unreachable
+            )
+        {
+            return None;
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -576,14 +617,31 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                     missing_count += 1;
                                 }
                             }
+                            let mut hoist_flags = flags;
                             let can_promote = if missing_count == 0 {
                                 true
                             } else if missing_count == 1 && !block_had_trap {
                                 let mi = missing_idx.expect("one missing pred");
                                 let mp = preds[mi];
-                                if body.terminator(mp).is_some_and(
-                                    |t| matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block),
-                                ) {
+                                let safe_edge = match body.terminator(mp).map(|t| body.insts[t.index()]) {
+                                    Some(InstData::Jump { dest }) if body.block_call(dest).block == block => Some(flags),
+                                    Some(InstData::Brif { then_dest, else_dest, .. }) => {
+                                        let tb = body.block_call(then_dest).block;
+                                        let eb = body.block_call(else_dest).block;
+                                        if tb == block && eb != block {
+                                            block_anticipates_load(body, eb, ty, offset, addr)
+                                                .map(|other| MemFlags::aligned(flags.align().min(other.align())))
+                                        } else if eb == block && tb != block {
+                                            block_anticipates_load(body, tb, ty, offset, addr)
+                                                .map(|other| MemFlags::aligned(flags.align().min(other.align())))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(hf) = safe_edge {
+                                    hoist_flags = hf;
                                     let ib = inst_block.get_or_insert_with(|| {
                                         let mut map = vec![u32::MAX; body.insts.len()];
                                         for &b in &cfg.rpo {
@@ -604,7 +662,16 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                 if let Some(mi) = missing_idx {
                                     let cold_p = preds[mi];
                                     let jmp = body.blocks[cold_p.index()].insts.pop().expect("cold jump");
-                                    let load_inst = body.append_inst(cold_p, InstData::Load { ty, flags, offset, addr }, &[ty]);
+                                    let load_inst = body.append_inst(
+                                        cold_p,
+                                        InstData::Load {
+                                            ty,
+                                            flags: hoist_flags,
+                                            offset,
+                                            addr,
+                                        },
+                                        &[ty],
+                                    );
                                     let loaded = body.inst_results(load_inst)[0];
                                     if let Some(ib) = inst_block.as_mut() {
                                         if load_inst.index() >= ib.len() {

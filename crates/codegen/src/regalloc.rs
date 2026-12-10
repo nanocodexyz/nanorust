@@ -833,41 +833,47 @@ impl Allocator {
                 }
             }
             if has_edge_args {
-                for block_index in 0..func.blocks.len() {
-                    for edge in func.block_edges(block_index as u32) {
-                        let params = func.block_params(edge.block);
-                        if params.is_empty() {
-                            continue;
-                        }
-                        for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
-                            let p = param.index();
-                            let a = arg.index();
-                            if p == a
-                                || self.start[p] == POSITION_NONE
-                                || self.start[a] == POSITION_NONE
-                                || func.vreg_classes[p] != func.vreg_classes[a]
-                            {
+                for back_only in [true, false] {
+                    for block_index in 0..func.blocks.len() {
+                        for edge in func.block_edges(block_index as u32) {
+                            let is_back = edge.block <= block_index as u32;
+                            if is_back != back_only {
                                 continue;
                             }
-                            if self.start[p] <= self.end[a] && self.start[a] <= self.end[p] {
+                            let params = func.block_params(edge.block);
+                            if params.is_empty() {
                                 continue;
                             }
-                            let (first, second) = if self.start[a] <= self.start[p] { (a, p) } else { (p, a) };
-                            any_vv = true;
-                            let hf = &mut self.hints[first];
-                            let f_empty = hf.is_empty();
-                            if hf.vreg == VREG_NONE {
-                                hf.vreg = second as u32;
-                                if f_empty {
-                                    self.hint_dirty.push(first as u32);
+                            for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
+                                let p = param.index();
+                                let a = arg.index();
+                                if p == a
+                                    || self.start[p] == POSITION_NONE
+                                    || self.start[a] == POSITION_NONE
+                                    || func.vreg_classes[p] != func.vreg_classes[a]
+                                {
+                                    continue;
                                 }
-                            }
-                            let hs = &mut self.hints[second];
-                            let s_empty = hs.is_empty();
-                            if hs.param == VREG_NONE {
-                                hs.param = first as u32;
-                                if s_empty {
-                                    self.hint_dirty.push(second as u32);
+                                if self.start[p] <= self.end[a] && self.start[a] <= self.end[p] {
+                                    continue;
+                                }
+                                let (first, second) = if self.start[a] <= self.start[p] { (a, p) } else { (p, a) };
+                                any_vv = true;
+                                let hf = &mut self.hints[first];
+                                let f_empty = hf.is_empty();
+                                if hf.vreg == VREG_NONE || back_only {
+                                    hf.vreg = second as u32;
+                                    if f_empty {
+                                        self.hint_dirty.push(first as u32);
+                                    }
+                                }
+                                let hs = &mut self.hints[second];
+                                let s_empty = hs.is_empty();
+                                if hs.param == VREG_NONE || back_only {
+                                    hs.param = first as u32;
+                                    if s_empty {
+                                        self.hint_dirty.push(second as u32);
+                                    }
                                 }
                             }
                         }

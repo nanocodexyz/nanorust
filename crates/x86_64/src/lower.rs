@@ -3187,18 +3187,84 @@ impl<'a> Lower<'a> {
             return false;
         }
         let result = self.body.inst_results(inst)[0];
-        if self.use_count(result) != 1 {
-            return false;
-        }
         let calls: [nanorust_ir::BlockCall; 2] = match self.body.insts[terminator.index()] {
             InstData::Jump { dest } => [dest, dest],
-            InstData::Brif { then_dest, else_dest, .. } => [then_dest, else_dest],
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } => {
+                if self.body.resolve(cond) == result {
+                    return false;
+                }
+                [then_dest, else_dest]
+            }
             _ => return false,
         };
-        calls.iter().any(|call| {
-            let data = self.body.block_call(*call);
-            self.body.list(data.args).iter().any(|arg| self.body.resolve(*arg) == result)
-        })
+        if self.use_count(result) == 1
+            && calls.iter().any(|call| {
+                let data = self.body.block_call(*call);
+                self.body.list(data.args).iter().any(|arg| self.body.resolve(*arg) == result)
+            })
+        {
+            return true;
+        }
+        if self.is_absorbed(inst) {
+            return false;
+        }
+        if matches!(self.body.insts[terminator.index()], InstData::Brif { .. }) && !self.sunk_add_preserves_flags(inst) {
+            return false;
+        }
+        let base = if self.imm32_of(args[1]).is_some() {
+            self.body.resolve(args[0])
+        } else if self.imm32_of(args[0]).is_some() {
+            self.body.resolve(args[1])
+        } else {
+            return false;
+        };
+        let insts = &self.s.block_insts;
+        if insts.len() < 2 {
+            return false;
+        }
+        let pos = if insts.get(self.inst_index) == Some(&inst) {
+            self.inst_index
+        } else if let Some(p) = insts.iter().position(|&x| x == inst) {
+            p
+        } else {
+            return false;
+        };
+        let rest = &insts[pos + 1..insts.len() - 1];
+        if rest.is_empty() {
+            return false;
+        }
+        let mut uses_base = false;
+        for &other in rest {
+            if matches!(
+                self.body.insts[other.index()],
+                InstData::Call { .. }
+                    | InstData::TailCall { .. }
+                    | InstData::Invoke { .. }
+                    | InstData::Trap
+                    | InstData::Unreachable
+                    | InstData::Return { .. }
+            ) {
+                return false;
+            }
+            let mut uses_result = false;
+            self.body.for_each_arg(other, |arg| {
+                let v = self.body.resolve(arg);
+                if v == result {
+                    uses_result = true;
+                }
+                if v == base {
+                    uses_base = true;
+                }
+            });
+            if uses_result {
+                return false;
+            }
+        }
+        uses_base
     }
 
     pub fn sunk_add_preserves_flags(&self, inst: Inst) -> bool {

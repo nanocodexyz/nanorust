@@ -1,0 +1,33 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "diamond_load_pre"
+; CHECK: block0(
+; CHECK: load.i8 [v0 + 0]
+; CHECK: brif
+; CHECK: block1:
+; CHECK: block2(v{{[0-9]+}}: i8):
+; CHECK-NOT: load.i8
+; CHECK: return
+func f0 "diamond_load_pre" export default c (ptr, i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp ne v1, v2
+    brif v3, block1, block2
+
+block1:
+    v4 = load.i8 [v0 + 0] align 1
+    v5 = iconst.i8 0
+    v6 = icmp eq v4, v5
+    brif v6, block3, block2
+
+block2:
+    v7 = load.i8 [v0 + 0] align 1
+    v8 = zext.i64 v7
+    v9 = imul.i64 v1, v8
+    return v9
+
+block3:
+    v10 = iconst.i64 0
+    return v10
+}

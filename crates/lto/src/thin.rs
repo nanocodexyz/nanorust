@@ -21,17 +21,17 @@ pub const THIN_FLAG_HAS_BODY: u8 = 1 << 5;
 pub const THIN_FLAG_IS_LEAF: u8 = 1 << 6;
 pub const THIN_FLAG_IS_WRAPPER: u8 = 1 << 7;
 
-const THIN_COST_NORMAL_MAX: u32 = 120;
-const THIN_COST_HINT_MAX: u32 = 240;
+const THIN_COST_NORMAL_MAX: u32 = 150;
+const THIN_COST_HINT_MAX: u32 = 320;
 const THIN_COST_ALWAYS_MAX: u32 = 4_000;
-const THIN_COST_SPEC_MAX: u32 = 240;
+const THIN_COST_SPEC_MAX: u32 = 300;
 const THIN_SMALL_INSTS_MAX: u32 = 24;
 const THIN_WRAPPER_INSTS_MAX: u32 = 18;
 const THIN_COLD_INSTS_MAX: u32 = 8;
-const THIN_SLOTS_BYTES_MAX: u32 = 512;
+const THIN_SLOTS_BYTES_MAX: u32 = 768;
 const THIN_ALWAYS_SLOTS_BYTES_MAX: u32 = 4_096;
-const THIN_CALLER_GROWTH_MAX: u32 = 480;
-const THIN_CALLER_TOTAL_MAX: u32 = 1_024;
+const THIN_CALLER_GROWTH_MAX: u32 = 640;
+const THIN_CALLER_TOTAL_MAX: u32 = 1_400;
 const THIN_CALLER_ALWAYS_TOTAL_MAX: u32 = 10_000;
 const THIN_CALLER_ROUNDS_MAX: usize = 6;
 const THIN_SPEC_CLONES_MAX: usize = 128;
@@ -44,11 +44,11 @@ const BONUS_CONST_ARG: u32 = 20;
 const BONUS_CONST_BRANCH_ARG: u32 = 48;
 const BONUS_FUNC_ARG: u32 = 64;
 const BONUS_DATA_ARG: u32 = 28;
-const BONUS_LOOP_SITE: u32 = 48;
+const BONUS_LOOP_SITE: u32 = 72;
 const BONUS_SINGLE_CALLER: u32 = 56;
 const BONUS_LEAF: u32 = 26;
 const BONUS_WRAPPER: u32 = 36;
-const BONUS_SRET_SLOT: u32 = 36;
+const BONUS_SRET_SLOT: u32 = 48;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RetInfo {
@@ -389,6 +389,34 @@ fn body_summary_budget(func: &Function) -> u32 {
         InlineHint::Hint => THIN_COST_HINT_MAX,
         InlineHint::None => THIN_COST_NORMAL_MAX,
     }
+}
+
+fn summary_export_budget(func: &Function, base_budget: u32, flags: u8, const_param_mask: u64) -> u32 {
+    if base_budget == 0 || func.inline == InlineHint::Always || func.cold {
+        return base_budget;
+    }
+    let mut budget = base_budget.saturating_add(BONUS_LOOP_SITE);
+    if (flags & THIN_FLAG_IS_LEAF) != 0 {
+        budget = budget.saturating_add(BONUS_LEAF);
+    }
+    if (flags & THIN_FLAG_IS_WRAPPER) != 0 {
+        budget = budget.saturating_add(BONUS_WRAPPER);
+    }
+    if func.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret)) {
+        budget = budget.saturating_add(BONUS_SRET_SLOT);
+    }
+    if func.linkage == Linkage::Local {
+        budget = budget.saturating_add(BONUS_SINGLE_CALLER);
+    }
+    if const_param_mask != 0 {
+        let arg_bonus = if (flags & THIN_FLAG_HAS_CONST_BRANCH) != 0 {
+            BONUS_CONST_BRANCH_ARG
+        } else {
+            BONUS_CONST_ARG
+        };
+        budget = budget.saturating_add(arg_bonus);
+    }
+    budget
 }
 
 fn slot_bytes_total(body: &Body) -> u32 {
@@ -1131,12 +1159,7 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
     }
     let (cost, mut flags, const_param_mask, unused_param_mask, ret_info) = analyze_body_properties(func, body, datas, scratch);
     let base_budget = body_summary_budget(func);
-    let leaf_bonus = if base_budget > 0 && (flags & THIN_FLAG_IS_LEAF) != 0 {
-        BONUS_LEAF
-    } else {
-        0
-    };
-    let budget = base_budget.saturating_add(leaf_bonus);
+    let budget = summary_export_budget(func, base_budget, flags, const_param_mask);
     let spec_eligible = base_budget > 0
         && (flags & THIN_FLAG_IS_PANIC) == 0
         && cost <= THIN_COST_SPEC_MAX
@@ -1443,12 +1466,7 @@ fn extract_one_own_summary(
     let func = &funcs[fid];
     let (cost, mut flags, const_param_mask, unused_param_mask, ret_info) = analyze_body_properties(func, body, datas, scratch);
     let base_budget = body_summary_budget(func);
-    let leaf_bonus = if base_budget > 0 && (flags & THIN_FLAG_IS_LEAF) != 0 {
-        BONUS_LEAF
-    } else {
-        0
-    };
-    let budget = base_budget.saturating_add(leaf_bonus);
+    let budget = summary_export_budget(func, base_budget, flags, const_param_mask);
     let spec_eligible = base_budget > 0
         && (flags & THIN_FLAG_IS_PANIC) == 0
         && cost <= THIN_COST_SPEC_MAX
