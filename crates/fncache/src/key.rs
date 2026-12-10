@@ -1,5 +1,5 @@
 use nanorust_backend::{OptLevel, Target};
-use nanorust_index::{DenseBitSet, IndexVec};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     Block, BlockCall, Body, Callee, FuncId, InstData, Linkage, Module, ParamKind, SigId, Signature, SymbolRef, Value, ValueDef, ValueList,
     Visibility,
@@ -498,12 +498,12 @@ impl Keyer {
     }
 
     #[inline]
-    fn hash_sig_id(&mut self, sigs: &[Signature], sig: SigId, sink: &mut StreamDigest) {
-        hash_sig(&sigs[sig.index()], sink);
+    fn hash_sig_id(&mut self, sigs: &IndexSlice<SigId, Signature>, sig: SigId, sink: &mut StreamDigest) {
+        hash_sig(&sigs[sig], sink);
     }
 
     #[inline]
-    fn hash_callee(&mut self, sigs: &[Signature], callee: Callee, sink: &mut StreamDigest) {
+    fn hash_callee(&mut self, sigs: &IndexSlice<SigId, Signature>, callee: Callee, sink: &mut StreamDigest) {
         match callee {
             Callee::Direct(target) => {
                 let index = self.reference(SymbolRef::Func(target));
@@ -522,13 +522,13 @@ impl Keyer {
 
     pub fn body_hash_parts(
         &mut self,
-        funcs: &[nanorust_ir::Function],
+        funcs: &IndexSlice<FuncId, nanorust_ir::Function>,
         data_count: usize,
-        sigs: &[Signature],
+        sigs: &IndexSlice<SigId, Signature>,
         func: FuncId,
         context: &KeyContext,
     ) -> Key {
-        let function = &funcs[func.index()];
+        let function = &funcs[func];
         let body = function.body.as_ref().expect("keyed functions have a body");
         self.begin(funcs.len(), data_count, body);
 

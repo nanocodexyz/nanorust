@@ -1,6 +1,6 @@
 use crate::toolchain::run_command;
 use nanorust_index::DenseBitSet;
-use nanorust_ir::{Block, Module, Type, Value, parse_module, print_module};
+use nanorust_ir::{Block, FuncId, Module, Type, Value, parse_module, print_module};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -165,12 +165,12 @@ impl Reducer<'_> {
             let (_, module) = header_and_module(current);
             let Some(module) = module else { return progress };
             let lines: Vec<String> = current.lines().map(str::to_string).collect();
-            let mut function: Option<usize> = None;
+            let mut function: Option<FuncId> = None;
             let mut candidate = None;
             for (index, line) in lines.iter().enumerate() {
                 if line.starts_with("func ") {
                     let name = line.split_whitespace().nth(1).unwrap_or("");
-                    function = module.func_by_name(name).map(|func| func.index());
+                    function = module.func_by_name(name);
                 }
                 if index < position || !is_instruction(line) || is_terminator(line) {
                     continue;
@@ -294,7 +294,7 @@ impl Reducer<'_> {
         for (index, line) in lines.iter().enumerate() {
             if line.starts_with("func ") {
                 let name = line.split_whitespace().nth(1).unwrap_or("");
-                let function = module.func_by_name(name).map(|func| func.index());
+                let function = module.func_by_name(name);
                 reachable = function
                     .and_then(|func| module.funcs[func].body.as_ref())
                     .map(reachable_blocks)

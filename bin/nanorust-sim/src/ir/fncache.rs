@@ -115,20 +115,19 @@ fn mutate(module: &Module, prng: &mut Prng) -> Option<(Module, Mutation)> {
                 *visibility = Visibility::Default;
             };
             if index < mutated.funcs.len() {
-                let function = &mut mutated.funcs[index];
+                let function = &mut mutated.funcs.raw[index];
                 function.body.as_ref()?;
                 flip(&mut function.linkage, &mut function.visibility);
             } else {
-                let data = &mut mutated.datas[index - mutated.funcs.len()];
+                let data = &mut mutated.datas.raw[index - mutated.funcs.len()];
                 data.init.as_ref()?;
                 flip(&mut data.linkage, &mut data.visibility);
             }
         }
         Mutation::EditConstant => {
-            let candidates: Vec<(usize, Inst)> = mutated
+            let candidates: Vec<(FuncId, Inst)> = mutated
                 .funcs
-                .iter()
-                .enumerate()
+                .iter_enumerated()
                 .filter_map(|(index, function)| function.body.as_ref().map(|body| (index, body)))
                 .flat_map(|(index, body)| {
                     body.insts
@@ -804,7 +803,7 @@ fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<()
                 .map_err(|e| violation("SwarmFncache4Cold", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
             if ARM_FNCACHE_PARALLEL_DUP_REMAP_DRIFT.load(Ordering::Relaxed)
                 && opt == OptLevel::None
-                && let Some(Some(dup_fn)) = fns_4_cold.last_mut()
+                && let Some(Some(dup_fn)) = fns_4_cold.raw.last_mut()
                 && !dup_fn.code.is_empty()
             {
                 dup_fn.code[0] ^= 0xff;

@@ -382,7 +382,7 @@ pub fn data_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId) -> R<DataId> {
 pub fn define_static(mcx: &mut ModuleCx<'_>, def_id: DefId, linkage: Linkage, visibility: Visibility) -> R<()> {
     let attrs = mcx.codegen_fn_attrs(def_id);
     let id = data_for_static(mcx, def_id)?;
-    let data = &mut mcx.module.datas[id.index()];
+    let data = &mut mcx.module.datas[id];
     data.section = attrs.link_section.map(|section| section.to_string());
     data.linkage = linkage;
     data.visibility = if linkage == Linkage::Local {
@@ -430,7 +430,7 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
                 };
                 let id = data_for_static(mcx, def_id)?;
                 let mutable = mcx.static_mutable(def_id, alloc.inner().mutability);
-                mcx.module.datas[id.index()].mutable = mutable;
+                mcx.module.datas[id].mutable = mutable;
                 (id, alloc)
             }
         };
@@ -438,7 +438,7 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
         let raw = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len());
         let align = alloc.align.bytes().clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX)) as u32;
         if alloc.provenance().ptrs().is_empty() && is_all_zero(raw) {
-            let data = &mut mcx.module.datas[id.index()];
+            let data = &mut mcx.module.datas[id];
             data.align = align;
             data.init = Some(DataInit::Zeros(raw.len() as u64));
             continue;
@@ -477,7 +477,7 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
             });
         }
         relocs.sort_by_key(|reloc| reloc.offset);
-        let data = &mut mcx.module.datas[id.index()];
+        let data = &mut mcx.module.datas[id];
         data.align = align;
         data.init = Some(if relocs.is_empty() && is_all_zero(&bytes) {
             DataInit::Zeros(bytes.len() as u64)

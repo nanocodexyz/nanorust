@@ -67,7 +67,7 @@ pub enum RetInfo {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ThinSummary {
-    pub func: u32,
+    pub func: FuncId,
     pub cost: u32,
     pub flags: u8,
     pub const_param_mask: u64,
@@ -385,13 +385,15 @@ fn fold_icmp(cond: IntCC, ty: Type, a: u128, b: u128) -> Option<u128> {
     Some(u128::from(res))
 }
 
-fn func_name<'a>(funcs: &'a [Function], upstream_funcs: Option<&'a [ShellFunc]>, idx: usize) -> &'a str {
-    if idx < funcs.len() && !funcs[idx].name.is_empty() {
-        funcs[idx].name.as_str()
-    } else if let Some(up) = upstream_funcs
-        && idx < up.len()
+fn func_name<'a>(funcs: &'a IndexSlice<FuncId, Function>, upstream_funcs: Option<&'a [ShellFunc]>, id: FuncId) -> &'a str {
+    if let Some(func) = funcs.get(id)
+        && !func.name.is_empty()
     {
-        up[idx].name.as_str()
+        func.name.as_str()
+    } else if let Some(up) = upstream_funcs
+        && let Some(shell) = up.get(id.index())
+    {
+        shell.name.as_str()
     } else {
         ""
     }
@@ -1267,8 +1269,8 @@ fn extract_ret_info(
     found.unwrap_or(RetInfo::None)
 }
 
-fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scratch: &mut AnalyzeScratch) -> Option<ThinSummary> {
-    let func = &module.funcs[index];
+fn extract_one_summary(module: &Module, datas: &DataTable<'_>, id: FuncId, scratch: &mut AnalyzeScratch) -> Option<ThinSummary> {
+    let func = &module.funcs[id];
     let body = func.body.as_ref()?;
     if body.layout.is_empty() {
         return None;
@@ -1289,7 +1291,7 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
     if keep_body {
         flags |= THIN_FLAG_HAS_BODY;
         return Some(ThinSummary {
-            func: index as u32,
+            func: id,
             cost,
             flags,
             const_param_mask,
@@ -1301,7 +1303,7 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
     }
     if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 {
         return Some(ThinSummary {
-            func: index as u32,
+            func: id,
             cost,
             flags,
             const_param_mask: 0,
@@ -1316,15 +1318,15 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
 
 pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
     assert!(threads >= 1);
-    let datas = DataTable::from_slice(&module.datas);
+    let datas = DataTable::from_slice(&module.datas.raw);
     let datas_ref = &datas;
     let count = module.funcs.len();
     let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
     let summaries = if threads <= 1 || chunks <= 1 {
         let mut scratch = AnalyzeScratch::default();
         let mut out = Vec::new();
-        for index in 0..count {
-            if let Some(summary) = extract_one_summary(module, datas_ref, index, &mut scratch) {
+        for id in module.funcs.indices() {
+            if let Some(summary) = extract_one_summary(module, datas_ref, id, &mut scratch) {
                 out.push(summary);
             }
         }
@@ -1347,7 +1349,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                             let end = (start + THIN_EXTRACT_CHUNK).min(count);
                             let mut local = Vec::new();
                             for index in start..end {
-                                if let Some(summary) = extract_one_summary(module, datas_ref, index, &mut scratch) {
+                                if let Some(summary) = extract_one_summary(module, datas_ref, FuncId::new(index), &mut scratch) {
                                     local.push(summary);
                                 }
                             }
@@ -1371,46 +1373,46 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         out
     };
 
-    let mut summary_by_func = vec![NO_SUMMARY; count];
+    let mut summary_by_func = IndexVec::from_elem_n(NO_SUMMARY, count);
     for (slot, summary) in summaries.iter().enumerate() {
-        summary_by_func[summary.func as usize] = slot as u32;
+        summary_by_func[summary.func] = slot as u32;
     }
     let mut reachable = DenseBitSet::new_empty(count);
-    let mut worklist: Vec<u32> = Vec::with_capacity(summaries.len());
-    for (idx, func) in module.funcs.iter().enumerate() {
+    let mut worklist: Vec<FuncId> = Vec::with_capacity(summaries.len());
+    for (idx, func) in module.funcs.iter_enumerated() {
         if func.linkage != Linkage::Local {
             reachable.insert(idx);
             if summary_by_func[idx] != NO_SUMMARY {
-                worklist.push(idx as u32);
+                worklist.push(idx);
             }
         }
     }
-    for (index, data) in module.datas.iter().enumerate() {
-        let resolved = module.resolve_data_alias(DataId::new(index));
+    for (index, data) in module.datas.iter_enumerated() {
+        let resolved = module.resolve_data_alias(index);
         if data.linkage != Linkage::Local
-            && let Some(DataInit::Bytes { relocs, .. }) = &module.datas[resolved.index()].init
+            && let Some(DataInit::Bytes { relocs, .. }) = &module.datas[resolved].init
         {
             for reloc in relocs {
-                if let SymbolRef::Func(f) = reloc.target {
-                    let idx = f.index();
-                    if reachable.insert(idx) && summary_by_func[idx] != NO_SUMMARY {
-                        worklist.push(idx as u32);
-                    }
+                if let SymbolRef::Func(f) = reloc.target
+                    && reachable.insert(f)
+                    && summary_by_func[f] != NO_SUMMARY
+                {
+                    worklist.push(f);
                 }
             }
         }
     }
     let mut head = 0usize;
     while head < worklist.len() {
-        let fid = worklist[head] as usize;
+        let fid = worklist[head];
         head += 1;
         let slot = summary_by_func[fid] as usize;
         let summary = &summaries[slot];
-        if let RetInfo::ConstFunc(f) = summary.ret_info {
-            let idx = f.index();
-            if reachable.insert(idx) && summary_by_func[idx] != NO_SUMMARY {
-                worklist.push(idx as u32);
-            }
+        if let RetInfo::ConstFunc(f) = summary.ret_info
+            && reachable.insert(f)
+            && summary_by_func[f] != NO_SUMMARY
+        {
+            worklist.push(f);
         }
         if (summary.flags & THIN_FLAG_HAS_BODY) != 0
             && let Some(body) = module.funcs[fid].body.as_ref()
@@ -1431,9 +1433,8 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                             callee: Callee::Direct(func),
                             ..
                         } => {
-                            let idx = func.index();
-                            if reachable.insert(idx) && summary_by_func[idx] != NO_SUMMARY {
-                                worklist.push(idx as u32);
+                            if reachable.insert(func) && summary_by_func[func] != NO_SUMMARY {
+                                worklist.push(func);
                             }
                         }
                         _ => {}
@@ -1443,7 +1444,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         }
     }
     let mut summaries = summaries;
-    summaries.retain(|s| reachable.contains(s.func as usize));
+    summaries.retain(|s| reachable.contains(s.func));
 
     let mut sig_remap = IndexVec::from_elem_n(u32::MAX, module.sigs.len());
     let mut summary_sigs: Vec<Signature> = Vec::new();
@@ -1451,7 +1452,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
             continue;
         }
-        let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+        let body = module.funcs[summary.func].body.as_ref().expect("summary func has body");
         for inst in &body.insts {
             if let InstData::Call {
                 callee: Callee::Indirect(sig),
@@ -1469,7 +1470,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
             {
                 let id = summary_sigs.len() as u32;
                 sig_remap[sig] = id;
-                summary_sigs.push(module.sigs[sig.index()].clone());
+                summary_sigs.push(module.sigs[sig].clone());
             }
         }
     }
@@ -1485,7 +1486,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                 continue;
             }
             let start = writer.bytes.len();
-            let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+            let body = module.funcs[summary.func].body.as_ref().expect("summary func has body");
             writer.body_with_sig_remap(body, Some(&sig_remap));
             let end = writer.bytes.len();
             summary.body_start = u32::try_from(start).expect("inline body bytes fit in u32");
@@ -1520,7 +1521,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                                     continue;
                                 }
                                 let s = writer.bytes.len() as u32;
-                                let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+                                let body = module.funcs[summary.func].body.as_ref().expect("summary func has body");
                                 writer.body_with_sig_remap(body, Some(sig_remap_ref));
                                 let e = writer.bytes.len() as u32;
                                 spans.push((s, e));
@@ -1558,9 +1559,9 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
 }
 
 fn extract_one_own_summary(
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     datas: &DataTable<'_>,
-    fid: usize,
+    fid: FuncId,
     body: &Body,
     need_frozen_body: bool,
     scratch: &mut AnalyzeScratch,
@@ -1586,7 +1587,7 @@ fn extract_one_own_summary(
         flags |= THIN_FLAG_HAS_BODY;
         return Some((
             ThinSummary {
-                func: fid as u32,
+                func: fid,
                 cost,
                 flags,
                 const_param_mask,
@@ -1601,7 +1602,7 @@ fn extract_one_own_summary(
     if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 {
         return Some((
             ThinSummary {
-                func: fid as u32,
+                func: fid,
                 cost,
                 flags,
                 const_param_mask: 0,
@@ -1617,7 +1618,7 @@ fn extract_one_own_summary(
 }
 
 fn extract_own_summaries(
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     datas: &DataTable<'_>,
     own_func_ids: &[FuncId],
     taken_bodies: &[Option<Body>],
@@ -1633,7 +1634,7 @@ fn extract_own_summaries(
             let Some(body) = taken_bodies[pos].as_ref() else {
                 continue;
             };
-            if let Some(pair) = extract_one_own_summary(funcs, datas, fid_id.index(), body, own_referenced.contains(pos), &mut scratch) {
+            if let Some(pair) = extract_one_own_summary(funcs, datas, fid_id, body, own_referenced.contains(pos), &mut scratch) {
                 out.push(pair);
             }
         }
@@ -1660,7 +1661,7 @@ fn extract_own_summaries(
                                 let Some(body) = taken_bodies[pos].as_ref() else {
                                     continue;
                                 };
-                                let fid = own_func_ids[pos].index();
+                                let fid = own_func_ids[pos];
                                 if let Some(pair) =
                                     extract_one_own_summary(funcs, datas, fid, body, own_referenced.contains(pos), &mut scratch)
                                 {
@@ -1692,7 +1693,7 @@ fn extract_own_summaries(
     let mut by_func = IndexVec::from_elem_n(NO_SUMMARY, funcs.len());
     for (summary, body_opt) in pairs {
         let slot = summaries.len() as u32;
-        by_func[FuncId(summary.func)] = slot;
+        by_func[summary.func] = slot;
         summaries.push(summary);
         frozen.push(body_opt);
     }
@@ -1700,9 +1701,9 @@ fn extract_own_summaries(
 }
 
 pub(crate) struct CrossCguInput<'a> {
-    pub funcs: &'a mut Vec<Function>,
+    pub funcs: &'a mut IndexVec<FuncId, Function>,
     pub datas: &'a DataTable<'a>,
-    pub sigs: &'a mut Vec<Signature>,
+    pub sigs: &'a mut IndexVec<SigId, Signature>,
     pub own_func_ids: &'a [FuncId],
     pub upstream_count: usize,
     pub upstream_funcs: Option<&'a [ShellFunc]>,
@@ -1885,8 +1886,8 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
 #[allow(clippy::too_many_arguments)]
 fn devirtualize_and_fold_body(
     body: &mut Body,
-    funcs: &[Function],
-    sigs: &[Signature],
+    funcs: &IndexSlice<FuncId, Function>,
+    sigs: &IndexSlice<SigId, Signature>,
     upstream_summaries: &[ThinSummary],
     upstream_by_func: &IndexSlice<FuncId, u32>,
     own_summaries: &[ThinSummary],
@@ -1914,7 +1915,7 @@ fn devirtualize_and_fold_body(
                         let resolved = body.resolve(fn_ptr);
                         if let KnownVal::Func(target) = scratch.known[resolved]
                             && target.index() < funcs.len()
-                            && funcs[target.index()].sig == sigs[sig_id.index()]
+                            && funcs[target].sig == sigs[sig_id]
                         {
                             let tail: Vec<Value> = body.list(args)[1..].to_vec();
                             let new_args = body.make_list(&tail);
@@ -1936,8 +1937,8 @@ fn devirtualize_and_fold_body(
                             && f1 != f2
                             && f1.index() < funcs.len()
                             && f2.index() < funcs.len()
-                            && funcs[f1.index()].sig == sigs[sig_id.index()]
-                            && funcs[f2.index()].sig == sigs[sig_id.index()]
+                            && funcs[f1].sig == sigs[sig_id]
+                            && funcs[f2].sig == sigs[sig_id]
                             && (lookup_summary(f1, upstream_summaries, upstream_by_func, own_summaries, own_by_func)
                                 .is_some_and(|s| (s.flags & THIN_FLAG_HAS_BODY) != 0)
                                 || lookup_summary(f2, upstream_summaries, upstream_by_func, own_summaries, own_by_func)
@@ -2015,7 +2016,7 @@ fn devirtualize_and_fold_body(
                         let resolved = body.resolve(fn_ptr);
                         if let KnownVal::Func(target) = scratch.known[resolved]
                             && target.index() < funcs.len()
-                            && funcs[target.index()].sig == sigs[sig_id.index()]
+                            && funcs[target].sig == sigs[sig_id]
                         {
                             let tail: Vec<Value> = body.list(args)[1..].to_vec();
                             let new_args = body.make_list(&tail);
@@ -2063,13 +2064,13 @@ fn devirtualize_and_fold_body(
 }
 
 fn callee_call_counts_and_refs(
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     datas: &DataTable<'_>,
     own_func_ids: &[FuncId],
     taken_bodies: &[Option<Body>],
     upstream_count: usize,
-) -> (Vec<u32>, DenseBitSet<usize>) {
-    let mut counts = vec![0u32; funcs.len()];
+) -> (IndexVec<FuncId, u32>, DenseBitSet<usize>) {
+    let mut counts = IndexVec::from_elem_n(0u32, funcs.len());
     let mut addr_taken = DenseBitSet::new_empty(funcs.len());
     for (pos, _) in own_func_ids.iter().enumerate() {
         let Some(body) = taken_bodies[pos].as_ref() else {
@@ -2090,12 +2091,12 @@ fn callee_call_counts_and_refs(
                         callee: Callee::Direct(target),
                         ..
                     } => {
-                        if let Some(slot) = counts.get_mut(target.index()) {
+                        if let Some(slot) = counts.get_mut(target) {
                             *slot = slot.saturating_add(1);
                         }
                     }
                     InstData::FuncAddr { func } if func.index() < addr_taken.domain_size() => {
-                        addr_taken.insert(func.index());
+                        addr_taken.insert(func);
                     }
                     _ => {}
                 }
@@ -2108,15 +2109,14 @@ fn callee_call_counts_and_refs(
                 if let SymbolRef::Func(func) = reloc.target
                     && func.index() < addr_taken.domain_size()
                 {
-                    addr_taken.insert(func.index());
+                    addr_taken.insert(func);
                 }
             }
         }
     }
     let mut own_referenced = DenseBitSet::new_empty(own_func_ids.len());
     for (pos, &fid) in own_func_ids.iter().enumerate() {
-        let idx = fid.index();
-        own_referenced.set(pos, counts[idx] > 0 || addr_taken.contains(idx) || idx < upstream_count);
+        own_referenced.set(pos, counts[fid] > 0 || addr_taken.contains(fid) || fid.index() < upstream_count);
     }
     (counts, own_referenced)
 }
@@ -2799,10 +2799,10 @@ fn splice_callee(
 
 #[allow(clippy::too_many_arguments)]
 fn inline_into_body(
-    caller_fid: usize,
+    caller_fid: FuncId,
     caller_func: &Function,
     body: &mut Body,
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     upstream_funcs: Option<&[ShellFunc]>,
     upstream_summaries: &[ThinSummary],
     upstream_by_func: &IndexSlice<FuncId, u32>,
@@ -2811,7 +2811,7 @@ fn inline_into_body(
     own_frozen: &[Option<Body>],
     own_by_func: &IndexSlice<FuncId, u32>,
     summary_sig_map: &IndexSlice<SigId, SigId>,
-    call_counts: &[u32],
+    call_counts: &IndexSlice<FuncId, u32>,
     scratch: &mut InlineScratch,
 ) -> usize {
     let mut total_inlined = 0usize;
@@ -2843,7 +2843,7 @@ fn inline_into_body(
                     continue;
                 }
             };
-            if callee_id.index() == caller_fid {
+            if callee_id == caller_fid {
                 pos += 1;
                 continue;
             }
@@ -2859,7 +2859,7 @@ fn inline_into_body(
                 pos += 1;
                 continue;
             };
-            let callee_func = &funcs[callee_id.index()];
+            let callee_func = &funcs[callee_id];
             let caller_cap = if callee_func.inline == InlineHint::Always {
                 THIN_CALLER_ALWAYS_TOTAL_MAX
             } else {
@@ -2878,8 +2878,8 @@ fn inline_into_body(
                 loops_computed = true;
             }
             let in_loop = block.index() < scratch.in_loop.domain_size() && scratch.in_loop.contains(block);
-            let call_sites = call_counts.get(callee_id.index()).copied().unwrap_or(0);
-            let callee_name = func_name(funcs, upstream_funcs, callee_id.index());
+            let call_sites = call_counts.get(callee_id).copied().unwrap_or(0);
+            let callee_name = func_name(funcs, upstream_funcs, callee_id);
             if !should_inline_site(
                 caller_func.name.as_str(),
                 callee_func,
@@ -3011,9 +3011,9 @@ fn mark_used_values(body: &Body, used: &mut DenseBitSet<Value>) {
 #[allow(clippy::too_many_arguments)]
 fn collect_specialization_sites(
     caller_pos: usize,
-    caller_fid: usize,
+    caller_fid: FuncId,
     body: &Body,
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     upstream_summaries: &[ThinSummary],
     upstream_by_func: &IndexSlice<FuncId, u32>,
     own_summaries: &[ThinSummary],
@@ -3039,7 +3039,7 @@ fn collect_specialization_sites(
                 } => (f, args),
                 _ => continue,
             };
-            if callee.index() == caller_fid {
+            if callee == caller_fid {
                 continue;
             }
             let (summary, from_upstream) = if let Some(&s) = upstream_by_func.get(callee)
@@ -3056,7 +3056,7 @@ fn collect_specialization_sites(
             if (summary.flags & THIN_FLAG_HAS_BODY) == 0 || (summary.flags & THIN_FLAG_IS_PANIC) != 0 {
                 continue;
             }
-            let callee_func = &funcs[callee.index()];
+            let callee_func = &funcs[callee];
             if callee_func.sig.variadic.is_some() || callee_func.sig.call_conv != CallConv::C {
                 continue;
             }
@@ -3266,10 +3266,10 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
 }
 
 fn optimize_modified_bodies(
-    funcs: &mut Vec<Function>,
+    funcs: &mut IndexVec<FuncId, Function>,
     upstream_funcs: Option<&[ShellFunc]>,
     datas: &DataTable<'_>,
-    sigs: &mut Vec<Signature>,
+    sigs: &mut IndexVec<SigId, Signature>,
     targets: &[FuncId],
     threads: usize,
 ) {
@@ -3279,10 +3279,10 @@ fn optimize_modified_bodies(
     let mut is_target = DenseBitSet::new_empty(funcs.len());
     let mut need_data = DenseBitSet::new_empty(datas.len());
     let mut data_work: Vec<usize> = Vec::new();
-    let mut populated_names: Vec<usize> = Vec::new();
+    let mut populated_names: Vec<FuncId> = Vec::new();
     for &func in targets {
-        is_target.insert(func.index());
-        if let Some(body) = funcs[func.index()].body.as_ref() {
+        is_target.insert(func);
+        if let Some(body) = funcs[func].body.as_ref() {
             for &b in &body.layout {
                 for &inst in &body.blocks[b].insts {
                     match body.insts[inst] {
@@ -3305,13 +3305,12 @@ fn optimize_modified_bodies(
                             ..
                         }
                         | InstData::FuncAddr { func: callee } => {
-                            let ci = callee.index();
                             if let Some(up) = upstream_funcs
-                                && ci < up.len()
-                                && funcs[ci].name.is_empty()
-                                && !up[ci].name.is_empty()
+                                && callee.index() < up.len()
+                                && funcs[callee].name.is_empty()
+                                && !up[callee.index()].name.is_empty()
                             {
-                                populated_names.push(ci);
+                                populated_names.push(callee);
                             }
                         }
                         _ => {}
@@ -3326,7 +3325,7 @@ fn optimize_modified_bodies(
         populated_names.sort_unstable();
         populated_names.dedup();
         for &ci in &populated_names {
-            funcs[ci].name = up[ci].name.clone();
+            funcs[ci].name = up[ci.index()].name.clone();
         }
     }
     while let Some(d) = data_work.pop() {
@@ -3369,9 +3368,9 @@ fn optimize_modified_bodies(
             });
         }
     }
-    let mut saved: Vec<Option<Body>> = Vec::with_capacity(funcs.len());
-    let mut saved_linkages: Vec<(usize, Linkage)> = Vec::new();
-    for (index, func) in funcs.iter_mut().enumerate() {
+    let mut saved: IndexVec<FuncId, Option<Body>> = IndexVec::with_capacity(funcs.len());
+    let mut saved_linkages: Vec<(FuncId, Linkage)> = Vec::new();
+    for (index, func) in funcs.iter_enumerated_mut() {
         if is_target.contains(index) {
             saved.push(None);
             if func.linkage == Linkage::Local {
@@ -3384,7 +3383,7 @@ fn optimize_modified_bodies(
     }
     let mut module = Module {
         funcs: std::mem::take(funcs),
-        datas: opt_datas,
+        datas: IndexVec::from_raw(opt_datas),
         sigs: std::mem::take(sigs),
     };
     optimize_module_unchecked(&mut module, OptLevel::Speed, threads, &mut || {});
@@ -3393,7 +3392,7 @@ fn optimize_modified_bodies(
     for (index, linkage) in saved_linkages {
         funcs[index].linkage = linkage;
     }
-    for (index, body) in saved.into_iter().enumerate() {
+    for (index, body) in saved.into_iter_enumerated() {
         if let Some(body) = body {
             funcs[index].body = Some(body);
         }
@@ -3407,7 +3406,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     if input.own_func_ids.is_empty() {
         return (ThinStats::default(), Vec::new());
     }
-    let mut own_bodies: Vec<Option<Body>> = input.own_func_ids.iter().map(|&fid| input.funcs[fid.index()].body.take()).collect();
+    let mut own_bodies: Vec<Option<Body>> = input.own_func_ids.iter().map(|&fid| input.funcs[fid].body.take()).collect();
 
     let summary_sig_map: IndexVec<SigId, SigId> = if input.summary_sigs.is_empty() {
         IndexVec::new()
@@ -3418,15 +3417,15 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
             .max(64);
         let mask = cap - 1;
         let mut sig_table: Vec<u32> = vec![u32::MAX; cap];
-        for (i, sig) in input.sigs.iter().enumerate() {
+        for (i, sig) in input.sigs.iter_enumerated() {
             let mut slot = hash_sig(sig) & mask;
             loop {
                 let existing = sig_table[slot];
                 if existing == u32::MAX {
-                    sig_table[slot] = i as u32;
+                    sig_table[slot] = i.0;
                     break;
                 }
-                if input.sigs[existing as usize] == *sig {
+                if input.sigs[SigId(existing)] == *sig {
                     break;
                 }
                 slot = (slot + 1) & mask;
@@ -3438,12 +3437,11 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
             let id = loop {
                 let existing = sig_table[slot];
                 if existing == u32::MAX {
-                    let id = input.sigs.len() as u32;
-                    input.sigs.push(sig.clone());
-                    sig_table[slot] = id;
-                    break SigId(id);
+                    let id = input.sigs.push(sig.clone());
+                    sig_table[slot] = id.0;
+                    break id;
                 }
-                if input.sigs[existing as usize] == *sig {
+                if input.sigs[SigId(existing)] == *sig {
                     break SigId(existing);
                 }
                 slot = (slot + 1) & mask;
@@ -3455,9 +3453,9 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
 
     let mut upstream_by_func = IndexVec::from_elem_n(NO_SUMMARY, input.funcs.len());
     for (slot, summary) in input.summaries.iter().enumerate() {
-        let fid = summary.func as usize;
+        let fid = summary.func.index();
         if fid < input.upstream_count && input.upstream_active.contains(fid) {
-            upstream_by_func[FuncId(summary.func)] = slot as u32;
+            upstream_by_func[summary.func] = slot as u32;
         }
     }
 
@@ -3475,10 +3473,10 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
 
     let upstream_cache = UpstreamBodyCache::new(input.summaries, input.summary_bodies);
 
-    let funcs_ref: &[Function] = input.funcs;
+    let funcs_ref: &IndexSlice<FuncId, Function> = input.funcs;
     let upstream_funcs_ref: Option<&[ShellFunc]> = input.upstream_funcs;
     let datas_ref: &DataTable<'_> = input.datas;
-    let sigs_ref: &[Signature] = input.sigs;
+    let sigs_ref: &IndexSlice<SigId, Signature> = input.sigs;
     let summaries_ref: &[ThinSummary] = input.summaries;
     let own_func_ids = input.own_func_ids;
     let own_count = own_func_ids.len();
@@ -3495,7 +3493,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
         if !has_call {
             return (0, 0, false, Vec::new());
         }
-        let fid = own_func_ids[pos].index();
+        let fid = own_func_ids[pos];
         let caller_func = &funcs_ref[fid];
         let mut total_inlined = 0usize;
         let mut total_devirt = 0usize;
@@ -3711,8 +3709,8 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                     debug_assert_ne!(slot, NO_SUMMARY);
                     own_frozen[slot as usize].as_ref().expect("own summary body")
                 };
-                let base_name = if !input.funcs[callee_idx].name.is_empty() {
-                    input.funcs[callee_idx].name.as_str()
+                let base_name = if !input.funcs[site.key.callee].name.is_empty() {
+                    input.funcs[site.key.callee].name.as_str()
                 } else if let Some(up) = input.upstream_funcs
                     && callee_idx < up.len()
                 {
@@ -3730,15 +3728,14 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                     suffix += 1;
                 };
                 let spec_fn = build_specialized_function(
-                    &input.funcs[callee_idx],
+                    &input.funcs[site.key.callee],
                     callee_body,
                     &site.key,
                     &summary_sig_map,
                     site.from_upstream,
                     name,
                 );
-                let fid = FuncId::new(input.funcs.len());
-                input.funcs.push(spec_fn);
+                let fid = input.funcs.push(spec_fn);
                 spec_map.insert(site.key.clone(), fid);
                 specialized_ids.push(fid);
                 created += 1;
@@ -3753,7 +3750,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     }
 
     for (pos, body) in own_bodies.into_iter().enumerate() {
-        input.funcs[own_func_ids[pos].index()].body = body;
+        input.funcs[own_func_ids[pos]].body = body;
     }
 
     let mut to_optimize: Vec<FuncId> = Vec::new();

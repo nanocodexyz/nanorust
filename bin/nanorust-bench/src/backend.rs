@@ -1,5 +1,5 @@
 use crate::Fallible;
-use nanorust_ir::{FuncId, Module, parse_module};
+use nanorust_ir::{FuncId, IndexVec, Module, parse_module};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -263,7 +263,7 @@ fn measure(corpus: &Corpus, rounds: u64, target: Target) -> (Round, Round, u64, 
         unsupported = 0;
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         for module in &corpus.modules {
-            for (index, function) in module.funcs.iter().enumerate() {
+            for (func, function) in module.funcs.iter_enumerated() {
                 let Some(body) = &function.body else {
                     continue;
                 };
@@ -278,7 +278,7 @@ fn measure(corpus: &Corpus, rounds: u64, target: Target) -> (Round, Round, u64, 
                 let start = Instant::now();
                 let mut lowered = start;
                 let mut allocated = start;
-                let result = compiler.compile(module, FuncId::new(index), &mut |phase| match phase {
+                let result = compiler.compile(module, func, &mut |phase| match phase {
                     Phase::Lowered => {
                         lowered = Instant::now();
                         instructions_lowered = counter.read();
@@ -353,14 +353,13 @@ fn report_template_coverage(corpus: &Corpus, name: &str, opt: Opt, target: Targe
     let mut total_insts = 0u64;
     let mut reasons: std::collections::BTreeMap<&'static str, (u64, u64)> = std::collections::BTreeMap::new();
     for module in &corpus.modules {
-        for (index, function) in module.funcs.iter().enumerate() {
+        for (func, function) in module.funcs.iter_enumerated() {
             let Some(body) = &function.body else {
                 continue;
             };
             let insts = body.layout.iter().map(|block| body.blocks[*block].insts.len() as u64).sum::<u64>();
             total += 1;
             total_insts += insts;
-            let func = FuncId::new(index);
             let outcome = match &mut a64 {
                 Some(compiler) => compiler.compile_function(module, func).map(|_| ()),
                 None => nanorust_template::compile_function(module, func).map(|_| ()),
@@ -403,13 +402,15 @@ fn measure_objects(corpus: &Corpus, rounds: u64, target: Target, opt: Opt, merge
         (Opt::None, _) => nanorust_backend::OptLevel::None,
     };
     let mut generator = nanorust_backend::code_generator(object);
-    let compiled: Vec<Vec<Option<nanorust_backend::CompiledFunction>>> = corpus
+    let compiled: Vec<IndexVec<FuncId, Option<nanorust_backend::CompiledFunction>>> = corpus
         .modules
         .iter()
         .map(|module| {
-            (0..module.funcs.len())
-                .map(|index| match module.funcs[index].body {
-                    Some(_) => generator.compile_function(module, FuncId::new(index), level).ok(),
+            module
+                .funcs
+                .iter_enumerated()
+                .map(|(func, function)| match function.body {
+                    Some(_) => generator.compile_function(module, func, level).ok(),
                     None => None,
                 })
                 .collect()

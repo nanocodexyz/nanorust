@@ -420,9 +420,9 @@ pub enum DataOrigin {
 
 pub struct CachedBody<'tcx> {
     body: nanorust_ir::Body,
-    funcs: Vec<FuncOrigin<'tcx>>,
-    datas: Vec<DataOrigin>,
-    sigs: Vec<Signature>,
+    funcs: IndexVec<FuncId, FuncOrigin<'tcx>>,
+    datas: IndexVec<DataId, DataOrigin>,
+    sigs: IndexVec<nanorust_ir::SigId, Signature>,
     dep_node: DepNodeIndex,
 }
 
@@ -951,7 +951,7 @@ impl<'tcx> ModuleCx<'tcx> {
             self.record_dep(cached.dep_node);
             let mut body = cached.body.clone();
             remap_body_ids(&mut body, &func_map, &data_map, &sig_map);
-            self.module.funcs[func.index()].body = Some(body);
+            self.module.funcs[func].body = Some(body);
             Ok(())
         })();
         {
@@ -980,9 +980,9 @@ impl<'tcx> ModuleCx<'tcx> {
         c.record_func_index.clear();
         c.record_data_index.clear();
         c.record_sig_index.clear();
-        let mut funcs: Vec<FuncOrigin<'tcx>> = Vec::new();
-        let mut datas: Vec<DataOrigin> = Vec::new();
-        let mut sigs: Vec<Signature> = Vec::new();
+        let mut funcs: IndexVec<FuncId, FuncOrigin<'tcx>> = IndexVec::new();
+        let mut datas: IndexVec<DataId, DataOrigin> = IndexVec::new();
+        let mut sigs: IndexVec<nanorust_ir::SigId, Signature> = IndexVec::new();
         let mut ok = true;
         for inst in &mut body.insts {
             match inst {
@@ -1002,8 +1002,7 @@ impl<'tcx> ModuleCx<'tcx> {
                     if let Some(&mapped) = c.record_func_index.get(id) {
                         *id = mapped;
                     } else if let Some(origin) = self.func_origins.get(*id).and_then(Option::as_ref) {
-                        let mapped = FuncId::new(funcs.len());
-                        funcs.push(origin.clone());
+                        let mapped = funcs.push(origin.clone());
                         c.record_func_index.insert(*id, mapped);
                         *id = mapped;
                     } else {
@@ -1026,8 +1025,7 @@ impl<'tcx> ModuleCx<'tcx> {
                     if let Some(&mapped) = c.record_sig_index.get(sig_id) {
                         *sig_id = mapped;
                     } else {
-                        let mapped = nanorust_ir::SigId::new(sigs.len());
-                        sigs.push(self.module.sig(*sig_id).clone());
+                        let mapped = sigs.push(self.module.sig(*sig_id).clone());
                         c.record_sig_index.insert(*sig_id, mapped);
                         *sig_id = mapped;
                     }
@@ -1036,8 +1034,7 @@ impl<'tcx> ModuleCx<'tcx> {
                     if let Some(&mapped) = c.record_data_index.get(id) {
                         *id = mapped;
                     } else if let Some(&origin) = self.data_origins.get(*id).and_then(Option::as_ref) {
-                        let mapped = DataId::new(datas.len());
-                        datas.push(origin);
+                        let mapped = datas.push(origin);
                         c.record_data_index.insert(*id, mapped);
                         *id = mapped;
                     } else {
@@ -1684,7 +1681,7 @@ impl<'tcx> ModuleCx<'tcx> {
         match self.names.get(name.as_ref()) {
             Some(SymbolRef::Func(existing)) => {
                 let existing = *existing;
-                let function = &mut self.module.funcs[existing.index()];
+                let function = &mut self.module.funcs[existing];
                 if function.linkage == Linkage::Import && linkage != Linkage::Import {
                     function.linkage = linkage;
                     function.visibility = visibility;
@@ -1751,7 +1748,7 @@ impl<'tcx> ModuleCx<'tcx> {
         self.set_func_origin(id, FuncOrigin::Instance(instance));
         if let Some(summary) = summary {
             let fn_name = self.module.func(id).name.clone();
-            let function = &mut self.module.funcs[id.index()];
+            let function = &mut self.module.funcs[id];
             function.target_features = self.base_features | summary.features;
             function.inline = summary.inline;
             function.cold = summary.cold;
@@ -1809,7 +1806,7 @@ impl<'tcx> ModuleCx<'tcx> {
             let body = b.finish();
             let alias_id = match self.names.get(alias_name.as_str()).copied() {
                 Some(SymbolRef::Func(id)) => {
-                    let function = &mut self.module.funcs[id.index()];
+                    let function = &mut self.module.funcs[id];
                     function.sig = target_sig.clone();
                     function.linkage = linkage;
                     function.visibility = if linkage == Linkage::Local {
@@ -1824,7 +1821,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 Some(SymbolRef::Data(_)) => return unsupported(format!("symbol {alias_name} is both a function and data")),
                 None => {
                     let id = self.declare_func(&alias_name, target_sig.clone(), linkage, visibility)?;
-                    let function = &mut self.module.funcs[id.index()];
+                    let function = &mut self.module.funcs[id];
                     function.target_features = target_features;
                     function.body = Some(body);
                     id
@@ -1869,7 +1866,7 @@ impl<'tcx> ModuleCx<'tcx> {
             };
             let alias_id = match self.names.get(alias_name.as_str()).copied() {
                 Some(SymbolRef::Data(id)) => {
-                    let data = &mut self.module.datas[id.index()];
+                    let data = &mut self.module.datas[id];
                     data.linkage = linkage;
                     data.visibility = resolved_visibility;
                     data.align = target_align;
@@ -1915,7 +1912,7 @@ impl<'tcx> ModuleCx<'tcx> {
         self.instances.insert(instance, id);
         self.set_func_origin(id, FuncOrigin::Instance(instance));
         let fn_name = self.module.func(id).name.clone();
-        let function = &mut self.module.funcs[id.index()];
+        let function = &mut self.module.funcs[id];
         function.target_features = self.base_features | summary.features;
         function.inline = summary.inline;
         function.cold = summary.cold;
@@ -1926,7 +1923,7 @@ impl<'tcx> ModuleCx<'tcx> {
     fn complete_instance_sig(&mut self, id: FuncId, instance: Instance<'tcx>) -> R<()> {
         let fn_abi = self.fn_abi(instance);
         let sig = self.signature_of(fn_abi)?;
-        self.module.funcs[id.index()].sig = sig;
+        self.module.funcs[id].sig = sig;
         Ok(())
     }
 

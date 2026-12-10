@@ -62,18 +62,18 @@ pub fn internalize_and_prune_with(
     scratch.work.clear();
     let mut live_func_count = 0usize;
     let mut live_data_count = 0usize;
-    for (index, function) in module.funcs.iter().enumerate() {
+    for (id, function) in module.funcs.iter_enumerated() {
         if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
-            scratch.live_funcs.insert(FuncId::new(index));
+            scratch.live_funcs.insert(id);
             live_func_count += 1;
-            scratch.work.push(SymbolRef::Func(FuncId::new(index)));
+            scratch.work.push(SymbolRef::Func(id));
         }
     }
-    for (index, data) in module.datas.iter().enumerate() {
+    for (id, data) in module.datas.iter_enumerated() {
         if (data.linkage != Linkage::Local && data.linkage != Linkage::Import) || data.section.is_some() {
-            scratch.live_datas.insert(DataId::new(index));
+            scratch.live_datas.insert(id);
             live_data_count += 1;
-            scratch.work.push(SymbolRef::Data(DataId::new(index)));
+            scratch.work.push(SymbolRef::Data(id));
         }
     }
     if !extra_roots.is_empty() {
@@ -81,25 +81,25 @@ pub fn internalize_and_prune_with(
         for root in extra_roots {
             wanted.insert(root.as_str());
         }
-        for (index, function) in module.funcs.iter().enumerate() {
-            if !scratch.live_funcs.contains(FuncId::new(index)) && wanted.contains(function.name.as_str()) {
-                scratch.live_funcs.insert(FuncId::new(index));
+        for (id, function) in module.funcs.iter_enumerated() {
+            if !scratch.live_funcs.contains(id) && wanted.contains(function.name.as_str()) {
+                scratch.live_funcs.insert(id);
                 live_func_count += 1;
-                scratch.work.push(SymbolRef::Func(FuncId::new(index)));
+                scratch.work.push(SymbolRef::Func(id));
             }
         }
-        for (index, data) in module.datas.iter().enumerate() {
-            if !scratch.live_datas.contains(DataId::new(index)) && wanted.contains(data.name.as_str()) {
-                scratch.live_datas.insert(DataId::new(index));
+        for (id, data) in module.datas.iter_enumerated() {
+            if !scratch.live_datas.contains(id) && wanted.contains(data.name.as_str()) {
+                scratch.live_datas.insert(id);
                 live_data_count += 1;
-                scratch.work.push(SymbolRef::Data(DataId::new(index)));
+                scratch.work.push(SymbolRef::Data(id));
             }
         }
     }
     while let Some(item) = scratch.work.pop() {
         match item {
             SymbolRef::Func(func) => {
-                let Some(body) = &module.funcs[func.index()].body else {
+                let Some(body) = &module.funcs[func].body else {
                     continue;
                 };
                 for inst in body.insts.iter() {
@@ -128,7 +128,7 @@ pub fn internalize_and_prune_with(
                     }
                 }
             }
-            SymbolRef::Data(data) => match &module.datas[data.index()].init {
+            SymbolRef::Data(data) => match &module.datas[data].init {
                 Some(crate::module::DataInit::Bytes { relocs, .. }) => {
                     for reloc in relocs {
                         match reloc.target {
@@ -169,7 +169,7 @@ pub fn internalize_and_prune_with(
         scratch.func_map[read] = write_func as u32;
         let read = read.index();
         if write_func != read {
-            module.funcs.swap(write_func, read);
+            module.funcs.raw.swap(write_func, read);
         }
         write_func += 1;
     }
@@ -180,7 +180,7 @@ pub fn internalize_and_prune_with(
         scratch.data_map[read] = write_data as u32;
         let read = read.index();
         if write_data != read {
-            module.datas.swap(write_data, read);
+            module.datas.raw.swap(write_data, read);
         }
         write_data += 1;
     }

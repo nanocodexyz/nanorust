@@ -72,7 +72,7 @@ pub fn maybe_create_entry_wrapper(mcx: &mut ModuleCx<'_>, is_primary: bool) -> R
     };
     let result = b.cast(CastOp::Trunc, Type::I32, result);
     b.ret(&[result]);
-    mcx.module.funcs[entry.index()].body = Some(b.finish());
+    mcx.module.funcs[entry].body = Some(b.finish());
     Ok(())
 }
 
@@ -109,7 +109,7 @@ pub fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMethod]) {
         Ok(id) => {
             let mut b = FunctionBuilder::new(&sig);
             b.ret(&[]);
-            mcx.module.funcs[id.index()].body = Some(b.finish());
+            mcx.module.funcs[id].body = Some(b.finish());
         }
         Err(error) => tcx.dcx().fatal(format!("{} {}", crate::UNSUPPORTED_PREFIX, error.0)),
     }
@@ -122,6 +122,6 @@ fn wrapper_function(mcx: &mut ModuleCx<'_>, sig: &Signature, wrapper: &str, call
     let params = b.block_params(b.entry_block()).to_vec();
     let results = b.call(callee_id, &params, &sig.return_types());
     b.ret(&results);
-    mcx.module.funcs[wrapper_id.index()].body = Some(b.finish());
+    mcx.module.funcs[wrapper_id].body = Some(b.finish());
     Ok(())
 }

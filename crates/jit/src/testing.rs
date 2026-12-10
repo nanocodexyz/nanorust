@@ -545,11 +545,11 @@ impl IrTestSuite {
         let mut tests = Vec::new();
         let mut funcs = Vec::new();
         let mut returns = Vec::new();
-        for (idx, func) in module.funcs.iter().enumerate() {
+        for (idx, func) in module.funcs.iter_enumerated() {
             if func.body.is_none() || !is_test_name(&func.name) || !func.sig.params.is_empty() {
                 continue;
             }
-            let root = SymbolRef::Func(FuncId::new(idx));
+            let root = SymbolRef::Func(idx);
             let mut seen: BTreeSet<SymbolRef> = BTreeSet::new();
             let mut queue = VecDeque::from([root]);
             let mut keys = Vec::new();
@@ -579,7 +579,7 @@ impl IrTestSuite {
                 reach: combine(&func.name, keys, leaves),
                 reached: seen.len(),
             });
-            funcs.push(FuncId::new(idx));
+            funcs.push(idx);
             returns.push(func.sig.returns.first().map(|param| param.ty));
         }
         IrTestSuite { tests, funcs, returns }

@@ -3929,7 +3929,7 @@ impl<'a> Lower<'a> {
             InstData::DataAddr { data, offset: data_off } => (data, i64::from(data_off)),
             _ => return None,
         };
-        let data_obj = &self.module.datas[data.index()];
+        let data_obj = &self.module.datas[data];
         if data_obj.tls || !self.symbol_is_local(SymbolRef::Data(data)) {
             return None;
         }

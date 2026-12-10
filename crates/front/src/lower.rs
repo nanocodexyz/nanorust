@@ -6417,7 +6417,7 @@ impl<'a> Lower<'a> {
                     }
                     let call_res = tb.call(abi.func, &fwd, &tsig.return_types()).to_vec();
                     tb.ret(&call_res);
-                    self.module.funcs[thunk_id.index()].body = Some(tb.finish());
+                    self.module.funcs[thunk_id].body = Some(tb.finish());
                 }
                 thunk_id
             };
@@ -7039,11 +7039,11 @@ impl<'a> Lower<'a> {
         })();
         match built {
             Ok(body) => {
-                self.module.funcs[func.index()].body = Some(body);
+                self.module.funcs[func].body = Some(body);
                 Ok(func)
             }
             Err(err) => {
-                self.module.funcs[func.index()].linkage = Linkage::Import;
+                self.module.funcs[func].linkage = Linkage::Import;
                 Err(err)
             }
         }
@@ -7122,12 +7122,12 @@ impl<'a> Lower<'a> {
         })();
         match built {
             Ok(body) => {
-                self.module.funcs[func.index()].linkage = Linkage::Local;
-                self.module.funcs[func.index()].body = Some(body);
+                self.module.funcs[func].linkage = Linkage::Local;
+                self.module.funcs[func].body = Some(body);
                 Ok(abi)
             }
             Err(err) => {
-                self.module.funcs[func.index()].linkage = Linkage::Import;
+                self.module.funcs[func].linkage = Linkage::Import;
                 Err(err)
             }
         }

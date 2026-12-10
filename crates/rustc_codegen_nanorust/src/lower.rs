@@ -682,7 +682,7 @@ pub(crate) fn verify_ir_enabled() -> bool {
 }
 
 fn mcx_define(mcx: &mut ModuleCx<'_>, func: nanorust_ir::FuncId, body: nanorust_ir::Body) -> R<()> {
-    mcx.module.funcs[func.index()].body = Some(body);
+    mcx.module.funcs[func].body = Some(body);
     if verify_ir_enabled()
         && let Err(error) = nanorust_ir::verify_function_scratch(&mcx.module, func, &mut mcx.verify)
     {

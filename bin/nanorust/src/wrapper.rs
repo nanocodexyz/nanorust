@@ -3537,19 +3537,18 @@ fn format_cold_refusals(program: &nanorust_front::program::ColdProgram, missing_
 }
 
 fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
-    let Some(main_idx) = module
+    let Some((user_main_id, _)) = module
         .funcs
-        .iter()
-        .position(|func| func.name == "main" && func.linkage == nanorust_ir::Linkage::Export && func.body.is_some())
+        .iter_enumerated()
+        .find(|(_, func)| func.name == "main" && func.linkage == nanorust_ir::Linkage::Export && func.body.is_some())
     else {
         return;
     };
-    if !module.funcs[main_idx].sig.returns.is_empty() || !module.funcs[main_idx].sig.params.is_empty() {
+    if !module.funcs[user_main_id].sig.returns.is_empty() || !module.funcs[user_main_id].sig.params.is_empty() {
         return;
     }
-    module.funcs[main_idx].name = "__nanorust_user_main".to_string();
-    module.funcs[main_idx].linkage = nanorust_ir::Linkage::Local;
-    let user_main_id = nanorust_ir::FuncId::new(main_idx);
+    module.funcs[user_main_id].name = "__nanorust_user_main".to_string();
+    module.funcs[user_main_id].linkage = nanorust_ir::Linkage::Local;
     let wrapper_sig = nanorust_ir::Signature::new(&[], &[nanorust_ir::Type::I32]);
     let mut builder = nanorust_ir::FunctionBuilder::new(&wrapper_sig);
     builder.call(user_main_id, &[], &[]);
@@ -3739,8 +3738,7 @@ fn alloc_shim_object(syslib: &Path) -> Result<Vec<u8>, String> {
                        params: &[nanorust_ir::Type],
                        ret: &[nanorust_ir::Type]| {
         let sig = nanorust_ir::Signature::new(params, ret);
-        let import_id = nanorust_ir::FuncId::new(module.funcs.len());
-        module.funcs.push(nanorust_ir::Function {
+        let import_id = module.funcs.push(nanorust_ir::Function {
             name: import_name,
             sig: sig.clone(),
             linkage: nanorust_ir::Linkage::Import,

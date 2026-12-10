@@ -172,8 +172,8 @@ pub fn verify_module_threads(module: &Module, threads: usize) -> Result<(), Veri
     if threads == 1 || count < 2 {
         return VERIFY_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            for index in 0..count {
-                verify_function_scratch(module, FuncId::new(index), &mut scratch)?;
+            for func in module.funcs.indices() {
+                verify_function_scratch(module, func, &mut scratch)?;
             }
             Ok(())
         });
@@ -215,8 +215,8 @@ pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
         check_sig(Location::Sig(index), sig)?;
     }
     let mut names: FastSet<&str> = FastSet::with_capacity_and_hasher(module.funcs.len() + module.datas.len(), Default::default());
-    for (index, func) in module.funcs.iter().enumerate() {
-        let location = Location::Func(FuncId::new(index));
+    for (id, func) in module.funcs.iter_enumerated() {
+        let location = Location::Func(id);
         check_name(location, &func.name, &mut names)?;
         check_sig(location, &func.sig)?;
         if (func.linkage == Linkage::Import) == func.body.is_some() {
@@ -229,8 +229,8 @@ pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
             );
         }
     }
-    for (index, data) in module.datas.iter().enumerate() {
-        let location = Location::Data(DataId::new(index));
+    for (id, data) in module.datas.iter_enumerated() {
+        let location = Location::Data(id);
         check_name(location, &data.name, &mut names)?;
         if (data.linkage == Linkage::Import) == data.init.is_some() {
             return fail(
@@ -256,10 +256,10 @@ pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
                 if cur.index() >= module.datas.len() {
                     return fail(location, VerifyReason::DataOutOfRange { data: cur });
                 }
-                if cur == DataId::new(index) {
+                if cur == id {
                     return fail(location, VerifyReason::AliasInvalid { target: *target });
                 }
-                let target_data = &module.datas[cur.index()];
+                let target_data = &module.datas[cur];
                 if target_data.tls != data.tls {
                     return fail(location, VerifyReason::TlsMismatch { data: cur });
                 }
@@ -1080,7 +1080,7 @@ impl<'a, 's> Checker<'a, 's> {
                 self.expect_results(inst, &[Type::Ptr])
             }
             InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                let Some(object) = self.module.datas.get(data.index()) else {
+                let Some(object) = self.module.datas.get(data) else {
                     return fail(location, VerifyReason::DataOutOfRange { data });
                 };
                 let wants_tls = matches!(body.insts[inst], InstData::TlsAddr { .. });

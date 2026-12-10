@@ -39,7 +39,7 @@ impl FuncDedupInfo<'_> {
 pub(crate) struct DedupResult {
     pub func_alias: IndexVec<FuncId, FuncId>,
     pub data_alias: IndexVec<DataId, DataId>,
-    pub stub_target: Vec<Option<FuncId>>,
+    pub stub_target: IndexVec<FuncId, Option<FuncId>>,
     pub stats: DedupStats,
 }
 
@@ -829,8 +829,8 @@ fn stub_duplicate_funcs(
     entries: &mut Vec<(Key, u32)>,
     reps: &mut Vec<u32>,
     bucket: &mut Vec<u32>,
-) -> (Vec<Option<FuncId>>, u32) {
-    let mut stub_target = vec![None; funcs.len()];
+) -> (IndexVec<FuncId, Option<FuncId>>, u32) {
+    let mut stub_target = IndexVec::from_elem_n(None, funcs.len());
     entries.clear();
     for idx in live_funcs.iter() {
         let Some((base, has_refs)) = base_hashes[idx] else {
@@ -894,7 +894,7 @@ fn stub_duplicate_funcs(
                     }
                 }
                 if let Some(rep) = matched_rep {
-                    stub_target[cand] = Some(FuncId(rep as u32));
+                    stub_target[FuncId(cand_u32)] = Some(FuncId(rep as u32));
                     stubbed += 1;
                 } else {
                     reps.push(cand_u32);

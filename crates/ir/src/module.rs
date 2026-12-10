@@ -1,6 +1,7 @@
 use crate::entity::{DataId, FuncId, SigId};
 use crate::function::Body;
 use crate::types::{Type, named_enum};
+use nanorust_index::IndexVec;
 
 named_enum!(CallConv {
     C = "c",
@@ -155,9 +156,9 @@ pub struct Data {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Module {
-    pub sigs: Vec<Signature>,
-    pub funcs: Vec<Function>,
-    pub datas: Vec<Data>,
+    pub sigs: IndexVec<SigId, Signature>,
+    pub funcs: IndexVec<FuncId, Function>,
+    pub datas: IndexVec<DataId, Data>,
 }
 
 impl Module {
@@ -166,16 +167,13 @@ impl Module {
     }
 
     pub fn add_sig(&mut self, sig: Signature) -> SigId {
-        if let Some(index) = self.sigs.iter().position(|existing| *existing == sig) {
-            return SigId::new(index);
+        if let Some((id, _)) = self.sigs.iter_enumerated().find(|(_, existing)| **existing == sig) {
+            return id;
         }
-        let id = SigId::new(self.sigs.len());
-        self.sigs.push(sig);
-        id
+        self.sigs.push(sig)
     }
 
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage, visibility: Visibility) -> FuncId {
-        let id = FuncId::new(self.funcs.len());
         self.funcs.push(Function {
             name: name.to_string(),
             sig,
@@ -185,39 +183,36 @@ impl Module {
             inline: InlineHint::None,
             cold: false,
             body: None,
-        });
-        id
+        })
     }
 
     pub fn declare_data(&mut self, data: Data) -> DataId {
-        let id = DataId::new(self.datas.len());
-        self.datas.push(data);
-        id
+        self.datas.push(data)
     }
 
     pub fn func(&self, id: FuncId) -> &Function {
-        &self.funcs[id.index()]
+        &self.funcs[id]
     }
 
     pub fn data(&self, id: DataId) -> &Data {
-        &self.datas[id.index()]
+        &self.datas[id]
     }
 
     pub fn sig(&self, id: SigId) -> &Signature {
-        &self.sigs[id.index()]
+        &self.sigs[id]
     }
 
     pub fn func_by_name(&self, name: &str) -> Option<FuncId> {
-        self.funcs.iter().position(|func| func.name == name).map(FuncId::new)
+        self.funcs.iter_enumerated().find(|(_, func)| func.name == name).map(|(id, _)| id)
     }
 
     pub fn data_by_name(&self, name: &str) -> Option<DataId> {
-        self.datas.iter().position(|data| data.name == name).map(DataId::new)
+        self.datas.iter_enumerated().find(|(_, data)| data.name == name).map(|(id, _)| id)
     }
 
     pub fn resolve_data_alias(&self, mut id: DataId) -> DataId {
         for _ in 0..self.datas.len() {
-            match self.datas.get(id.index()).and_then(|data| data.init.as_ref()) {
+            match self.datas.get(id).and_then(|data| data.init.as_ref()) {
                 Some(DataInit::Alias(target)) if *target != id && target.index() < self.datas.len() => id = *target,
                 _ => break,
             }

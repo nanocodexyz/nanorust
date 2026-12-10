@@ -1534,11 +1534,11 @@ pub fn try_hit(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key: K
                 DataInit::Bytes { bytes, relocs: mapped }
             }
         };
-        mcx.module.datas[data_id.index()].init = Some(init);
+        mcx.module.datas[data_id].init = Some(init);
     }
     let mut scratch = Vec::new();
     let link_key = link_id(&mcx.module, decoded.code_key, &resolved_refs, &mut scratch);
-    let func_entry = &mut mcx.module.funcs[func_id.index()];
+    let func_entry = &mut mcx.module.funcs[func_id];
     func_entry.sig = decoded.self_sig;
     func_entry.body = Some(nanorust_ir::Body::default());
     Ok(Some(MonoHit {
@@ -1567,9 +1567,9 @@ struct IrEncodeScratch {
     func_map: FxHashMap<FuncId, FuncId>,
     data_map: FxHashMap<DataId, DataId>,
     sig_map: FxHashMap<nanorust_ir::SigId, nanorust_ir::SigId>,
-    mini_funcs: Vec<FuncId>,
-    mini_datas: Vec<DataId>,
-    mini_sigs: Vec<nanorust_ir::SigId>,
+    mini_funcs: IndexVec<FuncId, FuncId>,
+    mini_datas: IndexVec<DataId, DataId>,
+    mini_sigs: IndexVec<nanorust_ir::SigId, nanorust_ir::SigId>,
     func_flags: Vec<u8>,
     data_flags: Vec<u8>,
     encoded_mod: Vec<u8>,
@@ -1589,8 +1589,7 @@ impl<'a, 's> IrExtractCx<'a, 's> {
         if let Some(&mapped) = self.scratch.sig_map.get(&sig) {
             return mapped;
         }
-        let next = nanorust_ir::SigId::new(self.scratch.mini_sigs.len());
-        self.scratch.mini_sigs.push(sig);
+        let next = self.scratch.mini_sigs.push(sig);
         self.scratch.sig_map.insert(sig, next);
         next
     }
@@ -1611,8 +1610,7 @@ impl<'a, 's> IrExtractCx<'a, 's> {
         if is_local && inst_flag != REF_FLAG_LOCAL_INST {
             return None;
         }
-        let next = FuncId::new(self.scratch.mini_funcs.len());
-        self.scratch.mini_funcs.push(id);
+        let next = self.scratch.mini_funcs.push(id);
         self.scratch.func_flags.push(inst_flag | if is_local { IR_FLAG_LOCAL } else { 0 });
         self.scratch.func_map.insert(id, next);
         Some(next)
@@ -1653,8 +1651,7 @@ impl<'a, 's> IrExtractCx<'a, 's> {
                 0
             }
         };
-        let next = DataId::new(self.scratch.mini_datas.len());
-        self.scratch.mini_datas.push(id);
+        let next = self.scratch.mini_datas.push(id);
         self.scratch.data_flags.push(dflag);
         self.scratch.data_map.insert(id, next);
         match &data.init {
@@ -1874,7 +1871,7 @@ fn decode_ir_record(key: Key, bytes: &[u8]) -> Option<DecodedIr> {
     let dcount = cursor.u32()? as usize;
     let data_flags = cursor.take(dcount)?.to_vec();
     let mini = nanorust_ir::decode_module(&bytes[cursor.at..]).ok()?;
-    if mini.funcs.first().is_none_or(|f| f.body.is_none()) || mini.funcs.len() != fcount + 1 || mini.datas.len() != dcount {
+    if mini.funcs.raw.first().is_none_or(|f| f.body.is_none()) || mini.funcs.len() != fcount + 1 || mini.datas.len() != dcount {
         return None;
     }
     for d in &mini.datas {
@@ -1952,7 +1949,7 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
         }
     }
     let mut sig_map: IndexVec<nanorust_ir::SigId, nanorust_ir::SigId> = IndexVec::with_capacity(mini.sigs.len());
-    for sig in mini.sigs.drain(..) {
+    for sig in mini.sigs.raw.drain(..) {
         sig_map.push(mcx.module.add_sig(sig));
     }
     let mut funcs_iter = mini.funcs.into_iter();
@@ -1964,7 +1961,7 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
             existing
         } else {
             let id = mcx.declare_func(&f.name, f.sig.clone(), Linkage::Import, Visibility::Default)?;
-            let dst = &mut mcx.module.funcs[id.index()];
+            let dst = &mut mcx.module.funcs[id];
             dst.target_features = f.target_features;
             dst.inline = f.inline;
             dst.cold = f.cold;
@@ -1975,7 +1972,7 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
     }
     let mut data_map: IndexVec<DataId, DataId> = IndexVec::with_capacity(mini.datas.len());
     let mut pending_inits: Vec<(DataId, DataInit)> = Vec::new();
-    for d in mini.datas.drain(..) {
+    for d in mini.datas.raw.drain(..) {
         let id = if let Some(&SymbolRef::Data(existing)) = mcx.names.get(d.name.as_str()) {
             existing
         } else {
@@ -2012,11 +2009,11 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
             }
             DataInit::Zeros(_) => {}
         }
-        mcx.module.datas[id.index()].init = Some(init);
+        mcx.module.datas[id].init = Some(init);
     }
     let mut body = target_fn.body.take().expect("checked body");
     crate::module::remap_body_ids(&mut body, &func_map, &data_map, &sig_map);
-    let dst = &mut mcx.module.funcs[func_id.index()];
+    let dst = &mut mcx.module.funcs[func_id];
     dst.sig = target_fn.sig;
     dst.target_features = target_fn.target_features;
     dst.inline = target_fn.inline;

@@ -237,7 +237,7 @@ pub fn parse_module_threads(text: &str, threads: usize) -> Result<Module, ParseE
             "func" => {
                 let (function, body_start) = parser.parse_func_header(module.funcs.len())?;
                 if let Some(start) = body_start {
-                    bodies.push((FuncId::new(module.funcs.len()), start));
+                    bodies.push((module.funcs.next_index(), start));
                 }
                 module.funcs.push(function);
             }
@@ -259,7 +259,7 @@ pub fn parse_module_threads(text: &str, threads: usize) -> Result<Module, ParseE
         for (func, start) in bodies {
             parser.at = start;
             let body = parser.parse_body(&module)?;
-            module.funcs[func.index()].body = Some(body);
+            module.funcs[func].body = Some(body);
         }
         return Ok(module);
     }
@@ -297,7 +297,7 @@ pub fn parse_module_threads(text: &str, threads: usize) -> Result<Module, ParseE
     let mut first_error: Option<(usize, ParseError)> = None;
     for (index, result) in results.into_iter().flatten().enumerate() {
         match result {
-            Ok((func, body)) => module.funcs[func.index()].body = Some(body),
+            Ok((func, body)) => module.funcs[func].body = Some(body),
             Err(error) => {
                 let _ = index;
                 let position = error.line as usize;
@@ -808,7 +808,7 @@ impl Parser<'_> {
         let text = self.ident()?;
         if let Some(index) = split_index(&text, "f") {
             let func = FuncId(index);
-            let Some(function) = module.funcs.get(func.index()) else {
+            let Some(function) = module.funcs.get(func) else {
                 return self.error(ParseReason::Undefined { name: text });
             };
             let returns = function.sig.return_types();
@@ -819,7 +819,7 @@ impl Parser<'_> {
         }
         if let Some(index) = split_index(&text, "sig") {
             let sig = SigId(index);
-            let Some(signature) = module.sigs.get(sig.index()) else {
+            let Some(signature) = module.sigs.get(sig) else {
                 return self.error(ParseReason::Undefined { name: text });
             };
             let returns = signature.return_types();

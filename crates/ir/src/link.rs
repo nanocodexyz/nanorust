@@ -3,7 +3,7 @@ use crate::function::Body;
 use crate::hash::FastMap;
 use crate::inst::{Callee, InstData};
 use crate::module::{Data, Function, Linkage, Module, SymbolRef};
-use nanorust_index::IndexSlice;
+use nanorust_index::{IndexSlice, IndexVec};
 use std::fmt;
 
 pub const LINK_MODULES_MAX: usize = 1 << 16;
@@ -61,7 +61,7 @@ pub fn link_modules_owned(modules: Vec<Module>) -> Result<Module, LinkError> {
 
 pub const REMAP_CHUNK_FUNCTIONS: usize = 256;
 
-type Moved = (usize, usize, Body);
+type Moved = (FuncId, usize, Body);
 
 fn remap_body(body: &mut Body, funcs: &IndexSlice<FuncId, FuncId>, datas: &IndexSlice<DataId, DataId>, sigs: &IndexSlice<SigId, SigId>) {
     for inst in body.insts.iter_mut() {
@@ -111,18 +111,17 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     data_off.push(0);
     out.funcs.reserve(func_total / 2);
     out.datas.reserve(data_total / 2);
-    let mut func_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(func_total / 2);
-    let mut data_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(data_total / 2);
+    let mut func_source: IndexVec<FuncId, Option<(usize, FuncId)>> = IndexVec::with_capacity(func_total / 2);
+    let mut data_source: IndexVec<DataId, Option<(usize, DataId)>> = IndexVec::with_capacity(data_total / 2);
     for (module_index, module) in modules.iter_mut().enumerate() {
-        for (index, function) in module.funcs.iter_mut().enumerate() {
+        for (index, function) in module.funcs.iter_enumerated_mut() {
             if function.linkage == Linkage::Local {
                 let name = if !taken.contains_key(&function.name) {
                     std::mem::take(&mut function.name)
                 } else {
                     unique_local(&taken, &function.name, module_index)
                 };
-                let id = FuncId::new(out.funcs.len());
-                out.funcs.push(Function {
+                let id = out.funcs.push(Function {
                     name: name.clone(),
                     sig: std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[])),
                     linkage: Linkage::Local,
@@ -140,17 +139,17 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
             match names.get(&function.name) {
                 Some(SymbolRef::Func(id)) => {
                     let id = *id;
-                    let existing = out.funcs[id.index()].linkage;
+                    let existing = out.funcs[id].linkage;
                     match prefer(existing, function.linkage) {
                         Some(true) => {
-                            let slot = &mut out.funcs[id.index()];
+                            let slot = &mut out.funcs[id];
                             slot.linkage = function.linkage;
                             slot.visibility = function.visibility;
                             slot.sig = std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[]));
                             slot.target_features = function.target_features;
                             slot.inline = function.inline;
                             slot.cold = function.cold;
-                            func_source[id.index()] = Some((module_index, index));
+                            func_source[id] = Some((module_index, index));
                         }
                         Some(false) => {}
                         None => {
@@ -167,9 +166,8 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     });
                 }
                 None => {
-                    let id = FuncId::new(out.funcs.len());
                     let name = std::mem::take(&mut function.name);
-                    out.funcs.push(Function {
+                    let id = out.funcs.push(Function {
                         name: name.clone(),
                         sig: std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[])),
                         linkage: function.linkage,
@@ -186,15 +184,14 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
             }
         }
         func_off.push(func_map.len());
-        for (index, data) in module.datas.iter_mut().enumerate() {
+        for (index, data) in module.datas.iter_enumerated_mut() {
             if data.linkage == Linkage::Local {
                 let name = if !taken.contains_key(&data.name) {
                     std::mem::take(&mut data.name)
                 } else {
                     unique_local(&taken, &data.name, module_index)
                 };
-                let id = DataId::new(out.datas.len());
-                out.datas.push(Data {
+                let id = out.datas.push(Data {
                     name: name.clone(),
                     linkage: Linkage::Local,
                     visibility: data.visibility,
@@ -212,10 +209,10 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
             match names.get(&data.name) {
                 Some(SymbolRef::Data(id)) => {
                     let id = *id;
-                    let existing = out.datas[id.index()].linkage;
+                    let existing = out.datas[id].linkage;
                     match prefer(existing, data.linkage) {
                         Some(true) => {
-                            let slot = &mut out.datas[id.index()];
+                            let slot = &mut out.datas[id];
                             slot.linkage = data.linkage;
                             slot.visibility = data.visibility;
                             slot.align = data.align;
@@ -223,7 +220,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                             slot.tls = data.tls;
                             slot.section = data.section.take();
                             slot.init = None;
-                            data_source[id.index()] = Some((module_index, index));
+                            data_source[id] = Some((module_index, index));
                         }
                         Some(false) => {}
                         None => {
@@ -240,9 +237,8 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     });
                 }
                 None => {
-                    let id = DataId::new(out.datas.len());
                     let name = std::mem::take(&mut data.name);
-                    out.datas.push(Data {
+                    let id = out.datas.push(Data {
                         name: name.clone(),
                         linkage: data.linkage,
                         visibility: data.visibility,
@@ -265,12 +261,11 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     sig_off.push(0);
     let mut sig_ids: FastMap<crate::module::Signature, SigId> = FastMap::with_capacity_and_hasher(sig_total / 2, Default::default());
     for module in &mut modules {
-        for sig in module.sigs.drain(..) {
+        for sig in module.sigs.raw.drain(..) {
             let id = match sig_ids.get(&sig) {
                 Some(id) => *id,
                 None => {
-                    let id = SigId::new(out.sigs.len());
-                    out.sigs.push(sig.clone());
+                    let id = out.sigs.push(sig.clone());
                     sig_ids.insert(sig, id);
                     id
                 }
@@ -280,7 +275,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
         sig_off.push(sig_map.len());
     }
     let mut moved: Vec<Moved> = Vec::with_capacity(func_source.len());
-    for (id, source) in func_source.iter().enumerate() {
+    for (id, source) in func_source.iter_enumerated() {
         let Some((module_index, index)) = source else {
             continue;
         };
@@ -322,7 +317,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     for (id, _, body) in moved {
         out.funcs[id].body = Some(body);
     }
-    for (id, source) in data_source.iter().enumerate() {
+    for (id, source) in data_source.iter_enumerated() {
         let Some((module_index, index)) = source else {
             continue;
         };

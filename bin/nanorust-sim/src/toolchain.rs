@@ -706,8 +706,8 @@ mod jit_verify {
         });
         let helper = module.declare_func("jit_helper", sig.clone(), Linkage::Export, Visibility::Default);
         let entry = module.declare_func("jit_entry", sig.clone(), Linkage::Export, Visibility::Default);
-        module.funcs[helper.index()].body = Some(build_helper_body(&sig, 1, 10));
-        module.funcs[entry.index()].body = Some(build_entry_body(&sig, counter, helper, 1000));
+        module.funcs[helper].body = Some(build_helper_body(&sig, 1, 10));
+        module.funcs[entry].body = Some(build_entry_body(&sig, counter, helper, 1000));
 
         let base_obj = nanorust_backend::compile_module(&module, Target::X86_64Linux, OptLevel::Template)
             .map_err(|error| format!("compile base: {error}"))?;
@@ -755,7 +755,7 @@ mod jit_verify {
             let mut total_ns = Vec::with_capacity(ROUNDS as usize);
 
             for v in 1..=ROUNDS {
-                module.funcs[helper.index()].body = Some(build_helper_body(&sig, v, v + 1));
+                module.funcs[helper].body = Some(build_helper_body(&sig, v, v + 1));
                 let t0 = Instant::now();
                 let compiled = generator
                     .compile_function(&module, helper, OptLevel::Template)
@@ -790,7 +790,7 @@ mod jit_verify {
                 total_ns.push((t3 - t0).as_nanos() as u64);
             }
 
-            module.funcs[entry.index()].body = Some(build_entry_body(&sig, counter, helper, 10000));
+            module.funcs[entry].body = Some(build_entry_body(&sig, counter, helper, 10000));
             let compiled_entry = generator
                 .compile_function(&module, entry, OptLevel::Template)
                 .map_err(|error| format!("template compile entry: {error}"))?;
@@ -816,7 +816,7 @@ mod jit_verify {
                 return Err(format!("relocated entry patch: expected {expected_entry}, got {got_entry}"));
             }
 
-            module.funcs[helper.index()].body = Some(build_helper_body(&sig, 1, 999));
+            module.funcs[helper].body = Some(build_helper_body(&sig, 1, 999));
             let obj_v2 = nanorust_backend::compile_module(&module, Target::X86_64Linux, OptLevel::Template)
                 .map_err(|error| format!("compile v2 object: {error}"))?;
             let redirected = loaded

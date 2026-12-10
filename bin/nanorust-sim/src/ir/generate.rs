@@ -239,7 +239,7 @@ pub fn generate(seed: u64) -> Generated {
         values.extend(returns[1..].iter().map(|ty| function.value(&mut builder, *ty)));
         builder.ret(&values);
         let cost = function.cost + 1;
-        module.funcs[id.index()].body = Some(builder.finish());
+        module.funcs[id].body = Some(builder.finish());
         declared.push((id, sig, cost, sig_id));
         if export {
             exports.push(id);

@@ -198,8 +198,7 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
 pub fn resume_func(module: &Module) -> Option<FuncId> {
     module
         .funcs
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .find(|(_, function)| {
             function.name == "_Unwind_Resume"
                 && function.linkage == Linkage::Import
@@ -207,7 +206,7 @@ pub fn resume_func(module: &Module) -> Option<FuncId> {
                 && function.sig.params[0].ty == nanorust_ir::Type::Ptr
                 && function.sig.returns.is_empty()
         })
-        .map(|(index, _)| FuncId(index as u32))
+        .map(|(func, _)| func)
 }
 
 fn is_trivial_resume(body: &Body, target: Block, resume: FuncId) -> bool {
@@ -432,9 +431,9 @@ pub fn compute_nounwind(module: &Module) -> GrowableBitSet<FuncId> {
     let count = module.funcs.len();
     let mut nounwind = GrowableBitSet::with_capacity(count);
     let mut callers: IndexVec<FuncId, Vec<FuncId>> = IndexVec::from_elem_n(Vec::new(), count);
-    for (index, function) in module.funcs.iter().enumerate() {
+    for (func, function) in module.funcs.iter_enumerated() {
         if let Some(body) = &function.body {
-            nounwind.insert(FuncId::new(index));
+            nounwind.insert(func);
             for &block in &body.layout {
                 for &inst in &body.blocks[block].insts {
                     if let InstData::Call {
@@ -450,12 +449,12 @@ pub fn compute_nounwind(module: &Module) -> GrowableBitSet<FuncId> {
                         ..
                     } = body.insts[inst]
                     {
-                        callers[target].push(FuncId::new(index));
+                        callers[target].push(func);
                     }
                 }
             }
         } else if is_known_nounwind_extern(&function.name) {
-            nounwind.insert(FuncId::new(index));
+            nounwind.insert(func);
         }
     }
     for list in &mut callers {
@@ -463,8 +462,7 @@ pub fn compute_nounwind(module: &Module) -> GrowableBitSet<FuncId> {
         list.dedup();
     }
     let mut work: Vec<FuncId> = Vec::new();
-    for (index, function) in module.funcs.iter().enumerate() {
-        let func = FuncId::new(index);
+    for (func, function) in module.funcs.iter_enumerated() {
         if !nounwind.contains(func) {
             continue;
         }
@@ -784,9 +782,8 @@ pub fn call_graph(module: &Module) -> CallGraph {
             }
         }
     }
-    for (index, function) in module.funcs.iter().enumerate() {
+    for (func, function) in module.funcs.iter_enumerated() {
         let Some(body) = &function.body else { continue };
-        let func = FuncId::new(index);
         for callee in direct_callees(body) {
             sites[callee] += 1;
             edges[func].push(callee);
@@ -1066,14 +1063,14 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
             for &func in &scc {
                 if signature_inlinable(module, func)
                     && costs[func] <= INLINE_SCC_LOOP_COST_MAX
-                    && let Some(body) = &module.funcs[func.index()].body
+                    && let Some(body) = &module.funcs[func].body
                 {
                     scc_snap.insert(func, (body.clone(), costs[func]));
                 }
             }
         }
         for func in scc {
-            let Some(mut body) = module.funcs[func.index()].body.take() else {
+            let Some(mut body) = module.funcs[func].body.take() else {
                 continue;
             };
             let base = InModule {
@@ -1093,7 +1090,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
                 devirt.push(func);
             }
             costs[func] = cost(&body);
-            module.funcs[func.index()].body = Some(body);
+            module.funcs[func].body = Some(body);
         }
     }
     for _ in 0..2 {
@@ -1104,7 +1101,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
         let empty_scc: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
         let mut updated: Vec<(FuncId, Body, bool)> = Vec::new();
         for &func in &devirt {
-            let Some(mut body) = module.funcs[func.index()].body.clone() else {
+            let Some(mut body) = module.funcs[func].body.clone() else {
                 continue;
             };
             let base = InModule {
@@ -1123,7 +1120,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
         let mut next_devirt = Vec::new();
         for (func, body, more) in updated {
             costs[func] = cost(&body);
-            module.funcs[func.index()].body = Some(body);
+            module.funcs[func].body = Some(body);
             if more {
                 next_devirt.push(func);
             }
@@ -1146,7 +1143,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
     for (scc, members) in graph.order.iter().enumerate() {
         let mut callees: Vec<u32> = Vec::new();
         for func in members {
-            let Some(body) = &module.funcs[func.index()].body else {
+            let Some(body) = &module.funcs[*func].body else {
                 continue;
             };
             for callee in direct_callees(body) {
@@ -1166,7 +1163,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
     let tasks: Vec<std::sync::Mutex<SccMembers>> = graph
         .order
         .iter()
-        .map(|members| std::sync::Mutex::new(members.iter().map(|func| (*func, module.funcs[func.index()].body.take())).collect()))
+        .map(|members| std::sync::Mutex::new(members.iter().map(|func| (*func, module.funcs[*func].body.take())).collect()))
         .collect();
     let done: IndexVec<FuncId, std::sync::OnceLock<(Body, u32)>> = (0..module.funcs.len()).map(|_| std::sync::OnceLock::new()).collect();
     let devirt_flags: IndexVec<FuncId, std::sync::atomic::AtomicBool> =
@@ -1294,9 +1291,9 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
             });
         }
     }
-    for (index, slot) in done.into_iter().enumerate() {
+    for (func, slot) in done.into_iter_enumerated() {
         if let Some((body, _)) = slot.into_inner() {
-            module.funcs[index].body = Some(body);
+            module.funcs[func].body = Some(body);
         }
     }
     let mut devirt: Vec<FuncId> = devirt_flags
@@ -1327,7 +1324,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 let Some(&func) = devirt.get(pos) else {
                     break;
                 };
-                let Some(mut body) = shared.funcs[func.index()].body.clone() else {
+                let Some(mut body) = shared.funcs[func].body.clone() else {
                     continue;
                 };
                 if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind).0 {
@@ -1350,7 +1347,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
         let mut next_devirt = Vec::new();
         for (func, slot) in devirt.into_iter().zip(results) {
             if let Some((body, more)) = slot.into_inner().expect("unique slot") {
-                module.funcs[func.index()].body = Some(body);
+                module.funcs[func].body = Some(body);
                 if more {
                     next_devirt.push(func);
                 }
@@ -2003,7 +2000,7 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
     let count = module.funcs.len();
     let mut is_noop = DenseBitSet::new_empty(count);
     let mut any_noop = false;
-    for (idx, func) in module.funcs.iter().enumerate() {
+    for (id, func) in module.funcs.iter_enumerated() {
         if !matches!(func.linkage, Linkage::Local | Linkage::Export | Linkage::Weak)
             || func.inline == nanorust_ir::InlineHint::Never
             || !func.sig.returns.is_empty()
@@ -2017,7 +2014,7 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
             && let InstData::Return { args } = body.insts[insts[0]]
             && body.list(args).is_empty()
         {
-            is_noop.insert(FuncId::new(idx));
+            is_noop.insert(id);
             any_noop = true;
         }
     }
@@ -2073,10 +2070,10 @@ pub fn strip_dead_locals(module: &mut Module) {
     let count = module.funcs.len();
     let mut live = DenseBitSet::new_empty(count);
     let mut work: Vec<FuncId> = Vec::new();
-    for (index, function) in module.funcs.iter().enumerate() {
+    for (func, function) in module.funcs.iter_enumerated() {
         if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
-            live.insert(FuncId::new(index));
-            work.push(FuncId::new(index));
+            live.insert(func);
+            work.push(func);
         }
     }
     for data in &module.datas {
@@ -2091,7 +2088,7 @@ pub fn strip_dead_locals(module: &mut Module) {
         }
     }
     while let Some(func) = work.pop() {
-        let Some(body) = &module.funcs[func.index()].body else {
+        let Some(body) = &module.funcs[func].body else {
             continue;
         };
         for &block in &body.layout {
@@ -2117,8 +2114,8 @@ pub fn strip_dead_locals(module: &mut Module) {
             }
         }
     }
-    for (index, function) in module.funcs.iter_mut().enumerate() {
-        if function.linkage != Linkage::Local || live.contains(FuncId::new(index)) {
+    for (func, function) in module.funcs.iter_enumerated_mut() {
+        if function.linkage != Linkage::Local || live.contains(func) {
             continue;
         }
         let Some(body) = &function.body else { continue };
@@ -2647,8 +2644,8 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
                 }
             }
         }
-        let mut buckets: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for (index, function) in module.funcs.iter().enumerate() {
+        let mut buckets: BTreeMap<u64, Vec<FuncId>> = BTreeMap::new();
+        for (func, function) in module.funcs.iter_enumerated() {
             if function.linkage != Linkage::Local {
                 continue;
             }
@@ -2658,40 +2655,32 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             if is_stub(body) {
                 continue;
             }
-            if addr_taken.contains(FuncId::new(index)) && strip_lto_suffix(&function.name).is_none() {
+            if addr_taken.contains(func) && strip_lto_suffix(&function.name).is_none() {
                 continue;
             }
-            let fp = body_fingerprint(function, FuncId::new(index), body);
-            buckets.entry(fp).or_default().push(index);
+            let fp = body_fingerprint(function, func, body);
+            buckets.entry(fp).or_default().push(func);
         }
-        let mut remap: IndexVec<FuncId, FuncId> = (0..count).map(FuncId::new).collect();
+        let mut remap: IndexVec<FuncId, FuncId> = module.funcs.indices().collect();
         let mut merged_any_round = false;
         for indices in buckets.values() {
             if indices.len() < 2 {
                 continue;
             }
-            let mut reps: Vec<usize> = Vec::new();
+            let mut reps: Vec<FuncId> = Vec::new();
             for &idx in indices {
                 let mut found = None;
                 for &rep in &reps {
-                    let allow = (!addr_taken.contains(FuncId::new(rep)) && !addr_taken.contains(FuncId::new(idx)))
+                    let allow = (!addr_taken.contains(rep) && !addr_taken.contains(idx))
                         || (strip_lto_suffix(&module.funcs[rep].name).is_some()
                             && strip_lto_suffix(&module.funcs[rep].name) == strip_lto_suffix(&module.funcs[idx].name));
-                    if allow
-                        && funcs_structurally_equal(
-                            &module.funcs[rep],
-                            FuncId::new(rep),
-                            &module.funcs[idx],
-                            FuncId::new(idx),
-                            match_inline,
-                        )
-                    {
+                    if allow && funcs_structurally_equal(&module.funcs[rep], rep, &module.funcs[idx], idx, match_inline) {
                         found = Some(rep);
                         break;
                     }
                 }
                 if let Some(rep) = found {
-                    remap[FuncId::new(idx)] = FuncId::new(rep);
+                    remap[idx] = rep;
                     merged_any_round = true;
                 } else {
                     reps.push(idx);
@@ -2702,11 +2691,10 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             break;
         }
         any_merged = true;
-        for (index, function) in module.funcs.iter_mut().enumerate() {
+        for (func, function) in module.funcs.iter_enumerated_mut() {
             let Some(body) = &mut function.body else {
                 continue;
             };
-            let func = FuncId::new(index);
             if remap[func] != func {
                 *body = make_stub(&function.sig);
                 continue;

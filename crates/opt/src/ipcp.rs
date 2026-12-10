@@ -84,14 +84,14 @@ fn propagate_args(module: &mut Module, address_taken: &DenseBitSet<FuncId>, dirt
     let n = module.funcs.len();
     let mut param_states: IndexVec<FuncId, Vec<Lattice>> = IndexVec::with_capacity(n);
     let mut eligible = DenseBitSet::new_empty(n);
-    for (idx, function) in module.funcs.iter().enumerate() {
+    for (func, function) in module.funcs.iter_enumerated() {
         let Some(body) = &function.body else {
             param_states.push(Vec::new());
             continue;
         };
         if function.linkage != Linkage::Local
             || function.sig.variadic.is_some()
-            || address_taken.contains(FuncId::new(idx))
+            || address_taken.contains(func)
             || crate::inline::is_stub(body)
             || body.layout.is_empty()
         {
@@ -103,7 +103,7 @@ fn propagate_args(module: &mut Module, address_taken: &DenseBitSet<FuncId>, dirt
             param_states.push(Vec::new());
             continue;
         }
-        eligible.insert(FuncId::new(idx));
+        eligible.insert(func);
         param_states.push(vec![Lattice::Unseen; params.len()]);
     }
     for function in &module.funcs {
@@ -142,7 +142,7 @@ fn propagate_args(module: &mut Module, address_taken: &DenseBitSet<FuncId>, dirt
         if !states.iter().any(|s| matches!(s, Lattice::Const(_))) {
             continue;
         }
-        let Some(body) = &mut module.funcs[func.index()].body else {
+        let Some(body) = &mut module.funcs[func].body else {
             continue;
         };
         let entry = body.entry();
@@ -244,7 +244,7 @@ fn propagate_returns(module: &mut Module, dirty: &mut DenseBitSet<FuncId>) -> bo
         return false;
     }
     let mut any = false;
-    for (idx, function) in module.funcs.iter_mut().enumerate() {
+    for (func, function) in module.funcs.iter_enumerated_mut() {
         let Some(body) = &mut function.body else { continue };
         if crate::inline::is_stub(body) {
             continue;
@@ -312,7 +312,7 @@ fn propagate_returns(module: &mut Module, dirty: &mut DenseBitSet<FuncId>) -> bo
             let at = pos.min(insts.len());
             insts.insert(at, cinst);
         }
-        dirty.insert(FuncId::new(idx));
+        dirty.insert(func);
         any = true;
     }
     any
@@ -330,14 +330,13 @@ pub fn run(module: &mut Module) -> bool {
         }
         any_total = true;
         for func in dirty.iter() {
-            let idx = func.index();
-            let Some(mut body) = module.funcs[idx].body.take() else { continue };
+            let Some(mut body) = module.funcs[func].body.take() else { continue };
             let noalias = crate::noalias_params(module, func);
             crate::fold::run(module, &mut body);
             crate::cfgopt::run_with_facts(module, &mut body, &noalias);
             crate::dce::run(&mut body);
             crate::compact::run(&mut body);
-            module.funcs[idx].body = Some(body);
+            module.funcs[func].body = Some(body);
         }
     }
     any_total

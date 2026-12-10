@@ -225,7 +225,7 @@ impl Writer {
     }
 
     pub fn thin_summary(&mut self, summary: &ThinSummary) {
-        self.uv32(summary.func);
+        self.uv32(summary.func.0);
         self.uv32(summary.cost);
         self.u8(summary.flags);
         self.uv(summary.const_param_mask);
@@ -880,7 +880,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn thin_summary(&mut self) -> Result<ThinSummary, String> {
-        let func = self.uv32()?;
+        let func = FuncId(self.uv32()?);
         let cost = self.uv32()?;
         let flags = self.u8()?;
         let const_param_mask = self.uv()?;

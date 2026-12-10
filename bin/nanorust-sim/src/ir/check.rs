@@ -3,8 +3,8 @@ use super::native;
 use crate::{Stats, Violation};
 use nanorust_interp::{BasicHost, Interp, Trap};
 use nanorust_ir::{
-    Module, Type, decode_module, decode_module_threads, encode_module, encode_module_threads, parse_module, print_module, verify_module,
-    verify_module_threads,
+    FuncId, Module, Type, decode_module, decode_module_threads, encode_module, encode_module_threads, parse_module, print_module,
+    verify_module, verify_module_threads,
 };
 use nanorust_sim_core::{Check, Prng};
 
@@ -528,7 +528,7 @@ fn check_regalloc_edge_cycles(seed: u64, settings: &crate::programs::Settings, s
     }
     if nanorust_sim_core::armed(nanorust_sim_core::Canary::RegallocEdgeMoveCycle) {
         let mut compile_mod = module.clone();
-        if let Some(body) = compile_mod.funcs[1].body.as_mut() {
+        if let Some(body) = compile_mod.funcs[FuncId(1)].body.as_mut() {
             let mut target_range = None;
             for block_call in &body.block_calls {
                 let range = block_call.args.range();
@@ -664,7 +664,7 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
     }
     if nanorust_sim_core::armed(nanorust_sim_core::Canary::RegallocRematLiveRangeSplit) {
         let mut compile_mod = module.clone();
-        if let Some(body) = compile_mod.funcs[1].body.as_mut() {
+        if let Some(body) = compile_mod.funcs[FuncId(1)].body.as_mut() {
             for inst in &mut body.insts {
                 if let nanorust_ir::InstData::Iconst { imm, .. } = inst
                     && *imm == k2 as u128
@@ -743,7 +743,7 @@ block0(v0: i64):
                     reproducer: Some(print_module(&module)),
                 }
             })?;
-        for (idx, func) in compiled.iter().enumerate() {
+        for (idx, func) in compiled.iter_enumerated() {
             let Some(func) = func else { continue };
             let name = &module.funcs[idx].name;
             let words: Vec<u32> = func

@@ -2,8 +2,9 @@ use super::generate::generate;
 use crate::{Stats, Violation};
 use nanorust_backend::{BackendError, ObjectRelocKind, OptLevel, Precompiled, PrecompiledReloc, Target};
 use nanorust_fncache::{Key, KeyContext, RecordStore, SALT_BYTES};
+use nanorust_index::{IndexSlice, IndexVec};
 use nanorust_ir::{
-    Body, Data, DataInit, FuncId, Inst, InstData, Linkage, Module, Reloc, SymbolRef, Visibility, link_modules_owned, print_module,
+    Body, Data, DataId, DataInit, FuncId, Inst, InstData, Linkage, Module, Reloc, SymbolRef, Visibility, link_modules_owned, print_module,
 };
 use nanorust_lto::{
     LtoError, LtoInput, Pack, ReferenceInput, build_pack, decode_image, encode_image, link_and_generate, reference_link_and_generate,
@@ -52,16 +53,16 @@ fn violation(kind: &str, seed: u64, detail: String, module: &Module) -> Violatio
     }
 }
 
-fn part(module: &Module, owner_of_func: &[u64], owner_of_data: &[u64], part: u64) -> Module {
+fn part(module: &Module, owner_of_func: &IndexSlice<FuncId, u64>, owner_of_data: &IndexSlice<DataId, u64>, part: u64) -> Module {
     let mut out = module.clone();
-    for (index, function) in out.funcs.iter_mut().enumerate() {
+    for (index, function) in out.funcs.iter_enumerated_mut() {
         if function.body.is_some() && owner_of_func[index] != part {
             function.body = None;
             function.linkage = Linkage::Import;
             function.visibility = Visibility::Default;
         }
     }
-    for (index, data) in out.datas.iter_mut().enumerate() {
+    for (index, data) in out.datas.iter_enumerated_mut() {
         if data.init.is_some() && owner_of_data[index] != part {
             data.init = None;
             data.linkage = Linkage::Import;
@@ -73,9 +74,7 @@ fn part(module: &Module, owner_of_func: &[u64], owner_of_data: &[u64], part: u64
 }
 
 fn add_anchored_local(module: &mut Module, prng: &mut Prng) {
-    let defined: Vec<usize> = (0..module.funcs.len())
-        .filter(|index| module.funcs[*index].body.is_some())
-        .collect();
+    let defined: Vec<FuncId> = module.funcs.indices().filter(|index| module.funcs[*index].body.is_some()).collect();
     if defined.is_empty() {
         return;
     }
@@ -84,8 +83,7 @@ fn add_anchored_local(module: &mut Module, prng: &mut Prng) {
     local.name = "lto_local".to_string();
     local.linkage = Linkage::Local;
     local.visibility = Visibility::Default;
-    module.funcs.push(local);
-    let target = SymbolRef::Func(FuncId::new(module.funcs.len() - 1));
+    let target = SymbolRef::Func(module.funcs.push(local));
     module.datas.push(Data {
         name: "lto_anchor".to_string(),
         linkage: Linkage::Local,
@@ -155,8 +153,8 @@ fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
         }
     }
     let units = prng.between(1, UNITS_MAX);
-    let owner_of_func: Vec<u64> = base.funcs.iter().map(|_| prng.below(units + 1)).collect();
-    let owner_of_data: Vec<u64> = base.datas.iter().map(|_| prng.below(units + 1)).collect();
+    let owner_of_func: IndexVec<FuncId, u64> = base.funcs.iter().map(|_| prng.below(units + 1)).collect();
+    let owner_of_data: IndexVec<DataId, u64> = base.datas.iter().map(|_| prng.below(units + 1)).collect();
     let mut parts: Vec<Module> = (0..=units)
         .map(|index| part(&base, &owner_of_func, &owner_of_data, index))
         .collect();
@@ -166,7 +164,9 @@ fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
         }
     }
     let own_index = units as usize;
-    let defined_upstream: Vec<usize> = (0..base.funcs.len())
+    let defined_upstream: Vec<FuncId> = base
+        .funcs
+        .indices()
         .filter(|index| base.funcs[*index].body.is_some() && owner_of_func[*index] != units)
         .collect();
     if !defined_upstream.is_empty() && prng.chance(500) {
@@ -179,7 +179,7 @@ fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
         own.linkage = Linkage::Export;
     }
     let mut keep: BTreeSet<String> = exports.iter().map(|func| base.func(*func).name.clone()).collect();
-    if let Some(data) = base.datas.first()
+    if let Some(data) = base.datas.raw.first()
         && prng.chance(500)
     {
         keep.insert(data.name.clone());
@@ -203,10 +203,9 @@ fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
 }
 
 fn edit_constant(module: &mut Module, prng: &mut Prng) {
-    let candidates: Vec<(usize, Inst)> = module
+    let candidates: Vec<(FuncId, Inst)> = module
         .funcs
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .filter_map(|(index, function)| function.body.as_ref().map(|body| (index, body)))
         .flat_map(|(index, body)| {
             body.insts
@@ -514,7 +513,7 @@ block0(v0: i64, v1: i64):
     if nanorust_sim_core::armed(nanorust_sim_core::Canary::LtoCrossCguIcfSpec)
         && let (Some(alpha), Some(near)) = (test_ir.func_by_name("icf_alpha"), test_ir.func_by_name("icf_near"))
     {
-        test_ir.funcs[near.index()].body = test_ir.funcs[alpha.index()].body.clone();
+        test_ir.funcs[near].body = test_ir.funcs[alpha].body.clone();
     }
     nanorust_opt::optimize(&mut test_ir);
     let calls = vec![
@@ -637,7 +636,7 @@ block0(v0: i64, v1: i64):
     };
     let image_src = if nanorust_sim_core::armed(nanorust_sim_core::Canary::ArchiveIcfLinkerGc) {
         let mut bad = upstream.clone();
-        if let Some(body) = bad.funcs[2].body.as_mut() {
+        if let Some(body) = bad.funcs[FuncId(2)].body.as_mut() {
             for inst in &mut body.insts {
                 if let nanorust_ir::InstData::Iconst { imm, .. } = inst
                     && *imm == k2 as u128

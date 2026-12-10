@@ -612,27 +612,26 @@ impl<'m, H: Host> Interp<'m, H> {
         let mut memory = Memory::new();
         let mut func_addrs = IndexVec::with_capacity(module.funcs.len());
         let mut addr_funcs = BTreeMap::new();
-        for index in 0..module.funcs.len() {
-            let func = FuncId::new(index);
+        for func in module.funcs.indices() {
             let addr = memory.alloc(0, 16, RegionKind::Func(func))?;
             func_addrs.push(addr);
             addr_funcs.insert(addr, func);
         }
         let mut data_addrs = IndexVec::from_elem_n(0u64, module.datas.len());
-        for (index, data) in data_addrs.indices().zip(&module.datas) {
+        for (index, data) in module.datas.iter_enumerated() {
             if matches!(data.init, Some(DataInit::Alias(_))) {
                 continue;
             }
             let size = data.init.as_ref().map_or(0, |init| init.size());
             data_addrs[index] = memory.alloc(size, u64::from(data.align), RegionKind::Data)?;
         }
-        for (index, data) in data_addrs.indices().zip(&module.datas) {
+        for (index, data) in module.datas.iter_enumerated() {
             if matches!(data.init, Some(DataInit::Alias(_))) {
                 let target = module.resolve_data_alias(index);
                 data_addrs[index] = data_addrs[target];
             }
         }
-        for (index, data) in data_addrs.indices().zip(&module.datas) {
+        for (index, data) in module.datas.iter_enumerated() {
             if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
                 let base = data_addrs[index];
                 memory.write(base, bytes)?;

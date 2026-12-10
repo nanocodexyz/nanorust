@@ -1,7 +1,7 @@
 use super::check::{Call, calls_for, interpret};
 use super::generate::generate;
 use crate::{Stats, Violation};
-use nanorust_ir::{BinaryOp, Block, InstData, Module, Type, Value, parse_module, print_module, verify_module};
+use nanorust_ir::{BinaryOp, Block, FuncId, InstData, Module, Type, Value, parse_module, print_module, verify_module};
 use nanorust_opt::Pass;
 use nanorust_sim_core::{Canary, Check};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -315,7 +315,7 @@ block5:
 }
 
 fn plant_sroa_alias_drop(module: &mut Module) {
-    let Some(body) = module.funcs[0].body.as_mut() else {
+    let Some(body) = module.funcs[FuncId(0)].body.as_mut() else {
         return;
     };
     for &block in &body.layout {
@@ -487,7 +487,7 @@ block5:
     let mut optimized = module.clone();
     nanorust_opt::optimize(&mut optimized);
     if nanorust_sim_core::armed(Canary::OptLoopUnrollVectorThread)
-        && let Some(body) = optimized.funcs[1].body.as_mut()
+        && let Some(body) = optimized.funcs[FuncId(1)].body.as_mut()
     {
         for inst in &mut body.insts {
             if let InstData::Iconst { imm, .. } = inst
@@ -600,7 +600,7 @@ block8(v28: i64):
     let mut optimized = module.clone();
     nanorust_opt::optimize(&mut optimized);
     compare(seed, "idiom-opts", &module, &optimized, &calls, &expected)?;
-    let entry = optimized.funcs[2].body.as_ref().expect("entry body");
+    let entry = optimized.funcs[FuncId(2)].body.as_ref().expect("entry body");
     let mut saw_memset = false;
     let mut saw_vadd = false;
     let mut saw_call = false;

@@ -251,7 +251,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
         match result {
             Ok(body) => {
                 let func = ctx.fns[&t.def].func;
-                module.funcs[func.index()].body = Some(body);
+                module.funcs[func].body = Some(body);
                 outcomes.push(Outcome {
                     def: t.def,
                     result: Ok(()),
@@ -259,7 +259,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
             }
             Err(error) => {
                 if let Some(abi) = ctx.fns.get(&t.def) {
-                    module.funcs[abi.func.index()].linkage = Linkage::Import;
+                    module.funcs[abi.func].linkage = Linkage::Import;
                 }
                 outcomes.push(Outcome {
                     def: t.def,
@@ -279,8 +279,8 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
         let file = items.def_file[&def];
         let src = items.files[file as usize].src();
         if let Ok(body) = Lower::instance(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst).and_then(|l| l.lower_fn()) {
-            module.funcs[abi.func.index()].linkage = Linkage::Export;
-            module.funcs[abi.func.index()].body = Some(body);
+            module.funcs[abi.func].linkage = Linkage::Export;
+            module.funcs[abi.func].body = Some(body);
         }
     }
     let lower_ns = clock() - start;
@@ -671,11 +671,11 @@ fn build_crate_with_deps_impl(
             );
             match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
-                    module.funcs[abi.func.index()].body = Some(body);
+                    module.funcs[abi.func].body = Some(body);
                     to_verify.push((abi.func, def, 0));
                 }
                 Err(error) => {
-                    module.funcs[abi.func.index()].linkage = Linkage::Import;
+                    module.funcs[abi.func].linkage = Linkage::Import;
                     refused.push((world.path(def), error));
                     return Ok((
                         ColdProgram {
@@ -1007,12 +1007,12 @@ fn build_crate_with_deps_impl(
                     );
                     match l.lower_fn_with_scratch(&mut lower_scratch) {
                         Ok(body) => {
-                            module.funcs[abi.func.index()].linkage = Linkage::Export;
-                            module.funcs[abi.func.index()].body = Some(body);
+                            module.funcs[abi.func].linkage = Linkage::Export;
+                            module.funcs[abi.func].body = Some(body);
                             to_verify.push((abi.func, def, 1));
                         }
                         Err(error) => {
-                            module.funcs[abi.func.index()].linkage = Linkage::Import;
+                            module.funcs[abi.func].linkage = Linkage::Import;
                             if strict {
                                 panic_strict(
                                     &crate_name_for_diag,
@@ -1095,11 +1095,11 @@ fn build_crate_with_deps_impl(
             );
             match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
-                    module.funcs[abi.func.index()].body = Some(body);
+                    module.funcs[abi.func].body = Some(body);
                     to_verify.push((abi.func, def, 0));
                 }
                 Err(error) => {
-                    module.funcs[abi.func.index()].linkage = Linkage::Import;
+                    module.funcs[abi.func].linkage = Linkage::Import;
                     if strict {
                         panic_strict(
                             &crate_name_for_diag,
@@ -1153,12 +1153,12 @@ fn build_crate_with_deps_impl(
             let l = Lower::instance_with_scratch(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst, &mut lower_scratch);
             match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
-                    module.funcs[abi.func.index()].linkage = Linkage::Export;
-                    module.funcs[abi.func.index()].body = Some(body);
+                    module.funcs[abi.func].linkage = Linkage::Export;
+                    module.funcs[abi.func].body = Some(body);
                     to_verify.push((abi.func, def, 1));
                 }
                 Err(error) => {
-                    module.funcs[abi.func.index()].linkage = Linkage::Import;
+                    module.funcs[abi.func].linkage = Linkage::Import;
                     if strict {
                         panic_strict(
                             &crate_name_for_diag,
@@ -1259,8 +1259,8 @@ fn build_crate_with_deps_impl(
     for (idx, msg) in verify_errors {
         failed_verify.insert(idx);
         let (func, id, kind) = to_verify[idx];
-        module.funcs[func.index()].body = None;
-        module.funcs[func.index()].linkage = Linkage::Import;
+        module.funcs[func].body = None;
+        module.funcs[func].linkage = Linkage::Import;
         let label = if kind == 2 {
             let parent = world.closures[id as usize].parent_def;
             format!("{}::__closure_{id}", world.path(parent))
@@ -1451,13 +1451,12 @@ struct ModuleMergeState {
 impl ModuleMergeState {
     fn from_module(module: &Module) -> ModuleMergeState {
         let mut func_by_name = FastMap::default();
-        for (i, f) in module.funcs.iter().enumerate() {
-            func_by_name.insert(f.name.clone(), FuncId::new(i));
+        for (i, f) in module.funcs.iter_enumerated() {
+            func_by_name.insert(f.name.clone(), i);
         }
         let mut data_by_name = FastMap::default();
         let mut const_data = FastMap::default();
-        for (i, d) in module.datas.iter().enumerate() {
-            let id = DataId::new(i);
+        for (id, d) in module.datas.iter_enumerated() {
             data_by_name.insert(d.name.clone(), id);
             if !d.mutable
                 && !d.tls
@@ -1534,14 +1533,14 @@ fn collect_worker_wave_delta(
     base_defs: u32,
     base_dyns: u32,
 ) -> WorkerWaveDelta {
-    let new_sigs = module.sigs[*prev_sigs..].to_vec();
+    let new_sigs = module.sigs.raw[*prev_sigs..].to_vec();
     *prev_sigs = module.sigs.len();
-    let new_funcs: Vec<(String, Signature, Visibility)> = module.funcs[*prev_funcs..]
+    let new_funcs: Vec<(String, Signature, Visibility)> = module.funcs.raw[*prev_funcs..]
         .iter()
         .map(|f| (f.name.clone(), f.sig.clone(), f.visibility))
         .collect();
     *prev_funcs = module.funcs.len();
-    let new_datas = module.datas[*prev_datas..].to_vec();
+    let new_datas = module.datas.raw[*prev_datas..].to_vec();
     *prev_datas = module.datas.len();
 
     let mut closures: Vec<WorkerClosureEmission> = Vec::new();
@@ -1556,7 +1555,7 @@ fn collect_worker_wave_delta(
         if seen_closures.contains_key(&sym) {
             continue;
         }
-        if let Some(body) = module.funcs[abi.func.index()].body.take() {
+        if let Some(body) = module.funcs[abi.func].body.take() {
             seen_closures.insert(sym.clone(), ());
             closures.push(WorkerClosureEmission {
                 closure_id: cid,
@@ -1715,7 +1714,7 @@ fn merge_wave_deltas(
             new_datas.push(did);
         }
         for did in new_datas {
-            match &mut module.datas[did.index()].init {
+            match &mut module.datas[did].init {
                 Some(DataInit::Bytes { relocs, .. }) => {
                     for reloc in relocs {
                         reloc.target = match reloc.target {
@@ -1746,12 +1745,12 @@ fn merge_wave_deltas(
         match std::mem::replace(&mut job.outcome, Err(Error::Missing(String::new()))) {
             Ok(mut body) => {
                 remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
-                module.funcs[main_func.index()].linkage = Linkage::Export;
-                module.funcs[main_func.index()].body = Some(body);
+                module.funcs[main_func].linkage = Linkage::Export;
+                module.funcs[main_func].body = Some(body);
                 to_verify.push((main_func, def, verify_kind));
             }
             Err(error) => {
-                module.funcs[main_func.index()].linkage = Linkage::Import;
+                module.funcs[main_func].linkage = Linkage::Import;
                 if strict {
                     panic_strict(crate_name, phase, &world.path(def), &format_error_span(items, def, &error), &error);
                 }
@@ -1783,8 +1782,8 @@ fn merge_wave_deltas(
         let main_func = maps.func_map[cl.func];
         let mut body = std::mem::take(&mut cl.body);
         remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
-        module.funcs[main_func.index()].linkage = Linkage::Local;
-        module.funcs[main_func.index()].body = Some(body);
+        module.funcs[main_func].linkage = Linkage::Local;
+        module.funcs[main_func].body = Some(body);
         merged_closures.insert(sym.clone(), main_func);
         ctx.closure_fns.insert(
             (cid, key_ty),
@@ -2217,8 +2216,8 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         ty_to_lay_row.insert(ty, lrow);
     }
 
-    let mut symbol_to_func: FastMap<&str, usize> = FastMap::default();
-    for (fi, f) in program.module.funcs.iter().enumerate() {
+    let mut symbol_to_func: FastMap<&str, FuncId> = FastMap::default();
+    for (fi, f) in program.module.funcs.iter_enumerated() {
         if f.body.is_some() && f.linkage == Linkage::Export {
             symbol_to_func.insert(f.name.as_str(), fi);
         }
@@ -2401,7 +2400,7 @@ fn ensure_lowered_for_const_eval(
     let src = items.files[file_idx as usize].src();
     let built = Lower::new(world, src, t, module, ctx).and_then(|l| l.lower_fn_with_scratch(lower_scratch));
     let Ok(body) = built else {
-        module.funcs[fid.index()].linkage = Linkage::Import;
+        module.funcs[fid].linkage = Linkage::Import;
         return false;
     };
     let mut callees: Vec<FuncId> = Vec::new();
@@ -2418,7 +2417,7 @@ fn ensure_lowered_for_const_eval(
             callees.push(target);
         }
     }
-    module.funcs[fid.index()].body = Some(body);
+    module.funcs[fid].body = Some(body);
     pre_lowered.insert(def);
     to_verify.push((fid, def, 0));
     *lowered += 1;
@@ -2584,12 +2583,9 @@ impl<'a> ConstEvalMem<'a> {
                 Some(())
             }
             CONST_EVAL_DATA_TAG => {
-                let data_idx = self
-                    .module
-                    .resolve_data_alias(nanorust_ir::DataId::new((payload >> 32) as usize))
-                    .index();
+                let data_id = self.module.resolve_data_alias(nanorust_ir::DataId::new((payload >> 32) as usize));
                 let off = (payload & 0xFFFF_FFFF) as usize;
-                let data = self.module.datas.get(data_idx)?;
+                let data = self.module.datas.get(data_id)?;
                 match data.init.as_ref()? {
                     nanorust_ir::DataInit::Alias(_) => None,
                     nanorust_ir::DataInit::Zeros(n) => {
@@ -2684,7 +2680,7 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
     if depth > 64 {
         return None;
     }
-    let body = mem.module.funcs.get(func.index())?.body.as_ref()?;
+    let body = mem.module.funcs.get(func)?.body.as_ref()?;
     let frame_idx = mem.frames.len();
     let mut slots: Vec<Vec<u8>> = Vec::with_capacity(body.slots.len());
     for slot in &body.slots {
@@ -3031,7 +3027,7 @@ fn eval_ir_const_fn(module: &Module, func: FuncId, ret_pass: crate::world::Pass,
         steps: 0,
         poisoned_sret: false,
     };
-    let sig = &module.funcs.get(func.index())?.sig;
+    let sig = &module.funcs.get(func)?.sig;
     match ret_pass {
         crate::world::Pass::Indirect => {
             if sig.params.len() != 1 {

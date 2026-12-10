@@ -1,7 +1,7 @@
 use crate::cfg::Cfg;
 use crate::util::{def_data, iconst_of};
 use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, FuncId, InstData, Module, StackSlot, Type, Value};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, DataId, FuncId, InstData, Module, StackSlot, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 
 pub const ROOT_CHAIN_MAX: u32 = 16;
@@ -10,7 +10,7 @@ pub const NO_OWNER: u32 = u32::MAX;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Root {
     Slot(StackSlot),
-    Data(u32),
+    Data(DataId),
     Value(Value),
 }
 
@@ -28,7 +28,7 @@ pub fn root_of(body: &Body, mut value: Value, mut offset: i64) -> (Root, i64) {
                 return (Root::Slot(slot), offset.wrapping_add(i64::from(base)));
             }
             Some(InstData::DataAddr { data, offset: base }) => {
-                return (Root::Data(data.0), offset.wrapping_add(i64::from(base)));
+                return (Root::Data(data), offset.wrapping_add(i64::from(base)));
             }
             Some(InstData::Binary { op: BinaryOp::Iadd, args }) => {
                 if let Some(imm) = iconst_of(body, args[1]) {
@@ -60,23 +60,22 @@ pub struct Memory {
     pub owner: IndexVec<Value, u32>,
     entry_param: IndexVec<Value, u32>,
     entry_noalias: DenseBitSet<u32>,
-    data_entries: Vec<(u32, u32, bool)>,
+    data_entries: Vec<(DataId, DataId, bool)>,
 }
 
-fn resolve_body_datas(module: &Module, body: &Body, cfg: &Cfg) -> Vec<(u32, u32, bool)> {
-    let mut entries: Vec<(u32, u32, bool)> = Vec::new();
+fn resolve_body_datas(module: &Module, body: &Body, cfg: &Cfg) -> Vec<(DataId, DataId, bool)> {
+    let mut entries: Vec<(DataId, DataId, bool)> = Vec::new();
     for &block in &cfg.rpo {
         for &inst in &body.blocks[block].insts {
             if let InstData::DataAddr { data, .. } = body.insts[inst] {
-                let id = data.0;
                 if entries.len() <= 8 {
-                    if entries.iter().any(|&(k, _, _)| k == id) {
+                    if entries.iter().any(|&(k, _, _)| k == data) {
                         continue;
                     }
                     let resolved = module.resolve_data_alias(data);
-                    entries.push((id, resolved.0, !module.datas[resolved.index()].mutable));
+                    entries.push((data, resolved, !module.datas[resolved].mutable));
                 } else {
-                    entries.push((id, 0, false));
+                    entries.push((data, DataId(0), false));
                 }
             }
         }
@@ -85,10 +84,10 @@ fn resolve_body_datas(module: &Module, body: &Body, cfg: &Cfg) -> Vec<(u32, u32,
         entries.sort_unstable_by_key(|&(id, _, _)| id);
         entries.dedup_by_key(|e| e.0);
         for entry in &mut entries {
-            if entry.1 == 0 && !entry.2 {
-                let resolved = module.resolve_data_alias(nanorust_ir::DataId(entry.0));
-                entry.1 = resolved.0;
-                entry.2 = !module.datas[resolved.index()].mutable;
+            if entry.1 == DataId(0) && !entry.2 {
+                let resolved = module.resolve_data_alias(entry.0);
+                entry.1 = resolved;
+                entry.2 = !module.datas[resolved].mutable;
             }
         }
     }
@@ -99,7 +98,7 @@ pub(crate) struct LoopMemoryBase {
     slot_owner: IndexVec<Value, u32>,
     entry_param: IndexVec<Value, u32>,
     entry_noalias: DenseBitSet<u32>,
-    data_entries: Vec<(u32, u32, bool)>,
+    data_entries: Vec<(DataId, DataId, bool)>,
     noalias_owner_base: IndexVec<Value, u32>,
     noalias_base_captured: u64,
     noalias_block_captured: IndexVec<Block, u64>,
@@ -257,7 +256,7 @@ impl Memory {
     }
 
     #[inline]
-    fn lookup_data(&self, data: u32) -> Option<(u32, bool)> {
+    fn lookup_data(&self, data: DataId) -> Option<(DataId, bool)> {
         if self.data_entries.len() <= 8 {
             for &(id, target, ro) in &self.data_entries {
                 if id == data {
@@ -1342,17 +1341,14 @@ pub fn compute_readonly(module: &Module) -> DenseBitSet<FuncId> {
     let mut edge_start = vec![0u32; count + 1];
     let mut edges: Vec<FuncId> = Vec::new();
     let mut slot_escaped = DenseBitSet::new();
-    for (idx, func) in module.funcs.iter().enumerate() {
-        edge_start[idx] = edges.len() as u32;
+    for (id, func) in module.funcs.iter_enumerated() {
+        edge_start[id.index()] = edges.len() as u32;
         let Some(body) = func.body.as_ref() else {
-            readonly.set(
-                FuncId::new(idx),
-                func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name),
-            );
+            readonly.set(id, func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name));
             continue;
         };
         if body.blocks.is_empty() {
-            readonly.insert(FuncId::new(idx));
+            readonly.insert(id);
             continue;
         }
         slot_escaped.clear_to(body.slots.len());
@@ -1448,7 +1444,7 @@ pub fn compute_readonly(module: &Module) -> DenseBitSet<FuncId> {
                     }
                     InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
                         nanorust_ir::Callee::Direct(cid) => {
-                            if cid.index() != idx {
+                            if cid != id {
                                 edges.push(cid);
                             }
                         }
@@ -1474,20 +1470,20 @@ pub fn compute_readonly(module: &Module) -> DenseBitSet<FuncId> {
         if !ok {
             edges.truncate(start);
         }
-        readonly.set(FuncId::new(idx), ok);
+        readonly.set(id, ok);
     }
     edge_start[count] = edges.len() as u32;
     loop {
         let mut changed = false;
-        for idx in 0..count {
-            if !readonly.contains(FuncId::new(idx)) {
+        for id in module.funcs.indices() {
+            if !readonly.contains(id) {
                 continue;
             }
-            let s = edge_start[idx] as usize;
-            let e = edge_start[idx + 1] as usize;
+            let s = edge_start[id.index()] as usize;
+            let e = edge_start[id.index() + 1] as usize;
             for &callee in &edges[s..e] {
                 if !readonly.contains(callee) {
-                    readonly.remove(FuncId::new(idx));
+                    readonly.remove(id);
                     changed = true;
                     break;
                 }
@@ -1512,7 +1508,7 @@ pub fn compute_nocapture(module: &Module) -> IndexVec<FuncId, u64> {
     let mut nc: IndexVec<FuncId, u64> = IndexVec::from_elem_n(0, count);
     let mut deps: Vec<(FuncId, u64, FuncId, u8)> = Vec::new();
     let mut derived: IndexVec<Value, u64> = IndexVec::new();
-    for (idx, func) in module.funcs.iter().enumerate() {
+    for (id, func) in module.funcs.iter_enumerated() {
         let Some(body) = &func.body else {
             let libc = func.linkage == nanorust_ir::Linkage::Import && is_nocapture_import(&func.name);
             let mut mask = 0u64;
@@ -1522,7 +1518,7 @@ pub fn compute_nocapture(module: &Module) -> IndexVec<FuncId, u64> {
                     mask |= 1u64 << p;
                 }
             }
-            nc[FuncId::new(idx)] = mask;
+            nc[id] = mask;
             continue;
         };
         let entry = body.entry();
@@ -1670,7 +1666,7 @@ pub fn compute_nocapture(module: &Module) -> IndexVec<FuncId, u64> {
                             let m = derived[arg];
                             if m != 0 {
                                 if arg_idx < 64 {
-                                    deps.push((FuncId::new(idx), m, cid, arg_idx as u8));
+                                    deps.push((id, m, cid, arg_idx as u8));
                                 } else {
                                     bad |= m;
                                 }
@@ -1685,7 +1681,7 @@ pub fn compute_nocapture(module: &Module) -> IndexVec<FuncId, u64> {
                 }
             }
         }
-        nc[FuncId::new(idx)] = init_mask & !bad;
+        nc[id] = init_mask & !bad;
     }
     loop {
         let mut changed = false;

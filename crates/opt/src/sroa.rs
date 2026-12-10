@@ -3,8 +3,7 @@ use crate::cfg::Cfg;
 use crate::util::{Repl, iconst_of, is_pure, new_value, remove_unreachable, zero};
 use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
-    BinaryOp, Block, Body, Callee, CastOp, DataId, FuncId, Inst, InstData, IntCC, Lanes, MemFlags, Module, ParamKind, StackSlot, Type,
-    Value,
+    BinaryOp, Block, Body, Callee, CastOp, FuncId, Inst, InstData, IntCC, Lanes, MemFlags, Module, ParamKind, StackSlot, Type, Value,
 };
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
@@ -1801,25 +1800,9 @@ fn materialize_ptr(body: &mut Body, out: &mut Vec<Inst>, root: Root, off: i64) -
         }
         Root::Data(d) => {
             if let Ok(o32) = i32::try_from(off) {
-                Some(new_value(
-                    body,
-                    out,
-                    InstData::DataAddr {
-                        data: DataId::new(d as usize),
-                        offset: o32,
-                    },
-                    Type::Ptr,
-                ))
+                Some(new_value(body, out, InstData::DataAddr { data: d, offset: o32 }, Type::Ptr))
             } else {
-                let base = new_value(
-                    body,
-                    out,
-                    InstData::DataAddr {
-                        data: DataId::new(d as usize),
-                        offset: 0,
-                    },
-                    Type::Ptr,
-                );
+                let base = new_value(body, out, InstData::DataAddr { data: d, offset: 0 }, Type::Ptr);
                 let delta = new_value(
                     body,
                     out,
@@ -1879,8 +1862,8 @@ fn safe_load_align(module: &Module, body: &Body, root: Root, off: i64, orig: u32
     let raw_base = match root {
         Root::Slot(s) => body.slots[s].align.max(1),
         Root::Data(d) => {
-            let resolved = module.resolve_data_alias(DataId::new(d as usize));
-            module.datas[resolved.index()].align.max(1)
+            let resolved = module.resolve_data_alias(d);
+            module.datas[resolved].align.max(1)
         }
         Root::Value(_) => 1,
     };

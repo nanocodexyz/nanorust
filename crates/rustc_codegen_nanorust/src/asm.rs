@@ -516,9 +516,9 @@ fn lower_global_asm_datas(mcx: &mut crate::module::ModuleCx<'_>, assembled: &nan
         let id = match mcx.names.get(name.as_str()).copied() {
             None => mcx.declare_data(declared)?,
             Some(nanorust_ir::SymbolRef::Data(existing))
-                if mcx.module.datas[existing.index()].init.is_none() && mcx.module.datas[existing.index()].linkage == Linkage::Import =>
+                if mcx.module.datas[existing].init.is_none() && mcx.module.datas[existing].linkage == Linkage::Import =>
             {
-                mcx.module.datas[existing.index()] = declared;
+                mcx.module.datas[existing] = declared;
                 existing
             }
             Some(_) => return unsupported(format!("global_asm! data symbol {name} defined twice")),
@@ -538,7 +538,7 @@ fn lower_global_asm_datas(mcx: &mut crate::module::ModuleCx<'_>, assembled: &nan
                 addend: reloc.addend,
             });
         }
-        if let Some(nanorust_ir::DataInit::Bytes { relocs: slot, .. }) = &mut mcx.module.datas[id.index()].init {
+        if let Some(nanorust_ir::DataInit::Bytes { relocs: slot, .. }) = &mut mcx.module.datas[id].init {
             *slot = relocs;
         }
     }

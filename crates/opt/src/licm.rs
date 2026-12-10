@@ -1026,8 +1026,8 @@ impl Hoist<'_> {
         let mut dereferenceable = match root {
             Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot].size),
             Root::Data(data) if readonly_data => {
-                let resolved = self.module.resolve_data_alias(nanorust_ir::DataId(data));
-                let data_len = match &self.module.datas[resolved.index()].init {
+                let resolved = self.module.resolve_data_alias(data);
+                let data_len = match &self.module.datas[resolved].init {
                     Some(DataInit::Zeros(n)) => *n,
                     Some(DataInit::Bytes { bytes, .. }) => bytes.len() as u64,
                     Some(DataInit::Alias(_)) | None => 0,

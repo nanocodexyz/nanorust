@@ -9,7 +9,7 @@ pub mod testing;
 mod trampoline;
 
 use mem::Arena;
-use nanorust_index::{DenseBitSet, IndexVec};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     BinaryOp, BlockCall, Body, CallConv, DataId, DataInit, FuncId, InstData, Module, ParamKind, Signature, SymbolRef, Type, Value,
     VerifyError, decode_module, parse_module, verify_decls, verify_function,
@@ -170,7 +170,7 @@ struct EngineState {
     scratch_code: Vec<u8>,
     scratch_relocs: Vec<CodeReloc>,
     custom_symbols: BTreeMap<String, usize>,
-    tiers: Vec<Tier>,
+    tiers: IndexVec<FuncId, Tier>,
     data_addrs: DataAddrs,
     tls_desc_addrs: DataAddrs,
     got_chunks: Vec<GotPltChunk>,
@@ -222,8 +222,8 @@ fn global_tier_worker() -> &'static GlobalTierWorker {
 
 struct EngineInner {
     id: u64,
-    stub_addrs: Vec<usize>,
-    tier_gate_stub_addrs: OnceLock<Vec<usize>>,
+    stub_addrs: IndexVec<FuncId, usize>,
+    tier_gate_stub_addrs: OnceLock<IndexVec<FuncId, usize>>,
     slot_table: *mut AtomicUsize,
     impl_slot_table: *mut AtomicUsize,
     heat_table: *mut AtomicU64,
@@ -294,7 +294,7 @@ extern "C" fn jit_enqueue_tier_up(engine_ptr: *mut EngineInner, func_index: usiz
     let gate_addr = inner
         .tier_gate_stub_addrs
         .get()
-        .and_then(|v| v.get(func_index).copied())
+        .and_then(|v| v.raw.get(func_index).copied())
         .unwrap_or(0);
     if gate_addr != 0 && code_addr != 0 {
         let _ = unsafe { (*inner.slot_table.add(func_index)).compare_exchange(gate_addr, code_addr, Ordering::AcqRel, Ordering::Acquire) };
@@ -309,7 +309,7 @@ extern "C" fn jit_resolve(engine_ptr: *mut EngineInner, func_index: usize) -> us
     let func = FuncId::new(func_index);
     let (addr, enqueue_gen) = {
         let mut state = inner.state.lock().expect("jit engine lock");
-        if state.tiers[func_index] != Tier::Uncompiled {
+        if state.tiers[func] != Tier::Uncompiled {
             let impl_addr = unsafe { (*inner.impl_slot_table.add(func_index)).load(Ordering::Acquire) };
             if impl_addr != 0 {
                 return impl_addr;
@@ -331,10 +331,10 @@ extern "C" fn jit_resolve(engine_ptr: *mut EngineInner, func_index: usize) -> us
 }
 
 fn clone_single_func_module(module: &Module, target: FuncId) -> (Module, Body) {
-    let mut funcs = Vec::with_capacity(module.funcs.len());
+    let mut funcs = IndexVec::with_capacity(module.funcs.len());
     let mut target_body = Body::default();
-    for (idx, f) in module.funcs.iter().enumerate() {
-        let body = if idx == target.index() {
+    for (idx, f) in module.funcs.iter_enumerated() {
+        let body = if idx == target {
             target_body = f.body.clone().expect("checked body");
             None
         } else {
@@ -409,10 +409,7 @@ fn global_background_worker_loop() {
             let snapshot = {
                 let state = inner.state.lock().expect("jit engine lock");
                 let current_gen = inner.generations[func_index].load(Ordering::Acquire);
-                if current_gen != expected_gen
-                    || state.tiers[func_index] == Tier::Optimized
-                    || state.module.funcs[func_index].body.is_none()
-                {
+                if current_gen != expected_gen || state.tiers[func] == Tier::Optimized || state.module.funcs[func].body.is_none() {
                     None
                 } else {
                     Some(clone_single_func_module(&state.module, func))
@@ -420,20 +417,20 @@ fn global_background_worker_loop() {
             };
             if let Some((mut work_module, mut body)) = snapshot {
                 optimize_body(&work_module, func, &mut body);
-                work_module.funcs[func_index].body = Some(body);
+                work_module.funcs[func].body = Some(body);
                 if verify_function(&work_module, func).is_ok()
                     && let Ok(compiled) = worker_x86.compile_function(&work_module, func)
                 {
                     let mut state = inner.state.lock().expect("jit engine lock");
                     if inner.generations[func_index].load(Ordering::Acquire) == expected_gen
-                        && state.tiers[func_index] != Tier::Optimized
+                        && state.tiers[func] != Tier::Optimized
                         && let Ok(code_addr) = emit_relocated_slice(&mut state, &inner.stub_addrs, &compiled.code, &compiled.relocs)
                     {
                         unsafe {
                             (*inner.impl_slot_table.add(func_index)).store(code_addr, Ordering::Release);
                             (*inner.slot_table.add(func_index)).store(code_addr, Ordering::Release);
                         }
-                        state.tiers[func_index] = Tier::Optimized;
+                        state.tiers[func] = Tier::Optimized;
                         state.tiered_up += 1;
                         state.auto_tier_ups += 1;
                     }
@@ -465,10 +462,10 @@ fn compile_and_install(
     from_call: bool,
 ) -> Result<(usize, Tier, Option<u64>), JitError> {
     let index = func.index();
-    if index >= state.module.funcs.len() || state.module.funcs[index].body.is_none() {
+    if index >= state.module.funcs.len() || state.module.funcs[func].body.is_none() {
         return Err(JitError::FunctionHasNoBody { func });
     }
-    if state.tiers[index] == Tier::Uncompiled {
+    if state.tiers[func] == Tier::Uncompiled {
         verify_function(&state.module, func).map_err(JitError::Verify)?;
     }
     let (code_addr, tier) = match mode {
@@ -515,9 +512,9 @@ fn compile_and_install(
                 {
                     panic!(
                         "NANORUST_JIT_STRICT: template tier rejected function `{}` (func_id={}, insts={}): {}",
-                        state.module.funcs[index].name,
+                        state.module.funcs[func].name,
                         index,
-                        state.module.funcs[index].body.as_ref().map_or(0, |b| b.insts.len()),
+                        state.module.funcs[func].body.as_ref().map_or(0, |b| b.insts.len()),
                         unsupported.what,
                     );
                 }
@@ -526,7 +523,7 @@ fn compile_and_install(
                     .get_or_insert_with(X86Compiler::new)
                     .compile_function(&state.module, func)
                     .map_err(|error| JitError::CompileFailed {
-                        symbol: state.module.funcs[index].name.clone(),
+                        symbol: state.module.funcs[func].name.clone(),
                         what: error.what,
                     })?;
                 state.full_fallbacks += 1;
@@ -538,9 +535,9 @@ fn compile_and_install(
         }
 
         CompileMode::Optimize => {
-            let mut body = state.module.funcs[index].body.clone().expect("checked body");
+            let mut body = state.module.funcs[func].body.clone().expect("checked body");
             optimize_body(&state.module, func, &mut body);
-            let saved = state.module.funcs[index].body.replace(body);
+            let saved = state.module.funcs[func].body.replace(body);
             let verified = verify_function(&state.module, func).map_err(JitError::Verify);
             let compiled = verified.and_then(|()| {
                 state
@@ -548,11 +545,11 @@ fn compile_and_install(
                     .get_or_insert_with(X86Compiler::new)
                     .compile_function(&state.module, func)
                     .map_err(|error| JitError::CompileFailed {
-                        symbol: state.module.funcs[index].name.clone(),
+                        symbol: state.module.funcs[func].name.clone(),
                         what: error.what,
                     })
             });
-            state.module.funcs[index].body = saved;
+            state.module.funcs[func].body = saved;
             let compiled = compiled?;
             (
                 emit_relocated_slice(state, &inner.stub_addrs, &compiled.code, &compiled.relocs)?,
@@ -568,7 +565,7 @@ fn compile_and_install(
     }
     let gate_addr = if mode != CompileMode::Optimize && threshold > 0 {
         let gates = ensure_tier_gate_stubs(inner, state)?;
-        gates.get(index).copied().unwrap_or(0)
+        gates.get(func).copied().unwrap_or(0)
     } else {
         0
     };
@@ -590,7 +587,7 @@ fn compile_and_install(
             (*inner.slot_table.add(index)).store(code_addr, Ordering::Release);
         }
     }
-    state.tiers[index] = tier;
+    state.tiers[func] = tier;
     match mode {
         CompileMode::Lazy => {}
         CompileMode::Patch => state.hot_patches += 1,
@@ -1185,7 +1182,12 @@ fn orient_commutative_two_addr(body: &mut Body) {
     }
 }
 
-fn emit_relocated_slice(state: &mut EngineState, stub_addrs: &[usize], code: &[u8], relocs: &[CodeReloc]) -> Result<usize, JitError> {
+fn emit_relocated_slice(
+    state: &mut EngineState,
+    stub_addrs: &IndexSlice<FuncId, usize>,
+    code: &[u8],
+    relocs: &[CodeReloc],
+) -> Result<usize, JitError> {
     let mut resolved = [0usize; 32];
     let mut resolved_extra: Vec<usize> = Vec::new();
     let use_stack = relocs.len() <= resolved.len();
@@ -1210,14 +1212,18 @@ fn emit_relocated_slice(state: &mut EngineState, stub_addrs: &[usize], code: &[u
     })
 }
 
-fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], reloc: &CodeReloc) -> Result<usize, JitError> {
+fn resolve_code_reloc_target(
+    state: &mut EngineState,
+    stub_addrs: &IndexSlice<FuncId, usize>,
+    reloc: &CodeReloc,
+) -> Result<usize, JitError> {
     let target_addr = match reloc.kind {
         RelocKind::Pc32 | RelocKind::Plt32 => match reloc.target {
             RelocTarget::Symbol(SymbolRef::Func(f)) => {
-                if stub_addrs[f.index()] != 0 {
-                    stub_addrs[f.index()]
+                if stub_addrs[f] != 0 {
+                    stub_addrs[f]
                 } else {
-                    let addr = resolve_external(&state.custom_symbols, &state.module.funcs[f.index()].name)?;
+                    let addr = resolve_external(&state.custom_symbols, &state.module.funcs[f].name)?;
                     let (_, plt) = alloc_got_plt(state, GotKeyRef::Func(f), addr)?;
                     plt
                 }
@@ -1226,7 +1232,7 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
                 if state.data_addrs[d] != 0 {
                     state.data_addrs[d]
                 } else {
-                    resolve_external(&state.custom_symbols, &state.module.datas[d.index()].name)?
+                    resolve_external(&state.custom_symbols, &state.module.datas[d].name)?
                 }
             }
             RelocTarget::Extern(name) => {
@@ -1237,10 +1243,10 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
         },
         RelocKind::GotPcRel | RelocKind::GotPcRelX | RelocKind::RexGotPcRelX => match reloc.target {
             RelocTarget::Symbol(SymbolRef::Func(f)) => {
-                let addr = if stub_addrs[f.index()] != 0 {
-                    stub_addrs[f.index()]
+                let addr = if stub_addrs[f] != 0 {
+                    stub_addrs[f]
                 } else {
-                    resolve_external(&state.custom_symbols, &state.module.funcs[f.index()].name)?
+                    resolve_external(&state.custom_symbols, &state.module.funcs[f].name)?
                 };
                 let (got, _) = alloc_got_plt(state, GotKeyRef::Func(f), addr)?;
                 got
@@ -1249,7 +1255,7 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
                 let addr = if state.data_addrs[d] != 0 {
                     state.data_addrs[d]
                 } else {
-                    resolve_external(&state.custom_symbols, &state.module.datas[d.index()].name)?
+                    resolve_external(&state.custom_symbols, &state.module.datas[d].name)?
                 };
                 let (got, _) = alloc_got_plt(state, GotKeyRef::Data(d), addr)?;
                 got
@@ -1369,7 +1375,7 @@ fn alloc_got_plt(state: &mut EngineState, key: GotKeyRef<'_>, target_addr: usize
     Ok(entry)
 }
 
-fn ensure_tier_gate_stubs<'a>(inner: &'a EngineInner, state: &mut EngineState) -> Result<&'a [usize], JitError> {
+fn ensure_tier_gate_stubs<'a>(inner: &'a EngineInner, state: &mut EngineState) -> Result<&'a IndexSlice<FuncId, usize>, JitError> {
     if let Some(gates) = inner.tier_gate_stub_addrs.get() {
         return Ok(gates.as_slice());
     }
@@ -1386,11 +1392,12 @@ fn ensure_tier_gate_stubs<'a>(inner: &'a EngineInner, state: &mut EngineState) -
         inner as *const EngineInner as usize,
         jit_enqueue_tier_up as *const () as usize,
     );
-    let mut gates = vec![0usize; funcs_len];
-    for (idx, gate_slot) in gates.iter_mut().enumerate() {
-        if inner.stub_addrs[idx] == 0 {
+    let mut gates = IndexVec::from_elem_n(0usize, funcs_len);
+    for (func, gate_slot) in gates.iter_enumerated_mut() {
+        if inner.stub_addrs[func] == 0 {
             continue;
         }
+        let idx = func.index();
         let local_gate_off = common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
         let gate_addr = gate_base + local_gate_off;
         *gate_slot = gate_addr;
@@ -1415,7 +1422,7 @@ type DataAddrs = IndexVec<DataId, usize>;
 fn materialize_datas(
     module: &Module,
     arena: &mut Arena,
-    stub_addrs: &[usize],
+    stub_addrs: &IndexSlice<FuncId, usize>,
     custom_symbols: &BTreeMap<String, usize>,
     engine_id: u64,
 ) -> Result<(DataAddrs, DataAddrs), JitError> {
@@ -1427,7 +1434,7 @@ fn materialize_datas(
     let mut tls_init_offsets: Vec<(DataId, usize, usize)> = Vec::new();
     let mut ro_cursor = 0usize;
     let mut rw_cursor = 0usize;
-    for (idx, data) in data_addrs.indices().zip(&module.datas) {
+    for (idx, data) in module.datas.iter_enumerated() {
         let Some(init) = &data.init else {
             continue;
         };
@@ -1473,7 +1480,7 @@ fn materialize_datas(
     for &(idx, off) in &tls_desc_offsets {
         tls_desc_addrs[idx] = ro_base + off;
     }
-    for (idx, data) in data_addrs.indices().zip(&module.datas) {
+    for (idx, data) in module.datas.iter_enumerated() {
         if matches!(data.init, Some(DataInit::Alias(_))) {
             let target = module.resolve_data_alias(idx);
             data_addrs[idx] = data_addrs[target];
@@ -1481,7 +1488,7 @@ fn materialize_datas(
         }
     }
     let copy_and_reloc = |base: usize, idx: DataId, off: usize| -> Result<(), JitError> {
-        let Some(init) = &module.datas[idx.index()].init else {
+        let Some(init) = &module.datas[idx].init else {
             return Ok(());
         };
         if let DataInit::Bytes { bytes, relocs } = init {
@@ -1501,17 +1508,17 @@ fn materialize_datas(
                 }
                 let target_addr = match reloc.target {
                     SymbolRef::Func(f) => {
-                        if stub_addrs[f.index()] != 0 {
-                            stub_addrs[f.index()]
+                        if stub_addrs[f] != 0 {
+                            stub_addrs[f]
                         } else {
-                            resolve_external(custom_symbols, &module.funcs[f.index()].name)?
+                            resolve_external(custom_symbols, &module.funcs[f].name)?
                         }
                     }
                     SymbolRef::Data(d) => {
                         if data_addrs[d] != 0 {
                             data_addrs[d]
                         } else {
-                            resolve_external(custom_symbols, &module.datas[d.index()].name)?
+                            resolve_external(custom_symbols, &module.datas[d].name)?
                         }
                     }
                 };
@@ -1779,21 +1786,21 @@ impl Engine {
         let entry_base = stubs_base + entry_off;
         let lazy_base = stubs_base + lazy_off;
         let gate_base = stubs_base + gate_off;
-        let mut stub_addrs = vec![0usize; funcs_len];
+        let mut stub_addrs = IndexVec::from_elem_n(0usize, funcs_len);
         let tier_gate_stub_addrs = OnceLock::new();
         if threshold > 0 {
-            let mut gates = vec![0usize; funcs_len];
-            for (idx, func) in module.funcs.iter().enumerate() {
+            let mut gates = IndexVec::from_elem_n(0usize, funcs_len);
+            for (idx, func) in module.funcs.iter_enumerated() {
                 if func.body.is_some() {
-                    stub_addrs[idx] = entry_base + idx * ENTRY_STUB_BYTES;
-                    gates[idx] = gate_base + common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
+                    stub_addrs[idx] = entry_base + idx.index() * ENTRY_STUB_BYTES;
+                    gates[idx] = gate_base + common_stub_reserve + idx.index() * TIER_GATE_STUB_BYTES;
                 }
             }
             let _ = tier_gate_stub_addrs.set(gates);
         } else {
-            for (idx, func) in module.funcs.iter().enumerate() {
+            for (idx, func) in module.funcs.iter_enumerated() {
                 if func.body.is_some() {
-                    stub_addrs[idx] = entry_base + idx * ENTRY_STUB_BYTES;
+                    stub_addrs[idx] = entry_base + idx.index() * ENTRY_STUB_BYTES;
                 }
             }
         }
@@ -1821,7 +1828,7 @@ impl Engine {
                 scratch_code: Vec::with_capacity(4096),
                 scratch_relocs: Vec::with_capacity(64),
                 custom_symbols,
-                tiers: vec![Tier::Uncompiled; funcs_len],
+                tiers: IndexVec::from_elem_n(Tier::Uncompiled, funcs_len),
                 data_addrs,
                 tls_desc_addrs,
                 got_chunks: Vec::new(),
@@ -1863,10 +1870,11 @@ impl Engine {
                 );
             }
             let gates = inner_ref.tier_gate_stub_addrs.get();
-            for idx in 0..funcs_len {
-                if inner_ref.stub_addrs[idx] == 0 {
+            for func in inner_ref.stub_addrs.indices() {
+                if inner_ref.stub_addrs[func] == 0 {
                     continue;
                 }
+                let idx = func.index();
                 let local_lazy_off = common_stub_reserve + idx * LAZY_STUB_BYTES;
                 let lazy_addr = lazy_base + local_lazy_off;
                 write_lazy_stub(
@@ -1882,7 +1890,7 @@ impl Engine {
                 }
                 write_entry_stub(
                     &mut stubs_slice[entry_off + idx * ENTRY_STUB_BYTES..entry_off + (idx + 1) * ENTRY_STUB_BYTES],
-                    inner_ref.stub_addrs[idx],
+                    inner_ref.stub_addrs[func],
                     heat_addr,
                     slot_addr,
                 );
@@ -1892,7 +1900,7 @@ impl Engine {
                     let local_gate_off = common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
                     write_tier_gate_stub(
                         &mut stubs_slice[gate_off + local_gate_off..gate_off + local_gate_off + TIER_GATE_STUB_BYTES],
-                        gates[idx],
+                        gates[func],
                         countdown_addr,
                         impl_slot_addr,
                         gate_base,
@@ -1955,10 +1963,10 @@ impl Engine {
     pub fn entry_ptr(&self, func: FuncId) -> Result<*const u8, JitError> {
         let inner = unsafe { &*self.inner };
         let idx = func.index();
-        if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
+        if idx >= inner.funcs_len || inner.stub_addrs[func] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
-        Ok(inner.stub_addrs[idx] as *const u8)
+        Ok(inner.stub_addrs[func] as *const u8)
     }
 
     pub fn data_ptr(&self, data: DataId) -> Option<*const u8> {
@@ -1978,12 +1986,12 @@ impl Engine {
     pub fn call(&self, func: FuncId, args: &[u128]) -> Result<Vec<u128>, JitError> {
         let inner = unsafe { &*self.inner };
         let idx = func.index();
-        if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
+        if idx >= inner.funcs_len || inner.stub_addrs[func] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
         LAST_JIT_ERROR.with(|slot| *slot.borrow_mut() = None);
         let mut frame = CallFrame {
-            target: inner.stub_addrs[idx],
+            target: inner.stub_addrs[func],
             gprs: [0; 6],
             xmms: [0; 8],
             stack_ptr: std::ptr::null(),
@@ -1995,7 +2003,7 @@ impl Engine {
         let ret_len;
         let stack = {
             let state = inner.state.lock().expect("jit engine lock");
-            let sig = &state.module.funcs[idx].sig;
+            let sig = &state.module.funcs[func].sig;
             check_call_signature(sig)?;
             if args.len() != sig.params.len() {
                 return Err(JitError::ArgCountMismatch {
@@ -2023,13 +2031,13 @@ impl Engine {
     pub fn compile_now(&self, func: FuncId) -> Result<Tier, JitError> {
         let inner = unsafe { &*self.inner };
         let idx = func.index();
-        if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
+        if idx >= inner.funcs_len || inner.stub_addrs[func] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
         let (tier, enqueue_gen) = {
             let mut state = inner.state.lock().expect("jit engine lock");
-            if state.tiers[idx] != Tier::Uncompiled {
-                return Ok(state.tiers[idx]);
+            if state.tiers[func] != Tier::Uncompiled {
+                return Ok(state.tiers[func]);
             }
             let (_, tier, enqueue_gen) = compile_and_install(&mut state, inner, func, CompileMode::Lazy, false)?;
             (tier, enqueue_gen)
@@ -2043,17 +2051,17 @@ impl Engine {
     pub fn patch_function(&self, func: FuncId, new_body: Body) -> Result<Tier, JitError> {
         let inner = unsafe { &*self.inner };
         let idx = func.index();
-        if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
+        if idx >= inner.funcs_len || inner.stub_addrs[func] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
         let (tier, enqueue_gen) = {
             let mut state = inner.state.lock().expect("jit engine lock");
             inner.generations[idx].fetch_add(1, Ordering::AcqRel);
-            let old_body = state.module.funcs[idx].body.replace(new_body);
+            let old_body = state.module.funcs[func].body.replace(new_body);
             match compile_and_install(&mut state, inner, func, CompileMode::Patch, false) {
                 Ok((_, tier, enqueue_gen)) => (tier, enqueue_gen),
                 Err(error) => {
-                    state.module.funcs[idx].body = old_body;
+                    state.module.funcs[func].body = old_body;
                     return Err(error);
                 }
             }
@@ -2068,7 +2076,7 @@ impl Engine {
         let inner = unsafe { &*self.inner };
         let mut state = inner.state.lock().expect("jit engine lock");
         let idx = func.index();
-        if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
+        if idx >= inner.funcs_len || inner.stub_addrs[func] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
         let _ = compile_and_install(&mut state, inner, func, CompileMode::Optimize, false)?;
@@ -2079,13 +2087,12 @@ impl Engine {
         let inner = unsafe { &*self.inner };
         let mut state = inner.state.lock().expect("jit engine lock");
         let mut promoted = Vec::new();
-        for idx in 0..inner.funcs_len {
-            if inner.stub_addrs[idx] == 0 || state.tiers[idx] == Tier::Optimized {
+        for func in inner.stub_addrs.indices() {
+            if inner.stub_addrs[func] == 0 || state.tiers[func] == Tier::Optimized {
                 continue;
             }
-            let calls = unsafe { (*inner.heat_table.add(idx)).load(Ordering::Relaxed) };
+            let calls = unsafe { (*inner.heat_table.add(func.index())).load(Ordering::Relaxed) };
             if calls >= threshold {
-                let func = FuncId::new(idx);
                 let _ = compile_and_install(&mut state, inner, func, CompileMode::Optimize, false)?;
                 promoted.push(func);
             }
@@ -2096,7 +2103,7 @@ impl Engine {
     pub fn call_count(&self, func: FuncId) -> u64 {
         let inner = unsafe { &*self.inner };
         let idx = func.index();
-        if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
+        if idx >= inner.funcs_len || inner.stub_addrs[func] == 0 {
             return 0;
         }
         unsafe { (*inner.heat_table.add(idx)).load(Ordering::Relaxed) }
@@ -2105,7 +2112,7 @@ impl Engine {
     pub fn tier(&self, func: FuncId) -> Tier {
         let inner = unsafe { &*self.inner };
         let state = inner.state.lock().expect("jit engine lock");
-        state.tiers.get(func.index()).copied().unwrap_or(Tier::Uncompiled)
+        state.tiers.get(func).copied().unwrap_or(Tier::Uncompiled)
     }
 
     pub fn stats(&self) -> Stats {
@@ -2114,9 +2121,9 @@ impl Engine {
         let defined_functions = inner.stub_addrs.iter().filter(|&&addr| addr != 0).count();
         let compiled_functions = state.tiers.iter().filter(|&&tier| tier != Tier::Uncompiled).count();
         let mut total_calls = 0u64;
-        for idx in 0..inner.funcs_len {
-            if inner.stub_addrs[idx] != 0 {
-                total_calls += unsafe { (*inner.heat_table.add(idx)).load(Ordering::Relaxed) };
+        for (idx, &addr) in inner.stub_addrs.iter_enumerated() {
+            if addr != 0 {
+                total_calls += unsafe { (*inner.heat_table.add(idx.index())).load(Ordering::Relaxed) };
             }
         }
         Stats {

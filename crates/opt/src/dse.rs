@@ -131,12 +131,12 @@ fn slot_in_bounds(body: &Body, slot: StackSlot, off: i64, size: u64) -> bool {
     start.checked_add(size).is_some_and(|end| end <= u64::from(info.size))
 }
 
-fn data_in_bounds(module: &Module, data: u32, off: i64, size: u64) -> bool {
+fn data_in_bounds(module: &Module, data: DataId, off: i64, size: u64) -> bool {
     if off < 0 {
         return false;
     }
-    let resolved = module.resolve_data_alias(DataId::new(data as usize));
-    let Some(init) = module.datas.get(resolved.index()).and_then(|d| d.init.as_ref()) else {
+    let resolved = module.resolve_data_alias(data);
+    let Some(init) = module.datas.get(resolved).and_then(|d| d.init.as_ref()) else {
         return false;
     };
     let Ok(start) = u64::try_from(off) else {

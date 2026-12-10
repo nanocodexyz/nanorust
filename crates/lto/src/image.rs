@@ -217,7 +217,7 @@ pub fn summarize(
         }
         let mut ref_cursor = 0usize;
         for (offset, (&hash, &len)) in chunk.hashes.iter().zip(&chunk.ref_lens).enumerate() {
-            let function = &upstream.funcs[base + offset];
+            let function = &upstream.funcs.raw[base + offset];
             let sig = if let Some(&id) = sig_intern.get(&function.sig) {
                 id
             } else {
@@ -252,7 +252,7 @@ pub fn summarize(
         }
     }
 
-    let datas = upstream.datas.clone();
+    let datas = upstream.datas.raw.clone();
     let mut data_kept = DenseBitSet::new_empty(datas.len());
     for (index, data) in datas.iter().enumerate() {
         data_kept.set(index, always_kept(&data.name));
@@ -291,7 +291,7 @@ fn summarize_chunk(upstream: &Module, context: &KeyContext, chunk_idx: usize, ke
     let mut ref_lens = Vec::with_capacity(len);
     let mut refs = Vec::with_capacity(len * 4);
     let mut addr_taken = GrowableBitSet::with_capacity(len * 4);
-    for (offset, function) in upstream.funcs[start..end].iter().enumerate() {
+    for (offset, function) in upstream.funcs.raw[start..end].iter().enumerate() {
         if function.body.is_none() {
             hashes.push(Key::from_bytes([0; 16]));
             ref_lens.push(0);

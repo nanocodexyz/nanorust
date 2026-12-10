@@ -160,13 +160,13 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
         inline::run(module, &mut |_, _, _, _| {});
         return;
     }
-    for index in 0..module.funcs.len() {
-        let Some(mut body) = module.funcs[index].body.take() else {
+    for func in module.funcs.indices() {
+        let Some(mut body) = module.funcs[func].body.take() else {
             continue;
         };
-        let noalias = noalias_params(module, FuncId::new(index));
+        let noalias = noalias_params(module, func);
         run_function_pass(module, &mut body, pass, &noalias);
-        module.funcs[index].body = Some(body);
+        module.funcs[func].body = Some(body);
     }
 }
 
@@ -677,18 +677,18 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         (ro, nc)
     });
     after_inline();
-    let mut work: Vec<(u32, u32)> = Vec::new();
-    let mut cells: Vec<std::cell::UnsafeCell<Option<Body>>> = Vec::with_capacity(module.funcs.len());
-    for (index, function) in module.funcs.iter_mut().enumerate() {
+    let mut work: Vec<(FuncId, u32)> = Vec::new();
+    let mut cells: IndexVec<FuncId, std::cell::UnsafeCell<Option<Body>>> = IndexVec::with_capacity(module.funcs.len());
+    for (func, function) in module.funcs.iter_enumerated_mut() {
         let body = function.body.take();
         if let Some(ref b) = body {
             let weight = (b.insts.len() + b.blocks.len()).max(1) as u32;
-            work.push((index as u32, weight));
+            work.push((func, weight));
         }
         cells.push(std::cell::UnsafeCell::new(body));
     }
     work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    struct SyncCells(Vec<std::cell::UnsafeCell<Option<Body>>>);
+    struct SyncCells(IndexVec<FuncId, std::cell::UnsafeCell<Option<Body>>>);
     unsafe impl Sync for SyncCells {}
     let sync_cells = SyncCells(cells);
     {
@@ -696,7 +696,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         let nounwind_ref: &GrowableBitSet<FuncId> = &late_nounwind;
         let readonly_ref: &DenseBitSet<FuncId> = &late_readonly;
         let nocapture_ref: &IndexSlice<FuncId, u64> = &late_nocapture;
-        let work_slice: &[(u32, u32)] = &work;
+        let work_slice: &[(FuncId, u32)] = &work;
         let heavy_end = work_slice.partition_point(|&(_, w)| w >= 64);
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
         let next_light = std::sync::atomic::AtomicUsize::new(heavy_end);
@@ -710,9 +710,8 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                         if pos >= heavy_end {
                             break;
                         }
-                        let idx = work_slice[pos].0 as usize;
-                        let body = unsafe { (&mut *cells_ref.0[idx].get()).as_mut().expect("defined body") };
-                        let func = FuncId::new(idx);
+                        let func = work_slice[pos].0;
+                        let body = unsafe { (&mut *cells_ref.0[func].get()).as_mut().expect("defined body") };
                         let noalias = noalias_params(shared, func);
                         enter(&shared.func(func).name);
                         late(
@@ -733,10 +732,8 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             break;
                         }
                         let end = (pos + PARALLEL_CHUNK_FUNCTIONS).min(work_slice.len());
-                        for &(idx_u32, _) in &work_slice[pos..end] {
-                            let idx = idx_u32 as usize;
-                            let body = unsafe { (&mut *cells_ref.0[idx].get()).as_mut().expect("defined body") };
-                            let func = FuncId::new(idx);
+                        for &(func, _) in &work_slice[pos..end] {
+                            let body = unsafe { (&mut *cells_ref.0[func].get()).as_mut().expect("defined body") };
                             let noalias = noalias_params(shared, func);
                             enter(&shared.func(func).name);
                             late(
@@ -784,15 +781,15 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     inline::strip_dead_locals(module);
     let late_readonly = alias::compute_readonly(module);
     let late_nocapture = alias::compute_nocapture(module);
-    for index in 0..module.funcs.len() {
-        let Some(mut body) = module.funcs[index].body.take() else {
+    for func in module.funcs.indices() {
+        let Some(mut body) = module.funcs[func].body.take() else {
             continue;
         };
-        let noalias = noalias_params(module, FuncId::new(index));
-        enter(&module.funcs[index].name);
+        let noalias = noalias_params(module, func);
+        enter(&module.funcs[func].name);
         late(
             module,
-            FuncId::new(index),
+            func,
             &mut body,
             observer,
             &noalias,
@@ -801,7 +798,7 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
             &late_readonly,
             &late_nocapture,
         );
-        module.funcs[index].body = Some(body);
+        module.funcs[func].body = Some(body);
     }
     inline::strip_noop_calls(module);
     inline::lower_nounwind_invokes(module);
