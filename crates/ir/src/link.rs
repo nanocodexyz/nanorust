@@ -3,6 +3,7 @@ use crate::function::Body;
 use crate::hash::FastMap;
 use crate::inst::{Callee, InstData};
 use crate::module::{Data, Function, Linkage, Module, SymbolRef};
+use nanorust_index::IndexSlice;
 use std::fmt;
 
 pub const LINK_MODULES_MAX: usize = 1 << 16;
@@ -62,15 +63,15 @@ pub const REMAP_CHUNK_FUNCTIONS: usize = 256;
 
 type Moved = (usize, usize, Body);
 
-fn remap_body(body: &mut Body, funcs: &[FuncId], datas: &[DataId], sigs: &[SigId]) {
+fn remap_body(body: &mut Body, funcs: &IndexSlice<FuncId, FuncId>, datas: &IndexSlice<DataId, DataId>, sigs: &IndexSlice<SigId, SigId>) {
     for inst in body.insts.iter_mut() {
         match inst {
-            InstData::FuncAddr { func } => *func = funcs[func.index()],
-            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = datas[data.index()],
+            InstData::FuncAddr { func } => *func = funcs[*func],
+            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = datas[*data],
             InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
                 *callee = match *callee {
-                    Callee::Direct(func) => Callee::Direct(funcs[func.index()]),
-                    Callee::Indirect(sig) => Callee::Indirect(sigs[sig.index()]),
+                    Callee::Direct(func) => Callee::Direct(funcs[func]),
+                    Callee::Indirect(sig) => Callee::Indirect(sigs[sig]),
                 };
             }
             _ => {}
@@ -293,9 +294,9 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
             let m = *module_index;
             remap_body(
                 body,
-                &func_map[func_off[m]..func_off[m + 1]],
-                &data_map[data_off[m]..data_off[m + 1]],
-                &sig_map[sig_off[m]..sig_off[m + 1]],
+                IndexSlice::from_raw(&func_map[func_off[m]..func_off[m + 1]]),
+                IndexSlice::from_raw(&data_map[data_off[m]..data_off[m + 1]]),
+                IndexSlice::from_raw(&sig_map[sig_off[m]..sig_off[m + 1]]),
             );
         }
     };

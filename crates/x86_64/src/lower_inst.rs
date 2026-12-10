@@ -591,7 +591,7 @@ impl Lower<'_> {
             return Ok(false);
         }
         let target = tc.block;
-        let target_id = self.s.block_ids[target.index()];
+        let target_id = self.s.block_ids[target];
         if !self.uses_machine_params(target) {
             self.s.func.edge(target_id, &[]);
             self.push(MInst::Jmp { target: target_id });
@@ -1743,7 +1743,7 @@ impl Lower<'_> {
             return None;
         }
         let resolved = self.body.resolve(arg);
-        if (self.s.val_flags[resolved.index()] & crate::lower::VAL_HOISTED) != 0 {
+        if (self.s.val_flags[resolved] & crate::lower::VAL_HOISTED) != 0 {
             return None;
         }
         let data = *self.defining(resolved)?;
@@ -2199,7 +2199,13 @@ impl Lower<'_> {
         if len == 0 {
             return Ok(());
         }
-        let unroll_limit = if self.s.cold_blocks.last().copied().unwrap_or(false) {
+        let unroll_limit = if self
+            .s
+            .cold_blocks
+            .domain_size()
+            .checked_sub(1)
+            .is_some_and(|last| self.s.cold_blocks.contains(last))
+        {
             16
         } else {
             INLINE_UNROLL_BYTES_MAX
@@ -2381,7 +2387,13 @@ impl Lower<'_> {
 
     fn inline_fill(&mut self, dst: Value, byte: Value, len: u32) -> Lowered<()> {
         let const_byte = self.const_of(byte).map(|value| value as u8);
-        let fill_unroll_limit = if self.s.cold_blocks.last().copied().unwrap_or(false) {
+        let fill_unroll_limit = if self
+            .s
+            .cold_blocks
+            .domain_size()
+            .checked_sub(1)
+            .is_some_and(|last| self.s.cold_blocks.contains(last))
+        {
             24
         } else {
             128

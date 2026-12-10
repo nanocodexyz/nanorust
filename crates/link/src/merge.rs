@@ -2,6 +2,7 @@ use crate::elf::{self, align_up, find_nul};
 use crate::input::{STATE_EH_FRAME, STATE_LIVE};
 use crate::resolve::Linker;
 use crate::{FastHasher, FastMap};
+use nanorust_index::DenseBitSet;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -709,7 +710,7 @@ pub struct MergeTable {
     pub sections: Vec<MergedSection>,
     pub sec_base: Vec<usize>,
     pub map: Vec<u32>,
-    pub object_has: Vec<bool>,
+    pub object_has: DenseBitSet<usize>,
 }
 
 struct Piece {
@@ -782,14 +783,18 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
     }
     let cand_count = cand_list.len();
     let mut sec_slot = vec![u32::MAX; sec_len];
-    let mut keep_all = vec![!gc_sections; cand_count];
+    let mut keep_all = if gc_sections {
+        DenseBitSet::new_empty(cand_count)
+    } else {
+        DenseBitSet::new_filled(cand_count)
+    };
     for (slot, &(sec, _, _)) in cand_list.iter().enumerate() {
         sec_slot[sec as usize] = slot as u32;
         if gc_sections && !object.section_name(sec).starts_with(b".") {
-            keep_all[slot] = true;
+            keep_all.insert(slot);
         }
     }
-    let mut eligible = vec![true; cand_count];
+    let mut eligible = DenseBitSet::new_filled(cand_count);
     let first_global = object.first_global;
     let mut sym_target = vec![u32::MAX; first_global as usize];
     let mut has_local_target = false;
@@ -811,7 +816,7 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
             continue;
         }
         let slot = sec_slot[shndx as usize];
-        if slot == u32::MAX || !eligible[slot as usize] {
+        if slot == u32::MAX || !eligible.contains(slot as usize) {
             continue;
         }
         let kind = symtab[at + 4] & 0xf;
@@ -821,19 +826,19 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
                 sym_target[sym_index as usize] = (slot << 1) | 1;
                 has_local_target = true;
             } else {
-                eligible[slot as usize] = false;
+                eligible.remove(slot as usize);
             }
             continue;
         }
         if value >= object.sections[shndx as usize].size {
-            eligible[slot as usize] = false;
+            eligible.remove(slot as usize);
             continue;
         }
         if sym_index < first_global {
             sym_target[sym_index as usize] = slot << 1;
             has_local_target = true;
         } else {
-            keep_all[slot as usize] = true;
+            keep_all.insert(slot as usize);
         }
     }
     let mut live_refs: Vec<Vec<u32>> = vec![Vec::new(); cand_count];
@@ -859,7 +864,7 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
                     continue;
                 }
                 let slot = (tag >> 1) as usize;
-                if !eligible[slot] {
+                if !eligible.contains(slot) {
                     continue;
                 }
                 let kind = info as u32;
@@ -886,11 +891,11 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
                         matches!(kind, R_X86_64_64 | R_X86_64_32 | R_X86_64_32S)
                     };
                     if !ok_kind || addend < 0 || addend as u64 >= sec_size {
-                        eligible[slot] = false;
-                    } else if !keep_all[slot] {
+                        eligible.remove(slot);
+                    } else if !keep_all.contains(slot) {
                         live_refs[slot].push(addend as u32);
                     }
-                } else if !keep_all[slot] {
+                } else if !keep_all.contains(slot) {
                     let value = elf::u64_at(symtab, sym as usize * elf::SYM_BYTES + 8);
                     live_refs[slot].push(value as u32);
                     if addend != 0 {
@@ -910,7 +915,7 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
                                 if off >= 0 && (off as u64) < sec_size {
                                     live_refs[slot].push(off as u32);
                                 } else {
-                                    keep_all[slot] = true;
+                                    keep_all.insert(slot);
                                 }
                             }
                         } else {
@@ -918,7 +923,7 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
                             if off >= 0 && (off as u64) < sec_size {
                                 live_refs[slot].push(off as u32);
                             } else {
-                                keep_all[slot] = true;
+                                keep_all.insert(slot);
                             }
                         }
                     }
@@ -927,14 +932,12 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
         }
     }
     let mut out = Vec::with_capacity(cand_count);
-    for (slot, &(section, is_strings, align)) in cand_list.iter().enumerate() {
-        if !eligible[slot] {
-            continue;
-        }
+    for slot in eligible.iter() {
+        let (section, is_strings, align) = cand_list[slot];
         let header = object.sections[section as usize];
         let data = object.data(section);
         let mut pieces = Vec::new();
-        if keep_all[slot] {
+        if keep_all.contains(slot) {
             if is_strings {
                 let mut at = 0usize;
                 while at < data.len() {
@@ -1036,10 +1039,10 @@ impl MergeTable {
             return MergeTable::default();
         }
         let mut prepared = Vec::with_capacity(total_prepared);
-        let mut object_has = vec![false; obj_count];
+        let mut object_has = DenseBitSet::new_empty(obj_count);
         for (obj_idx, list) in per_obj.into_iter().enumerate() {
             if !list.is_empty() {
-                object_has[obj_idx] = true;
+                object_has.insert(obj_idx);
                 prepared.extend(list);
             }
         }
@@ -1127,7 +1130,7 @@ impl MergeTable {
 
     #[inline]
     pub fn object_has(&self, object: u32) -> bool {
-        self.object_has.get(object as usize).copied().unwrap_or(false)
+        (object as usize) < self.object_has.domain_size() && self.object_has.contains(object as usize)
     }
 
     #[inline]

@@ -1,7 +1,8 @@
 use crate::alias::{Loc, Memory, is_readonly_call, root_of};
 use crate::cfg::Cfg;
 use crate::util::{Repl, can_trap, iconst_of, is_pure, remove_unreachable, set_call};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, MemFlags, Module, StackSlot, Type, Value, ValueDef};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, FuncId, Inst, InstData, MemFlags, Module, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -27,13 +28,10 @@ fn append_edge_arg(body: &mut Body, pred: Block, target: Block, arg: Value) {
     set_call(body, call, target, &args);
 }
 
-fn value_def_block(body: &Body, inst_block: &[u32], value: Value) -> Option<Block> {
+fn value_def_block(body: &Body, inst_block: &IndexSlice<Inst, Option<Block>>, value: Value) -> Option<Block> {
     match body.values[value].def {
         ValueDef::Param(block, _) => Some(block),
-        ValueDef::Result(inst, _) => {
-            let b = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
-            if b == u32::MAX { None } else { Some(Block(b)) }
-        }
+        ValueDef::Result(inst, _) => inst_block.get(inst).copied().flatten(),
         _ => None,
     }
 }
@@ -138,11 +136,11 @@ struct GvnScratch {
     undo: Vec<(InstData, Option<Inst>)>,
     marks: Vec<usize>,
     avail_pool: Vec<Avail>,
-    exit_avail_start: Vec<u32>,
-    exit_avail_len: Vec<u32>,
+    exit_avail_start: IndexVec<Block, u32>,
+    exit_avail_len: IndexVec<Block, u32>,
     memset_pool: Vec<MemsetAvail>,
-    exit_memset_start: Vec<u32>,
-    exit_memset_len: Vec<u32>,
+    exit_memset_start: IndexVec<Block, u32>,
+    exit_memset_len: IndexVec<Block, u32>,
     cur_avail: Vec<Avail>,
     cur_memsets: Vec<MemsetAvail>,
     scratch: Vec<Inst>,
@@ -150,15 +148,15 @@ struct GvnScratch {
     block_writes: Vec<Loc>,
     dead_stores: Vec<Inst>,
     children: Vec<Block>,
-    seen_mark: Vec<u32>,
+    seen_mark: IndexVec<Block, u32>,
     seen_gen: u32,
     work: Vec<Block>,
     region: Vec<Block>,
     mod_built: bool,
-    mod_calls: Vec<bool>,
-    mod_unknown: Vec<bool>,
-    mod_start: Vec<u32>,
-    mod_end: Vec<u32>,
+    mod_calls: DenseBitSet<Block>,
+    mod_unknown: DenseBitSet<Block>,
+    mod_start: IndexVec<Block, u32>,
+    mod_end: IndexVec<Block, u32>,
     mod_stores: Vec<Loc>,
     mod_any_calls: bool,
     mod_any_unknown: bool,
@@ -171,11 +169,11 @@ impl GvnScratch {
             undo: Vec::new(),
             marks: Vec::new(),
             avail_pool: Vec::new(),
-            exit_avail_start: Vec::new(),
-            exit_avail_len: Vec::new(),
+            exit_avail_start: IndexVec::new(),
+            exit_avail_len: IndexVec::new(),
             memset_pool: Vec::new(),
-            exit_memset_start: Vec::new(),
-            exit_memset_len: Vec::new(),
+            exit_memset_start: IndexVec::new(),
+            exit_memset_len: IndexVec::new(),
             cur_avail: Vec::new(),
             cur_memsets: Vec::new(),
             scratch: Vec::new(),
@@ -183,15 +181,15 @@ impl GvnScratch {
             block_writes: Vec::new(),
             dead_stores: Vec::new(),
             children: Vec::new(),
-            seen_mark: Vec::new(),
+            seen_mark: IndexVec::new(),
             seen_gen: 0,
             work: Vec::new(),
             region: Vec::new(),
             mod_built: false,
-            mod_calls: Vec::new(),
-            mod_unknown: Vec::new(),
-            mod_start: Vec::new(),
-            mod_end: Vec::new(),
+            mod_calls: DenseBitSet::new(),
+            mod_unknown: DenseBitSet::new(),
+            mod_start: IndexVec::new(),
+            mod_end: IndexVec::new(),
             mod_stores: Vec::new(),
             mod_any_calls: false,
             mod_any_unknown: false,
@@ -227,16 +225,14 @@ impl GvnScratch {
         self.mod_built = false;
     }
 
-    fn ensure_mod_table(&mut self, module: &Module, body: &Body, readonly: &[bool]) {
+    fn ensure_mod_table(&mut self, module: &Module, body: &Body, readonly: &DenseBitSet<FuncId>) {
         if self.mod_built {
             return;
         }
         self.mod_built = true;
         let count = body.blocks.len();
-        self.mod_calls.clear();
-        self.mod_calls.resize(count, false);
-        self.mod_unknown.clear();
-        self.mod_unknown.resize(count, false);
+        self.mod_calls.clear_to(count);
+        self.mod_unknown.clear_to(count);
         self.mod_start.clear();
         self.mod_start.resize(count, 0);
         self.mod_end.clear();
@@ -245,12 +241,11 @@ impl GvnScratch {
         self.mod_any_calls = false;
         self.mod_any_unknown = false;
         for &block in &body.layout {
-            let b = block.index();
             let start = self.mod_stores.len() as u32;
-            self.mod_start[b] = start;
+            self.mod_start[block] = start;
             let mut calls = false;
             let mut unknown = false;
-            for &inst in &body.blocks[Block::new(b)].insts {
+            for &inst in &body.blocks[block].insts {
                 let data = body.insts[inst];
                 match data {
                     InstData::Store { offset, args, .. } => {
@@ -282,31 +277,31 @@ impl GvnScratch {
                     _ => {}
                 }
             }
-            self.mod_end[b] = self.mod_stores.len() as u32;
-            self.mod_calls[b] = calls;
-            self.mod_unknown[b] = unknown;
+            self.mod_end[block] = self.mod_stores.len() as u32;
+            self.mod_calls.set(block, calls);
+            self.mod_unknown.set(block, unknown);
             self.mod_any_calls |= calls;
             self.mod_any_unknown |= unknown;
         }
     }
 
     fn exit_avail(&self, block: Block) -> Option<&[Avail]> {
-        let start = self.exit_avail_start[block.index()];
+        let start = self.exit_avail_start[block];
         if start == EMPTY_RANGE {
             return None;
         }
         let s = start as usize;
-        let len = self.exit_avail_len[block.index()] as usize;
+        let len = self.exit_avail_len[block] as usize;
         Some(&self.avail_pool[s..s + len])
     }
 
     fn exit_memsets(&self, block: Block) -> Option<&[MemsetAvail]> {
-        let start = self.exit_memset_start[block.index()];
+        let start = self.exit_memset_start[block];
         if start == EMPTY_RANGE {
             return None;
         }
         let s = start as usize;
-        let len = self.exit_memset_len[block.index()] as usize;
+        let len = self.exit_memset_len[block] as usize;
         Some(&self.memset_pool[s..s + len])
     }
 
@@ -328,15 +323,14 @@ impl GvnScratch {
             return false;
         }
         for &b in &self.region {
-            let bi = b.index();
-            if self.mod_unknown[bi] {
+            if self.mod_unknown.contains(b) {
                 return true;
             }
-            if self.mod_calls[bi] && memory.call_clobbers(loc) {
+            if self.mod_calls.contains(b) && memory.call_clobbers(loc) {
                 return true;
             }
-            let s = self.mod_start[bi] as usize;
-            let e = self.mod_end[bi] as usize;
+            let s = self.mod_start[b] as usize;
+            let e = self.mod_end[b] as usize;
             for &w in &self.mod_stores[s..e] {
                 if memory.may_alias(w, loc) {
                     return true;
@@ -346,13 +340,13 @@ impl GvnScratch {
         false
     }
 
-    fn merge_avail_into(&mut self, module: &Module, body: &Body, cfg: &Cfg, block: Block, memory: &Memory, readonly: &[bool]) {
+    fn merge_avail_into(&mut self, module: &Module, body: &Body, cfg: &Cfg, block: Block, memory: &Memory, readonly: &DenseBitSet<FuncId>) {
         self.cur_avail.clear();
-        if cfg.edges_in[block.index()] == 1 {
+        if cfg.edges_in[block] == 1 {
             if let Some(parent) = cfg.idom_of(block)
                 && let Some(list) = self.exit_avail(parent)
             {
-                let start = self.exit_avail_start[parent.index()] as usize;
+                let start = self.exit_avail_start[parent] as usize;
                 let len = list.len();
                 for idx in start..start + len {
                     let entry = self.avail_pool[idx];
@@ -371,23 +365,23 @@ impl GvnScratch {
             && preds.len() <= MERGE_PREDS_MAX
             && !preds
                 .iter()
-                .any(|pred| cfg.dominates(block, *pred) || self.exit_avail_start[pred.index()] == EMPTY_RANGE);
+                .any(|&pred| cfg.dominates(block, pred) || self.exit_avail_start[pred] == EMPTY_RANGE);
         if !fast_join {
             let Some(parent) = cfg.idom_of(block) else {
                 return;
             };
-            let p_start = self.exit_avail_start[parent.index()];
+            let p_start = self.exit_avail_start[parent];
             if p_start == EMPTY_RANGE {
                 return;
             }
-            let p_len = self.exit_avail_len[parent.index()] as usize;
+            let p_len = self.exit_avail_len[parent] as usize;
             if p_len == 0 {
                 return;
             }
             self.ensure_mod_table(module, body, readonly);
             self.seen_gen = self.seen_gen.wrapping_add(1);
             if self.seen_gen == 0 {
-                self.seen_mark.fill(0);
+                self.seen_mark.raw.fill(0);
                 self.seen_gen = 1;
             }
             let stamp = self.seen_gen;
@@ -395,8 +389,8 @@ impl GvnScratch {
             self.region.clear();
             let mut overflow = false;
             for &pred in preds {
-                if pred != parent && self.seen_mark[pred.index()] != stamp {
-                    self.seen_mark[pred.index()] = stamp;
+                if pred != parent && self.seen_mark[pred] != stamp {
+                    self.seen_mark[pred] = stamp;
                     self.work.push(pred);
                 }
             }
@@ -407,8 +401,8 @@ impl GvnScratch {
                     break;
                 }
                 for &pred in cfg.preds(cur) {
-                    if pred != parent && self.seen_mark[pred.index()] != stamp {
-                        self.seen_mark[pred.index()] = stamp;
+                    if pred != parent && self.seen_mark[pred] != stamp {
+                        self.seen_mark[pred] = stamp;
                         self.work.push(pred);
                     }
                 }
@@ -432,16 +426,16 @@ impl GvnScratch {
             }
             return;
         }
-        let first_start = self.exit_avail_start[preds[0].index()] as usize;
-        let first_len = self.exit_avail_len[preds[0].index()] as usize;
+        let first_start = self.exit_avail_start[preds[0]] as usize;
+        let first_len = self.exit_avail_len[preds[0]] as usize;
         if first_len == 0 {
             return;
         }
         for idx in first_start..first_start + first_len {
             let entry = self.avail_pool[idx];
-            let common = preds[1..].iter().all(|pred| {
-                let ps = self.exit_avail_start[pred.index()] as usize;
-                let pl = self.exit_avail_len[pred.index()] as usize;
+            let common = preds[1..].iter().all(|&pred| {
+                let ps = self.exit_avail_start[pred] as usize;
+                let pl = self.exit_avail_len[pred] as usize;
                 self.avail_pool[ps..ps + pl].iter().any(|other| {
                     other.ty == entry.ty
                         && other.loc.root == entry.loc.root
@@ -477,10 +471,10 @@ fn bitcast_forwardable(from: Type, to: Type) -> bool {
 }
 
 pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
-    run_with_readonly(module, body, noalias, &[])
+    run_with_readonly(module, body, noalias, &DenseBitSet::new())
 }
 
-pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
+pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &DenseBitSet<FuncId>) -> bool {
     if crate::inline::is_stub(body) {
         return false;
     }
@@ -489,7 +483,7 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
     let cfg = crate::cfg::borrow_cfg(body);
     let memory = Memory::new(module, body, &cfg, noalias);
     let mut repl = Repl::new(body);
-    let mut inst_block: Option<Vec<u32>> = None;
+    let mut inst_block: Option<IndexVec<Inst, Option<Block>>> = None;
     let mut changed = false;
     GVN_SCRATCH.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -515,11 +509,11 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
             st.marks.push(undo_len);
             st.merge_avail_into(module, body, &cfg, block, &memory, readonly);
             st.cur_memsets.clear();
-            if cfg.edges_in[block.index()] == 1
+            if cfg.edges_in[block] == 1
                 && let Some(parent) = cfg.idom_of(block)
                 && let Some(ms) = st.exit_memsets(parent)
             {
-                let start = st.exit_memset_start[parent.index()] as usize;
+                let start = st.exit_memset_start[parent] as usize;
                 let len = ms.len();
                 for idx in start..start + len {
                     let entry = st.memset_pool[idx];
@@ -528,14 +522,14 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
             }
             let join_preds: bool = {
                 let preds = cfg.preds(block);
-                cfg.edges_in[block.index()] as usize == preds.len()
+                cfg.edges_in[block] as usize == preds.len()
                     && preds.len() >= 2
                     && preds.len() <= MERGE_PREDS_MAX
                     && !body.blocks[block].catch
                     && !body.blocks[block].cold
                     && preds
                         .iter()
-                        .all(|&p| !cfg.dominates(block, p) && st.exit_avail_start[p.index()] != EMPTY_RANGE)
+                        .all(|&p| !cfg.dominates(block, p) && st.exit_avail_start[p] != EMPTY_RANGE)
             };
             st.block_writes.clear();
             st.dead_stores.clear();
@@ -643,10 +637,10 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                 if let Some(hf) = safe_edge {
                                     hoist_flags = hf;
                                     let ib = inst_block.get_or_insert_with(|| {
-                                        let mut map = vec![u32::MAX; body.insts.len()];
+                                        let mut map = IndexVec::from_elem_n(None, body.insts.len());
                                         for &b in &cfg.rpo {
                                             for &i in &body.blocks[b].insts {
-                                                map[i.index()] = b.0;
+                                                map[i] = Some(b);
                                             }
                                         }
                                         map
@@ -674,10 +668,7 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                     );
                                     let loaded = body.inst_results(load_inst)[0];
                                     if let Some(ib) = inst_block.as_mut() {
-                                        if load_inst.index() >= ib.len() {
-                                            ib.resize(load_inst.index() + 1, u32::MAX);
-                                        }
-                                        ib[load_inst.index()] = cold_p.0;
+                                        *ib.ensure_contains_elem(load_inst, || None) = Some(cold_p);
                                     }
                                     body.blocks[cold_p].insts.push(jmp);
                                     pred_vals[mi] = loaded;
@@ -891,7 +882,7 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                 if loc.offset >= 0
                                     && (loc.offset as u64)
                                         .checked_add(u64::from(loc.size))
-                                        .is_some_and(|end| end <= u64::from(body.slots[StackSlot(s)].size))
+                                        .is_some_and(|end| end <= u64::from(body.slots[s].size))
                         );
                         let loc_end = loc.offset.checked_add(i64::from(loc.size));
                         let mut killed: [Option<Inst>; 8] = [None; 8];
@@ -1116,20 +1107,20 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                 entry.store = None;
                 st.avail_pool.push(entry);
             }
-            st.exit_avail_start[block.index()] = a_start;
-            st.exit_avail_len[block.index()] = a_len;
+            st.exit_avail_start[block] = a_start;
+            st.exit_avail_len[block] = a_len;
             let m_start = st.memset_pool.len() as u32;
             let m_len = st.cur_memsets.len() as u32;
             for i in 0..st.cur_memsets.len() {
                 let entry = st.cur_memsets[i];
                 st.memset_pool.push(entry);
             }
-            st.exit_memset_start[block.index()] = m_start;
-            st.exit_memset_len[block.index()] = m_len;
+            st.exit_memset_start[block] = m_start;
+            st.exit_memset_len[block] = m_len;
             st.stack.push((block, true));
             st.children.clear();
             st.children.extend_from_slice(cfg.children(block));
-            st.children.sort_unstable_by_key(|child| cfg.order[child.index()]);
+            st.children.sort_unstable_by_key(|&child| cfg.order[child]);
             for i in (0..st.children.len()).rev() {
                 let child = st.children[i];
                 st.stack.push((child, false));

@@ -1,6 +1,7 @@
-use crate::cfg::Cfg;
+use crate::cfg::{Cfg, NO_BLOCK};
 use crate::fold::{eval_icmp, invert_cond, swap_cond};
 use crate::util::{Repl, def_data, iconst, iconst_of, remove_unreachable};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, Inst, InstData, IntCC, OverflowOp, StackSlot, Type, UnaryOp, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
@@ -156,12 +157,12 @@ struct Facts {
     list: Vec<Fact>,
     sub_facts: usize,
     add_eq: Vec<(Value, Value, u128)>,
-    flags: Vec<Option<bool>>,
-    flag_trail: Vec<(usize, Option<bool>)>,
-    nonzero: Vec<bool>,
-    nonzero_trail: Vec<usize>,
-    ranges: Vec<Option<Range>>,
-    range_trail: Vec<(usize, Option<Range>)>,
+    flags: IndexVec<Value, Option<bool>>,
+    flag_trail: Vec<(Value, Option<bool>)>,
+    nonzero: DenseBitSet<Value>,
+    nonzero_trail: Vec<Value>,
+    ranges: IndexVec<Value, Option<Range>>,
+    range_trail: Vec<(Value, Option<Range>)>,
 }
 
 impl Facts {
@@ -170,11 +171,11 @@ impl Facts {
             list: Vec::new(),
             sub_facts: 0,
             add_eq: Vec::new(),
-            flags: vec![None; values_len],
+            flags: IndexVec::from_elem_n(None, values_len),
             flag_trail: Vec::new(),
-            nonzero: vec![false; values_len],
+            nonzero: DenseBitSet::new_empty(values_len),
             nonzero_trail: Vec::new(),
-            ranges: vec![None; values_len],
+            ranges: IndexVec::from_elem_n(None, values_len),
             range_trail: Vec::new(),
         }
     }
@@ -186,8 +187,7 @@ impl Facts {
         self.flags.clear();
         self.flags.resize(values_len, None);
         self.flag_trail.clear();
-        self.nonzero.clear();
-        self.nonzero.resize(values_len, false);
+        self.nonzero.clear_to(values_len);
         self.nonzero_trail.clear();
         self.ranges.clear();
         self.ranges.resize(values_len, None);
@@ -211,12 +211,11 @@ impl Facts {
     }
 
     fn set_flag(&mut self, value: Value, truth: bool) {
-        let idx = value.index();
-        if idx < self.flags.len() {
-            let prev = self.flags[idx];
+        if value.index() < self.flags.len() {
+            let prev = self.flags[value];
             if prev != Some(truth) {
-                self.flag_trail.push((idx, prev));
-                self.flags[idx] = Some(truth);
+                self.flag_trail.push((value, prev));
+                self.flags[value] = Some(truth);
             }
         }
     }
@@ -239,17 +238,15 @@ impl Facts {
     }
 
     fn mark_nonzero(&mut self, value: Value) {
-        let idx = value.index();
-        if idx < self.nonzero.len() && !self.nonzero[idx] {
-            self.nonzero[idx] = true;
-            self.nonzero_trail.push(idx);
+        if value.index() < self.nonzero.domain_size() && self.nonzero.insert(value) {
+            self.nonzero_trail.push(value);
         }
     }
 
     fn stored_range(&self, body: &Body, value: Value) -> Range {
         let ty = body.value_type(value);
         let full = Range::full(ty);
-        match self.ranges.get(value.index()).copied().flatten() {
+        match self.ranges.get(value).copied().flatten() {
             Some(r) => r.intersect(full),
             None => full,
         }
@@ -260,16 +257,12 @@ impl Facts {
         if !ty.is_int() {
             return;
         }
-        let idx = value.index();
-        if idx >= self.ranges.len() {
-            self.ranges.resize(idx + 1, None);
-        }
-        let prev = self.ranges[idx];
+        let prev = *self.ranges.ensure_contains_elem(value, || None);
         let base = prev.unwrap_or_else(|| Range::full(ty));
         let next = base.intersect(bound);
         if next != base {
-            self.range_trail.push((idx, prev));
-            self.ranges[idx] = Some(next);
+            self.range_trail.push((value, prev));
+            self.ranges[value] = Some(next);
         }
     }
 
@@ -605,16 +598,16 @@ impl Facts {
     }
 
     fn is_nonzero(&self, value: Value) -> bool {
-        self.nonzero.get(value.index()).copied().unwrap_or(false)
+        value.index() < self.nonzero.domain_size() && self.nonzero.contains(value)
     }
 
-    fn stack_base_offset(body: &Body, mut v: Value) -> Option<(u32, i128)> {
+    fn stack_base_offset(body: &Body, mut v: Value) -> Option<(StackSlot, i128)> {
         let mut const_off = 0i128;
         for _ in 0..4 {
             v = body.resolve(v);
             match def_data(body, v)? {
                 InstData::StackAddr { slot, offset } => {
-                    return Some((slot.0, const_off.checked_add(i128::from(offset))?));
+                    return Some((slot, const_off.checked_add(i128::from(offset))?));
                 }
                 InstData::Cast {
                     op: CastOp::Bitcast, arg, ..
@@ -653,7 +646,7 @@ impl Facts {
             }
         }
         if let Some((slot, off)) = Self::stack_base_offset(body, cur) {
-            let sz = body.slots[StackSlot(slot)].size;
+            let sz = body.slots[slot].size;
             return sz > 0 && off >= 0 && (off as u128) <= u128::from(sz);
         }
         if let Some(InstData::Binary {
@@ -663,7 +656,7 @@ impl Facts {
         {
             for (base_cand, off_cand) in [(x, y), (y, x)] {
                 if let Some((slot, base_off)) = Self::stack_base_offset(body, base_cand) {
-                    let sz = body.slots[StackSlot(slot)].size;
+                    let sz = body.slots[slot].size;
                     if sz > 0 && base_off >= 0 {
                         let r = self.eval_range(body, off_cand, 0);
                         if r.is_valid()
@@ -1268,7 +1261,7 @@ impl Facts {
     }
 
     fn flag(&self, value: Value) -> Option<bool> {
-        self.flags.get(value.index()).copied().flatten()
+        self.flags.get(value).copied().flatten()
     }
 
     fn below_some(&self, value: Value, signed: bool) -> bool {
@@ -1621,7 +1614,7 @@ fn learn(body: &Body, facts: &mut Facts, cond: Value, truth: bool) {
 }
 
 fn edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, bool)> {
-    if cfg.edges_in[block.index()] != 1 {
+    if cfg.edges_in[block] != 1 {
         return None;
     }
     let pred = cfg.preds(block)[0];
@@ -1644,7 +1637,7 @@ fn edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, bool)> {
 }
 
 fn switch_edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, u128)> {
-    if cfg.edges_in[block.index()] != 1 {
+    if cfg.edges_in[block] != 1 {
         return None;
     }
     let pred = cfg.preds(block)[0];
@@ -1669,7 +1662,7 @@ fn switch_edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, u128
 }
 
 fn switch_default_edge(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, nanorust_ir::JumpTable)> {
-    if cfg.edges_in[block.index()] != 1 {
+    if cfg.edges_in[block] != 1 {
         return None;
     }
     let pred = cfg.preds(block)[0];
@@ -1859,7 +1852,7 @@ fn branch_upper_bound(body: &Body, cfg: &Cfg, facts: &Facts, from: Block, to: Bl
     let mut src = from;
     let mut dst = to;
     let term = body.terminator(src)?;
-    if matches!(body.insts[term], InstData::Jump { .. }) && cfg.edges_in[src.index()] == 1 {
+    if matches!(body.insts[term], InstData::Jump { .. }) && cfg.edges_in[src] == 1 {
         dst = src;
         src = cfg.preds(src)[0];
     }
@@ -1911,7 +1904,7 @@ fn edge_icmp(body: &Body, cfg: &Cfg, from: Block, to: Block) -> Option<(Value, V
     let mut src = from;
     let mut dst = to;
     let term = body.terminator(src)?;
-    if matches!(body.insts[term], InstData::Jump { .. }) && cfg.edges_in[src.index()] == 1 {
+    if matches!(body.insts[term], InstData::Jump { .. }) && cfg.edges_in[src] == 1 {
         dst = src;
         src = cfg.preds(src)[0];
     }
@@ -1937,16 +1930,15 @@ fn edge_icmp(body: &Body, cfg: &Cfg, from: Block, to: Block) -> Option<(Value, V
     Some((args[0], args[1], cc))
 }
 
-fn value_dominates(body: &Body, cfg: &Cfg, inst_block: &[u32], val: Value, block: Block) -> bool {
+fn value_dominates(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, val: Value, block: Block) -> bool {
     match body.values[val].def {
         ValueDef::Param(b, _) => b != block && cfg.dominates(b, block),
         ValueDef::Result(inst, _) => {
             if matches!(body.insts[inst], InstData::Iconst { .. }) {
                 return true;
             }
-            let b = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
-            if b != u32::MAX {
-                let def_b = Block(b);
+            let def_b = inst_block.get(inst).copied().unwrap_or(NO_BLOCK);
+            if def_b != NO_BLOCK {
                 return def_b != block && cfg.dominates(def_b, block);
             }
             false
@@ -2006,7 +1998,7 @@ fn edge_add_step(body: &Body, va: Value, vb: Value, mask: u128) -> Option<u128> 
     iv_add_step(body, va, vb).filter(|&step| (step & mask) != 0)
 }
 
-fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl, facts: &mut Facts, block: Block) {
+fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, repl: &Repl, facts: &mut Facts, block: Block) {
     if block == body.entry() {
         return;
     }
@@ -2207,7 +2199,7 @@ fn simplify_brif_select_args(body: &mut Body, repl: &Repl, cond: Value, dest: Bl
 }
 
 fn learn_merge_facts(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, block: Block) {
-    if block == body.entry() || cfg.edges_in[block.index()] != 2 {
+    if block == body.entry() || cfg.edges_in[block] != 2 {
         return;
     }
     let preds = cfg.preds(block);
@@ -2308,8 +2300,8 @@ fn learn_merge_facts(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, blo
     }
 }
 
-fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl, facts: &mut Facts, block: Block) {
-    if block == body.entry() || cfg.edges_in[block.index()] != 2 {
+fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, repl: &Repl, facts: &mut Facts, block: Block) {
+    if block == body.entry() || cfg.edges_in[block] != 2 {
         return;
     }
     let preds = cfg.preds(block);
@@ -2471,8 +2463,8 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
                         let bound_dom = match body.values[bound].def {
                             ValueDef::Param(b, _) => b != block && cfg.dominates(b, block),
                             ValueDef::Result(i, _) => {
-                                let b = inst_block.get(i.index()).copied().unwrap_or(u32::MAX);
-                                b != u32::MAX && b != block.0 && cfg.dominates(Block(b), block)
+                                let b = inst_block.get(i).copied().unwrap_or(NO_BLOCK);
+                                b != NO_BLOCK && b != block && cfg.dominates(b, block)
                             }
                             ValueDef::Unused | ValueDef::Alias(_) => false,
                         };
@@ -2572,7 +2564,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
 }
 
 struct CondScratch {
-    inst_block: Vec<u32>,
+    inst_block: IndexVec<Inst, Block>,
     facts: Facts,
     marks: Vec<(usize, usize, usize, usize, usize, usize)>,
     scratch: Vec<Inst>,
@@ -2582,7 +2574,7 @@ struct CondScratch {
 impl CondScratch {
     fn new() -> Self {
         Self {
-            inst_block: Vec::new(),
+            inst_block: IndexVec::new(),
             facts: Facts::new(0),
             marks: Vec::new(),
             scratch: Vec::new(),
@@ -2603,10 +2595,10 @@ pub fn run(body: &mut Body) -> bool {
     COND_SCRATCH.with(|cell| {
         let mut st = cell.borrow_mut();
         st.inst_block.clear();
-        st.inst_block.resize(body.insts.len(), u32::MAX);
+        st.inst_block.resize(body.insts.len(), NO_BLOCK);
         for &b in &body.layout {
             for &i in &body.blocks[b].insts {
-                st.inst_block[i.index()] = b.0;
+                st.inst_block[i] = b;
             }
         }
         st.facts.reset(body.values.len());
@@ -2632,8 +2624,8 @@ pub fn run(body: &mut Body) -> bool {
                     facts.flags[idx] = prev;
                 }
                 while facts.nonzero_trail.len() > nonzero {
-                    let idx = facts.nonzero_trail.pop().expect("nonzero trail");
-                    facts.nonzero[idx] = false;
+                    let value = facts.nonzero_trail.pop().expect("nonzero trail");
+                    facts.nonzero.remove(value);
                 }
                 while facts.range_trail.len() > trail {
                     let (idx, prev) = facts.range_trail.pop().expect("trail");

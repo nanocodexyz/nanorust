@@ -2,6 +2,7 @@ use crate::ast::{Ast, N};
 use crate::lex::{Tokens, lex, lex_with};
 use crate::parse::{Fragment, fragment_end, parse};
 use crate::token::{Edition, T};
+use nanorust_index::DenseBitSet;
 use nanorust_sim_core::{Canary, armed};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1104,9 +1105,12 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             let texts: Vec<&str> = (0..end)
                 .map(|at| &input.source[input.tokens.start[at] as usize..input.tokens.end[at] as usize])
                 .collect();
-            let adjacent: Vec<bool> = (0..end)
-                .map(|at| at + 1 < end && input.tokens.end[at] == input.tokens.start[at + 1])
-                .collect();
+            let mut adjacent = DenseBitSet::new_empty(end);
+            for at in 0..end {
+                if at + 1 < end && input.tokens.end[at] == input.tokens.start[at + 1] {
+                    adjacent.insert(at);
+                }
+            }
             text(&crate::builtin::string_literal(&crate::builtin::print_tokens(
                 &kinds, &texts, &adjacent,
             )))

@@ -234,7 +234,7 @@ impl Compiler {
             .map(|reloc| CodeReloc {
                 offset: reloc.offset,
                 kind: reloc.kind,
-                target: lowered.scratch.symbols[reloc.symbol.0 as usize],
+                target: lowered.scratch.symbols[reloc.symbol],
                 addend: reloc.addend,
             })
             .collect();

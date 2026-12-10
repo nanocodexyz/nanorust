@@ -659,7 +659,7 @@ impl Lower<'_> {
         {
             return Ok(Some(self.emit_cond_cmp(is_or, cc1, a1, cc2, a2)?));
         }
-        if let Some(flag) = self.flag_conds[resolved.index()].take() {
+        if let Some(flag) = self.flag_conds[resolved].take() {
             return Ok(Some(flag));
         }
         if let Some((value, test, index)) = self.recent_compare
@@ -672,10 +672,8 @@ impl Lower<'_> {
             return Ok(None);
         }
         match self.defining(cond).copied() {
-            Some(InstData::Icmp { cond: cc, args }) if std::mem::take(&mut self.deferred[resolved.index()]) => {
-                Ok(Some(self.compare(cc, args[0], args[1])?))
-            }
-            Some(InstData::Fcmp { cond: cc, args }) if std::mem::take(&mut self.deferred[resolved.index()]) => {
+            Some(InstData::Icmp { cond: cc, args }) if self.deferred.remove(resolved) => Ok(Some(self.compare(cc, args[0], args[1])?)),
+            Some(InstData::Fcmp { cond: cc, args }) if self.deferred.remove(resolved) => {
                 let FloatTest::One(test) = float_cond(cc) else {
                     unreachable!("two-condition float compares are never deferred");
                 };
@@ -706,7 +704,7 @@ impl Lower<'_> {
             if let Some(consumer) = consumer
                 && self.resolve(consumer) == result
             {
-                self.deferred[result.index()] = true;
+                self.deferred.insert(result);
                 return true;
             }
         }
@@ -730,7 +728,7 @@ impl Lower<'_> {
     }
 
     pub fn lower_inst(&mut self, inst: IrInst) -> Lowered<()> {
-        if self.absorbed[inst.index()] {
+        if self.absorbed.contains(inst) {
             return Ok(());
         }
         let data = self.body.insts[inst];
@@ -761,7 +759,7 @@ impl Lower<'_> {
                 self.capture_flag = None;
                 let cond = self.captured.take().expect("overflow lowering sets its flag with cset");
                 let value = self.resolve(self.body.inst_results(inst)[1]);
-                self.flag_conds[value.index()] = Some(cond);
+                self.flag_conds[value] = Some(cond);
                 Ok(())
             }
             InstData::Icmp { cond, args } => {
@@ -1023,9 +1021,9 @@ impl Lower<'_> {
             } => {
                 let ty = self.value_type(cond);
                 let resolved = self.resolve(cond);
-                if self.flag_conds[resolved.index()].is_none()
+                if self.flag_conds[resolved].is_none()
                     && self.use_count(cond) == 1
-                    && self.deferred[resolved.index()]
+                    && self.deferred.contains(resolved)
                     && let Some(InstData::Icmp { cond: cc, args }) = self.defining(cond).copied()
                 {
                     let cmp_ty = self.value_type(args[0]);
@@ -1058,7 +1056,7 @@ impl Lower<'_> {
                                         }
                                     });
                                     if let Some((src, bit)) = bit_src {
-                                        self.deferred[resolved.index()] = false;
+                                        self.deferred.remove(resolved);
                                         let rt = self.get_one(src)?;
                                         let taken = self.block_target(then_dest, false)?;
                                         let not_taken = self.block_target(else_dest, false)?;
@@ -1074,7 +1072,7 @@ impl Lower<'_> {
                                     }
                                 }
                                 if wide && !self.is_absorbed_value(other) {
-                                    self.deferred[resolved.index()] = false;
+                                    self.deferred.remove(resolved);
                                     let rt = self.get_one(other)?;
                                     let taken = self.block_target(then_dest, false)?;
                                     let not_taken = self.block_target(else_dest, false)?;
@@ -1118,7 +1116,7 @@ impl Lower<'_> {
                                 })
                             });
                             if let Some((src, bit)) = bit_eq {
-                                self.deferred[resolved.index()] = false;
+                                self.deferred.remove(resolved);
                                 let rt = self.get_one(src)?;
                                 let taken = self.block_target(then_dest, false)?;
                                 let not_taken = self.block_target(else_dest, false)?;
@@ -1137,7 +1135,7 @@ impl Lower<'_> {
                             && cmp_ty != Type::Ptr
                             && self.const_of(args[1]).is_some_and(|imm| imm & zero_mask == 0)
                         {
-                            self.deferred[resolved.index()] = false;
+                            self.deferred.remove(resolved);
                             let rt = self.get_one(args[0])?;
                             let taken = self.block_target(then_dest, false)?;
                             let not_taken = self.block_target(else_dest, false)?;
@@ -1155,7 +1153,7 @@ impl Lower<'_> {
                             && cmp_ty != Type::Ptr
                             && self.const_of(args[0]).is_some_and(|imm| imm & zero_mask == 0)
                         {
-                            self.deferred[resolved.index()] = false;
+                            self.deferred.remove(resolved);
                             let rt = self.get_one(args[1])?;
                             let taken = self.block_target(then_dest, false)?;
                             let not_taken = self.block_target(else_dest, false)?;
@@ -1960,7 +1958,7 @@ impl Lower<'_> {
                         );
                         return Ok(());
                     }
-                    let rhs_uses = self.use_counts[self.resolve(args[1]).index()];
+                    let rhs_uses = self.use_counts[self.resolve(args[1])];
                     if magnitude < (1 << 24) && (rhs_uses == 1 || (magnitude >= 65536 && rhs_uses <= 2)) {
                         let hi = (magnitude >> 12) as u16;
                         let lo = (magnitude & 0xfff) as u16;

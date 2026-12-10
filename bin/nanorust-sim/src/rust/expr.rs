@@ -1,4 +1,5 @@
 use super::ast::{Expr, Int, Ty};
+use nanorust_index::GrowableBitSet;
 use nanorust_sim_core::Prng;
 
 pub const ARRAY_LENGTH_MAX: u64 = 6;
@@ -75,7 +76,7 @@ enum Step {
 pub struct Gen {
     pub prng: Prng,
     pub structs: Vec<Vec<Ty>>,
-    pub packed: Vec<bool>,
+    pub packed: GrowableBitSet<usize>,
     pub enums: Vec<Vec<Variant>>,
     pub traits: Vec<Vec<Ty>>,
     pub sigs: Vec<Sig>,
@@ -115,7 +116,7 @@ impl Gen {
         Gen {
             prng,
             structs: Vec::new(),
-            packed: Vec::new(),
+            packed: GrowableBitSet::new_empty(),
             enums: Vec::new(),
             traits: Vec::new(),
             sigs: Vec::new(),
@@ -468,7 +469,7 @@ impl Gen {
                 }
             }
             Ty::Struct(index) => {
-                if writable && self.packed[*index] {
+                if writable && self.packed.contains(*index) {
                     return;
                 }
                 for (field, item) in self.structs[*index].iter().enumerate() {
@@ -518,7 +519,7 @@ impl Gen {
         for step in path {
             match (&current, step) {
                 (Ty::Struct(index), Step::Field(field)) => {
-                    crossed_packed |= self.packed[*index];
+                    crossed_packed |= self.packed.contains(*index);
                     current = self.structs[*index][field].clone();
                 }
                 (Ty::Tuple(items), Step::TupleField(field)) => current = items[field].clone(),

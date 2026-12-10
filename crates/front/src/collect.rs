@@ -346,7 +346,7 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                         .any(|c| matches!(src.kind(*c), N::TupleField | N::NamedField))
                         && !src.has_token(node, T::OpenBrace, 64);
                     if tuple_like || unit {
-                        world.def_ctor_fn[def as usize] = tuple_like;
+                        world.def_ctor_fn.set(def, tuple_like);
                         scope.push((name, def, false));
                     }
                 }
@@ -367,7 +367,7 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                         let vsym = world.syms.intern(&vname);
                         let vdef = world.add_def(DefKind::Variant, vsym, def, vnode);
                         items.def_file.insert(vdef, file);
-                        world.def_ctor_fn[vdef as usize] = tuple_like;
+                        world.def_ctor_fn.set(vdef, tuple_like);
                         let vidx = world.def_variants[def as usize].len() as u32;
                         world.def_variants[def as usize].push(vdef);
                         world.def_variant_idx.insert(vdef, vidx);
@@ -790,7 +790,7 @@ pub fn collect(
                         .any(|child| matches!(src.kind(*child), N::TupleField | N::NamedField))
                         && !src.has_token(node, T::OpenBrace, 64);
                     if tuple_like || unit {
-                        world.def_ctor_fn[def as usize] = tuple_like;
+                        world.def_ctor_fn.set(def, tuple_like);
                         add_child(world, module, name, def, false);
                     }
                 }
@@ -843,7 +843,7 @@ pub fn collect(
                         let sym = world.syms.intern(&variant_name);
                         let variant = world.add_def(DefKind::Variant, sym, def, variant_node);
                         items.def_file.insert(variant, file);
-                        world.def_ctor_fn[variant as usize] = tuple_like;
+                        world.def_ctor_fn.set(variant, tuple_like);
                         world.def_variants[def as usize].push(variant);
                     }
                 }
@@ -1867,7 +1867,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                         } else {
                             self_ty
                         };
-                        world.def_has_self[def as usize] = true;
+                        world.def_has_self.insert(def);
                         inputs.push(ty);
                     }
                     N::Param => {
@@ -2719,7 +2719,7 @@ pub fn eval_const_with_self(
             if !matches!(world.kind(def), DefKind::Struct | DefKind::Variant) {
                 return None;
             }
-            if world.kind(def) == DefKind::Struct && !world.def_ctor_fn[def as usize] {
+            if world.kind(def) == DefKind::Struct && !world.def_ctor_fn.contains(def) {
                 return None;
             }
             if world.kind(def) == DefKind::Variant {
@@ -2754,7 +2754,7 @@ pub fn eval_const_with_self(
                 return Some(val.clone());
             }
             if matches!(world.kind(def), DefKind::Variant | DefKind::Struct)
-                && !world.def_ctor_fn[def as usize]
+                && !world.def_ctor_fn.contains(def)
                 && world.def_fields[def as usize].is_empty()
             {
                 return Some(ConstVal::Struct(def, Vec::new()));
@@ -3592,7 +3592,7 @@ fn ctfe_expr(
             if world.kind(def) == DefKind::Fn {
                 return Some(CtfeCtrl::Val(eval_const_fn(world, items, def, args, depth + 1, budget)?));
             }
-            if world.kind(def) == DefKind::Variant || (world.kind(def) == DefKind::Struct && world.def_ctor_fn[def as usize]) {
+            if world.kind(def) == DefKind::Variant || (world.kind(def) == DefKind::Struct && world.def_ctor_fn.contains(def)) {
                 return Some(CtfeCtrl::Val(ConstVal::Struct(def, args)));
             }
             None

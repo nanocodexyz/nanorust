@@ -2,6 +2,7 @@ use crate::driver::{NanoModule, component, lto_threads, merge_for_lto, since_sta
 use nanorust_backend::Precompiled;
 use nanorust_fncache::RecordStore;
 use nanorust_fncache::{KeyContext, digest};
+use nanorust_index::GrowableBitSet;
 use nanorust_lto::{LtoError, LtoInput, Pack, build_pack, decode_image, encode_image, generate, prepare, summarize, write};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
@@ -206,7 +207,7 @@ pub fn fat_lto(
             embed_ir: false,
             merged_sections: false,
             shared_compiled: None,
-            shared_funcs: Vec::new(),
+            shared_funcs: GrowableBitSet::new_empty(),
         })));
     }
     let start = Instant::now();

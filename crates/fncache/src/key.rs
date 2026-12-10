@@ -1,4 +1,5 @@
 use nanorust_backend::{OptLevel, Target};
+use nanorust_index::{DenseBitSet, IndexVec};
 use nanorust_ir::{
     Block, BlockCall, Body, Callee, FuncId, InstData, Linkage, Module, ParamKind, SigId, Signature, SymbolRef, Value, ValueDef, ValueList,
     Visibility,
@@ -300,13 +301,13 @@ impl Hasher for StreamDigest {
 
 pub struct Keyer {
     refs: Vec<SymbolRef>,
-    addr_taken: Vec<bool>,
+    addr_taken: DenseBitSet<usize>,
     slots: Vec<u32>,
     stamps: Vec<u32>,
     stamp: u32,
     funcs: usize,
-    block_map: Vec<u64>,
-    val_map: Vec<u64>,
+    block_map: IndexVec<Block, u64>,
+    val_map: IndexVec<Value, u64>,
     body_stamp: u32,
     no_aliases: bool,
     cached_context: Option<KeyContext>,
@@ -323,13 +324,13 @@ impl Keyer {
     pub fn new() -> Keyer {
         Keyer {
             refs: Vec::with_capacity(32),
-            addr_taken: Vec::with_capacity(32),
+            addr_taken: DenseBitSet::new_empty(0),
             slots: Vec::new(),
             stamps: Vec::new(),
             stamp: 0,
             funcs: 0,
-            block_map: Vec::with_capacity(64),
-            val_map: Vec::with_capacity(256),
+            block_map: IndexVec::with_capacity(64),
+            val_map: IndexVec::with_capacity(256),
             body_stamp: 0,
             no_aliases: false,
             cached_context: None,
@@ -354,7 +355,7 @@ impl Keyer {
         &self.refs
     }
 
-    pub fn addr_taken(&self) -> &[bool] {
+    pub fn addr_taken(&self) -> &DenseBitSet<usize> {
         &self.addr_taken
     }
 
@@ -385,7 +386,7 @@ impl Keyer {
         self.stamps[slot] = self.stamp;
         self.slots[slot] = index;
         self.refs.push(target);
-        self.addr_taken.push(false);
+        self.addr_taken.resize(self.refs.len());
         index
     }
 
@@ -403,11 +404,11 @@ impl Keyer {
             self.stamp += 1;
         }
         self.refs.clear();
-        self.addr_taken.clear();
+        self.addr_taken.clear_to(0);
 
         if self.body_stamp == u32::MAX {
-            self.block_map.fill(0);
-            self.val_map.fill(0);
+            self.block_map.raw.fill(0);
+            self.val_map.raw.fill(0);
             self.body_stamp = 1;
         } else {
             self.body_stamp += 1;
@@ -424,19 +425,18 @@ impl Keyer {
     #[inline(always)]
     fn reference_addr_taken(&mut self, target: SymbolRef) -> u32 {
         let index = self.reference(target);
-        self.addr_taken[index as usize] = true;
+        self.addr_taken.insert(index as usize);
         index
     }
 
     #[inline(always)]
     fn canon_val(&self, body: &Body, value: Value) -> u32 {
-        let idx = value.index();
-        let resolved_idx = if self.no_aliases || !matches!(body.values[Value::new(idx)].def, ValueDef::Alias(_)) {
-            idx
+        let resolved = if self.no_aliases || !matches!(body.values[value].def, ValueDef::Alias(_)) {
+            value
         } else {
-            body.resolve(value).index()
+            body.resolve(value)
         };
-        let entry = self.val_map[resolved_idx];
+        let entry = self.val_map[resolved];
         if (entry >> 32) as u32 == self.body_stamp {
             entry as u32
         } else {
@@ -446,7 +446,7 @@ impl Keyer {
 
     #[inline(always)]
     fn canon_block(&self, block: Block) -> u32 {
-        let entry = self.block_map[block.index()];
+        let entry = self.block_map[block];
         if (entry >> 32) as u32 == self.body_stamp {
             entry as u32
         } else {
@@ -535,16 +535,15 @@ impl Keyer {
         let bstamp_hi = u64::from(self.body_stamp) << 32;
         let mut next_val = 0u32;
         for (block_ord, &block) in body.layout.iter().enumerate() {
-            let bidx = block.index();
-            self.block_map[bidx] = bstamp_hi | (block_ord as u64);
-            let data = &body.blocks[Block::new(bidx)];
+            self.block_map[block] = bstamp_hi | (block_ord as u64);
+            let data = &body.blocks[block];
             for &param in &data.params {
-                self.val_map[param.index()] = bstamp_hi | u64::from(next_val);
+                self.val_map[param] = bstamp_hi | u64::from(next_val);
                 next_val += 1;
             }
             for &inst in &data.insts {
                 for &res in body.inst_results(inst) {
-                    self.val_map[res.index()] = bstamp_hi | u64::from(next_val);
+                    self.val_map[res] = bstamp_hi | u64::from(next_val);
                     next_val += 1;
                 }
             }
@@ -861,14 +860,14 @@ impl Keyer {
         let body = self.body_hash(module, func, context);
         self.finish(
             body,
-            self.refs.iter().zip(self.addr_taken.iter()).map(|(target, taken)| match *target {
+            self.refs.iter().enumerate().map(|(index, target)| match *target {
                 SymbolRef::Func(func) => {
                     let function = module.func(func);
                     Decl::Func {
                         sig: &function.sig,
                         linkage: function.linkage,
                         visibility: function.visibility,
-                        defined: *taken && function.body.is_some(),
+                        defined: self.addr_taken.contains(index) && function.body.is_some(),
                         cold: function.cold,
                     }
                 }

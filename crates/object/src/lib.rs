@@ -4,6 +4,7 @@ pub mod read;
 pub mod sim;
 pub mod unwind;
 
+use nanorust_index::Idx;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -78,6 +79,18 @@ pub struct GroupId(pub u32);
 
 impl SectionId {
     pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Idx for SectionId {
+    #[inline]
+    fn new(index: usize) -> SectionId {
+        SectionId(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
         self.0 as usize
     }
 }

@@ -1,4 +1,5 @@
 use crate::ty::{K, Ty, Tys};
+use nanorust_index::{DenseBitSet, IndexVec};
 use nanorust_ir::{FastMap, FastSet, Signature};
 
 pub const NONE: u32 = u32::MAX;
@@ -263,12 +264,12 @@ pub struct World {
     pub def_params: Vec<u32>,
     pub def_ty: Vec<Ty>,
     pub def_node: Vec<u32>,
-    pub def_has_self: Vec<bool>,
+    pub def_has_self: DenseBitSet<u32>,
     pub def_variants: Vec<Vec<u32>>,
     pub def_variant_idx: FastMap<u32, u32>,
     pub def_fields: Vec<Vec<Field>>,
     pub def_discr: Vec<u128>,
-    pub def_ctor_fn: Vec<bool>,
+    pub def_ctor_fn: DenseBitSet<u32>,
     pub types_ns: FastMap<(u32, u32), u32>,
     pub values_ns: FastMap<(u32, u32), u32>,
     pub impl_trait: FastMap<u32, (u32, Vec<Ty>)>,
@@ -284,7 +285,7 @@ pub struct World {
     pub tls_statics: FastMap<u32, u32>,
     pub lang: FastMap<u32, u32>,
     pub layouts: Vec<std::rc::Rc<Layout>>,
-    pub layout_of: Vec<u32>,
+    pub layout_of: IndexVec<Ty, u32>,
     pub monos: FastMap<(u32, Ty), u32>,
     pub mono: Vec<Mono>,
     pub prelude: Vec<u32>,
@@ -329,11 +330,11 @@ impl World {
         self.def_params.push(0);
         self.def_ty.push(Ty::NONE);
         self.def_node.push(node);
-        self.def_has_self.push(false);
+        self.def_has_self.resize(self.def_has_self.domain_size() + 1);
         self.def_variants.push(Vec::new());
         self.def_fields.push(Vec::new());
         self.def_discr.push(0);
-        self.def_ctor_fn.push(false);
+        self.def_ctor_fn.resize(self.def_ctor_fn.domain_size() + 1);
         id
     }
 
@@ -401,17 +402,13 @@ impl World {
 
     #[inline]
     pub fn layout_id(&self, ty: Ty) -> Option<u32> {
-        let id = *self.layout_of.get(ty.0 as usize)?;
+        let id = *self.layout_of.get(ty)?;
         if id == NONE { None } else { Some(id) }
     }
 
     #[inline]
     pub fn set_layout_id(&mut self, ty: Ty, id: u32) {
-        let idx = ty.0 as usize;
-        if idx >= self.layout_of.len() {
-            self.layout_of.resize(idx + 1, NONE);
-        }
-        self.layout_of[idx] = id;
+        *self.layout_of.ensure_contains_elem(ty, || NONE) = id;
     }
 
     pub fn add_mono(&mut self, def: u32, args: Ty, mono: Mono) -> u32 {
@@ -484,9 +481,9 @@ impl World {
     pub fn extract_delta(&self, base_tys: u32, base_defs: u32, base_dyns: u32) -> WorkerWorldDelta {
         let bt = base_tys as usize;
         let base_args = self.tys.args_start[bt] as usize;
-        let kind = self.tys.kind[bt..].to_vec();
-        let a = self.tys.a[bt..].to_vec();
-        let b = self.tys.b[bt..].to_vec();
+        let kind = self.tys.kind.raw[bt..].to_vec();
+        let a = self.tys.a.raw[bt..].to_vec();
+        let b = self.tys.b.raw[bt..].to_vec();
         let args_start: Vec<u32> = self.tys.args_start[bt..].iter().map(|&s| s - base_args as u32).collect();
         let args = self.tys.args[base_args..].to_vec();
         let mut new_def_hashes: FastMap<u32, u128> = FastMap::default();
@@ -609,9 +606,9 @@ pub struct WorldSnapshot {
     pub base_tys: u32,
     pub base_defs: u32,
     pub base_dyns: u32,
-    tys_kind: Vec<K>,
-    tys_a: Vec<u32>,
-    tys_b: Vec<u32>,
+    tys_kind: IndexVec<Ty, K>,
+    tys_a: IndexVec<Ty, u32>,
+    tys_b: IndexVec<Ty, u32>,
     tys_args_start: Vec<u32>,
     tys_args: Vec<Ty>,
     tys_opaque_defs: FastSet<u32>,
@@ -622,12 +619,12 @@ pub struct WorldSnapshot {
     def_params: Vec<u32>,
     def_ty: Vec<Ty>,
     def_node: Vec<u32>,
-    def_has_self: Vec<bool>,
+    def_has_self: DenseBitSet<u32>,
     def_variants: Vec<Vec<u32>>,
     def_variant_idx: FastMap<u32, u32>,
     def_fields: Vec<Vec<Field>>,
     def_discr: Vec<u128>,
-    def_ctor_fn: Vec<bool>,
+    def_ctor_fn: DenseBitSet<u32>,
     types_ns: FastMap<(u32, u32), u32>,
     values_ns: FastMap<(u32, u32), u32>,
     impl_trait: FastMap<u32, (u32, Vec<Ty>)>,
@@ -643,7 +640,7 @@ pub struct WorldSnapshot {
     tls_statics: FastMap<u32, u32>,
     lang: FastMap<u32, u32>,
     layouts: Vec<Layout>,
-    layout_of: Vec<u32>,
+    layout_of: IndexVec<Ty, u32>,
     monos: FastMap<(u32, Ty), u32>,
     mono: Vec<Mono>,
     prelude: Vec<u32>,
@@ -671,7 +668,7 @@ pub struct WorldSnapshot {
     ext_def_src: FastMap<u32, (u16, u32)>,
     ext_ty_memo: FastMap<(u16, u32), Ty>,
     ext_adt_loaded: FastMap<u32, bool>,
-    ext_drop_memo: Vec<u8>,
+    ext_drop_memo: IndexVec<Ty, u8>,
     ext_prelude: FastMap<(u32, bool), u32>,
     ext_local_rec: Option<u16>,
     ext_local_shards: FastSet<u16>,
@@ -780,11 +777,12 @@ impl WorldSnapshot {
         let mut tys = Tys::default();
         tys.opaque_defs = self.tys_opaque_defs.clone();
         let start = Tys::REGION.0 as usize + 1;
-        for idx in start..self.tys_kind.len() {
+        for ty in self.tys_kind.indices().skip(start) {
+            let idx = ty.0 as usize;
             let s0 = self.tys_args_start[idx] as usize;
             let s1 = self.tys_args_start[idx + 1] as usize;
-            let interned = tys.intern(self.tys_kind[idx], self.tys_a[idx], self.tys_b[idx], &self.tys_args[s0..s1]);
-            debug_assert_eq!(interned.0 as usize, idx);
+            let interned = tys.intern(self.tys_kind[ty], self.tys_a[ty], self.tys_b[ty], &self.tys_args[s0..s1]);
+            debug_assert_eq!(interned, ty);
         }
         let mut world = World {
             tys,

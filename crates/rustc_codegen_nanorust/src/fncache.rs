@@ -3,6 +3,7 @@ use nanorust_fncache::{
     CHUNK_FUNCTIONS, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, SALT_BYTES, Stats, StreamDigest, decode, encode,
     encode_fnids, link_id,
 };
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{Callee, DataId, DataInit, FuncId, InlineHint, InstData, Linkage, Module, SymbolRef, Visibility};
 use rustc_data_structures::fx::FxHashMap;
 use std::collections::{BTreeMap, VecDeque};
@@ -786,13 +787,13 @@ pub fn compile_owned_with_mono(
         }
         map
     };
-    let miss_keys: Vec<Option<Key>> = if mono_misses.is_empty() || store.null {
-        Vec::new()
+    let miss_keys: IndexVec<FuncId, Option<Key>> = if mono_misses.is_empty() || store.null {
+        IndexVec::new()
     } else {
-        let mut map = vec![None; count];
+        let mut map = IndexVec::from_elem_n(None, count);
         for (id, key) in mono_misses {
             if id.index() < count {
-                map[id.index()] = Some(key);
+                map[id] = Some(key);
             }
         }
         map
@@ -831,11 +832,7 @@ pub fn compile_owned_with_mono(
             let key = keyer.key(module, func, &context);
             let pentry = preopt_pending.get(index).and_then(Option::as_ref);
             let allow_mono = opt != OptLevel::Speed || pentry.is_some_and(|(_, _, eligible)| *eligible);
-            let mkey = if allow_mono {
-                miss_keys.get(index).copied().flatten()
-            } else {
-                None
-            };
+            let mkey = if allow_mono { miss_keys.get(func).copied().flatten() } else { None };
             if with_ids {
                 ids.push(FnId {
                     func: index,
@@ -963,11 +960,7 @@ pub fn compile_owned_with_mono(
                                 let key = keyer.key(shared_module, func, &context);
                                 let pentry = preopt_pending.get(index).and_then(Option::as_ref);
                                 let allow_mono = opt != OptLevel::Speed || pentry.is_some_and(|(_, _, eligible)| *eligible);
-                                let mkey = if allow_mono {
-                                    miss_keys.get(index).copied().flatten()
-                                } else {
-                                    None
-                                };
+                                let mkey = if allow_mono { miss_keys.get(func).copied().flatten() } else { None };
                                 let fnid = with_ids.then(|| FnId {
                                     func: index,
                                     code: key,
@@ -1190,8 +1183,8 @@ pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monop
         }
     }
     let mut pinned = Vec::new();
-    let mut seen = vec![false; count];
-    let mut visited_data = vec![false; data_count];
+    let mut seen = DenseBitSet::new_empty(count);
+    let mut visited_data = DenseBitSet::new_empty(data_count);
     let mut queue: VecDeque<SymbolRef> = VecDeque::new();
     for hit in hits {
         if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
@@ -1207,15 +1200,14 @@ pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monop
         match sym {
             SymbolRef::Func(g) => {
                 let gi = g.index();
-                if gi < count && !seen[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
-                    seen[gi] = true;
+                if gi < count && !seen.contains(g) && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
+                    seen.insert(g);
                     pinned.push(gi);
                 }
             }
             SymbolRef::Data(d) => {
                 let di = d.index();
-                if di < data_count && !visited_data[di] {
-                    visited_data[di] = true;
+                if di < data_count && visited_data.insert(d) {
                     match &module.datas[di].init {
                         Some(DataInit::Bytes { relocs, .. }) => {
                             for reloc in relocs {
@@ -1308,7 +1300,7 @@ fn hash_preopt_symbol_ref(
     digest.u32(ridx);
     match sym {
         SymbolRef::Func(g) => {
-            let gfn = &module.funcs[g.index()];
+            let gfn = module.func(g);
             digest.u8(1);
             digest.u8(linkage_tag(gfn.linkage));
             digest.u8(visibility_tag(gfn.visibility));
@@ -1327,7 +1319,7 @@ fn hash_preopt_symbol_ref(
             }
         }
         SymbolRef::Data(d) => {
-            let data = &module.datas[d.index()];
+            let data = module.data(d);
             digest.u8(2);
             digest.u8(linkage_tag(data.linkage));
             digest.u8(visibility_tag(data.visibility));
@@ -1366,15 +1358,15 @@ pub fn preopt_prepare(
     }
     let count = module.funcs.len();
     let data_count = module.datas.len();
-    let mut pre_pinned_flag = vec![false; count];
+    let mut pre_pinned_flag = DenseBitSet::new_empty(count);
     for &idx in pre_pinned {
         if idx < count {
-            pre_pinned_flag[idx] = true;
+            pre_pinned_flag.insert(idx);
         }
     }
-    let mut direct_callers = vec![0u32; count];
-    let mut address_taken = vec![false; count];
-    let mut data_referenced = vec![false; count];
+    let mut direct_callers = IndexVec::from_elem_n(0u32, count);
+    let mut address_taken = DenseBitSet::new_empty(count);
+    let mut data_referenced = DenseBitSet::new_empty(count);
     let mut data_hashes: Vec<Option<Key>> = vec![None; data_count];
     let mut resume_present = false;
     for (di, data) in module.datas.iter().enumerate() {
@@ -1386,8 +1378,8 @@ pub fn preopt_prepare(
                 if let SymbolRef::Func(f) = r.target {
                     let fi = f.index();
                     if fi < count {
-                        address_taken[fi] = true;
-                        data_referenced[fi] = true;
+                        address_taken.insert(f);
+                        data_referenced.insert(fi);
                     }
                 }
             }
@@ -1415,10 +1407,10 @@ pub fn preopt_prepare(
                         callee: Callee::Direct(callee),
                         ..
                     } => {
-                        direct_callers[callee.index()] = direct_callers[callee.index()].saturating_add(1);
+                        direct_callers[callee] = direct_callers[callee].saturating_add(1);
                     }
                     InstData::FuncAddr { func } => {
-                        address_taken[func.index()] = true;
+                        address_taken.insert(func);
                     }
                     _ => {}
                 }
@@ -1433,7 +1425,9 @@ pub fn preopt_prepare(
         if body.blocks.is_empty() || function.linkage == Linkage::Import {
             continue;
         }
-        if pre_pinned_flag[index] || (function.linkage == Linkage::Local && !(data_referenced[index] && direct_callers[index] == 0)) {
+        if pre_pinned_flag.contains(index)
+            || (function.linkage == Linkage::Local && !(data_referenced.contains(index) && direct_callers[FuncId::new(index)] == 0))
+        {
             continue;
         }
         candidates.push(index);
@@ -1492,8 +1486,8 @@ pub fn preopt_prepare(
     let shared_module: &Module = module;
     let func_keys_ref: &[Option<(Key, Vec<SymbolRef>)>] = &func_keys;
     let data_hashes_ref: &[Option<Key>] = &data_hashes;
-    let direct_callers_ref: &[u32] = &direct_callers;
-    let address_taken_ref: &[bool] = &address_taken;
+    let direct_callers_ref: &IndexSlice<FuncId, u32> = &direct_callers;
+    let address_taken_ref = &address_taken;
     let candidates_ref: &[usize] = &candidates;
     let mut hit_parts: Vec<Vec<crate::monoprelower::MonoHit>> = Vec::with_capacity(worker_count);
     let mut pending_parts: Vec<Vec<PreoptPending>> = Vec::with_capacity(worker_count);
@@ -1555,8 +1549,10 @@ pub fn preopt_prepare(
                                     digest.u8(u8::from(ffn.cold));
                                     digest.u8(linkage_tag(ffn.linkage));
                                     digest.u8(visibility_tag(ffn.visibility));
-                                    let single_local =
-                                        f != root && ffn.linkage == Linkage::Local && direct_callers_ref[fi] == 1 && !address_taken_ref[fi];
+                                    let single_local = f != root
+                                        && ffn.linkage == Linkage::Local
+                                        && direct_callers_ref[f] == 1
+                                        && !address_taken_ref.contains(f);
                                     digest.u8(u8::from(single_local));
                                     digest.u8(nanorust_opt::preopt_name_flags(&ffn.name));
                                     digest.u32(frefs.len() as u32);
@@ -1705,27 +1701,27 @@ pub fn preopt_prepare(
             eligible: eligible_total,
         };
     }
-    let mut needs_body = vec![false; count];
+    let mut needs_body = DenseBitSet::new_empty(count);
     let mut needs_queue: VecDeque<usize> = VecDeque::new();
-    let mut visited_needs_data = vec![false; data_count];
+    let mut visited_needs_data = DenseBitSet::new_empty(data_count);
     let mut needs_data_queue: VecDeque<usize> = VecDeque::new();
     for (idx, function) in module.funcs.iter().enumerate() {
         if function.body.is_none() || function.linkage == Linkage::Import {
             continue;
         }
-        let is_live_root = pre_pinned_flag[idx]
+        let is_live_root = pre_pinned_flag.contains(idx)
             || if function.linkage == Linkage::Local {
-                data_referenced[idx] && raw_hits[idx].is_none()
+                data_referenced.contains(idx) && raw_hits[idx].is_none()
             } else {
                 raw_hits[idx].is_none()
             };
         if is_live_root {
-            needs_body[idx] = true;
+            needs_body.insert(idx);
             needs_queue.push_back(idx);
         }
     }
-    let mut hit_traced = vec![false; count];
-    let mut visited_hit_data = vec![false; data_count];
+    let mut hit_traced = DenseBitSet::new_empty(count);
+    let mut visited_hit_data = DenseBitSet::new_empty(data_count);
     let mut hit_sym_queue: VecDeque<SymbolRef> = VecDeque::new();
     loop {
         while !needs_queue.is_empty() || !needs_data_queue.is_empty() {
@@ -1735,15 +1731,13 @@ pub fn preopt_prepare(
                         match sym {
                             SymbolRef::Func(v) => {
                                 let vi = v.index();
-                                if vi < count && module.funcs[vi].body.is_some() && !needs_body[vi] {
-                                    needs_body[vi] = true;
+                                if vi < count && module.funcs[vi].body.is_some() && needs_body.insert(vi) {
                                     needs_queue.push_back(vi);
                                 }
                             }
                             SymbolRef::Data(d) => {
                                 let di = d.index();
-                                if di < data_count && !visited_needs_data[di] {
-                                    visited_needs_data[di] = true;
+                                if di < data_count && visited_needs_data.insert(di) {
                                     needs_data_queue.push_back(di);
                                 }
                             }
@@ -1758,15 +1752,13 @@ pub fn preopt_prepare(
                             match reloc.target {
                                 SymbolRef::Func(v) => {
                                     let vi = v.index();
-                                    if vi < count && module.funcs[vi].body.is_some() && !needs_body[vi] {
-                                        needs_body[vi] = true;
+                                    if vi < count && module.funcs[vi].body.is_some() && needs_body.insert(vi) {
                                         needs_queue.push_back(vi);
                                     }
                                 }
                                 SymbolRef::Data(d) => {
                                     let ndi = d.index();
-                                    if ndi < data_count && !visited_needs_data[ndi] {
-                                        visited_needs_data[ndi] = true;
+                                    if ndi < data_count && visited_needs_data.insert(ndi) {
                                         needs_data_queue.push_back(ndi);
                                     }
                                 }
@@ -1775,8 +1767,7 @@ pub fn preopt_prepare(
                     }
                     Some(DataInit::Alias(d)) => {
                         let ndi = d.index();
-                        if ndi < data_count && !visited_needs_data[ndi] {
-                            visited_needs_data[ndi] = true;
+                        if ndi < data_count && visited_needs_data.insert(ndi) {
                             needs_data_queue.push_back(ndi);
                         }
                     }
@@ -1785,17 +1776,17 @@ pub fn preopt_prepare(
             }
         }
         let mut grew = false;
-        for idx in 0..count {
-            if raw_hits[idx].is_some() && !needs_body[idx] && !hit_traced[idx] {
-                hit_traced[idx] = true;
-                if let Some(hit) = &raw_hits[idx] {
-                    if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+        for (idx, raw_hit) in raw_hits.iter().enumerate() {
+            if let Some(hit) = raw_hit
+                && !needs_body.contains(idx)
+                && hit_traced.insert(idx)
+            {
+                if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+                    hit_sym_queue.push_back(sym);
+                }
+                for reloc in &hit.code.relocs {
+                    if let CodeTarget::Symbol(sym) = reloc.target {
                         hit_sym_queue.push_back(sym);
-                    }
-                    for reloc in &hit.code.relocs {
-                        if let CodeTarget::Symbol(sym) = reloc.target {
-                            hit_sym_queue.push_back(sym);
-                        }
                     }
                 }
             }
@@ -1804,16 +1795,15 @@ pub fn preopt_prepare(
             match sym {
                 SymbolRef::Func(g) => {
                     let gi = g.index();
-                    if gi < count && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() && !needs_body[gi] {
-                        needs_body[gi] = true;
+                    if gi < count && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() && needs_body.insert(gi)
+                    {
                         needs_queue.push_back(gi);
                         grew = true;
                     }
                 }
                 SymbolRef::Data(d) => {
                     let di = d.index();
-                    if di < data_count && !visited_hit_data[di] {
-                        visited_hit_data[di] = true;
+                    if di < data_count && visited_hit_data.insert(di) {
                         match &module.datas[di].init {
                             Some(DataInit::Bytes { relocs, .. }) => {
                                 for reloc in relocs {
@@ -1833,20 +1823,17 @@ pub fn preopt_prepare(
             break;
         }
     }
-    let mut stripped = vec![false; count];
-    for idx in 0..count {
-        if raw_hits[idx].is_some() && !needs_body[idx] {
-            stripped[idx] = true;
+    let mut stripped = DenseBitSet::new_empty(count);
+    for (idx, raw_hit) in raw_hits.iter().enumerate() {
+        if raw_hit.is_some() && !needs_body.contains(idx) {
+            stripped.insert(idx);
         }
     }
     let mut pinned_locals: Vec<usize> = Vec::new();
     let mut pinned_flag = pre_pinned_flag;
-    let mut visited_data = vec![false; data_count];
+    let mut visited_data = DenseBitSet::new_empty(data_count);
     let mut pin_queue: VecDeque<SymbolRef> = VecDeque::new();
-    for idx in 0..count {
-        if !stripped[idx] {
-            continue;
-        }
+    for idx in stripped.iter() {
         if let Some(hit) = &raw_hits[idx] {
             if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
                 pin_queue.push_back(sym);
@@ -1862,16 +1849,16 @@ pub fn preopt_prepare(
         match sym {
             SymbolRef::Func(g) => {
                 let gi = g.index();
-                if gi < count && !pinned_flag[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
-                    pinned_flag[gi] = true;
+                if gi < count && !pinned_flag.contains(gi) && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some()
+                {
+                    pinned_flag.insert(gi);
                     pinned_locals.push(gi);
                     module.funcs[gi].linkage = Linkage::Export;
                 }
             }
             SymbolRef::Data(d) => {
                 let di = d.index();
-                if di < data_count && !visited_data[di] {
-                    visited_data[di] = true;
+                if di < data_count && visited_data.insert(di) {
                     match &module.datas[di].init {
                         Some(DataInit::Bytes { relocs, .. }) => {
                             for reloc in relocs {
@@ -1887,22 +1874,19 @@ pub fn preopt_prepare(
             }
         }
     }
-    for (idx, is_stripped) in stripped.iter().enumerate() {
-        if !*is_stripped {
-            continue;
-        }
+    for idx in stripped.iter() {
         if let Some((_, frefs)) = &func_keys[idx] {
             for &sym in frefs {
                 if let SymbolRef::Func(g) = sym {
                     let gi = g.index();
                     if gi < count
-                        && needs_body[gi]
-                        && direct_callers[gi] >= 2
-                        && !pinned_flag[gi]
+                        && needs_body.contains(gi)
+                        && direct_callers[g] >= 2
+                        && !pinned_flag.contains(gi)
                         && module.funcs[gi].linkage == Linkage::Local
                         && module.funcs[gi].body.is_some()
                     {
-                        pinned_flag[gi] = true;
+                        pinned_flag.insert(gi);
                         pinned_locals.push(gi);
                         module.funcs[gi].linkage = Linkage::Export;
                     }
@@ -1912,12 +1896,10 @@ pub fn preopt_prepare(
     }
     pinned_locals.sort_unstable();
     let mut hits: Vec<crate::monoprelower::MonoHit> = Vec::with_capacity(raw_hit_count);
-    for idx in 0..count {
-        if stripped[idx] {
-            module.funcs[idx].body = None;
-            if let Some(hit) = raw_hits[idx].take() {
-                hits.push(hit);
-            }
+    for idx in stripped.iter() {
+        module.funcs[idx].body = None;
+        if let Some(hit) = raw_hits[idx].take() {
+            hits.push(hit);
         }
     }
     PreoptPlan {
@@ -1985,13 +1967,13 @@ pub fn generate_with_preopt(
         }
         map
     };
-    let miss_keys: Vec<Option<Key>> = if mono_misses.is_empty() || store.null {
-        Vec::new()
+    let miss_keys: IndexVec<FuncId, Option<Key>> = if mono_misses.is_empty() || store.null {
+        IndexVec::new()
     } else {
-        let mut map = vec![None; count];
+        let mut map = IndexVec::from_elem_n(None, count);
         for (id, key) in mono_misses {
             if id.index() < count {
-                map[id.index()] = Some(key);
+                map[id] = Some(key);
             }
         }
         map
@@ -2022,7 +2004,7 @@ pub fn generate_with_preopt(
             let key = keyer.key(module, func, &context);
             let pentry = preopt_pending.get(index).and_then(Option::as_ref);
             let mkey = if pentry.is_some_and(|(_, _, eligible)| *eligible) {
-                miss_keys.get(index).copied().flatten()
+                miss_keys.get(func).copied().flatten()
             } else {
                 None
             };
@@ -2175,7 +2157,7 @@ pub fn generate_with_preopt(
                                 let key = keyer.key(module, func, &context);
                                 let pentry = preopt_pending.get(index).and_then(Option::as_ref);
                                 let mkey = if pentry.is_some_and(|(_, _, eligible)| *eligible) {
-                                    miss_keys.get(index).copied().flatten()
+                                    miss_keys.get(func).copied().flatten()
                                 } else {
                                     None
                                 };

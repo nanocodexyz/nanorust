@@ -1,6 +1,7 @@
-use crate::cfg::Cfg;
+use crate::cfg::{Cfg, NO_BLOCK};
 use crate::util::{def_data, iconst_of, set_call};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, InstData, IntCC, Lanes, MemFlags, Type, Value, ValueDef};
+use nanorust_index::{IndexSlice, IndexVec};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, IntCC, Lanes, MemFlags, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
 pub const VECTOR_BYTES: u32 = 16;
@@ -22,10 +23,10 @@ struct Fill {
 
 pub fn run(body: &mut Body) -> bool {
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut inst_block = vec![u32::MAX; body.insts.len()];
+    let mut inst_block = IndexVec::from_elem_n(NO_BLOCK, body.insts.len());
     for &block in &cfg.rpo {
         for &inst in &body.blocks[block].insts {
-            inst_block[inst.index()] = block.0;
+            inst_block[inst] = block;
         }
     }
     let mut fills: Vec<Fill> = Vec::new();
@@ -43,29 +44,29 @@ pub fn run(body: &mut Body) -> bool {
     !fills.is_empty()
 }
 
-fn outside(cfg_blocks: &[Block], body: &Body, inst_block: &[u32], value: Value) -> bool {
+fn outside(cfg_blocks: &[Block], body: &Body, inst_block: &IndexSlice<Inst, Block>, value: Value) -> bool {
     let block = match body.values[value].def {
         ValueDef::Param(block, _) => block,
         ValueDef::Result(inst, _) => {
-            let b = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
-            if b == u32::MAX {
+            let b = inst_block.get(inst).copied().unwrap_or(NO_BLOCK);
+            if b == NO_BLOCK {
                 return false;
             }
-            Block(b)
+            b
         }
         _ => return false,
     };
     !cfg_blocks.contains(&block)
 }
 
-fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fill> {
+fn find(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, header: Block) -> Option<Fill> {
     let preds = cfg.preds(header);
     if preds.len() != 2 || body.blocks[header].params.len() != 1 || body.blocks[header].catch {
         return None;
     }
     let latch = *preds.iter().find(|pred| cfg.dominates(header, **pred))?;
     let pre = *preds.iter().find(|pred| **pred != latch)?;
-    if latch == header || cfg.preds(latch) != [header] || cfg.edges_in[header.index()] != 2 {
+    if latch == header || cfg.preds(latch) != [header] || cfg.edges_in[header] != 2 {
         return None;
     }
     let iv = body.blocks[header].params[0];
@@ -210,12 +211,12 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fil
     })
 }
 
-fn find_single(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fill> {
+fn find_single(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, header: Block) -> Option<Fill> {
     let preds = cfg.preds(header);
     if preds.len() != 2 || body.blocks[header].params.len() != 1 || body.blocks[header].catch {
         return None;
     }
-    if !preds.contains(&header) || cfg.edges_in[header.index()] != 2 {
+    if !preds.contains(&header) || cfg.edges_in[header] != 2 {
         return None;
     }
     let pre = *preds.iter().find(|&&pred| pred != header)?;

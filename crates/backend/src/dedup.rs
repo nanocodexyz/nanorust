@@ -1,3 +1,4 @@
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     Block, BlockCall, Body, Callee, DataId, DataInit, FuncId, Function, InlineHint, InstData, Linkage, Module, ParamKind, Signature,
     SymbolRef, Value, ValueDef, ValueList,
@@ -205,10 +206,10 @@ impl PreOptDedupPlan {
 }
 
 struct CanonScratch {
-    block_map: Vec<u64>,
-    val_map: Vec<u64>,
+    block_map: IndexVec<Block, u64>,
+    val_map: IndexVec<Value, u64>,
     stamp: u32,
-    data_addr_safe: Vec<u8>,
+    data_addr_safe: IndexVec<Value, u8>,
     sym_slots: Vec<u32>,
     sym_stamps: Vec<u32>,
     sym_stamp: u32,
@@ -218,10 +219,10 @@ struct CanonScratch {
 impl CanonScratch {
     fn new() -> CanonScratch {
         CanonScratch {
-            block_map: Vec::new(),
-            val_map: Vec::new(),
+            block_map: IndexVec::new(),
+            val_map: IndexVec::new(),
             stamp: 0,
-            data_addr_safe: Vec::new(),
+            data_addr_safe: IndexVec::new(),
             sym_slots: Vec::new(),
             sym_stamps: Vec::new(),
             sym_stamp: 0,
@@ -231,8 +232,8 @@ impl CanonScratch {
 
     fn prepare(&mut self, body: &Body, n_funcs: usize, n_datas: usize) -> bool {
         if self.stamp == u32::MAX {
-            self.block_map.fill(0);
-            self.val_map.fill(0);
+            self.block_map.raw.fill(0);
+            self.val_map.raw.fill(0);
             self.stamp = 1;
         } else {
             self.stamp += 1;
@@ -246,16 +247,15 @@ impl CanonScratch {
         let hi = u64::from(self.stamp) << 32;
         let mut next_val = 0u32;
         for (ord, &block) in body.layout.iter().enumerate() {
-            let bidx = block.index();
-            self.block_map[bidx] = hi | (ord as u64);
-            let data = &body.blocks[Block::new(bidx)];
+            self.block_map[block] = hi | (ord as u64);
+            let data = &body.blocks[block];
             for &p in &data.params {
-                self.val_map[p.index()] = hi | u64::from(next_val);
+                self.val_map[p] = hi | u64::from(next_val);
                 next_val += 1;
             }
             for &inst in &data.insts {
                 for &r in body.inst_results(inst) {
-                    self.val_map[r.index()] = hi | u64::from(next_val);
+                    self.val_map[r] = hi | u64::from(next_val);
                     next_val += 1;
                 }
             }
@@ -283,7 +283,7 @@ impl CanonScratch {
                     InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } | InstData::Return { .. } => {}
                     InstData::Store { args, .. } => {
                         let addr = resolve_val(body, args[1], no_aliases);
-                        self.data_addr_safe[addr.index()] = 0;
+                        self.data_addr_safe[addr] = 0;
                     }
                     other => {
                         mark_unsafe_uses(body, other, no_aliases, &mut self.data_addr_safe);
@@ -296,8 +296,7 @@ impl CanonScratch {
 
     #[inline(always)]
     fn canon_val(&self, body: &Body, v: Value, no_aliases: bool) -> u32 {
-        let idx = resolve_val(body, v, no_aliases).index();
-        let entry = self.val_map[idx];
+        let entry = self.val_map[resolve_val(body, v, no_aliases)];
         if (entry >> 32) as u32 == self.stamp {
             entry as u32
         } else {
@@ -307,7 +306,7 @@ impl CanonScratch {
 
     #[inline(always)]
     fn canon_block(&self, b: Block) -> u32 {
-        let entry = self.block_map[b.index()];
+        let entry = self.block_map[b];
         if (entry >> 32) as u32 == self.stamp {
             entry as u32
         } else {
@@ -341,10 +340,9 @@ fn resolve_val(body: &Body, value: Value, no_aliases: bool) -> Value {
     }
 }
 
-fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut [u8]) {
+fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut IndexSlice<Value, u8>) {
     let mut mark = |v: Value| {
-        let idx = resolve_val(body, v, no_aliases).index();
-        safe[idx] = 0;
+        safe[resolve_val(body, v, no_aliases)] = 0;
     };
     match inst {
         InstData::Iconst { .. }
@@ -442,11 +440,11 @@ fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut [u
 struct ModuleScan {
     direct_calls: Vec<u32>,
     self_calls: Vec<u32>,
-    code_addr_taken: Vec<bool>,
-    data_addr_taken: Vec<bool>,
-    devirt_reachable: Vec<bool>,
-    calls_defined: Vec<bool>,
-    refs_local_defined: Vec<bool>,
+    code_addr_taken: DenseBitSet<usize>,
+    data_addr_taken: DenseBitSet<usize>,
+    devirt_reachable: DenseBitSet<usize>,
+    calls_defined: DenseBitSet<usize>,
+    refs_local_defined: DenseBitSet<usize>,
     ext_func_refs: Vec<u32>,
     data_refs: Vec<u32>,
 }
@@ -456,14 +454,14 @@ fn scan_module(module: &Module) -> ModuleScan {
     let n_datas = module.datas.len();
     let mut direct_calls = vec![0u32; n_funcs];
     let mut self_calls = vec![0u32; n_funcs];
-    let mut code_addr_taken = vec![false; n_funcs];
-    let mut data_addr_taken = vec![false; n_funcs];
-    let mut devirt_reachable = vec![false; n_funcs];
-    let mut calls_defined = vec![false; n_funcs];
-    let mut refs_local_defined = vec![false; n_funcs];
+    let mut code_addr_taken = DenseBitSet::new_empty(n_funcs);
+    let mut data_addr_taken = DenseBitSet::new_empty(n_funcs);
+    let mut devirt_reachable = DenseBitSet::new_empty(n_funcs);
+    let mut calls_defined = DenseBitSet::new_empty(n_funcs);
+    let mut refs_local_defined = DenseBitSet::new_empty(n_funcs);
     let mut ext_func_refs = vec![0u32; n_funcs];
     let mut data_refs = vec![0u32; n_datas];
-    let mut data_used_in_code = vec![false; n_datas];
+    let mut data_used_in_code = DenseBitSet::new_empty(n_datas);
     let mut seen_ext_stamp = vec![0u32; n_funcs];
     let mut seen_data_stamp = vec![0u32; n_datas];
 
@@ -492,9 +490,9 @@ fn scan_module(module: &Module) -> ModuleScan {
                         if t == fidx {
                             self_calls[fidx] = self_calls[fidx].saturating_add(1);
                         } else if module.funcs[t].body.is_some() {
-                            calls_defined[fidx] = true;
+                            calls_defined.insert(fidx);
                             if module.funcs[t].linkage == Linkage::Local {
-                                refs_local_defined[fidx] = true;
+                                refs_local_defined.insert(fidx);
                             }
                         } else if seen_ext_stamp[t] != stamp {
                             seen_ext_stamp[t] = stamp;
@@ -503,11 +501,11 @@ fn scan_module(module: &Module) -> ModuleScan {
                     }
                     InstData::FuncAddr { func: target } => {
                         let t = target.index();
-                        code_addr_taken[t] = true;
+                        code_addr_taken.insert(t);
                         if t != fidx {
                             if module.funcs[t].body.is_some() {
                                 if module.funcs[t].linkage == Linkage::Local {
-                                    refs_local_defined[fidx] = true;
+                                    refs_local_defined.insert(fidx);
                                 }
                             } else if seen_ext_stamp[t] != stamp {
                                 seen_ext_stamp[t] = stamp;
@@ -517,7 +515,7 @@ fn scan_module(module: &Module) -> ModuleScan {
                     }
                     InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
                         let d = data.index();
-                        data_used_in_code[d] = true;
+                        data_used_in_code.insert(d);
                         if seen_data_stamp[d] != stamp {
                             seen_data_stamp[d] = stamp;
                             data_refs[d] = data_refs[d].saturating_add(1);
@@ -530,19 +528,19 @@ fn scan_module(module: &Module) -> ModuleScan {
     }
 
     for (didx, data) in module.datas.iter().enumerate() {
-        if matches!(data.init, Some(DataInit::Alias(_))) && data_used_in_code[didx] {
+        if matches!(data.init, Some(DataInit::Alias(_))) && data_used_in_code.contains(didx) {
             let target = module.resolve_data_alias(nanorust_ir::DataId::new(didx));
-            data_used_in_code[target.index()] = true;
+            data_used_in_code.insert(target.index());
         }
     }
     for (didx, data) in module.datas.iter().enumerate() {
         if let Some(DataInit::Bytes { relocs, .. }) = data.init.as_ref() {
-            let in_code = data_used_in_code[didx];
+            let in_code = data_used_in_code.contains(didx);
             for reloc in relocs {
                 if let SymbolRef::Func(f) = reloc.target {
-                    data_addr_taken[f.index()] = true;
+                    data_addr_taken.insert(f.index());
                     if in_code {
-                        devirt_reachable[f.index()] = true;
+                        devirt_reachable.insert(f.index());
                     }
                 }
             }
@@ -574,7 +572,7 @@ enum SymKind {
 fn classify_func_sym(module: &Module, scan: &ModuleScan, owner: usize, target: FuncId, scratch: &mut CanonScratch) -> SymKind {
     let t = target.index();
     if t == owner {
-        if !scan.calls_defined[owner] || scan.direct_calls[owner] == scan.self_calls[owner] {
+        if !scan.calls_defined.contains(owner) || scan.direct_calls[owner] == scan.self_calls[owner] {
             return SymKind::SelfFunc;
         }
         return SymKind::ExactFunc(target);
@@ -582,7 +580,7 @@ fn classify_func_sym(module: &Module, scan: &ModuleScan, owner: usize, target: F
     if module.funcs[t].body.is_some() {
         return SymKind::ExactFunc(target);
     }
-    if !scan.calls_defined[owner] || scan.ext_func_refs[t] == 1 {
+    if !scan.calls_defined.contains(owner) || scan.ext_func_refs[t] == 1 {
         let slot = scratch.sym_slot(SymbolRef::Func(target), module.funcs.len());
         SymKind::RemapExtFunc(slot)
     } else {
@@ -600,8 +598,8 @@ fn classify_data_sym(
 ) -> SymKind {
     let d = data.index();
     let dd = &module.datas[d];
-    let remap_ok = (dd.init.is_none() || dd.mutable || (addr_only && !scan.calls_defined[owner]))
-        && (!scan.calls_defined[owner] || scan.data_refs[d] == 1);
+    let remap_ok = (dd.init.is_none() || dd.mutable || (addr_only && !scan.calls_defined.contains(owner)))
+        && (!scan.calls_defined.contains(owner) || scan.data_refs[d] == 1);
     if remap_ok {
         let slot = scratch.sym_slot(SymbolRef::Data(data), module.funcs.len());
         SymKind::RemapData(slot)
@@ -789,13 +787,13 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
                 }
                 InstData::DataAddr { data, offset } => {
                     mix(&mut h, 14 | (u64::from(offset as u32) << 32));
-                    let addr_only = results.len() == 1 && scratch.data_addr_safe[results[0].index()] != 0;
+                    let addr_only = results.len() == 1 && scratch.data_addr_safe[results[0]] != 0;
                     let k = classify_data_sym(module, scan, fidx, data, addr_only, scratch);
                     hash_sym_kind(&mut h, module, k, SymbolRef::Data(data));
                 }
                 InstData::TlsAddr { data } => {
                     mix(&mut h, 15);
-                    let addr_only = results.len() == 1 && scratch.data_addr_safe[results[0].index()] != 0;
+                    let addr_only = results.len() == 1 && scratch.data_addr_safe[results[0]] != 0;
                     let k = classify_data_sym(module, scan, fidx, data, addr_only, scratch);
                     hash_sym_kind(&mut h, module, k, SymbolRef::Data(data));
                 }
@@ -1170,8 +1168,8 @@ fn bodies_canon_eq(
                     if o1 != o2 {
                         false
                     } else {
-                        let ao1 = r1.len() == 1 && s1.data_addr_safe[r1[0].index()] != 0;
-                        let ao2 = r2.len() == 1 && s2.data_addr_safe[r2[0].index()] != 0;
+                        let ao1 = r1.len() == 1 && s1.data_addr_safe[r1[0]] != 0;
+                        let ao2 = r2.len() == 1 && s2.data_addr_safe[r2[0]] != 0;
                         let k1 = classify_data_sym(module, scan, rep_idx, d1, ao1, s1);
                         let k2 = classify_data_sym(module, scan, dup_idx, d2, ao2, s2);
                         k1 == k2
@@ -1189,8 +1187,8 @@ fn bodies_canon_eq(
                     }
                 }
                 (InstData::TlsAddr { data: d1 }, InstData::TlsAddr { data: d2 }) => {
-                    let ao1 = r1.len() == 1 && s1.data_addr_safe[r1[0].index()] != 0;
-                    let ao2 = r2.len() == 1 && s2.data_addr_safe[r2[0].index()] != 0;
+                    let ao1 = r1.len() == 1 && s1.data_addr_safe[r1[0]] != 0;
+                    let ao2 = r2.len() == 1 && s2.data_addr_safe[r2[0]] != 0;
                     let k1 = classify_data_sym(module, scan, rep_idx, d1, ao1, s1);
                     let k2 = classify_data_sym(module, scan, dup_idx, d2, ao2, s2);
                     k1 == k2
@@ -1498,14 +1496,14 @@ pub(crate) fn dedup_before_opt(module: &mut Module) -> PreOptDedupPlan {
             continue;
         }
         let non_local = func.linkage != Linkage::Local;
-        let ipcp_immune = non_local || scan.code_addr_taken[idx] || scan.data_addr_taken[idx];
+        let ipcp_immune = non_local || scan.code_addr_taken.contains(idx) || scan.data_addr_taken.contains(idx);
         if !ipcp_immune {
             continue;
         }
         let dc = scan.direct_calls[idx];
         let never_inline = func.inline == InlineHint::Never || (func.cold && body.insts.len() > INLINE_COLD_MAX_INSTS);
-        let can_skip = !scan.refs_local_defined[idx]
-            && ((dc == 0 && ((!scan.code_addr_taken[idx] && !scan.devirt_reachable[idx]) || never_inline))
+        let can_skip = !scan.refs_local_defined.contains(idx)
+            && ((dc == 0 && ((!scan.code_addr_taken.contains(idx) && !scan.devirt_reachable.contains(idx)) || never_inline))
                 || (never_inline && is_already_impure_and_may_unwind(module, body)));
         if can_skip {
             skippable.push(idx);

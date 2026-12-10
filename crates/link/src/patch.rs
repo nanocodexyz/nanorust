@@ -12,6 +12,7 @@ use crate::input::Object;
 use crate::resolve::Linker;
 use crate::state::{self, Header, InputRecord, State, SymbolRecord};
 use crate::{FastMap, Files, Outcome, OutputFile};
+use nanorust_index::DenseBitSet;
 
 const GOT_ENTRY_BYTES: u64 = 8;
 const PLT_STUB_BYTES: u64 = 16;
@@ -246,9 +247,9 @@ struct Changed<'a> {
     object: Object<'a>,
     record: state::ObjectRecord,
     path: String,
-    live: Vec<bool>,
+    live: DenseBitSet<usize>,
     addresses: Vec<u64>,
-    kept: Vec<bool>,
+    kept: DenseBitSet<usize>,
     old_functions: Vec<(u32, u64, u32)>,
     reused: Vec<(u64, u64)>,
 }
@@ -504,7 +505,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                     "{}: a local reference to dropped section {} (live {})",
                     entry.path,
                     String::from_utf8_lossy(entry.object.section_name(sym.shndx)),
-                    entry.live[sym.shndx as usize]
+                    entry.live.contains(sym.shndx as usize)
                 ));
             }
             return Ok((Resolved::Address(address.wrapping_add(sym.value)), None));
@@ -525,7 +526,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             .map(|index| self.state.group(index as usize))
             .collect();
         let count = object.sections.len();
-        let mut discarded = vec![false; count];
+        let mut discarded = DenseBitSet::new_empty(count);
         for section in 0..count as u32 {
             let header = object.sections[section as usize];
             if header.kind != elf::SHT_GROUP {
@@ -538,16 +539,17 @@ impl<'s, 'a> Patcher<'s, 'a> {
             let signature = state::hash_bytes(&[object.symbol_name(&object.symbol(header.info))]);
             if !won.contains(&signature) {
                 for at in (4..data.len()).step_by(4) {
-                    if let Some(member) = discarded.get_mut(elf::u32_at(data, at) as usize) {
-                        *member = true;
+                    let member = elf::u32_at(data, at) as usize;
+                    if member < discarded.domain_size() {
+                        discarded.insert(member);
                     }
                 }
             }
         }
-        let mut live = vec![false; count];
+        let mut live = DenseBitSet::new_empty(count);
         let mut work = Vec::new();
         for (section, header) in object.sections.iter().enumerate() {
-            let alloc = header.flags & elf::SHF_ALLOC != 0 && !discarded[section] && header.kind != elf::SHT_GROUP;
+            let alloc = header.flags & elf::SHF_ALLOC != 0 && !discarded.contains(section) && header.kind != elf::SHT_GROUP;
             if !alloc || object.name_is(section as u32, b".eh_frame") {
                 continue;
             }
@@ -564,18 +566,18 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 || header.kind == elf::SHT_NOTE
                 || object.name_starts(section as u32, b".gcc_except_table")
             {
-                live[section] = true;
+                live.insert(section);
                 work.push(section as u32);
             }
         }
         for index in object.first_global..object.symbol_count() {
             let sym = object.symbol(index);
             if sym.regular()
-                && !discarded[sym.shndx as usize]
-                && !live[sym.shndx as usize]
+                && !discarded.contains(sym.shndx as usize)
+                && !live.contains(sym.shndx as usize)
                 && object.sections[sym.shndx as usize].flags & elf::SHF_ALLOC != 0
             {
-                live[sym.shndx as usize] = true;
+                live.insert(sym.shndx as usize);
                 work.push(sym.shndx);
             }
         }
@@ -588,8 +590,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 }
                 let sym = object.symbol(rela.symbol);
                 let local = rela.symbol < object.first_global || sym.binding() == elf::STB_LOCAL;
-                if local && sym.regular() && !discarded[sym.shndx as usize] && !live[sym.shndx as usize] {
-                    live[sym.shndx as usize] = true;
+                if local && sym.regular() && !discarded.contains(sym.shndx as usize) && live.insert(sym.shndx as usize) {
                     work.push(sym.shndx);
                 }
             }
@@ -602,11 +603,11 @@ impl<'s, 'a> Patcher<'s, 'a> {
         let object = &entry.object;
         let count = object.sections.len();
         let mut addresses = vec![UNPLACED; count];
-        let mut anchored = vec![false; count];
+        let mut anchored = DenseBitSet::new_empty(count);
         let neutralize_nobits = nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchNeutralizesNobits);
         for index in object.first_global..object.symbol_count() {
             let sym = object.symbol(index);
-            if !sym.regular() || !entry.live[sym.shndx as usize] {
+            if !sym.regular() || !entry.live.contains(sym.shndx as usize) {
                 continue;
             }
             let header = object.sections[sym.shndx as usize];
@@ -629,10 +630,10 @@ impl<'s, 'a> Patcher<'s, 'a> {
                     String::from_utf8_lossy(object.section_name(sym.shndx))
                 ));
             }
-            if anchored[sym.shndx as usize] && addresses[sym.shndx as usize] != start {
+            if anchored.contains(sym.shndx as usize) && addresses[sym.shndx as usize] != start {
                 return Err("a data section's symbols moved apart".to_string());
             }
-            anchored[sym.shndx as usize] = true;
+            anchored.insert(sym.shndx as usize);
             addresses[sym.shndx as usize] = start;
             if (header.flags & elf::SHF_WRITE != 0 && header.kind != elf::SHT_NOBITS) || neutralize_nobits {
                 entry.reused.push((start, record.slot as u64 + sym.value));
@@ -645,7 +646,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             .collect();
         for section in 0..count {
             let header = object.sections[section];
-            if !entry.live[section] || anchored[section] || header.flags & elf::SHF_EXECINSTR != 0 {
+            if !entry.live.contains(section) || anchored.contains(section) || header.flags & elf::SHF_EXECINSTR != 0 {
                 continue;
             }
             let name = state::hash_bytes(&[object.section_name(section as u32)]);
@@ -654,7 +655,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 .filter(|old| header.size <= old.slot && old.address % header.align == 0);
             if let Some(old) = old {
                 addresses[section] = old.address;
-                reused[section] = true;
+                reused.insert(section);
                 if (header.flags & elf::SHF_WRITE != 0 && header.kind != elf::SHT_NOBITS) || neutralize_nobits {
                     entry.reused.push((old.address, old.slot));
                 }
@@ -667,7 +668,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
         let (kept, old_functions) = self.keep(entry, &mut addresses, &reused);
         for section in 0..count {
             let header = object.sections[section];
-            if entry.live[section] && header.flags & elf::SHF_EXECINSTR != 0 && !kept[section] {
+            if entry.live.contains(section) && header.flags & elf::SHF_EXECINSTR != 0 && !kept.contains(section) {
                 addresses[section] = self.grow(0, header.size, header.align)?;
             }
         }
@@ -677,10 +678,10 @@ impl<'s, 'a> Patcher<'s, 'a> {
         Ok(())
     }
 
-    fn keep(&self, entry: &Changed, addresses: &mut [u64], reused: &[bool]) -> (Vec<bool>, Vec<(u32, u64, u32)>) {
+    fn keep(&self, entry: &Changed, addresses: &mut [u64], reused: &DenseBitSet<usize>) -> (DenseBitSet<usize>, Vec<(u32, u64, u32)>) {
         let object = &entry.object;
         let count = object.sections.len();
-        let mut kept = vec![false; count];
+        let mut kept = DenseBitSet::new_empty(count);
         let mut old_functions = Vec::new();
         let Some(table) = (0..count as u32).find(|&section| object.name_is(section, crate::fnid::SECTION)) else {
             return (kept, old_functions);
@@ -696,14 +697,14 @@ impl<'s, 'a> Patcher<'s, 'a> {
             }
         }
         let mut by_name: FastMap<&[u8], u32> = FastMap::default();
-        let mut redirected = vec![false; count];
+        let mut redirected = DenseBitSet::new_empty(count);
         for index in 1..object.symbol_count() {
             let sym = object.symbol(index);
             if sym.kind() == elf::STT_FUNC && sym.regular() {
                 let name = object.symbol_name(&sym);
                 by_name.insert(name, index);
                 if old.contains_key(&(state::symbol_key(name, b""), state::symbol_check(name, b""))) {
-                    redirected[sym.shndx as usize] = true;
+                    redirected.insert(sym.shndx as usize);
                 }
             }
         }
@@ -713,7 +714,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             let sym = object.symbol(index);
             let section = sym.shndx as usize;
             let header = object.sections[section];
-            if !entry.live[section] || header.flags & elf::SHF_EXECINSTR == 0 || sym.value != 0 {
+            if !entry.live.contains(section) || header.flags & elf::SHF_EXECINSTR == 0 || sym.value != 0 {
                 continue;
             }
             let Some(&(_, record)) = old.get(&(state::symbol_key(name, b""), state::symbol_check(name, b""))) else {
@@ -726,11 +727,11 @@ impl<'s, 'a> Patcher<'s, 'a> {
             {
                 continue;
             }
-            kept[section] = true;
+            kept.insert(section);
             addresses[section] = record.address;
         }
-        for section in 0..count {
-            if !kept[section] {
+        for (section, address) in addresses.iter_mut().enumerate().take(count) {
+            if !kept.contains(section) {
                 continue;
             }
             let table = object.relocations(section as u32);
@@ -746,11 +747,11 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 }
                 let target = sym.shndx as usize;
                 let code = object.sections[target].flags & elf::SHF_EXECINSTR != 0;
-                kept[target] || (code && redirected[target]) || (!code && reused[target])
+                kept.contains(target) || (code && redirected.contains(target)) || (!code && reused.contains(target))
             });
             if !stable {
-                kept[section] = false;
-                addresses[section] = UNPLACED;
+                kept.remove(section);
+                *address = UNPLACED;
             }
         }
         (kept, old_functions)
@@ -769,7 +770,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
         let object = &entry.object;
         let header = object.sections[section as usize];
         let address = entry.addresses[section as usize];
-        if header.kind == elf::SHT_NOBITS || entry.kept[section as usize] {
+        if header.kind == elf::SHT_NOBITS || entry.kept.contains(section as usize) {
             return Ok(());
         }
         let raw = object.data(section);
@@ -878,7 +879,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 let moved = item.target != EH_NONE
                     && entry.addresses.get(target).is_some_and(|&address| address != UNPLACED)
                     && object.sections[target].flags & elf::SHF_EXECINSTR != 0
-                    && !entry.kept[target];
+                    && !entry.kept.contains(target);
                 frame.records[index].live = moved;
                 if moved {
                     frame.records[item.cie as usize].live = true;
@@ -971,7 +972,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             }
             for index in 1..object.symbol_count() {
                 let sym = object.symbol(index);
-                if !sym.regular() || entry.addresses[sym.shndx as usize] == UNPLACED || entry.kept[sym.shndx as usize] {
+                if !sym.regular() || entry.addresses[sym.shndx as usize] == UNPLACED || entry.kept.contains(sym.shndx as usize) {
                     continue;
                 }
                 if object.sections[sym.shndx as usize].flags & elf::SHF_EXECINSTR == 0 {
@@ -1110,7 +1111,7 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
                 .sections
                 .iter()
                 .enumerate()
-                .filter(|&(index, header)| entry.live[index] && !entry.kept[index] && header.kind != elf::SHT_NOBITS)
+                .filter(|&(index, header)| entry.live.contains(index) && !entry.kept.contains(index) && header.kind != elf::SHT_NOBITS)
                 .map(|(_, header)| header.size as usize)
         })
         .sum();
@@ -1122,7 +1123,7 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
         let globals = (changed[owner].object.symbol_count() - changed[owner].object.first_global) as usize;
         let mut cache: Vec<Option<Target>> = vec![None; globals];
         for section in 0..changed[owner].object.sections.len() as u32 {
-            if changed[owner].live[section as usize] {
+            if changed[owner].live.contains(section as usize) {
                 patcher.relocate_section(changed, &definitions, &mut cache, owner, section, &mut patch)?;
             }
         }
@@ -1441,9 +1442,9 @@ pub fn try_patch(
                     object: parsed,
                     record: old.object(object as usize),
                     path,
-                    live: Vec::new(),
+                    live: DenseBitSet::new_empty(0),
                     addresses: Vec::new(),
-                    kept: Vec::new(),
+                    kept: DenseBitSet::new_empty(0),
                     old_functions: Vec::new(),
                     reused: Vec::new(),
                 })
@@ -1459,9 +1460,9 @@ pub fn try_patch(
                         object: parsed,
                         record: old.object(object as usize),
                         path,
-                        live: Vec::new(),
+                        live: DenseBitSet::new_empty(0),
                         addresses: Vec::new(),
-                        kept: Vec::new(),
+                        kept: DenseBitSet::new_empty(0),
                         old_functions: Vec::new(),
                         reused: Vec::new(),
                     })
@@ -1561,9 +1562,9 @@ pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) ->
             functions_count: 0,
         },
         path: "<delta>".to_string(),
-        live: Vec::new(),
+        live: DenseBitSet::new_empty(0),
         addresses: Vec::new(),
-        kept: Vec::new(),
+        kept: DenseBitSet::new_empty(0),
         old_functions: Vec::new(),
         reused: Vec::new(),
     }];

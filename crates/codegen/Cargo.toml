@@ -8,4 +8,5 @@ license.workspace = true
 name = "nanorust_codegen"
 
 [dependencies]
+nanorust-index = { path = "../index" }
 nanorust-sim-core = { path = "../sim-core" }

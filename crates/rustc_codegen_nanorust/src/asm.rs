@@ -236,14 +236,14 @@ pub fn lower_naked<'tcx>(
                         .ok_or_else(|| crate::lower::Unsupported("naked_asm! sym operand that does not resolve".to_string()))?;
                 let func = mcx.get_func(target)?;
                 anchor(mcx, func)?;
-                sym_operand(mcx.module.funcs[func.index()].name.clone())
+                sym_operand(mcx.module.func(func).name.clone())
             }
             InlineAsmOperand::SymStatic { def_id } => {
                 if mcx.is_thread_local(*def_id) {
                     return unsupported("naked_asm! sym operand of a thread local");
                 }
                 let data = crate::constant::data_for_static(mcx, *def_id)?;
-                sym_operand(mcx.module.datas[data.index()].name.clone())
+                sym_operand(mcx.module.data(data).name.clone())
             }
             _ => return unsupported("naked_asm! operand that is not const or sym"),
         };
@@ -351,7 +351,7 @@ pub fn lower_global_asm<'tcx>(mcx: &mut crate::module::ModuleCx<'tcx>, item_id: 
                         .ok_or_else(|| crate::lower::Unsupported("global_asm! sym operand that does not resolve".to_string()))?;
                 let func = mcx.get_func(target)?;
                 anchor(mcx, func)?;
-                let raw = mcx.module.funcs[func.index()].name.clone();
+                let raw = mcx.module.func(func).name.clone();
                 let rendered = if macho { format!("_{raw}") } else { raw };
                 sym_operand(rendered)
             }
@@ -360,7 +360,7 @@ pub fn lower_global_asm<'tcx>(mcx: &mut crate::module::ModuleCx<'tcx>, item_id: 
                     return unsupported("global_asm! sym operand of a thread local");
                 }
                 let data = crate::constant::data_for_static(mcx, def_id)?;
-                let raw = mcx.module.datas[data.index()].name.clone();
+                let raw = mcx.module.data(data).name.clone();
                 let rendered = if macho { format!("_{raw}") } else { raw };
                 sym_operand(rendered)
             }
@@ -751,14 +751,14 @@ fn lower_assembled<'tcx>(
                 .ok_or_else(|| crate::lower::Unsupported("inline assembly sym operand that does not resolve".to_string()))?;
                 let func = fx.mcx.get_func(instance)?;
                 anchor(fx.mcx, func)?;
-                sym_operand(fx.mcx.module.funcs[func.index()].name.clone())
+                sym_operand(fx.mcx.module.func(func).name.clone())
             }
             InlineAsmOperand::SymStatic { def_id } => {
                 if fx.mcx.is_thread_local(*def_id) {
                     return unsupported("inline assembly sym operand of a thread local");
                 }
                 let data = crate::constant::data_for_static(fx.mcx, *def_id)?;
-                sym_operand(fx.mcx.module.datas[data.index()].name.clone())
+                sym_operand(fx.mcx.module.data(data).name.clone())
             }
             InlineAsmOperand::Label { .. } => return unsupported("inline assembly with labels"),
         };

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use nanorust_index::GrowableBitSet;
 use nanorust_ir::{Signature, Type};
 
 use crate::archive;
@@ -1787,7 +1788,10 @@ impl ElfModule {
             selected_bytes.push(obj_bytes);
             selected_parsed.push(obj);
         }
-        let mut pulled: Vec<Vec<bool>> = parsed_archives.iter().map(|ar| vec![false; ar.members.len()]).collect();
+        let mut pulled: Vec<GrowableBitSet<usize>> = parsed_archives
+            .iter()
+            .map(|ar| GrowableBitSet::with_capacity(ar.members.len()))
+            .collect();
         let mut w_head = 0usize;
         while w_head < worklist.len() {
             let sym_name = worklist[w_head];
@@ -1797,11 +1801,7 @@ impl ElfModule {
             }
             for (ar_idx, ar) in parsed_archives.iter_mut().enumerate() {
                 if let Some(member_idx) = ar.lookup(sym_name) {
-                    if member_idx >= pulled[ar_idx].len() {
-                        pulled[ar_idx].resize(member_idx + 1, false);
-                    }
-                    if !pulled[ar_idx][member_idx] {
-                        pulled[ar_idx][member_idx] = true;
+                    if pulled[ar_idx].insert(member_idx) {
                         let member_bytes = ar.members[member_idx].bytes;
                         if !is_relocatable_object(member_bytes) {
                             break;

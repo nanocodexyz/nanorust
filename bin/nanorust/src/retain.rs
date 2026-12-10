@@ -1,4 +1,5 @@
 use crate::sha256::Digest;
+use nanorust_index::DenseBitSet;
 use nanorust_sim_core::{Canary, armed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -90,11 +91,11 @@ pub fn entries_to_remove(entries: &[Entry], blobs: &BTreeMap<Digest, Blob>, limi
     plan
 }
 
-pub fn blobs_to_remove(entries: &[Entry], removed: &[bool], blobs: &BTreeMap<Digest, Blob>) -> Vec<Digest> {
-    assert_eq!(entries.len(), removed.len());
+pub fn blobs_to_remove(entries: &[Entry], removed: &DenseBitSet<usize>, blobs: &BTreeMap<Digest, Blob>) -> Vec<Digest> {
+    assert_eq!(entries.len(), removed.domain_size());
     let mut referenced: BTreeSet<Digest> = BTreeSet::new();
-    for (entry, gone) in entries.iter().zip(removed) {
-        if !gone {
+    for (index, entry) in entries.iter().enumerate() {
+        if !removed.contains(index) {
             referenced.extend(references(entry).iter().copied());
         }
     }

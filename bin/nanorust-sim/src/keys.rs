@@ -4,6 +4,7 @@ use nanorust::invocation;
 use nanorust::key::Manifest;
 use nanorust::roots::{Root, Roots};
 use nanorust::sha256::{Digest, digest};
+use nanorust_index::DenseBitSet;
 use nanorust_sim_core::{Check, Prng};
 use std::collections::BTreeMap;
 
@@ -389,9 +390,9 @@ fn check_retain(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let total: u64 = blobs.values().map(|blob| blob.bytes).sum();
     let limit = if prng.chance(300) { total } else { prng.below(total + 1) };
     let plan = retain::entries_to_remove(&entries, &blobs, limit);
-    let mut removed = vec![false; entries.len()];
+    let mut removed = DenseBitSet::new_empty(entries.len());
     for index in plan.expired.iter().chain(&plan.evicted) {
-        removed[*index] = !prng.chance(50);
+        removed.set(*index, !prng.chance(50));
     }
     let doomed = retain::blobs_to_remove(&entries, &removed, &blobs);
     for (index, entry) in entries.iter().enumerate() {
@@ -401,7 +402,7 @@ fn check_retain(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 format!("entry {index} ({:?}, age {:?}) expiry wrong", entry.kind, entry.age),
             ));
         }
-        if removed[index] {
+        if removed.contains(index) {
             continue;
         }
         if let Some(lost) = entry.blobs.iter().find(|digest| doomed.contains(digest)) {

@@ -1,9 +1,10 @@
+use nanorust_index::{DenseBitSet, IndexVec};
 use nanorust_ir::{Block, BlockCall, Body, Inst, InstData, IntCC, Type, Value, ValueDef};
 
 pub const REPL_CHAIN_MAX: usize = 1 << 20;
 
 pub struct Repl {
-    map: Vec<Value>,
+    map: IndexVec<Value, Value>,
     capacity: usize,
     pub changed: bool,
 }
@@ -11,7 +12,7 @@ pub struct Repl {
 impl Repl {
     pub fn new(body: &Body) -> Repl {
         Repl {
-            map: Vec::new(),
+            map: IndexVec::new(),
             capacity: body.values.len(),
             changed: false,
         }
@@ -20,8 +21,8 @@ impl Repl {
     #[inline(always)]
     pub fn get(&self, mut value: Value) -> Value {
         let mut steps: usize = 0;
-        while value.index() < self.map.len() && self.map[value.index()] != value {
-            value = self.map[value.index()];
+        while value.index() < self.map.len() && self.map[value] != value {
+            value = self.map[value];
             steps += 1;
             assert!(steps <= REPL_CHAIN_MAX, "replacement cycle");
         }
@@ -36,8 +37,8 @@ impl Repl {
             let end = self.capacity.max(from.index() + 1);
             self.map.extend((start..end).map(Value::new));
         }
-        assert!(self.map[from.index()] == from, "value replaced twice");
-        self.map[from.index()] = to;
+        assert!(self.map[from] == from, "value replaced twice");
+        self.map[from] = to;
         self.changed = true;
     }
 
@@ -204,12 +205,12 @@ pub fn remove_block(body: &mut Body, block: Block) {
     body.layout.retain(|candidate| *candidate != block);
 }
 
-pub fn remove_params(body: &mut Body, block: Block, keep: &[bool]) {
+pub fn remove_params(body: &mut Body, block: Block, keep: &DenseBitSet<usize>) {
     let params = std::mem::take(&mut body.blocks[block].params);
-    assert!(params.len() == keep.len(), "one flag per parameter");
+    assert!(params.len() == keep.domain_size(), "one flag per parameter");
     let mut kept = Vec::with_capacity(params.len());
-    for (param, keep) in params.into_iter().zip(keep) {
-        if *keep {
+    for (index, param) in params.into_iter().enumerate() {
+        if keep.contains(index) {
             body.values[param].def = ValueDef::Param(block, kept.len() as u32);
             kept.push(param);
         } else {
@@ -231,10 +232,11 @@ pub struct Incoming {
     edges: Vec<Edge>,
 }
 
-impl std::ops::Index<usize> for Incoming {
+impl std::ops::Index<Block> for Incoming {
     type Output = [Edge];
 
-    fn index(&self, block: usize) -> &[Edge] {
+    fn index(&self, block: Block) -> &[Edge] {
+        let block = block.index();
         &self.edges[self.start[block] as usize..self.start[block + 1] as usize]
     }
 }
@@ -280,24 +282,23 @@ pub fn incoming_edges(body: &Body) -> Incoming {
 }
 
 pub fn remove_unreachable(body: &mut Body) -> bool {
-    let mut seen = vec![false; body.blocks.len()];
+    let mut seen = DenseBitSet::new_empty(body.blocks.len());
     let mut stack = vec![body.entry()];
-    seen[body.entry().index()] = true;
+    seen.insert(body.entry());
     while let Some(block) = stack.pop() {
         crate::cfg::for_each_successor_block(body, block, |succ| {
-            if !seen[succ.index()] {
-                seen[succ.index()] = true;
+            if seen.insert(succ) {
                 stack.push(succ);
             }
         });
     }
-    if body.layout.iter().all(|block| seen[block.index()]) {
+    if body.layout.iter().all(|block| seen.contains(*block)) {
         return false;
     }
     let layout = std::mem::take(&mut body.layout);
     let mut kept = Vec::with_capacity(layout.len());
     for block in layout {
-        if seen[block.index()] {
+        if seen.contains(block) {
             kept.push(block);
             continue;
         }

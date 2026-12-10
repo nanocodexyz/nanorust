@@ -2,6 +2,7 @@ use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::{CPlace, CPlaceInner, CValue, CValueInner, offset_align};
 use nanorust_ir::{AbiParam, Block, CallConv, Callee, IntCC, MemFlags, ParamKind, Signature, Type, Value};
 use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Reg, RegKind, Size};
+use rustc_index::bit_set::GrowableBitSet;
 use rustc_index::{Idx, IndexVec};
 use rustc_middle::mir::{self, Local, Operand, Place, RETURN_PLACE};
 use rustc_middle::ty::layout::TyAndLayout;
@@ -596,8 +597,8 @@ fn to_cast_parts_into<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, 
 pub fn prelude<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
     layouts: &IndexVec<Local, TyAndLayout<'tcx>>,
-    needs_addr: &IndexVec<Local, bool>,
-    local_used: &[bool],
+    needs_addr: &GrowableBitSet<Local>,
+    local_used: &GrowableBitSet<Local>,
     slot_plan: &crate::lower::StackSlotPlan,
 ) -> R<()> {
     let entry = fx.b.entry_block();
@@ -611,7 +612,7 @@ pub fn prelude<'tcx>(
             next = 1;
             CPlace::for_ptr(params[0], fn_abi.ret.layout)
         }
-        _ => fx.make_local(layouts[RETURN_PLACE], needs_addr[RETURN_PLACE])?,
+        _ => fx.make_local(layouts[RETURN_PLACE], needs_addr.contains(RETURN_PLACE))?,
     };
     fx.locals.push(ret_place);
     let mut a64_state = A64ArgState::new(fx.tcx);
@@ -622,7 +623,7 @@ pub fn prelude<'tcx>(
             let ty::Tuple(fields) = layout.ty.kind() else {
                 return unsupported("spread argument that is not a tuple");
             };
-            let place = fx.make_local(layout, needs_addr[local])?;
+            let place = fx.make_local(layout, needs_addr.contains(local))?;
             for index in 0..fields.len() {
                 let Some(arg) = args.next() else {
                     return unsupported("spread argument count");
@@ -641,18 +642,20 @@ pub fn prelude<'tcx>(
                 Some(CValue {
                     inner: CValueInner::Ref(ptr, meta),
                     layout: value_layout,
-                }) if matches!(arg.mode, PassMode::Indirect { .. }) || (matches!(arg.mode, PassMode::Cast { .. }) && needs_addr[local]) => {
+                }) if matches!(arg.mode, PassMode::Indirect { .. })
+                    || (matches!(arg.mode, PassMode::Cast { .. }) && needs_addr.contains(local)) =>
+                {
                     CPlace {
                         inner: CPlaceInner::Addr(ptr, meta),
                         layout: value_layout,
                     }
                 }
                 Some(value) => {
-                    let place = fx.make_local(layout, needs_addr[local])?;
+                    let place = fx.make_local(layout, needs_addr.contains(local))?;
                     place.write_cvalue(fx, value)?;
                     place
                 }
-                None => fx.make_local(layout, needs_addr[local])?,
+                None => fx.make_local(layout, needs_addr.contains(local))?,
             }
         };
         fx.locals.push(place);
@@ -677,14 +680,14 @@ pub fn prelude<'tcx>(
         _ => None,
     };
     for local in fx.mir.vars_and_temps_iter() {
-        if !local_used[local.index()] {
+        if !local_used.contains(local) {
             fx.locals.push(CPlace {
                 inner: CPlaceInner::Vars([None, None]),
                 layout: layouts[RETURN_PLACE],
             });
             continue;
         }
-        if let Some(constant) = fx.const_locals.get(local.index()).copied().flatten() {
+        if let Some(constant) = fx.const_locals.get(local).copied().flatten() {
             let value = crate::constant::lower_constant(fx, constant)?;
             if let CValueInner::Ref(ptr, None) = value.inner {
                 fx.locals.push(CPlace::for_ptr(ptr, layouts[local]));
@@ -695,21 +698,16 @@ pub fn prelude<'tcx>(
             fx.locals.push(place);
             continue;
         }
-        let place = match slot_plan
-            .locals
-            .get(local.index())
-            .copied()
-            .unwrap_or(crate::lower::SlotKind::Default)
-        {
+        let place = match slot_plan.locals.get(local).copied().unwrap_or(crate::lower::SlotKind::Default) {
             crate::lower::SlotKind::AliasReturn => {
                 if let Some(ptr) = ret_ptr {
                     CPlace::for_ptr(ptr, layouts[local])
                 } else {
-                    fx.make_local(layouts[local], needs_addr[local])?
+                    fx.make_local(layouts[local], needs_addr.contains(local))?
                 }
             }
             crate::lower::SlotKind::Shared(group) => CPlace::for_ptr(shared_ptrs[group], layouts[local]),
-            crate::lower::SlotKind::Default => fx.make_local(layouts[local], needs_addr[local])?,
+            crate::lower::SlotKind::Default => fx.make_local(layouts[local], needs_addr.contains(local))?,
         };
         fx.locals.push(place);
     }

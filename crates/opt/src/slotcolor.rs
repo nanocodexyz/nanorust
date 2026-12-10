@@ -1,8 +1,9 @@
-type BlockSlotEvents = Vec<Vec<(usize, u16)>>;
+type BlockSlotEvents = IndexVec<Block, Vec<(usize, u16)>>;
 
 use crate::alias::{NO_OWNER, escapes_with_owners_nc};
 use crate::cfg::{Cfg, for_each_successor, for_each_successor_block};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, InstData, StackSlot, Type};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, FuncId, InstData, StackSlot, Type, Value};
 
 const SLOT_COLOR_MAX: usize = 512;
 
@@ -62,24 +63,23 @@ fn add_clique(interfere: &mut [u64], words: usize, active: &[u64]) {
 fn collect_uses(
     body: &Body,
     cfg: &Cfg,
-    owner: &[u32],
-    cand_of: &[u16],
-    slot_mixed_entry: &[bool],
+    owner: &IndexSlice<Value, u32>,
+    cand_of: &IndexSlice<StackSlot, u16>,
+    slot_mixed_entry: &DenseBitSet<StackSlot>,
     words: usize,
 ) -> (Vec<u64>, BlockSlotEvents, BlockSlotEvents) {
     let n_blocks = body.blocks.len();
     let mut has_use = vec![0u64; n_blocks * words];
-    let mut first_at: Vec<Vec<(usize, u16)>> = vec![Vec::new(); n_blocks];
-    let mut last_at: Vec<Vec<(usize, u16)>> = vec![Vec::new(); n_blocks];
-    let entry_idx = body.entry().index();
+    let mut first_at: BlockSlotEvents = IndexVec::from_elem_n(Vec::new(), n_blocks);
+    let mut last_at: BlockSlotEvents = IndexVec::from_elem_n(Vec::new(), n_blocks);
+    let entry = body.entry();
+    let entry_idx = entry.index();
     let mut entry_first: Vec<u16> = Vec::new();
-    for (slot, &mixed) in slot_mixed_entry.iter().enumerate() {
-        if mixed {
-            let c = cand_of[slot];
-            if c != u16::MAX {
-                set_bit(&mut has_use[entry_idx * words..(entry_idx + 1) * words], usize::from(c));
-                entry_first.push(c);
-            }
+    for slot in slot_mixed_entry.iter() {
+        let c = cand_of[slot];
+        if c != u16::MAX {
+            set_bit(&mut has_use[entry_idx * words..(entry_idx + 1) * words], usize::from(c));
+            entry_first.push(c);
         }
     }
     let mut seen_block_first = vec![usize::MAX; cand_of.len()];
@@ -88,7 +88,7 @@ fn collect_uses(
     for &block in &cfg.rpo {
         let bi = block.index();
         touched.clear();
-        if bi == entry_idx {
+        if block == entry {
             for &c in &entry_first {
                 let ci = usize::from(c);
                 if seen_block_first[ci] == usize::MAX {
@@ -98,7 +98,7 @@ fn collect_uses(
                 }
             }
         }
-        let insts = &body.blocks[Block::new(bi)].insts;
+        let insts = &body.blocks[block].insts;
         for (ii, &inst) in insts.iter().enumerate() {
             let data = body.insts[inst];
             if matches!(data, InstData::StackAddr { .. }) {
@@ -110,7 +110,7 @@ fn collect_uses(
                     ..
                 } => {
                     let res = body.inst_results(inst)[0];
-                    owner[res.index()] != NO_OWNER
+                    owner[res] != NO_OWNER
                 }
                 InstData::Cast {
                     op: CastOp::Bitcast,
@@ -118,17 +118,17 @@ fn collect_uses(
                     arg,
                 } if body.value_type(arg) == Type::Ptr => {
                     let res = body.inst_results(inst)[0];
-                    owner[res.index()] != NO_OWNER
+                    owner[res] != NO_OWNER
                 }
                 _ => false,
             };
             if pure_ptr_op {
                 continue;
             }
-            let mut record = |v: nanorust_ir::Value| {
-                let s = owner[v.index()];
+            let mut record = |v: Value| {
+                let s = owner[v];
                 if s != NO_OWNER {
-                    let c = cand_of[s as usize];
+                    let c = cand_of[StackSlot(s)];
                     if c != u16::MAX {
                         let ci = usize::from(c);
                         if seen_block_first[ci] == usize::MAX {
@@ -145,8 +145,8 @@ fn collect_uses(
                     let target = body.block_call(call).block;
                     let params = &body.blocks[target].params;
                     for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
-                        let s = owner[arg.index()];
-                        if s != NO_OWNER && owner[param.index()] != s {
+                        let s = owner[arg];
+                        if s != NO_OWNER && owner[param] != s {
                             record(arg);
                         }
                     }
@@ -158,32 +158,32 @@ fn collect_uses(
             for &c in &touched {
                 let ci = usize::from(c);
                 set_bit(row, ci);
-                first_at[bi].push((seen_block_first[ci], c));
-                last_at[bi].push((seen_block_last[ci], c));
+                first_at[block].push((seen_block_first[ci], c));
+                last_at[block].push((seen_block_last[ci], c));
                 seen_block_first[ci] = usize::MAX;
                 seen_block_last[ci] = usize::MAX;
             }
-            first_at[bi].sort_unstable();
-            last_at[bi].sort_unstable();
+            first_at[block].sort_unstable();
+            last_at[block].sort_unstable();
         }
     }
     (has_use, first_at, last_at)
 }
 
-pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
+pub fn run(body: &mut Body, nocapture: &IndexSlice<FuncId, u64>) -> bool {
     let slot_count = body.slots.len();
     if slot_count < 2 {
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut slot_mixed_entry = vec![false; slot_count];
+    let mut slot_mixed_entry = DenseBitSet::new_empty(slot_count);
     let (owner, escaped) = escapes_with_owners_nc(
         body,
         &cfg,
         nocapture,
         &mut |slot, blk| {
             if blk == body.entry() {
-                slot_mixed_entry[slot as usize] = true;
+                slot_mixed_entry.insert(slot);
             }
         },
         &mut |_, _| {},
@@ -191,20 +191,20 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
     if owner.is_empty() {
         return false;
     }
-    let mut cands: Vec<usize> = (0..slot_count).collect();
+    let mut cands: Vec<StackSlot> = body.slots.indices().collect();
     if cands.len() > SLOT_COLOR_MAX {
         cands.sort_by(|&a, &b| {
-            body.slots[StackSlot::new(b)]
+            body.slots[b]
                 .size
-                .cmp(&body.slots[StackSlot::new(a)].size)
-                .then_with(|| body.slots[StackSlot::new(b)].align.cmp(&body.slots[StackSlot::new(a)].align))
+                .cmp(&body.slots[a].size)
+                .then_with(|| body.slots[b].align.cmp(&body.slots[a].align))
                 .then_with(|| a.cmp(&b))
         });
         cands.truncate(SLOT_COLOR_MAX);
         cands.sort_unstable();
     }
     let k = cands.len();
-    let mut cand_of = vec![u16::MAX; slot_count];
+    let mut cand_of = IndexVec::from_elem_n(u16::MAX, slot_count);
     for (ci, &slot) in cands.iter().enumerate() {
         cand_of[slot] = ci as u16;
     }
@@ -221,7 +221,7 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
     for (ci, &slot) in cands.iter().enumerate() {
         if get_bit(&used_any, ci) {
             live_cands += 1;
-            if escaped[slot] {
+            if escaped.contains(slot) {
                 set_bit(&mut cap_mask, ci);
             }
         }
@@ -247,7 +247,7 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
                     fwd_out[base..base + words].copy_from_slice(&tmp);
                     for_each_successor_block(body, block, |succ| {
                         let si = succ.index();
-                        if cfg.order[si] != crate::cfg::NONE {
+                        if cfg.reachable(succ) {
                             let sbase = si * words;
                             if or_assign(&mut fwd_in[sbase..sbase + words], &tmp) {
                                 dirty = true;
@@ -268,7 +268,7 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
                 tmp.fill(0);
                 for_each_successor_block(body, block, |succ| {
                     let si = succ.index();
-                    if cfg.order[si] != crate::cfg::NONE {
+                    if cfg.reachable(succ) {
                         let sbase = si * words;
                         for w in 0..words {
                             tmp[w] |= bwd_in[sbase + w];
@@ -298,11 +298,11 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
             cur[w] = fwd_in[base + w] & (bwd_in[base + w] | cap_mask[w]);
         }
         add_clique(&mut interfere, words, &cur);
-        if first_at[bi].is_empty() {
+        if first_at[block].is_empty() {
             continue;
         }
-        let firsts = &first_at[bi];
-        let lasts = &last_at[bi];
+        let firsts = &first_at[block];
+        let lasts = &last_at[block];
         let mut fi = 0usize;
         let mut li = 0usize;
         while fi < firsts.len() || li < lasts.len() {
@@ -328,22 +328,22 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
     order.sort_by(|&a, &b| {
         let sa = cands[a];
         let sb = cands[b];
-        body.slots[StackSlot::new(sb)]
+        body.slots[sb]
             .size
-            .cmp(&body.slots[StackSlot::new(sa)].size)
-            .then_with(|| body.slots[StackSlot::new(sb)].align.cmp(&body.slots[StackSlot::new(sa)].align))
+            .cmp(&body.slots[sa].size)
+            .then_with(|| body.slots[sb].align.cmp(&body.slots[sa].align))
             .then_with(|| sa.cmp(&sb))
     });
-    let mut groups_rep: Vec<usize> = Vec::new();
+    let mut groups_rep: Vec<StackSlot> = Vec::new();
     let mut groups_size: Vec<u32> = Vec::new();
     let mut groups_align: Vec<u32> = Vec::new();
     let mut groups_interfere: Vec<u64> = Vec::new();
-    let mut remap: Vec<Option<usize>> = vec![None; slot_count];
+    let mut remap: IndexVec<StackSlot, Option<StackSlot>> = IndexVec::from_elem_n(None, slot_count);
     let mut merged_any = false;
     for &ci in &order {
         let slot = cands[ci];
-        let size = body.slots[StackSlot::new(slot)].size;
-        let align = body.slots[StackSlot::new(slot)].align;
+        let size = body.slots[slot].size;
+        let align = body.slots[slot].align;
         let mut chosen: Option<usize> = None;
         for g in 0..groups_rep.len() {
             if !get_bit(&groups_interfere[g * words..(g + 1) * words], ci) {
@@ -377,18 +377,15 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
         return false;
     }
     for (g, &rep) in groups_rep.iter().enumerate() {
-        body.slots[StackSlot::new(rep)].size = groups_size[g];
-        body.slots[StackSlot::new(rep)].align = groups_align[g];
+        body.slots[rep].size = groups_size[g];
+        body.slots[rep].align = groups_align[g];
     }
     for &block in &body.layout {
         for &inst in &body.blocks[block].insts {
             if let InstData::StackAddr { slot, offset } = body.insts[inst]
-                && let Some(rep) = remap[slot.index()]
+                && let Some(rep) = remap[slot]
             {
-                body.insts[inst] = InstData::StackAddr {
-                    slot: StackSlot(rep as u32),
-                    offset,
-                };
+                body.insts[inst] = InstData::StackAddr { slot: rep, offset };
             }
         }
     }

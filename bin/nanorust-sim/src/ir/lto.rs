@@ -178,7 +178,7 @@ fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
         own.body = body;
         own.linkage = Linkage::Export;
     }
-    let mut keep: BTreeSet<String> = exports.iter().map(|func| base.funcs[func.index()].name.clone()).collect();
+    let mut keep: BTreeSet<String> = exports.iter().map(|func| base.func(*func).name.clone()).collect();
     if let Some(data) = base.datas.first()
         && prng.chance(500)
     {

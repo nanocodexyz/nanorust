@@ -4,6 +4,7 @@ use crate::syn::Src;
 use crate::ty::{K, Ty, Tys};
 use crate::world::{CaptureMode, ClosureKind, ConstVal, DefKind, Encoding, Layout, NONE, Pass, Prim, Repr, Scalar, StdInitKind, World};
 use crate::{Error, R, unsupported};
+use nanorust_index::DenseBitSet;
 use nanorust_ir::{
     AbiParam, BinaryOp, Block, CastOp, Data, DataInit, FastMap, FastSet, FloatCC, FuncId, FunctionBuilder, FunctionBuilderScratch, IntCC,
     Linkage, MemFlags, Module, OverflowOp, ParamKind, Reloc, Signature, StackSlot, SymbolRef, Type, UnaryOp, Value, Variable, Visibility,
@@ -270,8 +271,8 @@ impl ScopeArena {
 pub struct LowerScratch {
     builder: FunctionBuilderScratch,
     locals: Vec<Place>,
-    local_init: Vec<bool>,
-    addr_taken: Vec<bool>,
+    local_init: DenseBitSet<u32>,
+    addr_taken: DenseBitSet<u32>,
     loops: Vec<LoopTarget>,
     scopes: ScopeArena,
     temps: Vec<Owned>,
@@ -295,8 +296,8 @@ pub struct Lower<'a> {
     pub ctx: &'a mut Ctx,
     pub b: FunctionBuilder,
     locals: Vec<Place>,
-    local_init: Vec<bool>,
-    addr_taken: Vec<bool>,
+    local_init: DenseBitSet<u32>,
+    addr_taken: DenseBitSet<u32>,
     loops: Vec<LoopTarget>,
     ret_pass: Pass,
     ret_ty: Ty,
@@ -531,10 +532,8 @@ impl<'a> Lower<'a> {
         let n_locals = t.locals.len();
         scratch.locals.clear();
         scratch.locals.resize(n_locals, Place::Zst);
-        scratch.local_init.clear();
-        scratch.local_init.resize(n_locals, false);
-        scratch.addr_taken.clear();
-        scratch.addr_taken.resize(n_locals, false);
+        scratch.local_init.clear_to(n_locals);
+        scratch.addr_taken.clear_to(n_locals);
         scratch.loops.clear();
         scratch.scopes.clear();
         scratch.scopes.push_empty();
@@ -1195,7 +1194,7 @@ impl<'a> Lower<'a> {
             for &ci in cids {
                 for cap in &self.world.closures[ci as usize].captures {
                     if matches!(cap.mode, CaptureMode::ByRef | CaptureMode::ByMutRef) {
-                        self.addr_taken[cap.local as usize] = true;
+                        self.addr_taken.insert(cap.local);
                     }
                 }
             }
@@ -1259,7 +1258,7 @@ impl<'a> Lower<'a> {
                 {
                     let by_match = matches!(kind, N::ExprMatch | N::ExprLet | N::StmtLet);
                     if !by_match || self.pattern_borrows(node) {
-                        self.addr_taken[local as usize] = true;
+                        self.addr_taken.insert(local);
                     }
                 }
             }
@@ -1279,7 +1278,7 @@ impl<'a> Lower<'a> {
         if self.src.kind(operand) == N::ExprPath
             && let Res::Local(local) = self.t.res(operand)
         {
-            self.addr_taken[local as usize] = true;
+            self.addr_taken.insert(local);
         }
     }
 
@@ -1547,7 +1546,7 @@ impl<'a> Lower<'a> {
             return Ok(Place::Zst);
         }
         if let Repr::Scalar(scalar) = lay.repr
-            && !self.addr_taken[local as usize]
+            && !self.addr_taken.contains(local)
         {
             return Ok(Place::Var(self.b.declare_var(ir_scalar(scalar))));
         }
@@ -1556,7 +1555,7 @@ impl<'a> Lower<'a> {
     }
 
     fn bind_local(&mut self, local: u32, value: V, ty: Ty, owned: bool) -> R<()> {
-        if self.local_init[local as usize] {
+        if self.local_init.contains(local) {
             let place = self.locals[local as usize];
             self.store(place, value, ty)?;
             if let Some(flag) = self.flags.get(local as usize).copied().flatten() {
@@ -1565,10 +1564,10 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        self.local_init[local as usize] = true;
+        self.local_init.insert(local);
         let droppable = self.needs_drop(ty)?;
         if droppable {
-            self.addr_taken[local as usize] = true;
+            self.addr_taken.insert(local);
         }
         let place = if let (V::Mem(addr), true) = (value, owned) {
             Place::Mem(addr, None)
@@ -2672,11 +2671,11 @@ impl<'a> Lower<'a> {
                 Res::Def(def) => match self.world.kind(def) {
                     DefKind::Fn | DefKind::AssocFn => Ok(V::Zst),
                     DefKind::Struct | DefKind::Variant if self.world.tys.kind(ty) == K::FnDef => Ok(V::Zst),
-                    DefKind::Struct | DefKind::Variant if self.world.tys.kind(ty) == K::FnPtr && self.world.def_ctor_fn[def as usize] => {
+                    DefKind::Struct | DefKind::Variant if self.world.tys.kind(ty) == K::FnPtr && self.world.def_ctor_fn.contains(def) => {
                         let func = self.ensure_ctor_fn(def, ty, expr)?;
                         Ok(V::Scalar(self.b.func_addr(func)))
                     }
-                    DefKind::Struct | DefKind::Variant if !self.world.def_ctor_fn[def as usize] => self.construct(ty, def, &[]),
+                    DefKind::Struct | DefKind::Variant if !self.world.def_ctor_fn.contains(def) => self.construct(ty, def, &[]),
                     DefKind::Const | DefKind::AssocConst => {
                         if let Some(val) = self.world.const_values.get(&def).cloned() {
                             self.const_val(&val, ty, expr)
@@ -6927,7 +6926,7 @@ impl<'a> Lower<'a> {
         if self.src.kind(closure) == N::ExprPath
             && let Res::Def(def) = self.t.res(closure)
             && matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant)
-            && self.world.def_ctor_fn[def as usize]
+            && self.world.def_ctor_fn.contains(def)
             && k == K::FnPtr
         {
             let ret_ty = *self.world.tys.args_of(callee_ty).last().expect("ret");
@@ -6948,7 +6947,7 @@ impl<'a> Lower<'a> {
                 let sig = self.world.ext_def_ty(def);
                 let sig = self.world.subst_ty(sig, &fargs);
                 let ret_ty = *self.world.tys.args_of(sig).last().expect("ret");
-                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn[def as usize] {
+                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn.contains(def) {
                     let vals: Vec<V> = arg_vals.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
                 }
@@ -7055,7 +7054,7 @@ impl<'a> Lower<'a> {
         let info = self.world.closures[id as usize].clone();
         let existing = self.ctx.closure_fns.get(&(id, key_ty)).cloned();
         if let Some(ref abi) = existing
-            && (self.t.def != info.parent_def || self.module.funcs[abi.func.index()].body.is_some())
+            && (self.t.def != info.parent_def || self.module.func(abi.func).body.is_some())
         {
             return Ok(abi.clone());
         }
@@ -7470,7 +7469,7 @@ impl<'a> Lower<'a> {
             }
             K::FnDef => {
                 let def = self.world.tys.a(call_ty);
-                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn[def as usize] {
+                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn.contains(def) {
                     let vals: Vec<V> = values.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
                 }
@@ -7605,7 +7604,7 @@ impl<'a> Lower<'a> {
             }
             K::FnDef => {
                 let def = self.world.tys.a(cty);
-                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn[def as usize] {
+                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn.contains(def) {
                     let vals: Vec<V> = values.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
                 }
@@ -11282,7 +11281,7 @@ impl<'a> Lower<'a> {
                 }
                 let elems_ty = self.world.tys.args_of(ty).to_vec();
                 let children = self.src.children(pat);
-                let mut covered = vec![false; elems_ty.len()];
+                let mut covered = DenseBitSet::new_empty(elems_ty.len());
                 let mut any_moved = false;
                 let mut any_wild = false;
                 for (position, elem) in children.iter().copied().enumerate() {
@@ -11293,7 +11292,7 @@ impl<'a> Lower<'a> {
                     if index >= elems_ty.len() {
                         return Ok(None);
                     }
-                    covered[index] = true;
+                    covered.insert(index);
                     let ety = elems_ty[index];
                     let Some((m, w)) = self.pat_moves_or_drops_all(elem, ety, allow_top_variant)? else {
                         return Ok(None);
@@ -11302,7 +11301,7 @@ impl<'a> Lower<'a> {
                     any_wild |= w;
                 }
                 for (index, &ety) in elems_ty.iter().enumerate() {
-                    if !covered[index] && self.needs_drop(ety)? {
+                    if !covered.contains(index) && self.needs_drop(ety)? {
                         any_wild = true;
                     }
                 }
@@ -11328,7 +11327,7 @@ impl<'a> Lower<'a> {
                 }
                 let args = self.world.tys.args_small(ty);
                 let fields = self.world.def_fields[def as usize].clone();
-                let mut covered = vec![false; fields.len()];
+                let mut covered = DenseBitSet::new_empty(fields.len());
                 let mut any_moved = false;
                 let mut any_wild = false;
                 let children = self.src.children(pat);
@@ -11348,7 +11347,7 @@ impl<'a> Lower<'a> {
                     if index >= fields.len() {
                         return Ok(None);
                     }
-                    covered[index] = true;
+                    covered.insert(index);
                     let fty = self.world.subst_ty(fields[index].ty, &args);
                     let Some((m, w)) = self.pat_moves_or_drops_all(sub, fty, allow_nested_variant)? else {
                         return Ok(None);
@@ -11357,7 +11356,7 @@ impl<'a> Lower<'a> {
                     any_wild |= w;
                 }
                 for (index, field) in fields.iter().enumerate() {
-                    if !covered[index] {
+                    if !covered.contains(index) {
                         let fty = self.world.subst_ty(field.ty, &args);
                         if self.needs_drop(fty)? {
                             any_wild = true;
@@ -12329,7 +12328,7 @@ impl<'a> Lower<'a> {
         }
         let inner_kind = self.world.tys.kind(inner_ty);
         let mut arm_discrs: Vec<Vec<u128>> = Vec::with_capacity(arms.len());
-        let mut arm_binds: Vec<bool> = Vec::with_capacity(arms.len());
+        let mut arm_binds = DenseBitSet::new_empty(arms.len());
         let mut default_arm: Option<usize> = None;
         let mut seen: FastSet<u128> = FastSet::default();
         let enum_tag: Option<(Scalar, u64, Type)> = if inner_kind == K::Adt {
@@ -12349,7 +12348,7 @@ impl<'a> Lower<'a> {
                 if idx + 1 == arms.len() && self.pat_is_irrefutable(pat) {
                     default_arm = Some(idx);
                     arm_discrs.push(discrs);
-                    arm_binds.push(self.src.kind(pat) != N::PatWild);
+                    arm_binds.set(idx, self.src.kind(pat) != N::PatWild);
                     continue;
                 }
                 let Some(has_bind) = self.collect_switch_enum_pat(pat, def, mask, &mut discrs, true) else {
@@ -12364,7 +12363,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 arm_discrs.push(discrs);
-                arm_binds.push(has_bind);
+                arm_binds.set(idx, has_bind);
             }
             Some((tag, offset, tag_ty))
         } else if ref_depth == 0 && (inner_kind.is_int() || inner_kind == K::Char) {
@@ -12376,7 +12375,7 @@ impl<'a> Lower<'a> {
                 if idx + 1 == arms.len() && self.pat_is_irrefutable(pat) {
                     default_arm = Some(idx);
                     arm_discrs.push(vals);
-                    arm_binds.push(self.src.kind(pat) != N::PatWild);
+                    arm_binds.set(idx, self.src.kind(pat) != N::PatWild);
                     continue;
                 }
                 if !self.collect_switch_int_pat(pat, inner_kind, mask, &mut vals) || vals.is_empty() {
@@ -12388,7 +12387,6 @@ impl<'a> Lower<'a> {
                     }
                 }
                 arm_discrs.push(vals);
-                arm_binds.push(false);
             }
             None
         } else {
@@ -12437,7 +12435,7 @@ impl<'a> Lower<'a> {
             let arm_scope = self.scopes.len();
             self.scopes.push_empty();
             let saved_temps = std::mem::take(&mut self.temps);
-            if arm_binds[i] {
+            if arm_binds.contains(i) {
                 if default_arm != Some(i) && enum_tag.is_some() {
                     self.skip_variant_test = true;
                 }
@@ -12717,14 +12715,14 @@ impl<'a> Lower<'a> {
                 let mut bound = Vec::new();
                 self.collect_pat_locals(first_alt, &mut bound);
                 for local in bound {
-                    if !self.local_init[local as usize] {
+                    if !self.local_init.contains(local) {
                         let local_ty = self.sub(self.t.locals[local as usize].ty);
                         if self.needs_drop(local_ty)? {
-                            self.addr_taken[local as usize] = true;
+                            self.addr_taken.insert(local);
                         }
                         let local_place = self.new_local_place(local, local_ty)?;
                         self.locals[local as usize] = local_place;
-                        self.local_init[local as usize] = true;
+                        self.local_init.insert(local);
                         if self.needs_drop(local_ty)?
                             && let Place::Mem(addr, _) = local_place
                         {
@@ -13007,20 +13005,20 @@ impl<'a> Lower<'a> {
                 let elems = self.src.children(pat);
                 let elem_tys = self.world.tys.args_small(ty);
                 let count = elem_tys.len();
-                let mut covered = vec![false; count];
+                let mut covered = DenseBitSet::new_empty(count);
                 for (position, elem) in elems.iter().copied().enumerate() {
                     if self.src.kind(elem) == N::PatRest {
                         continue;
                     }
                     let index = seq_index(&self.src, &elems, position, count);
-                    covered[index as usize] = true;
+                    covered.insert(index as usize);
                     let field_ty = elem_tys[index as usize];
                     let field_place = self.project_field_any(place, ty, NONE, index, elem)?;
                     self.test_pat(elem, field_place, field_ty, fail)?;
                 }
                 if !self.pat_test_only && self.drop_wild_in_pat {
                     for (index, field_ty) in elem_tys.into_iter().enumerate() {
-                        if !covered[index] && self.needs_drop(field_ty)? {
+                        if !covered.contains(index) && self.needs_drop(field_ty)? {
                             let field_place = self.project_field_any(place, ty, NONE, index as u32, pat)?;
                             if let Place::Mem(addr, _) = field_place {
                                 if self.defer_wild_drops {
@@ -13060,7 +13058,7 @@ impl<'a> Lower<'a> {
                 let (_, fields) = self.field_layout(ty, variant)?;
                 let children = self.src.children(pat);
                 let elems = children[1..].to_vec();
-                let mut covered = vec![false; fields.len()];
+                let mut covered = DenseBitSet::new_empty(fields.len());
                 for (position, child) in elems.iter().enumerate() {
                     let (index, sub) = match self.src.kind(*child) {
                         N::PatRest | N::FieldsRest => continue,
@@ -13072,13 +13070,13 @@ impl<'a> Lower<'a> {
                         }
                         _ => (seq_index(&self.src, &elems, position, fields.len()), *child),
                     };
-                    covered[index as usize] = true;
+                    covered.insert(index as usize);
                     let field_place = self.project_field_any(place, ty, variant, index, *child)?;
                     self.test_pat(sub, field_place, fields[index as usize], fail)?;
                 }
                 if !self.pat_test_only && self.drop_wild_in_pat {
                     for (index, field_ty) in fields.into_iter().enumerate() {
-                        if !covered[index] && self.needs_drop(field_ty)? {
+                        if !covered.contains(index) && self.needs_drop(field_ty)? {
                             let field_place = self.project_field_any(place, ty, variant, index as u32, pat)?;
                             if let Place::Mem(addr, _) = field_place {
                                 if self.defer_wild_drops {
@@ -13101,14 +13099,14 @@ impl<'a> Lower<'a> {
                     let mut bound = Vec::new();
                     self.collect_pat_locals(first_alt, &mut bound);
                     for local in bound {
-                        if !self.local_init[local as usize] {
+                        if !self.local_init.contains(local) {
                             let local_ty = self.sub(self.t.locals[local as usize].ty);
                             if self.needs_drop(local_ty)? {
-                                self.addr_taken[local as usize] = true;
+                                self.addr_taken.insert(local);
                             }
                             let local_place = self.new_local_place(local, local_ty)?;
                             self.locals[local as usize] = local_place;
-                            self.local_init[local as usize] = true;
+                            self.local_init.insert(local);
                             if self.needs_drop(local_ty)?
                                 && let Place::Mem(addr, _) = local_place
                             {

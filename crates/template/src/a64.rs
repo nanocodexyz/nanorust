@@ -5,9 +5,10 @@ use nanorust_aarch64::encode::{Encoder, Label, Sym};
 use nanorust_aarch64::inst::{AddOp, Addr, BitfieldOp, CselOp, Inst, LogicImmOp, MemOp, PairClass, PairMode, PairOp, Shift};
 use nanorust_aarch64::regs::{Cond, Reg, Size};
 use nanorust_aarch64::{CodeReloc, CompiledCode, RelocTarget};
+use nanorust_index::IndexVec;
 use nanorust_ir::{
-    BinaryOp, BlockCall, Body, Callee, CastOp, FuncId, Inst as IrInst, InstData, IntCC, Linkage, Module, ParamKind, Signature, SymbolRef,
-    Type, UnaryOp, Value, ValueDef, Visibility,
+    BinaryOp, Block, BlockCall, Body, Callee, CastOp, FuncId, Inst as IrInst, InstData, IntCC, Linkage, Module, ParamKind, Signature,
+    StackSlot, SymbolRef, Type, UnaryOp, Value, ValueDef, Visibility,
 };
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::Cfi;
@@ -105,10 +106,10 @@ pub fn compile_function_borrowed<R>(module: &Module, func: FuncId, f: impl FnOnc
 #[derive(Default)]
 pub struct Compiler {
     encoder: Encoder,
-    slots: Vec<u32>,
-    stack_slots: Vec<u32>,
-    labels: Vec<Label>,
-    symbols: Vec<RelocTarget>,
+    slots: IndexVec<Value, u32>,
+    stack_slots: IndexVec<StackSlot, u32>,
+    labels: IndexVec<Block, Label>,
+    symbols: IndexVec<Sym, RelocTarget>,
     locs: Vec<ArgLoc>,
     cfi: Vec<(u32, Cfi)>,
     reloc_buf: Vec<CodeReloc>,
@@ -161,7 +162,7 @@ impl Compiler {
         }
         self.locs = locs;
         for block in &body.layout {
-            self.encoder.bind(self.labels[block.index()]);
+            self.encoder.bind(self.labels[*block]);
             self.cached_a = None;
             for inst in &body.blocks[*block].insts {
                 self.inst(module, body, &function.sig, *inst)?;
@@ -175,7 +176,7 @@ impl Compiler {
                 self.reloc_buf.push(CodeReloc {
                     offset: reloc.offset,
                     kind: reloc.kind,
-                    target: symbols[reloc.symbol.0 as usize],
+                    target: symbols[reloc.symbol],
                     addend: reloc.addend,
                 });
             }
@@ -232,14 +233,10 @@ impl Compiler {
     }
 
     fn symbol(&mut self, target: RelocTarget) -> Sym {
-        let index = match self.symbols.iter().position(|known| *known == target) {
-            Some(index) => index,
-            None => {
-                self.symbols.push(target);
-                self.symbols.len() - 1
-            }
-        };
-        Sym(index as u32)
+        if let Some((symbol, _)) = self.symbols.iter_enumerated().find(|(_, known)| **known == target) {
+            return symbol;
+        }
+        self.symbols.push(target)
     }
 
     fn reloc(&mut self, inst: Inst, kind: RelocKind, target: RelocTarget, addend: i64) -> Result<()> {
@@ -365,7 +362,7 @@ impl Compiler {
         if register.number() == A {
             self.cached_a = Some(value);
         }
-        self.slot_mem(MemOp::StrX, register, self.slots[value.index()])
+        self.slot_mem(MemOp::StrX, register, self.slots[value])
     }
 
     #[inline]
@@ -468,7 +465,7 @@ impl Compiler {
                 self.mov_imm(register, imm as u64 & mask)
             }
             Some(InstData::StackAddr { slot, offset }) => {
-                let total = i64::from(self.stack_slots[slot.index()]) + i64::from(offset);
+                let total = i64::from(self.stack_slots[slot]) + i64::from(offset);
                 if total < 0 {
                     return unsupported("negative stack address");
                 }
@@ -480,7 +477,7 @@ impl Compiler {
             }
             Some(InstData::FuncAddr { func }) => self.symbol_address(module, register, SymbolRef::Func(func), 0),
             Some(InstData::DataAddr { data, offset }) => self.symbol_address(module, register, SymbolRef::Data(data), i64::from(offset)),
-            _ => self.slot_mem(MemOp::LdrX, register, self.slots[value.index()]),
+            _ => self.slot_mem(MemOp::LdrX, register, self.slots[value]),
         }
     }
 
@@ -591,7 +588,7 @@ impl Compiler {
 
     fn jump(&mut self, module: &Module, body: &Body, call: BlockCall) -> Result<()> {
         self.edge(module, body, call)?;
-        let label = self.labels[body.block_call(call).block.index()];
+        let label = self.labels[body.block_call(call).block];
         self.encoder
             .emit_to_label(&Inst::B { offset: 0 }, label)
             .map_err(|_| Unsupported { what: "encoding" })

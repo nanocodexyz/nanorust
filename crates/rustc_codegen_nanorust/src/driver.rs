@@ -1,6 +1,7 @@
 use crate::module::{CachePool, ModuleCx};
 use crate::{UNSUPPORTED_PREFIX, env_flag};
 use nanorust_backend::{OptLevel, Target};
+use nanorust_index::{DenseBitSet, GrowableBitSet, IndexVec};
 use nanorust_ir::Module;
 use rustc_ast::expand::allocator::AllocatorMethod;
 use rustc_codegen_ssa::back::lto::{SerializedModule, ThinModule, ThinShared};
@@ -37,7 +38,7 @@ pub struct NanoModule {
     pub embed_ir: bool,
     pub merged_sections: bool,
     pub shared_compiled: Option<std::sync::Arc<crate::module::CrateCompiledCache>>,
-    pub shared_funcs: Vec<bool>,
+    pub shared_funcs: GrowableBitSet<nanorust_ir::FuncId>,
 }
 
 pub const LTO_THREADS_MAX: usize = 64;
@@ -173,7 +174,7 @@ fn new_module(
         embed_ir,
         merged_sections: false,
         shared_compiled: None,
-        shared_funcs: Vec::new(),
+        shared_funcs: GrowableBitSet::new_empty(),
     }
 }
 
@@ -199,7 +200,7 @@ type Lowered = Result<
         FuncAligns,
         MonoHits,
         MonoMisses,
-        Vec<bool>,
+        GrowableBitSet<nanorust_ir::FuncId>,
         u64,
         u64,
     ),
@@ -587,7 +588,7 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     } else {
         let (module, precompiled, hits, misses) =
             merge_shards(parts, shard_hits, shard_misses).unwrap_or_else(|error| tcx.dcx().fatal(error));
-        (module, precompiled, hits, misses, Vec::new())
+        (module, precompiled, hits, misses, GrowableBitSet::new_empty())
     };
     if components() {
         let threads = shards.min(frontend_threads(tcx)).max(1) as u64;
@@ -803,7 +804,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 None => {
                     if module.opt != OptLevel::Speed
                         && let Some(cache) = module.shared_compiled.as_deref()
-                        && module.shared_funcs.iter().any(|&v| v)
+                        && !module.shared_funcs.is_empty()
                     {
                         compile_module_with_shared_cache(
                             &mut module.module,
@@ -911,7 +912,7 @@ fn compile_module_with_shared_cache(
     verify: bool,
     merged_sections: bool,
     cache: &crate::module::CrateCompiledCache,
-    shared_funcs: &[bool],
+    shared_funcs: &GrowableBitSet<nanorust_ir::FuncId>,
 ) -> Result<Vec<u8>, nanorust_backend::BackendError> {
     if verify {
         nanorust_ir::verify_module(module).map_err(nanorust_backend::BackendError::Verify)?;
@@ -939,7 +940,7 @@ fn compile_module_with_shared_cache(
                     out.push(None);
                     continue;
                 }
-                let is_shared = shared_funcs.get(index).copied().unwrap_or(false);
+                let is_shared = shared_funcs.contains(nanorust_ir::FuncId::new(index));
                 if is_shared && let Some(cached) = cache.funcs.get(&function.name) {
                     let (func_map, data_map) = sym_maps.get_or_insert_with(|| {
                         let fm = module
@@ -1072,30 +1073,30 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
     if count < 2 {
         return;
     }
-    let mut aliased_target = vec![false; count];
+    let mut aliased_target = DenseBitSet::new_empty(count);
     for idx in 0..count {
         if matches!(module.datas[idx].init, Some(nanorust_ir::DataInit::Alias(_))) {
             let target = module.resolve_data_alias(nanorust_ir::DataId::new(idx));
             if target.index() < count {
-                aliased_target[target.index()] = true;
+                aliased_target.insert(target);
             }
         }
     }
-    let mut remap: Vec<nanorust_ir::DataId> = (0..count).map(nanorust_ir::DataId::new).collect();
+    let mut remap: IndexVec<nanorust_ir::DataId, nanorust_ir::DataId> = (0..count).map(nanorust_ir::DataId::new).collect();
     let mut any_dup = false;
     for round in 0..2u8 {
-        let mut buckets: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
+        let mut buckets: FxHashMap<u64, Vec<nanorust_ir::DataId>> = FxHashMap::default();
         let mut round_dup = false;
-        for idx in 0..count {
-            if remap[idx].index() != idx {
+        for id in remap.indices() {
+            if remap[id] != id {
                 continue;
             }
-            let data = &module.datas[idx];
+            let data = module.data(id);
             if data.linkage != nanorust_ir::Linkage::Local
                 || data.mutable
                 || data.tls
                 || data.section.is_some()
-                || aliased_target[idx]
+                || aliased_target.contains(id)
                 || pinned_data_names.contains(data.name.as_str())
             {
                 continue;
@@ -1133,7 +1134,7 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
                             }
                             nanorust_ir::SymbolRef::Data(d) => {
                                 1u8.hash(&mut hasher);
-                                remap[d.index()].index().hash(&mut hasher);
+                                remap[d].index().hash(&mut hasher);
                             }
                         }
                     }
@@ -1143,7 +1144,7 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
             let entry = buckets.entry(hash).or_default();
             let mut matched = None;
             for &cand in entry.iter() {
-                let other = &module.datas[cand];
+                let other = module.data(cand);
                 if other.align != data.align {
                     continue;
                 }
@@ -1160,9 +1161,7 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
                                     && x.addend == y.addend
                                     && match (x.target, y.target) {
                                         (nanorust_ir::SymbolRef::Func(a), nanorust_ir::SymbolRef::Func(b)) => a == b,
-                                        (nanorust_ir::SymbolRef::Data(a), nanorust_ir::SymbolRef::Data(b)) => {
-                                            remap[a.index()] == remap[b.index()]
-                                        }
+                                        (nanorust_ir::SymbolRef::Data(a), nanorust_ir::SymbolRef::Data(b)) => remap[a] == remap[b],
                                         _ => false,
                                     }
                             })
@@ -1175,11 +1174,11 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
                 }
             }
             if let Some(canon) = matched {
-                remap[idx] = nanorust_ir::DataId::new(canon);
+                remap[id] = canon;
                 round_dup = true;
                 any_dup = true;
             } else {
-                entry.push(idx);
+                entry.push(id);
             }
         }
         if !round_dup {
@@ -1193,12 +1192,12 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
                 Some(nanorust_ir::DataInit::Bytes { relocs, .. }) => {
                     for r in relocs.iter_mut() {
                         if let nanorust_ir::SymbolRef::Data(d) = &mut r.target {
-                            *d = remap[d.index()];
+                            *d = remap[*d];
                         }
                     }
                 }
                 Some(nanorust_ir::DataInit::Alias(d)) => {
-                    *d = remap[d.index()];
+                    *d = remap[*d];
                 }
                 _ => {}
             }
@@ -1207,18 +1206,18 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
     if !any_dup {
         return;
     }
-    let mut new_ids: Vec<nanorust_ir::DataId> = vec![nanorust_ir::DataId::new(0); count];
+    let mut new_ids = IndexVec::from_elem_n(nanorust_ir::DataId::new(0), count);
     let mut kept: Vec<nanorust_ir::Data> = Vec::with_capacity(count);
     let old_datas = std::mem::take(&mut module.datas);
-    for (idx, data) in old_datas.into_iter().enumerate() {
-        if remap[idx].index() == idx {
-            new_ids[idx] = nanorust_ir::DataId::new(kept.len());
+    for (id, data) in remap.indices().zip(old_datas) {
+        if remap[id] == id {
+            new_ids[id] = nanorust_ir::DataId::new(kept.len());
             kept.push(data);
         }
     }
-    for idx in 0..count {
-        if remap[idx].index() != idx {
-            new_ids[idx] = new_ids[remap[idx].index()];
+    for id in remap.indices() {
+        if remap[id] != id {
+            new_ids[id] = new_ids[remap[id]];
         }
     }
     for data in &mut kept {
@@ -1226,12 +1225,12 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
             Some(nanorust_ir::DataInit::Bytes { relocs, .. }) => {
                 for r in relocs.iter_mut() {
                     if let nanorust_ir::SymbolRef::Data(d) = &mut r.target {
-                        *d = new_ids[d.index()];
+                        *d = new_ids[*d];
                     }
                 }
             }
             Some(nanorust_ir::DataInit::Alias(d)) => {
-                *d = new_ids[d.index()];
+                *d = new_ids[*d];
             }
             _ => {}
         }
@@ -1240,7 +1239,7 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
         if let Some(body) = &mut func.body {
             for inst in &mut body.insts {
                 if let nanorust_ir::InstData::DataAddr { data, .. } | nanorust_ir::InstData::TlsAddr { data } = inst {
-                    *data = new_ids[data.index()];
+                    *data = new_ids[*data];
                 }
             }
         }
@@ -1388,7 +1387,7 @@ pub(crate) fn merge_for_lto(
                     data_by_name.insert(data.name.as_str(), nanorust_ir::DataId::new(idx));
                 }
             }
-            let mut attached = vec![false; own.funcs.len()];
+            let mut attached = DenseBitSet::new_empty(own.funcs.len());
             for DetachedMonoHit {
                 func_name,
                 mut code,
@@ -1401,7 +1400,7 @@ pub(crate) fn merge_for_lto(
                 let Some(&fid) = func_by_name.get(func_name.as_str()) else {
                     continue;
                 };
-                if attached[fid.index()] || !own.funcs[fid.index()].body.as_ref().is_some_and(|b| b.blocks.is_empty()) {
+                if attached.contains(fid) || !own.func(fid).body.as_ref().is_some_and(|b| b.blocks.is_empty()) {
                     continue;
                 }
                 let mut ok = true;
@@ -1431,7 +1430,7 @@ pub(crate) fn merge_for_lto(
                     }
                 }
                 if ok {
-                    attached[fid.index()] = true;
+                    attached.insert(fid);
                     pre_lowered_hits.push(crate::monoprelower::MonoHit {
                         func: fid,
                         code,
@@ -1442,7 +1441,7 @@ pub(crate) fn merge_for_lto(
             }
             for (func_name, key) in named_misses {
                 if let Some(&fid) = func_by_name.get(func_name.as_str())
-                    && !attached[fid.index()]
+                    && !attached.contains(fid)
                 {
                     linked_mono_misses.push((fid, key));
                 }
@@ -1543,7 +1542,7 @@ pub(crate) fn merge_for_lto(
             embed_ir: false,
             merged_sections: false,
             shared_compiled: None,
-            shared_funcs: Vec::new(),
+            shared_funcs: GrowableBitSet::new_empty(),
         });
     }
     let load_start = std::time::Instant::now();
@@ -1661,7 +1660,7 @@ pub(crate) fn merge_for_lto(
         embed_ir: false,
         merged_sections: pruned && allow_merged_sections,
         shared_compiled: None,
-        shared_funcs: Vec::new(),
+        shared_funcs: GrowableBitSet::new_empty(),
     })
 }
 

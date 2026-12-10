@@ -1,3 +1,4 @@
+use nanorust_index::{DenseBitSet, GrowableBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     Block, BlockCall, Body, Callee, FuncId, Inst, InstData, JumpTable, Linkage, Module, ParamKind, StackSlot, Value, ValueDef,
 };
@@ -143,17 +144,16 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
             _ => None,
         })
     };
-    let mut seen = vec![false; callee.blocks.len()];
+    let mut seen = DenseBitSet::new_empty(callee.blocks.len());
     let mut work: Vec<Block> = vec![entry];
-    seen[entry.index()] = true;
+    seen.insert(entry);
     let mut total: u32 = 0;
     while let Some(block) = work.pop() {
         total = total.saturating_add(block_cost(callee, block));
         let Some(term) = callee.terminator(block) else { continue };
         let mut push = |call: BlockCall| {
             let target = callee.block_calls[call].block;
-            if !seen[target.index()] {
-                seen[target.index()] = true;
+            if seen.insert(target) {
                 work.push(target);
             }
         };
@@ -367,13 +367,13 @@ pub(crate) fn is_known_nounwind_extern(name: &str) -> bool {
     false
 }
 
-fn body_is_nounwind(body: &Body, nounwind: &[bool]) -> bool {
+fn body_is_nounwind(body: &Body, nounwind: &GrowableBitSet<FuncId>) -> bool {
     if body.layout.is_empty() || is_stub(body) {
         return true;
     }
-    let mut seen = vec![false; body.blocks.len()];
+    let mut seen = DenseBitSet::new_empty(body.blocks.len());
     let entry = body.entry();
-    seen[entry.index()] = true;
+    seen.insert(entry);
     let mut stack = vec![entry];
     while let Some(block) = stack.pop() {
         for &inst in &body.blocks[block].insts {
@@ -386,7 +386,7 @@ fn body_is_nounwind(body: &Body, nounwind: &[bool]) -> bool {
                     callee: Callee::Direct(func),
                     ..
                 } => {
-                    if !nounwind.get(func.index()).copied().unwrap_or(false) {
+                    if !nounwind.contains(func) {
                         return false;
                     }
                 }
@@ -402,15 +402,13 @@ fn body_is_nounwind(body: &Body, nounwind: &[bool]) -> bool {
                     callee, normal, cleanup, ..
                 } => {
                     let nb = body.block_call(normal).block;
-                    if !seen[nb.index()] {
-                        seen[nb.index()] = true;
+                    if seen.insert(nb) {
                         stack.push(nb);
                     }
-                    let callee_nw = matches!(callee, Callee::Direct(func) if nounwind.get(func.index()).copied().unwrap_or(false));
+                    let callee_nw = matches!(callee, Callee::Direct(func) if nounwind.contains(func));
                     if !callee_nw {
                         let cb = body.block_call(cleanup).block;
-                        if !seen[cb.index()] {
-                            seen[cb.index()] = true;
+                        if seen.insert(cb) {
                             stack.push(cb);
                         }
                     }
@@ -418,8 +416,7 @@ fn body_is_nounwind(body: &Body, nounwind: &[bool]) -> bool {
                 data if data.is_terminator() => {
                     crate::cfg::for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
-                        if !seen[target.index()] {
-                            seen[target.index()] = true;
+                        if seen.insert(target) {
                             stack.push(target);
                         }
                     });
@@ -431,13 +428,13 @@ fn body_is_nounwind(body: &Body, nounwind: &[bool]) -> bool {
     true
 }
 
-pub fn compute_nounwind(module: &Module) -> Vec<bool> {
+pub fn compute_nounwind(module: &Module) -> GrowableBitSet<FuncId> {
     let count = module.funcs.len();
-    let mut nounwind = vec![false; count];
-    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut nounwind = GrowableBitSet::with_capacity(count);
+    let mut callers: IndexVec<FuncId, Vec<FuncId>> = IndexVec::from_elem_n(Vec::new(), count);
     for (index, function) in module.funcs.iter().enumerate() {
         if let Some(body) = &function.body {
-            nounwind[index] = true;
+            nounwind.insert(FuncId::new(index));
             for &block in &body.layout {
                 for &inst in &body.blocks[block].insts {
                     if let InstData::Call {
@@ -453,41 +450,42 @@ pub fn compute_nounwind(module: &Module) -> Vec<bool> {
                         ..
                     } = body.insts[inst]
                     {
-                        callers[target.index()].push(index);
+                        callers[target].push(FuncId::new(index));
                     }
                 }
             }
-        } else {
-            nounwind[index] = is_known_nounwind_extern(&function.name);
+        } else if is_known_nounwind_extern(&function.name) {
+            nounwind.insert(FuncId::new(index));
         }
     }
     for list in &mut callers {
         list.sort_unstable();
         list.dedup();
     }
-    let mut work: Vec<usize> = Vec::new();
+    let mut work: Vec<FuncId> = Vec::new();
     for (index, function) in module.funcs.iter().enumerate() {
-        if !nounwind[index] {
+        let func = FuncId::new(index);
+        if !nounwind.contains(func) {
             continue;
         }
         let Some(body) = &function.body else {
             continue;
         };
         if !body_is_nounwind(body, &nounwind) {
-            nounwind[index] = false;
-            work.push(index);
+            nounwind.remove(func);
+            work.push(func);
         }
     }
     while let Some(changed) = work.pop() {
         for &caller in &callers[changed] {
-            if !nounwind[caller] {
+            if !nounwind.contains(caller) {
                 continue;
             }
-            let Some(body) = &module.funcs[caller].body else {
+            let Some(body) = &module.func(caller).body else {
                 continue;
             };
             if !body_is_nounwind(body, &nounwind) {
-                nounwind[caller] = false;
+                nounwind.remove(caller);
                 work.push(caller);
             }
         }
@@ -495,7 +493,7 @@ pub fn compute_nounwind(module: &Module) -> Vec<bool> {
     nounwind
 }
 
-pub fn simplify_invokes(body: &mut Body, resume: Option<FuncId>, nounwind: &[bool]) -> bool {
+pub fn simplify_invokes(body: &mut Body, resume: Option<FuncId>, nounwind: &GrowableBitSet<FuncId>) -> bool {
     if !body
         .layout
         .iter()
@@ -517,7 +515,7 @@ pub fn simplify_invokes(body: &mut Body, resume: Option<FuncId>, nounwind: &[boo
         else {
             continue;
         };
-        let callee_nw = matches!(callee, Callee::Direct(func) if nounwind.get(func.index()).copied().unwrap_or(false));
+        let callee_nw = matches!(callee, Callee::Direct(func) if nounwind.contains(func));
         let trivial_resume = resume.is_some_and(|r| is_trivial_resume(body, body.block_call(cleanup).block, r));
         if !callee_nw && !trivial_resume {
             continue;
@@ -574,7 +572,7 @@ pub fn lower_nounwind_invokes(module: &mut Module) -> bool {
     any
 }
 
-pub(crate) fn lower_nounwind_invokes_keep(module: &mut Module) -> (bool, Vec<bool>) {
+pub(crate) fn lower_nounwind_invokes_keep(module: &mut Module) -> (bool, GrowableBitSet<FuncId>) {
     let nounwind = compute_nounwind(module);
     if !module_has_invoke(module) {
         return (false, nounwind);
@@ -653,7 +651,7 @@ fn calls_self(body: &Body, func: FuncId) -> bool {
     false
 }
 
-fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> u32 {
+fn count_unwinding_calls(body: &Body, nounwind: &GrowableBitSet<FuncId>) -> u32 {
     let mut count = 0u32;
     for &block in &body.layout {
         for &inst in &body.blocks[block].insts {
@@ -670,7 +668,7 @@ fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> u32 {
                     callee: Callee::Direct(func),
                     ..
                 } => {
-                    if !nounwind.get(func.index()).copied().unwrap_or(false) {
+                    if !nounwind.contains(func) {
                         count = count.saturating_add(1);
                     }
                 }
@@ -733,20 +731,19 @@ fn can_inline_unwind(callee: &Body, resume: Option<FuncId>) -> bool {
     true
 }
 
-fn reachable_blocks(body: &Body) -> Vec<bool> {
-    let mut seen = vec![false; body.blocks.len()];
+fn reachable_blocks(body: &Body) -> GrowableBitSet<Block> {
+    let mut seen = GrowableBitSet::with_capacity(body.blocks.len());
     if body.layout.is_empty() {
         return seen;
     }
     let entry = body.entry();
     let mut stack = vec![entry];
-    seen[entry.index()] = true;
+    seen.insert(entry);
     while let Some(block) = stack.pop() {
         let Some(term) = body.terminator(block) else { continue };
         crate::cfg::for_each_successor(body, term, &mut |call: BlockCall| {
             let target = body.block_calls[call].block;
-            if !seen[target.index()] {
-                seen[target.index()] = true;
+            if seen.insert(target) {
                 stack.push(target);
             }
         });
@@ -756,9 +753,9 @@ fn reachable_blocks(body: &Body) -> Vec<bool> {
 
 pub struct CallGraph {
     pub order: Vec<Vec<FuncId>>,
-    pub scc: Vec<u32>,
-    pub sites: Vec<u32>,
-    pub address_taken: Vec<bool>,
+    pub scc: IndexVec<FuncId, u32>,
+    pub sites: IndexVec<FuncId, u32>,
+    pub address_taken: DenseBitSet<FuncId>,
 }
 
 fn direct_callees(body: &Body) -> Vec<FuncId> {
@@ -775,45 +772,46 @@ fn direct_callees(body: &Body) -> Vec<FuncId> {
 
 pub fn call_graph(module: &Module) -> CallGraph {
     let count = module.funcs.len();
-    let mut edges: Vec<Vec<FuncId>> = vec![Vec::new(); count];
-    let mut sites = vec![0u32; count];
-    let mut address_taken = vec![false; count];
+    let mut edges: IndexVec<FuncId, Vec<FuncId>> = IndexVec::from_elem_n(Vec::new(), count);
+    let mut sites = IndexVec::from_elem_n(0u32, count);
+    let mut address_taken = DenseBitSet::new_empty(count);
     for data in &module.datas {
         if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &data.init {
             for reloc in relocs {
                 if let nanorust_ir::SymbolRef::Func(func) = reloc.target {
-                    address_taken[func.index()] = true;
+                    address_taken.insert(func);
                 }
             }
         }
     }
     for (index, function) in module.funcs.iter().enumerate() {
         let Some(body) = &function.body else { continue };
+        let func = FuncId::new(index);
         for callee in direct_callees(body) {
-            sites[callee.index()] += 1;
-            edges[index].push(callee);
+            sites[callee] += 1;
+            edges[func].push(callee);
         }
-        edges[index].sort_unstable();
-        edges[index].dedup();
+        edges[func].sort_unstable();
+        edges[func].dedup();
         for block in &body.layout {
             for inst in &body.blocks[*block].insts {
                 if let InstData::FuncAddr { func } = body.insts[*inst] {
-                    address_taken[func.index()] = true;
+                    address_taken.insert(func);
                 }
             }
         }
     }
     let mut tarjan = Tarjan {
         edges: &edges,
-        index: vec![u32::MAX; count],
-        low: vec![0; count],
-        on_stack: vec![false; count],
+        index: IndexVec::from_elem_n(u32::MAX, count),
+        low: IndexVec::from_elem_n(0, count),
+        on_stack: DenseBitSet::new_empty(count),
         stack: Vec::new(),
         next: 0,
         order: Vec::new(),
-        scc: vec![u32::MAX; count],
+        scc: IndexVec::from_elem_n(u32::MAX, count),
     };
-    for func in 0..count {
+    for func in edges.indices() {
         if tarjan.index[func] == u32::MAX {
             tarjan.visit(func);
         }
@@ -827,36 +825,36 @@ pub fn call_graph(module: &Module) -> CallGraph {
 }
 
 struct Tarjan<'a> {
-    edges: &'a [Vec<FuncId>],
-    index: Vec<u32>,
-    low: Vec<u32>,
-    on_stack: Vec<bool>,
-    stack: Vec<usize>,
+    edges: &'a IndexSlice<FuncId, Vec<FuncId>>,
+    index: IndexVec<FuncId, u32>,
+    low: IndexVec<FuncId, u32>,
+    on_stack: DenseBitSet<FuncId>,
+    stack: Vec<FuncId>,
     next: u32,
     order: Vec<Vec<FuncId>>,
-    scc: Vec<u32>,
+    scc: IndexVec<FuncId, u32>,
 }
 
 impl Tarjan<'_> {
-    fn visit(&mut self, root: usize) {
-        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+    fn visit(&mut self, root: FuncId) {
+        let mut work: Vec<(FuncId, usize)> = vec![(root, 0)];
         self.index[root] = self.next;
         self.low[root] = self.next;
         self.next += 1;
         self.stack.push(root);
-        self.on_stack[root] = true;
+        self.on_stack.insert(root);
         while let Some((node, child)) = work.pop() {
             if child < self.edges[node].len() {
                 work.push((node, child + 1));
-                let next = self.edges[node][child].index();
+                let next = self.edges[node][child];
                 if self.index[next] == u32::MAX {
                     self.index[next] = self.next;
                     self.low[next] = self.next;
                     self.next += 1;
                     self.stack.push(next);
-                    self.on_stack[next] = true;
+                    self.on_stack.insert(next);
                     work.push((next, 0));
-                } else if self.on_stack[next] {
+                } else if self.on_stack.contains(next) {
                     self.low[node] = self.low[node].min(self.index[next]);
                 }
                 continue;
@@ -870,9 +868,9 @@ impl Tarjan<'_> {
                 let mut members = Vec::new();
                 loop {
                     let member = self.stack.pop().expect("tarjan stack");
-                    self.on_stack[member] = false;
+                    self.on_stack.remove(member);
                     self.scc[member] = id;
-                    members.push(FuncId::new(member));
+                    members.push(member);
                     if member == node {
                         break;
                     }
@@ -894,8 +892,8 @@ trait Source {
 
 struct InModule<'a> {
     module: &'a Module,
-    costs: &'a [u32],
-    devirt: &'a [bool],
+    costs: &'a IndexSlice<FuncId, u32>,
+    devirt: &'a GrowableBitSet<FuncId>,
 }
 
 impl Source for InModule<'_> {
@@ -904,31 +902,31 @@ impl Source for InModule<'_> {
     }
 
     fn cost(&self, func: FuncId) -> u32 {
-        self.costs[func.index()]
+        self.costs[func]
     }
 
     fn was_devirt(&self, func: FuncId) -> bool {
-        self.devirt.get(func.index()).copied().unwrap_or(false)
+        self.devirt.contains(func)
     }
 }
 
 struct Finished<'a> {
-    done: &'a [std::sync::OnceLock<(Body, u32)>],
-    devirt: &'a [std::sync::atomic::AtomicBool],
+    done: &'a IndexSlice<FuncId, std::sync::OnceLock<(Body, u32)>>,
+    devirt: &'a IndexSlice<FuncId, std::sync::atomic::AtomicBool>,
 }
 
 impl Source for Finished<'_> {
     fn body(&self, func: FuncId) -> Option<&Body> {
-        self.done[func.index()].get().map(|(body, _)| body)
+        self.done[func].get().map(|(body, _)| body)
     }
 
     fn cost(&self, func: FuncId) -> u32 {
-        self.done[func.index()].get().map_or(u32::MAX, |(_, cost)| *cost)
+        self.done[func].get().map_or(u32::MAX, |(_, cost)| *cost)
     }
 
     fn was_devirt(&self, func: FuncId) -> bool {
         self.devirt
-            .get(func.index())
+            .get(func)
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     }
 }
@@ -1003,8 +1001,8 @@ fn indirect_calls(body: &Body) -> usize {
     count
 }
 
-fn loop_blocks(body: &Body) -> Vec<bool> {
-    let mut in_loop = vec![false; body.blocks.len()];
+fn loop_blocks(body: &Body) -> GrowableBitSet<Block> {
+    let mut in_loop = GrowableBitSet::with_capacity(body.blocks.len());
     if body.layout.len() <= 1 || !has_direct_call(body) {
         return in_loop;
     }
@@ -1021,14 +1019,13 @@ fn loop_blocks(body: &Body) -> Vec<bool> {
         if !has_latch {
             continue;
         }
-        in_loop[header.index()] = true;
+        in_loop.insert(header);
         while let Some(block) = work.pop() {
-            if in_loop[block.index()] {
+            if !in_loop.insert(block) {
                 continue;
             }
-            in_loop[block.index()] = true;
             for &pred in cfg.preds(block) {
-                if !in_loop[pred.index()] {
+                if !in_loop.contains(pred) {
                     work.push(pred);
                 }
             }
@@ -1049,29 +1046,29 @@ fn signature_inlinable(module: &Module, callee: FuncId) -> bool {
             .all(|param| !matches!(param.kind, ParamKind::ByVal { .. }))
 }
 
-pub type EarlyMut<'a> = &'a mut dyn FnMut(&Module, FuncId, &mut Body, &[bool]);
-pub type EarlySync<'a> = &'a (dyn Fn(&Module, FuncId, &mut Body, &[bool]) + Sync);
+pub type EarlyMut<'a> = &'a mut dyn FnMut(&Module, FuncId, &mut Body, &GrowableBitSet<FuncId>);
+pub type EarlySync<'a> = &'a (dyn Fn(&Module, FuncId, &mut Body, &GrowableBitSet<FuncId>) + Sync);
 
 pub fn run(module: &mut Module, early: EarlyMut<'_>) {
     let graph = call_graph(module);
     let resume = resume_func(module);
     let nounwind = compute_nounwind(module);
-    let mut costs: Vec<u32> = module
+    let mut costs: IndexVec<FuncId, u32> = module
         .funcs
         .iter()
         .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
         .collect();
     let mut devirt: Vec<FuncId> = Vec::new();
-    let mut devirt_flags: Vec<bool> = vec![false; module.funcs.len()];
+    let mut devirt_flags = GrowableBitSet::with_capacity(module.funcs.len());
     for scc in graph.order.clone() {
         let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
         if scc.len() > 1 && scc.len() <= INLINE_SCC_MEMBERS_MAX {
             for &func in &scc {
                 if signature_inlinable(module, func)
-                    && costs[func.index()] <= INLINE_SCC_LOOP_COST_MAX
+                    && costs[func] <= INLINE_SCC_LOOP_COST_MAX
                     && let Some(body) = &module.funcs[func.index()].body
                 {
-                    scc_snap.insert(func, (body.clone(), costs[func.index()]));
+                    scc_snap.insert(func, (body.clone(), costs[func]));
                 }
             }
         }
@@ -1092,10 +1089,10 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
             let ind_before = indirect_calls(&body);
             early(module, func, &mut body, &nounwind);
             if inlined_devirt || (ind_before > 0 && indirect_calls(&body) < ind_before) {
-                devirt_flags[func.index()] = true;
+                devirt_flags.insert(func);
                 devirt.push(func);
             }
-            costs[func.index()] = cost(&body);
+            costs[func] = cost(&body);
             module.funcs[func.index()].body = Some(body);
         }
     }
@@ -1125,7 +1122,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
         }
         let mut next_devirt = Vec::new();
         for (func, body, more) in updated {
-            costs[func.index()] = cost(&body);
+            costs[func] = cost(&body);
             module.funcs[func.index()].body = Some(body);
             if more {
                 next_devirt.push(func);
@@ -1153,7 +1150,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 continue;
             };
             for callee in direct_callees(body) {
-                let other = graph.scc[callee.index()];
+                let other = graph.scc[callee];
                 if other as usize != scc {
                     callees.push(other);
                 }
@@ -1171,8 +1168,8 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
         .iter()
         .map(|members| std::sync::Mutex::new(members.iter().map(|func| (*func, module.funcs[func.index()].body.take())).collect()))
         .collect();
-    let done: Vec<std::sync::OnceLock<(Body, u32)>> = (0..module.funcs.len()).map(|_| std::sync::OnceLock::new()).collect();
-    let devirt_flags: Vec<std::sync::atomic::AtomicBool> =
+    let done: IndexVec<FuncId, std::sync::OnceLock<(Body, u32)>> = (0..module.funcs.len()).map(|_| std::sync::OnceLock::new()).collect();
+    let devirt_flags: IndexVec<FuncId, std::sync::atomic::AtomicBool> =
         (0..module.funcs.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
     let ready: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(
         (0..scc_count as u32)
@@ -1259,7 +1256,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                     let ind_before = indirect_calls(body);
                     early(shared, *func, body, &nounwind);
                     if inlined_devirt || (ind_before > 0 && indirect_calls(body) < ind_before) {
-                        devirt_flags[func.index()].store(true, Ordering::Release);
+                        devirt_flags[*func].store(true, Ordering::Release);
                     }
                 }
                 for (func, body) in members {
@@ -1269,7 +1266,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                         } else {
                             cost(&body)
                         };
-                        assert!(done[func.index()].set((body, body_cost)).is_ok(), "each function finishes once");
+                        assert!(done[func].set((body, body_cost)).is_ok(), "each function finishes once");
                     }
                 }
                 let mut newly = Vec::new();
@@ -1303,15 +1300,14 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
         }
     }
     let mut devirt: Vec<FuncId> = devirt_flags
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, flag)| flag.into_inner().then_some(FuncId::new(index)))
+        .into_iter_enumerated()
+        .filter_map(|(func, flag)| flag.into_inner().then_some(func))
         .collect();
     for _ in 0..2 {
         if devirt.is_empty() {
             break;
         }
-        let costs: Vec<u32> = module
+        let costs: IndexVec<FuncId, u32> = module
             .funcs
             .iter()
             .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
@@ -1324,7 +1320,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
             let source = InModule {
                 module: shared,
                 costs: &costs,
-                devirt: &[],
+                devirt: &GrowableBitSet::new_empty(),
             };
             let work = || loop {
                 let pos = next.fetch_add(1, Ordering::Relaxed);
@@ -1373,7 +1369,7 @@ fn inline_into(
     caller: FuncId,
     body: &mut Body,
     resume: Option<FuncId>,
-    nounwind: &[bool],
+    nounwind: &GrowableBitSet<FuncId>,
 ) -> (bool, bool) {
     simplify_invokes(body, resume, nounwind);
     if !has_direct_call(body) {
@@ -1397,18 +1393,18 @@ fn inline_into(
         }
     }
     for &b in body.layout.iter().rev() {
-        if !body.blocks[b].cold && !in_loop.get(b.index()).copied().unwrap_or(false) {
+        if !body.blocks[b].cold && !in_loop.contains(b) {
             work.push(b);
         }
     }
     for &b in body.layout.iter().rev() {
-        if !body.blocks[b].cold && in_loop.get(b.index()).copied().unwrap_or(false) {
+        if !body.blocks[b].cold && in_loop.contains(b) {
             work.push(b);
         }
     }
-    let mut layout_after: Vec<Vec<Block>> = Vec::new();
+    let mut layout_after: IndexVec<Block, Vec<Block>> = IndexVec::new();
     while let Some(block) = work.pop() {
-        if !reachable.get(block.index()).copied().unwrap_or(false) {
+        if !reachable.contains(block) {
             continue;
         }
         let mut position = 0;
@@ -1431,12 +1427,12 @@ fn inline_into(
                 }
             };
             let args = body.inst_args(inst);
-            let same_scc = graph.scc[callee.index()] == graph.scc[caller.index()];
+            let same_scc = graph.scc[callee] == graph.scc[caller];
             if same_scc && scc_inlined >= INLINE_SCC_SITES_MAX {
                 position += 1;
                 continue;
             }
-            let block_in_loop = in_loop.get(block.index()).copied().unwrap_or(false);
+            let block_in_loop = in_loop.contains(block);
             if !should_inline(
                 module,
                 graph,
@@ -1476,19 +1472,14 @@ fn inline_into(
                 inlined_devirt = true;
             }
             let (cont, cont_reachable, inserted) = inline_site(body, block, position, callee_body, resume, nounwind);
-            if block.index() >= layout_after.len() {
-                layout_after.resize_with(block.index() + 1, Vec::new);
-            }
-            layout_after[block.index()] = inserted;
+            *layout_after.ensure_contains_elem(block, Vec::new) = inserted;
             if cont_reachable {
-                if cont.index() >= reachable.len() {
-                    reachable.resize(cont.index() + 1, false);
+                reachable.insert(cont);
+                if block_in_loop {
+                    in_loop.insert(cont);
+                } else {
+                    in_loop.remove(cont);
                 }
-                reachable[cont.index()] = true;
-                if cont.index() >= in_loop.len() {
-                    in_loop.resize(cont.index() + 1, false);
-                }
-                in_loop[cont.index()] = block_in_loop;
                 work.push(cont);
             }
             break;
@@ -1505,7 +1496,7 @@ fn inline_into(
         while let Some(b) = stack.pop() {
             new_layout.push(b);
             let parent_cold = body.blocks[b].cold;
-            if let Some(children) = layout_after.get(b.index()) {
+            if let Some(children) = layout_after.get(b) {
                 if !parent_cold {
                     for &child in children {
                         if body.blocks[child].cold {
@@ -1530,7 +1521,7 @@ fn inline_into(
             }
             while let Some(b) = stack.pop() {
                 new_layout.push(b);
-                if let Some(children) = layout_after.get(b.index()) {
+                if let Some(children) = layout_after.get(b) {
                     for &child in children.iter().rev() {
                         stack.push(child);
                     }
@@ -1553,7 +1544,7 @@ fn should_inline(
     is_invoke: bool,
     caller_cleanup_catch: bool,
     resume: Option<FuncId>,
-    nounwind: &[bool],
+    nounwind: &GrowableBitSet<FuncId>,
     cold: bool,
     in_loop: bool,
     caller_body: &Body,
@@ -1562,7 +1553,7 @@ fn should_inline(
     if callee == caller || !signature_inlinable(module, callee) {
         return false;
     }
-    let same_scc = graph.scc[callee.index()] == graph.scc[caller.index()];
+    let same_scc = graph.scc[callee] == graph.scc[caller];
     if same_scc && (cold || !scc_snap.contains_key(&callee)) {
         return false;
     }
@@ -1593,8 +1584,8 @@ fn should_inline(
         return total_insts <= INLINE_COLD_INSTS_MAX && !has_any_call(callee_body);
     }
     let raw_cost = source.cost(callee);
-    let sites = graph.sites[callee.index()];
-    let single = sites == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
+    let sites = graph.sites[callee];
+    let single = sites == 1 && !graph.address_taken.contains(callee) && module.func(callee).linkage == Linkage::Local;
     let invoke_penalty = if is_invoke {
         let unwind_calls = count_unwinding_calls(callee_body, nounwind);
         if !single && !in_loop && unwind_calls >= 3 && callee_function.inline != nanorust_ir::InlineHint::Always {
@@ -1642,7 +1633,7 @@ fn should_inline(
     {
         return false;
     }
-    let recursive_caller = graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller);
+    let recursive_caller = graph.order[graph.scc[caller] as usize].len() > 1 || calls_self(caller_body, caller);
     if !in_loop
         && (!single || recursive_caller)
         && callee_function.inline != nanorust_ir::InlineHint::Always
@@ -1683,7 +1674,7 @@ fn should_inline(
                 return false;
             }
         }
-        if callee_slots >= 128 && (graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller)) {
+        if callee_slots >= 128 && (graph.order[graph.scc[caller] as usize].len() > 1 || calls_self(caller_body, caller)) {
             return false;
         }
     } else if !single && in_loop && sites >= 4 && callee_has_call {
@@ -1742,14 +1733,14 @@ fn should_inline(
 
 struct Cloner<'a> {
     src: &'a Body,
-    values: Vec<Value>,
-    blocks: Vec<Block>,
-    slots: Vec<StackSlot>,
+    values: IndexVec<Value, Value>,
+    blocks: IndexVec<Block, Block>,
+    slots: IndexVec<StackSlot, StackSlot>,
 }
 
 impl Cloner<'_> {
     fn value(&self, value: Value) -> Value {
-        let mapped = self.values[value.index()];
+        let mapped = self.values[value];
         assert!(mapped.0 != u32::MAX, "value cloned before its definition");
         mapped
     }
@@ -1762,7 +1753,7 @@ impl Cloner<'_> {
     fn call(&self, dst: &mut Body, call: BlockCall) -> BlockCall {
         let data = self.src.block_call(call);
         let args: Vec<Value> = self.src.list(data.args).iter().map(|value| self.value(*value)).collect();
-        dst.make_block_call(self.blocks[data.block.index()], &args)
+        dst.make_block_call(self.blocks[data.block], &args)
     }
 
     fn table(&self, dst: &mut Body, table: JumpTable) -> JumpTable {
@@ -1779,7 +1770,7 @@ fn inline_site(
     position: usize,
     callee: &Body,
     resume: Option<FuncId>,
-    nounwind: &[bool],
+    nounwind: &GrowableBitSet<FuncId>,
 ) -> (Block, bool, Vec<Block>) {
     let call_inst = body.blocks[block].insts[position];
     let call_data = body.insts[call_inst];
@@ -1811,9 +1802,9 @@ fn inline_site(
     }
     let mut cloner = Cloner {
         src: callee,
-        values: vec![Value(u32::MAX); callee.values.len()],
-        blocks: vec![Block(u32::MAX); callee.blocks.len()],
-        slots: Vec::with_capacity(callee.slots.len()),
+        values: IndexVec::from_elem_n(Value(u32::MAX), callee.values.len()),
+        blocks: IndexVec::from_elem_n(Block(u32::MAX), callee.blocks.len()),
+        slots: IndexVec::with_capacity(callee.slots.len()),
     };
     for slot in &callee.slots {
         cloner.slots.push(body.make_slot(slot.size, slot.align));
@@ -1824,34 +1815,34 @@ fn inline_site(
         args.swap(0, 1);
     }
     for (param, arg) in callee.block_params(entry).iter().zip(&args) {
-        cloner.values[param.index()] = *arg;
+        cloner.values[*param] = *arg;
     }
     let caller_cold = body.blocks[block].cold;
     let callee_reachable = reachable_blocks(callee);
     let mut new_blocks = Vec::with_capacity(callee.layout.len());
     for src_block in &callee.layout {
-        if !callee_reachable[src_block.index()] {
+        if !callee_reachable.contains(*src_block) {
             continue;
         }
         let dst_block = body.make_block();
         body.blocks[dst_block].cold = caller_cold || callee.blocks[*src_block].cold;
         body.blocks[dst_block].catch = callee.blocks[*src_block].catch;
-        cloner.blocks[src_block.index()] = dst_block;
+        cloner.blocks[*src_block] = dst_block;
         new_blocks.push(dst_block);
         if *src_block != entry {
             for param in callee.block_params(*src_block) {
                 let value = body.append_block_param(dst_block, callee.value_type(*param));
-                cloner.values[param.index()] = value;
+                cloner.values[*param] = value;
             }
         }
     }
     let mut pending: Vec<(Inst, Inst)> = Vec::new();
     let mut has_return = false;
     for src_block in &callee.layout {
-        if !callee_reachable[src_block.index()] {
+        if !callee_reachable.contains(*src_block) {
             continue;
         }
-        let dst_block = cloner.blocks[src_block.index()];
+        let dst_block = cloner.blocks[*src_block];
         for src_inst in &callee.blocks[*src_block].insts {
             let types: Vec<nanorust_ir::Type> = callee
                 .inst_results(*src_inst)
@@ -1860,7 +1851,7 @@ fn inline_site(
                 .collect();
             let dst_inst = body.make_inst(InstData::Unreachable, &types);
             for (src_value, dst_value) in callee.inst_results(*src_inst).iter().zip(body.inst_results(dst_inst).to_vec()) {
-                cloner.values[src_value.index()] = dst_value;
+                cloner.values[*src_value] = dst_value;
             }
             body.blocks[dst_block].insts.push(dst_inst);
             pending.push((*src_inst, dst_inst));
@@ -1871,7 +1862,7 @@ fn inline_site(
         Body::map_direct_args(&mut data, |value| cloner.value(value));
         let data = match data {
             InstData::StackAddr { slot, offset } => InstData::StackAddr {
-                slot: cloner.slots[slot.index()],
+                slot: cloner.slots[slot],
                 offset,
             },
             InstData::Call { callee, args } => InstData::Call {
@@ -1965,7 +1956,7 @@ fn inline_site(
                             body.blocks[cur].insts.push(inst);
                             break;
                         }
-                        if nounwind.get(func.index()).copied().unwrap_or(false) {
+                        if nounwind.contains(func) {
                             body.blocks[cur].insts.push(inst);
                             continue;
                         }
@@ -1995,7 +1986,7 @@ fn inline_site(
         inserted.push(cont);
         inserted
     };
-    let dest = body.make_block_call(cloner.blocks[entry.index()], &[]);
+    let dest = body.make_block_call(cloner.blocks[entry], &[]);
     let jump = body.make_inst(InstData::Jump { dest }, &[]);
     body.blocks[block].insts.push(jump);
     (cont, has_return, inserted)
@@ -2010,7 +2001,7 @@ pub fn is_stub(body: &Body) -> bool {
 
 pub fn strip_noop_calls(module: &mut Module) -> bool {
     let count = module.funcs.len();
-    let mut is_noop = vec![false; count];
+    let mut is_noop = DenseBitSet::new_empty(count);
     let mut any_noop = false;
     for (idx, func) in module.funcs.iter().enumerate() {
         if !matches!(func.linkage, Linkage::Local | Linkage::Export | Linkage::Weak)
@@ -2026,7 +2017,7 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
             && let InstData::Return { args } = body.insts[insts[0]]
             && body.list(args).is_empty()
         {
-            is_noop[idx] = true;
+            is_noop.insert(FuncId::new(idx));
             any_noop = true;
         }
     }
@@ -2047,7 +2038,7 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
                     InstData::Call {
                         callee: Callee::Direct(cid),
                         ..
-                    } if is_noop[cid.index()] => {
+                    } if is_noop.contains(cid) => {
                         fn_changed = true;
                         continue;
                     }
@@ -2055,7 +2046,7 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
                         callee: Callee::Direct(cid),
                         normal,
                         ..
-                    } if is_noop[cid.index()] => {
+                    } if is_noop.contains(cid) => {
                         body.insts[inst] = InstData::Jump { dest: normal };
                         fn_changed = true;
                         invoke_changed = true;
@@ -2080,11 +2071,11 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
 
 pub fn strip_dead_locals(module: &mut Module) {
     let count = module.funcs.len();
-    let mut live = vec![false; count];
+    let mut live = DenseBitSet::new_empty(count);
     let mut work: Vec<FuncId> = Vec::new();
     for (index, function) in module.funcs.iter().enumerate() {
         if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
-            live[index] = true;
+            live.insert(FuncId::new(index));
             work.push(FuncId::new(index));
         }
     }
@@ -2092,9 +2083,8 @@ pub fn strip_dead_locals(module: &mut Module) {
         if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &data.init {
             for reloc in relocs {
                 if let nanorust_ir::SymbolRef::Func(func) = reloc.target
-                    && !live[func.index()]
+                    && live.insert(func)
                 {
-                    live[func.index()] = true;
                     work.push(func);
                 }
             }
@@ -2120,16 +2110,15 @@ pub fn strip_dead_locals(module: &mut Module) {
                     _ => None,
                 };
                 if let Some(target) = target
-                    && !live[target.index()]
+                    && live.insert(target)
                 {
-                    live[target.index()] = true;
                     work.push(target);
                 }
             }
         }
     }
     for (index, function) in module.funcs.iter_mut().enumerate() {
-        if function.linkage != Linkage::Local || live[index] {
+        if function.linkage != Linkage::Local || live.contains(FuncId::new(index)) {
             continue;
         }
         let Some(body) = &function.body else { continue };
@@ -2199,11 +2188,11 @@ fn body_fingerprint(function: &nanorust_ir::Function, self_id: FuncId, body: &Bo
     fnv_mix(&mut h, u64::from(function.cold));
     fnv_mix(&mut h, fnv_hash_any(&function.sig));
     fnv_mix(&mut h, body.layout.len() as u64);
-    let mut block_ord = vec![u32::MAX; body.blocks.len()];
+    let mut block_ord = IndexVec::from_elem_n(u32::MAX, body.blocks.len());
     for (ord, &block) in body.layout.iter().enumerate() {
-        block_ord[block.index()] = ord as u32;
+        block_ord[block] = ord as u32;
     }
-    let mut val_ord = vec![u32::MAX; body.values.len()];
+    let mut val_ord = IndexVec::from_elem_n(u32::MAX, body.values.len());
     let mut next_val = 0u32;
     for &block in &body.layout {
         let data = &body.blocks[block];
@@ -2212,20 +2201,20 @@ fn body_fingerprint(function: &nanorust_ir::Function, self_id: FuncId, body: &Bo
         let params = body.block_params(block);
         fnv_mix(&mut h, params.len() as u64);
         for &p in params {
-            val_ord[p.index()] = next_val;
+            val_ord[p] = next_val;
             next_val += 1;
             fnv_mix(&mut h, body.value_type(p) as u64);
         }
         fnv_mix(&mut h, data.insts.len() as u64);
         for &inst in &data.insts {
             for &r in body.inst_results(inst) {
-                val_ord[r.index()] = next_val;
+                val_ord[r] = next_val;
                 next_val += 1;
                 fnv_mix(&mut h, body.value_type(r) as u64);
             }
         }
     }
-    let mut slot_ord = vec![u32::MAX; body.slots.len()];
+    let mut slot_ord = IndexVec::from_elem_n(u32::MAX, body.slots.len());
     let mut next_slot = 0u32;
     let map_f = |f: FuncId| -> u64 { if f == self_id { u64::MAX } else { u64::from(f.0) } };
     for &block in &body.layout {
@@ -2242,11 +2231,11 @@ fn body_fingerprint(function: &nanorust_ir::Function, self_id: FuncId, body: &Bo
                     fnv_mix(&mut h, bits);
                 }
                 InstData::StackAddr { slot, offset } => {
-                    let s = slot_ord[slot.index()];
+                    let s = slot_ord[slot];
                     let s = if s == u32::MAX {
                         let id = next_slot;
                         next_slot += 1;
-                        slot_ord[slot.index()] = id;
+                        slot_ord[slot] = id;
                         let sd = body.slots[slot];
                         fnv_mix(&mut h, u64::from(sd.size));
                         fnv_mix(&mut h, u64::from(sd.align));
@@ -2269,7 +2258,7 @@ fn body_fingerprint(function: &nanorust_ir::Function, self_id: FuncId, body: &Bo
                         Callee::Indirect(sig) => fnv_mix(&mut h, u64::from(sig.0) ^ 0x55aa55aa),
                     }
                     for &a in body.list(args) {
-                        fnv_mix(&mut h, u64::from(val_ord[a.index()]));
+                        fnv_mix(&mut h, u64::from(val_ord[a]));
                     }
                 }
                 InstData::Invoke {
@@ -2283,14 +2272,14 @@ fn body_fingerprint(function: &nanorust_ir::Function, self_id: FuncId, body: &Bo
                         Callee::Indirect(sig) => fnv_mix(&mut h, u64::from(sig.0) ^ 0x55aa55aa),
                     }
                     for &a in body.list(args) {
-                        fnv_mix(&mut h, u64::from(val_ord[a.index()]));
+                        fnv_mix(&mut h, u64::from(val_ord[a]));
                     }
-                    fnv_mix(&mut h, u64::from(block_ord[body.block_call(normal).block.index()]));
-                    fnv_mix(&mut h, u64::from(block_ord[body.block_call(cleanup).block.index()]));
+                    fnv_mix(&mut h, u64::from(block_ord[body.block_call(normal).block]));
+                    fnv_mix(&mut h, u64::from(block_ord[body.block_call(cleanup).block]));
                 }
                 _ => {
                     for a in body.inst_args(inst) {
-                        fnv_mix(&mut h, u64::from(val_ord[a.index()]));
+                        fnv_mix(&mut h, u64::from(val_ord[a]));
                     }
                 }
             }
@@ -2315,14 +2304,14 @@ fn funcs_structurally_equal(
     if a.layout.len() != b.layout.len() {
         return false;
     }
-    let mut b_ord_a = vec![u32::MAX; a.blocks.len()];
-    let mut b_ord_b = vec![u32::MAX; b.blocks.len()];
+    let mut b_ord_a = IndexVec::from_elem_n(u32::MAX, a.blocks.len());
+    let mut b_ord_b = IndexVec::from_elem_n(u32::MAX, b.blocks.len());
     for (ord, (&ba, &bb)) in a.layout.iter().zip(b.layout.iter()).enumerate() {
-        b_ord_a[ba.index()] = ord as u32;
-        b_ord_b[bb.index()] = ord as u32;
+        b_ord_a[ba] = ord as u32;
+        b_ord_b[bb] = ord as u32;
     }
-    let mut v_ord_a = vec![u32::MAX; a.values.len()];
-    let mut v_ord_b = vec![u32::MAX; b.values.len()];
+    let mut v_ord_a = IndexVec::from_elem_n(u32::MAX, a.values.len());
+    let mut v_ord_b = IndexVec::from_elem_n(u32::MAX, b.values.len());
     let mut next_v = 0u32;
     for (&ba, &bb) in a.layout.iter().zip(b.layout.iter()) {
         let da = &a.blocks[ba];
@@ -2339,8 +2328,8 @@ fn funcs_structurally_equal(
             if a.value_type(va) != b.value_type(vb) {
                 return false;
             }
-            v_ord_a[va.index()] = next_v;
-            v_ord_b[vb.index()] = next_v;
+            v_ord_a[va] = next_v;
+            v_ord_b[vb] = next_v;
             next_v += 1;
         }
         for (&ia, &ib) in da.insts.iter().zip(db.insts.iter()) {
@@ -2353,16 +2342,16 @@ fn funcs_structurally_equal(
                 if a.value_type(va) != b.value_type(vb) {
                     return false;
                 }
-                v_ord_a[va.index()] = next_v;
-                v_ord_b[vb.index()] = next_v;
+                v_ord_a[va] = next_v;
+                v_ord_b[vb] = next_v;
                 next_v += 1;
             }
         }
     }
-    let mut s_ord_a = vec![u32::MAX; a.slots.len()];
-    let mut s_ord_b = vec![u32::MAX; b.slots.len()];
+    let mut s_ord_a = IndexVec::from_elem_n(u32::MAX, a.slots.len());
+    let mut s_ord_b = IndexVec::from_elem_n(u32::MAX, b.slots.len());
     let mut next_s = 0u32;
-    let eq_val = |va: Value, vb: Value| v_ord_a[va.index()] == v_ord_b[vb.index()] && v_ord_a[va.index()] != u32::MAX;
+    let eq_val = |va: Value, vb: Value| v_ord_a[va] == v_ord_b[vb] && v_ord_a[va] != u32::MAX;
     let eq_list = |la: nanorust_ir::ValueList, lb: nanorust_ir::ValueList| {
         let sa = a.list(la);
         let sb = b.list(lb);
@@ -2371,7 +2360,7 @@ fn funcs_structurally_equal(
     let eq_bc = |ca: BlockCall, cb: BlockCall| {
         let ba = a.block_call(ca);
         let bb = b.block_call(cb);
-        b_ord_a[ba.block.index()] == b_ord_b[bb.block.index()] && b_ord_a[ba.block.index()] != u32::MAX && eq_list(ba.args, bb.args)
+        b_ord_a[ba.block] == b_ord_b[bb.block] && b_ord_a[ba.block] != u32::MAX && eq_list(ba.args, bb.args)
     };
     let eq_func = |fa_id: FuncId, fb_id: FuncId| {
         if fa_id == id_a && fb_id == id_b {
@@ -2417,14 +2406,14 @@ fn funcs_structurally_equal(
                     if o1 != o2 {
                         false
                     } else {
-                        let k1 = s_ord_a[s1.index()];
-                        let k2 = s_ord_b[s2.index()];
+                        let k1 = s_ord_a[s1];
+                        let k2 = s_ord_b[s2];
                         if k1 == u32::MAX && k2 == u32::MAX {
                             if a.slots[s1] != b.slots[s2] {
                                 false
                             } else {
-                                s_ord_a[s1.index()] = next_s;
-                                s_ord_b[s2.index()] = next_s;
+                                s_ord_a[s1] = next_s;
+                                s_ord_b[s2] = next_s;
                                 next_s += 1;
                                 true
                             }
@@ -2633,7 +2622,7 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
     }
     let mut any_merged = false;
     for _round in 0..3 {
-        let mut addr_taken = vec![false; count];
+        let mut addr_taken = DenseBitSet::new_empty(count);
         for function in &module.funcs {
             let Some(body) = &function.body else {
                 continue;
@@ -2644,7 +2633,7 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             for &block in &body.layout {
                 for &inst in &body.blocks[block].insts {
                     if let InstData::FuncAddr { func } = body.insts[inst] {
-                        addr_taken[func.index()] = true;
+                        addr_taken.insert(func);
                     }
                 }
             }
@@ -2653,7 +2642,7 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &data.init {
                 for reloc in relocs {
                     if let nanorust_ir::SymbolRef::Func(func) = reloc.target {
-                        addr_taken[func.index()] = true;
+                        addr_taken.insert(func);
                     }
                 }
             }
@@ -2669,13 +2658,13 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             if is_stub(body) {
                 continue;
             }
-            if addr_taken[index] && strip_lto_suffix(&function.name).is_none() {
+            if addr_taken.contains(FuncId::new(index)) && strip_lto_suffix(&function.name).is_none() {
                 continue;
             }
             let fp = body_fingerprint(function, FuncId::new(index), body);
             buckets.entry(fp).or_default().push(index);
         }
-        let mut remap: Vec<FuncId> = (0..count).map(FuncId::new).collect();
+        let mut remap: IndexVec<FuncId, FuncId> = (0..count).map(FuncId::new).collect();
         let mut merged_any_round = false;
         for indices in buckets.values() {
             if indices.len() < 2 {
@@ -2685,7 +2674,7 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             for &idx in indices {
                 let mut found = None;
                 for &rep in &reps {
-                    let allow = (!addr_taken[rep] && !addr_taken[idx])
+                    let allow = (!addr_taken.contains(FuncId::new(rep)) && !addr_taken.contains(FuncId::new(idx)))
                         || (strip_lto_suffix(&module.funcs[rep].name).is_some()
                             && strip_lto_suffix(&module.funcs[rep].name) == strip_lto_suffix(&module.funcs[idx].name));
                     if allow
@@ -2702,7 +2691,7 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
                     }
                 }
                 if let Some(rep) = found {
-                    remap[idx] = FuncId::new(rep);
+                    remap[FuncId::new(idx)] = FuncId::new(rep);
                     merged_any_round = true;
                 } else {
                     reps.push(idx);
@@ -2717,7 +2706,8 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             let Some(body) = &mut function.body else {
                 continue;
             };
-            if remap[index] != FuncId::new(index) {
+            let func = FuncId::new(index);
+            if remap[func] != func {
                 *body = make_stub(&function.sig);
                 continue;
             }
@@ -2739,7 +2729,7 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
                         ..
                     }
                     | InstData::FuncAddr { func: target } => {
-                        *target = remap[target.index()];
+                        *target = remap[*target];
                     }
                     _ => {}
                 }
@@ -2749,7 +2739,7 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
             if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &mut data.init {
                 for reloc in relocs {
                     if let nanorust_ir::SymbolRef::Func(target) = &mut reloc.target {
-                        *target = remap[target.index()];
+                        *target = remap[*target];
                     }
                 }
             }

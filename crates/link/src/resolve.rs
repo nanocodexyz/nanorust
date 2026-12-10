@@ -5,6 +5,7 @@ use crate::input::{Object, STATE_DISCARDED, STATE_IGNORED, Shared};
 use crate::script::{self, ScriptInput};
 use crate::state::{Identity, State as LinkState};
 use crate::{FastHasher, FastSet, Files, LinkError};
+use nanorust_index::GrowableBitSet;
 use std::hash::Hasher;
 use std::mem::MaybeUninit;
 
@@ -1219,11 +1220,11 @@ impl<'a> Linker<'a> {
         let (mut shards, lazy_shards) = self.intern(&parsed, &lazy_parsed, &mut ids);
         drop(lazy_parsed);
         mark("load_intern");
-        let mut live = vec![false; self.sources.len()];
+        let mut live = GrowableBitSet::with_capacity(self.sources.len());
         let mut frontier: Vec<u32> = Vec::new();
         for (index, source) in self.sources.iter().enumerate() {
             if let Source::Object { member: false, .. } = source {
-                live[index] = true;
+                live.insert(index);
                 frontier.push(index as u32);
             }
         }
@@ -1231,14 +1232,16 @@ impl<'a> Linker<'a> {
         drop(lazy_shards);
         mark("load_fetch");
         for (index, file) in parsed.iter_mut().enumerate() {
-            if live[index]
+            if live.contains(index)
                 && let Some(error) = file.error.take()
             {
                 return Err(error);
             }
         }
-        let mut live_files: Vec<u32> = (0..parsed.len() as u32)
-            .filter(|&index| live[index as usize] && parsed[index as usize].object.is_some())
+        let mut live_files: Vec<u32> = live
+            .iter()
+            .filter(|&index| parsed[index].object.is_some())
+            .map(|index| index as u32)
             .collect();
         live_files.sort_unstable_by_key(|&file| self.source_order[file as usize]);
         self.discard_groups(&mut parsed, &live_files)?;
@@ -1356,13 +1359,13 @@ impl<'a> Linker<'a> {
         ids: &mut Vec<Vec<u32>>,
         shards: &mut [Shard<'a>],
         lazy_shards: &[LazyShard<'a>],
-        live: &mut Vec<bool>,
+        live: &mut GrowableBitSet<usize>,
         mut frontier: Vec<u32>,
     ) {
         let mut pulled_lazy: FastSet<(u32, u64)> = FastSet::default();
         let mut first_wave = true;
         while !frontier.is_empty() {
-            let current: &[bool] = live.as_slice();
+            let current: &GrowableBitSet<usize> = live;
             let sources: &[Source<'a>] = self.sources.as_slice();
             let parsed_ref: &[Parsed<'a>] = parsed.as_slice();
             let ids_ref: &[Vec<u32>] = ids.as_slice();
@@ -1424,7 +1427,7 @@ impl<'a> Linker<'a> {
                             shard.lazy_requests.push((lp.archive, lp.offset));
                         } else if provider != NONE
                             && matches!(sources[provider as usize], Source::Object { member: true, .. })
-                            && !current[provider as usize]
+                            && !current.contains(provider as usize)
                         {
                             shard.requests.push(provider);
                         }
@@ -1437,7 +1440,7 @@ impl<'a> Linker<'a> {
             next.sort_unstable();
             next.dedup();
             for &file in &next {
-                live[file as usize] = true;
+                live.insert(file as usize);
             }
             let mut lazy_next: Vec<(u32, u64)> = shards.iter_mut().flat_map(|shard| shard.lazy_requests.drain(..)).collect();
             lazy_next.sort_unstable();
@@ -1529,11 +1532,11 @@ impl<'a> Linker<'a> {
                     self.sources.push(Source::Object { bytes, member: true });
                     self.source_order.push(order);
                     parsed.push(item);
-                    live.push(true);
+                    live.insert(file_id as usize);
                     next.push(file_id);
                 }
                 let eager_files = &next[..eager_count];
-                let current_live: &[bool] = live.as_slice();
+                let current_live: &GrowableBitSet<usize> = live;
                 let sources_slice: &[Source<'a>] = self.sources.as_slice();
                 let parsed_slice: &[Parsed<'a>] = parsed.as_slice();
                 let ids_slice: &[Vec<u32>] = ids.as_slice();
@@ -1643,7 +1646,7 @@ impl<'a> Linker<'a> {
                                 shard.lazy_requests.push((lp.archive, lp.offset));
                             } else if provider != NONE
                                 && matches!(sources_slice[provider as usize], Source::Object { member: true, .. })
-                                && !current_live[provider as usize]
+                                && !current_live.contains(provider as usize)
                             {
                                 shard.requests.push(provider);
                             }
@@ -1755,7 +1758,7 @@ impl<'a> Linker<'a> {
                                 shard.lazy_requests.push((lp.archive, lp.offset));
                             } else if provider != NONE
                                 && matches!(sources_slice[provider as usize], Source::Object { member: true, .. })
-                                && !current_live[provider as usize]
+                                && !current_live.contains(provider as usize)
                             {
                                 shard.requests.push(provider);
                             }

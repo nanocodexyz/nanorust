@@ -9,6 +9,7 @@ pub mod testing;
 mod trampoline;
 
 use mem::Arena;
+use nanorust_index::{DenseBitSet, IndexVec};
 use nanorust_ir::{
     BinaryOp, BlockCall, Body, CallConv, DataId, DataInit, FuncId, InstData, Module, ParamKind, Signature, SymbolRef, Type, Value,
     VerifyError, decode_module, parse_module, verify_decls, verify_function,
@@ -170,8 +171,8 @@ struct EngineState {
     scratch_relocs: Vec<CodeReloc>,
     custom_symbols: BTreeMap<String, usize>,
     tiers: Vec<Tier>,
-    data_addrs: Vec<usize>,
-    tls_desc_addrs: Vec<usize>,
+    data_addrs: DataAddrs,
+    tls_desc_addrs: DataAddrs,
     got_chunks: Vec<GotPltChunk>,
     got_funcs: crate::table::IntMap<(usize, usize)>,
     got_datas: crate::table::IntMap<(usize, usize)>,
@@ -651,14 +652,14 @@ fn optimize_body(module: &Module, func: FuncId, body: &mut Body) {
 
 fn lcssa_single_exit_loops(body: &mut Body) {
     let n_blocks = body.blocks.len();
-    let mut pred_count = vec![0u32; n_blocks];
-    let mut single_pred = vec![u32::MAX; n_blocks];
+    let mut pred_count = IndexVec::from_elem_n(0u32, n_blocks);
+    let mut single_pred = IndexVec::from_elem_n(u32::MAX, n_blocks);
     for &b in &body.layout {
         let Some(term) = body.terminator(b) else {
             continue;
         };
         let mut add = |dest_call: BlockCall| {
-            let dst = body.block_call(dest_call).block.index();
+            let dst = body.block_call(dest_call).block;
             pred_count[dst] = pred_count[dst].saturating_add(1);
             single_pred[dst] = b.0;
         };
@@ -684,20 +685,20 @@ fn lcssa_single_exit_loops(body: &mut Body) {
             _ => {}
         }
     }
-    let mut defined_in = vec![u32::MAX; body.values.len()];
+    let mut defined_in = IndexVec::from_elem_n(u32::MAX, body.values.len());
     for &b in &body.layout {
         for &p in &body.blocks[b].params {
-            defined_in[p.index()] = b.0;
+            defined_in[p] = b.0;
         }
         for &inst in &body.blocks[b].insts {
             for &r in body.inst_results(inst) {
-                defined_in[r.index()] = b.0;
+                defined_in[r] = b.0;
             }
         }
     }
     let layout = body.layout.clone();
     for &header in &layout {
-        if pred_count[header.index()] != 2 {
+        if pred_count[header] != 2 {
             continue;
         }
         let Some(term) = body.terminator(header) else {
@@ -709,7 +710,7 @@ fn lcssa_single_exit_loops(body: &mut Body) {
         let b_then = body.block_call(then_dest).block;
         let b_else = body.block_call(else_dest).block;
         for (exit_call, exit_blk, latch_blk) in [(then_dest, b_then, b_else), (else_dest, b_else, b_then)] {
-            if exit_blk == header || pred_count[exit_blk.index()] != 1 || single_pred[exit_blk.index()] != header.0 {
+            if exit_blk == header || pred_count[exit_blk] != 1 || single_pred[exit_blk] != header.0 {
                 continue;
             }
             if body.blocks[exit_blk].catch || latch_blk == exit_blk {
@@ -731,7 +732,7 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                 }
                 for &inst in &body.blocks[b].insts {
                     body.for_each_arg(inst, |v| {
-                        if defined_in.get(v.index()).copied() == Some(header.0) && !escaped.contains(&v) {
+                        if defined_in.get(v).copied() == Some(header.0) && !escaped.contains(&v) {
                             escaped.push(v);
                         }
                     });
@@ -898,30 +899,30 @@ impl LinearExpr {
 
 fn reassociate_linear_chains(body: &mut Body) -> bool {
     let n_vals = body.values.len();
-    let mut const_i64: Vec<Option<i64>> = vec![None; n_vals];
-    let mut def_block = vec![u32::MAX; n_vals];
-    let mut use_count = vec![0u32; n_vals];
-    let mut is_header_param = vec![false; n_vals];
+    let mut const_i64: IndexVec<Value, Option<i64>> = IndexVec::from_elem_n(None, n_vals);
+    let mut def_block = IndexVec::from_elem_n(u32::MAX, n_vals);
+    let mut use_count = IndexVec::from_elem_n(0u32, n_vals);
+    let mut is_header_param = DenseBitSet::new_empty(n_vals);
     let entry_blk = body.layout.first().copied();
     for &b in &body.layout {
         let is_non_entry = Some(b) != entry_blk;
         for &p in &body.blocks[b].params {
-            def_block[p.index()] = b.0;
+            def_block[p] = b.0;
             if is_non_entry {
-                is_header_param[p.index()] = true;
+                is_header_param.insert(p);
             }
         }
         for &inst in &body.blocks[b].insts {
             for &r in body.inst_results(inst) {
-                def_block[r.index()] = b.0;
+                def_block[r] = b.0;
             }
             if let InstData::Iconst { ty: Type::I64, imm } = body.insts[inst]
                 && let Some(&r) = body.inst_results(inst).first()
             {
-                const_i64[r.index()] = Some(imm as i64);
+                const_i64[r] = Some(imm as i64);
             }
             body.for_each_arg(inst, |v| {
-                if let Some(c) = use_count.get_mut(v.index()) {
+                if let Some(c) = use_count.get_mut(v) {
                     *c = c.saturating_add(1);
                 }
             });
@@ -934,8 +935,8 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
         if insts.len() < 4 {
             continue;
         }
-        let mut exprs: Vec<Option<LinearExpr>> = vec![None; n_vals];
-        let mut consumed_by_linear = vec![false; n_vals];
+        let mut exprs: IndexVec<Value, Option<LinearExpr>> = IndexVec::from_elem_n(None, n_vals);
+        let mut consumed_by_linear = DenseBitSet::new_empty(n_vals);
         for &inst in &insts {
             if let InstData::Binary {
                 op: BinaryOp::Iadd | BinaryOp::Isub,
@@ -946,27 +947,27 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
                     Some(v) if body.value_type(v) == Type::I64 => v,
                     _ => continue,
                 };
-                if use_count[lhs.index()] == 1 && exprs[lhs.index()].is_some() {
-                    consumed_by_linear[lhs.index()] = true;
+                if use_count[lhs] == 1 && exprs[lhs].is_some() {
+                    consumed_by_linear.insert(lhs);
                 }
-                if use_count[rhs.index()] == 1 && exprs[rhs.index()].is_some() {
-                    consumed_by_linear[rhs.index()] = true;
+                if use_count[rhs] == 1 && exprs[rhs].is_some() {
+                    consumed_by_linear.insert(rhs);
                 }
                 let sign = if matches!(body.insts[inst], InstData::Binary { op: BinaryOp::Iadd, .. }) {
                     1
                 } else {
                     -1
                 };
-                let le = exprs[lhs.index()]
+                let le = exprs[lhs]
                     .clone()
-                    .or_else(|| const_i64[lhs.index()].map(LinearExpr::constant))
+                    .or_else(|| const_i64[lhs].map(LinearExpr::constant))
                     .unwrap_or_else(|| LinearExpr::single(lhs));
-                let re = exprs[rhs.index()]
+                let re = exprs[rhs]
                     .clone()
-                    .or_else(|| const_i64[rhs.index()].map(LinearExpr::constant))
+                    .or_else(|| const_i64[rhs].map(LinearExpr::constant))
                     .unwrap_or_else(|| LinearExpr::single(rhs));
                 if let Some(comb) = LinearExpr::combine(&le, &re, sign) {
-                    exprs[res.index()] = Some(comb);
+                    exprs[res] = Some(comb);
                 }
             }
         }
@@ -975,15 +976,15 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
         for &inst in &insts {
             let res_opt = body.inst_results(inst).first().copied();
             if let Some(res) = res_opt
-                && !consumed_by_linear[res.index()]
-                && let Some(ref expr) = exprs[res.index()]
+                && !consumed_by_linear.contains(res)
+                && let Some(ref expr) = exprs[res]
                 && expr.depth >= 4
                 && expr.terms.iter().any(|&(_, c)| c.unsigned_abs() >= 2)
             {
                 let mut inv_terms: Vec<(Value, i64)> = Vec::new();
                 let mut var_terms: Vec<(Value, i64)> = Vec::new();
                 for &(v, c) in &expr.terms {
-                    if def_block[v.index()] != b.0 && !is_header_param[v.index()] {
+                    if def_block[v] != b.0 && !is_header_param.contains(v) {
                         inv_terms.push((v, c));
                     } else {
                         var_terms.push((v, c));
@@ -1144,18 +1145,18 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
 
 fn orient_commutative_two_addr(body: &mut Body) {
     let n_vals = body.values.len();
-    let mut use_count = vec![0u32; n_vals];
-    let mut def_block = vec![u32::MAX; n_vals];
+    let mut use_count = IndexVec::from_elem_n(0u32, n_vals);
+    let mut def_block = IndexVec::from_elem_n(u32::MAX, n_vals);
     for &b in &body.layout {
         for &p in &body.blocks[b].params {
-            def_block[p.index()] = b.0;
+            def_block[p] = b.0;
         }
         for &inst in &body.blocks[b].insts {
             for &r in body.inst_results(inst) {
-                def_block[r.index()] = b.0;
+                def_block[r] = b.0;
             }
             body.for_each_arg(inst, |v| {
-                if let Some(c) = use_count.get_mut(v.index()) {
+                if let Some(c) = use_count.get_mut(v) {
                     *c = c.saturating_add(1);
                 }
             });
@@ -1172,10 +1173,10 @@ fn orient_commutative_two_addr(body: &mut Body) {
                 if !comm || lhs == rhs {
                     continue;
                 }
-                let lu = use_count[lhs.index()];
-                let ru = use_count[rhs.index()];
-                let lb = def_block[lhs.index()] == b.0;
-                let rb = def_block[rhs.index()] == b.0;
+                let lu = use_count[lhs];
+                let ru = use_count[rhs];
+                let lb = def_block[lhs] == b.0;
+                let rb = def_block[rhs] == b.0;
                 if (lu > 1 && ru == 1) || (!lb && rb && ru <= lu) {
                     body.insts[inst] = InstData::Binary { op, args: [rhs, lhs] };
                 }
@@ -1222,8 +1223,8 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
                 }
             }
             RelocTarget::Symbol(SymbolRef::Data(d)) => {
-                if state.data_addrs[d.index()] != 0 {
-                    state.data_addrs[d.index()]
+                if state.data_addrs[d] != 0 {
+                    state.data_addrs[d]
                 } else {
                     resolve_external(&state.custom_symbols, &state.module.datas[d.index()].name)?
                 }
@@ -1245,8 +1246,8 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
                 got
             }
             RelocTarget::Symbol(SymbolRef::Data(d)) => {
-                let addr = if state.data_addrs[d.index()] != 0 {
-                    state.data_addrs[d.index()]
+                let addr = if state.data_addrs[d] != 0 {
+                    state.data_addrs[d]
                 } else {
                     resolve_external(&state.custom_symbols, &state.module.datas[d.index()].name)?
                 };
@@ -1261,7 +1262,7 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
         },
         RelocKind::TlsGd => match reloc.target {
             RelocTarget::Symbol(SymbolRef::Data(d)) => {
-                let addr = state.tls_desc_addrs[d.index()];
+                let addr = state.tls_desc_addrs[d];
                 if addr == 0 {
                     return Err(JitError::InvalidReloc {
                         offset: reloc.offset,
@@ -1409,22 +1410,24 @@ fn ensure_tier_gate_stubs<'a>(inner: &'a EngineInner, state: &mut EngineState) -
     Ok(inner.tier_gate_stub_addrs.get().expect("gate stubs set").as_slice())
 }
 
+type DataAddrs = IndexVec<DataId, usize>;
+
 fn materialize_datas(
     module: &Module,
     arena: &mut Arena,
     stub_addrs: &[usize],
     custom_symbols: &BTreeMap<String, usize>,
     engine_id: u64,
-) -> Result<(Vec<usize>, Vec<usize>), JitError> {
+) -> Result<(DataAddrs, DataAddrs), JitError> {
     let count = module.datas.len();
-    let mut data_addrs = vec![0usize; count];
-    let mut tls_desc_addrs = vec![0usize; count];
-    let mut ro_offsets: Vec<(usize, usize, usize)> = Vec::new();
-    let mut rw_offsets: Vec<(usize, usize, usize)> = Vec::new();
-    let mut tls_init_offsets: Vec<(usize, usize, usize)> = Vec::new();
+    let mut data_addrs = IndexVec::from_elem_n(0usize, count);
+    let mut tls_desc_addrs = IndexVec::from_elem_n(0usize, count);
+    let mut ro_offsets: Vec<(DataId, usize, usize)> = Vec::new();
+    let mut rw_offsets: Vec<(DataId, usize, usize)> = Vec::new();
+    let mut tls_init_offsets: Vec<(DataId, usize, usize)> = Vec::new();
     let mut ro_cursor = 0usize;
     let mut rw_cursor = 0usize;
-    for (idx, data) in module.datas.iter().enumerate() {
+    for (idx, data) in data_addrs.indices().zip(&module.datas) {
         let Some(init) = &data.init else {
             continue;
         };
@@ -1447,7 +1450,7 @@ fn materialize_datas(
             ro_cursor += size;
         }
     }
-    let mut tls_desc_offsets: Vec<(usize, usize)> = Vec::new();
+    let mut tls_desc_offsets: Vec<(DataId, usize)> = Vec::new();
     if !tls_init_offsets.is_empty() {
         let desc_align = std::mem::align_of::<TlsDesc>();
         let desc_size = std::mem::size_of::<TlsDesc>();
@@ -1470,15 +1473,15 @@ fn materialize_datas(
     for &(idx, off) in &tls_desc_offsets {
         tls_desc_addrs[idx] = ro_base + off;
     }
-    for (idx, data) in module.datas.iter().enumerate() {
+    for (idx, data) in data_addrs.indices().zip(&module.datas) {
         if matches!(data.init, Some(DataInit::Alias(_))) {
-            let target = module.resolve_data_alias(DataId::new(idx));
-            data_addrs[idx] = data_addrs[target.index()];
-            tls_desc_addrs[idx] = tls_desc_addrs[target.index()];
+            let target = module.resolve_data_alias(idx);
+            data_addrs[idx] = data_addrs[target];
+            tls_desc_addrs[idx] = tls_desc_addrs[target];
         }
     }
-    let copy_and_reloc = |base: usize, idx: usize, off: usize| -> Result<(), JitError> {
-        let Some(init) = &module.datas[idx].init else {
+    let copy_and_reloc = |base: usize, idx: DataId, off: usize| -> Result<(), JitError> {
+        let Some(init) = &module.datas[idx.index()].init else {
             return Ok(());
         };
         if let DataInit::Bytes { bytes, relocs } = init {
@@ -1505,8 +1508,8 @@ fn materialize_datas(
                         }
                     }
                     SymbolRef::Data(d) => {
-                        if data_addrs[d.index()] != 0 {
-                            data_addrs[d.index()]
+                        if data_addrs[d] != 0 {
+                            data_addrs[d]
                         } else {
                             resolve_external(custom_symbols, &module.datas[d.index()].name)?
                         }
@@ -1530,7 +1533,7 @@ fn materialize_datas(
         copy_and_reloc(ro_base, idx, init_off)?;
         let desc = TlsDesc {
             engine_id,
-            data_id: idx as u32,
+            data_id: idx.0,
             init_len: init_len as u32,
             init_ptr: (ro_base + init_off) as *const u8,
         };
@@ -1961,7 +1964,7 @@ impl Engine {
     pub fn data_ptr(&self, data: DataId) -> Option<*const u8> {
         let inner = unsafe { &*self.inner };
         let state = inner.state.lock().expect("jit engine lock");
-        let addr = *state.data_addrs.get(data.index())?;
+        let addr = *state.data_addrs.get(data)?;
         if addr == 0 { None } else { Some(addr as *const u8) }
     }
 

@@ -1,5 +1,6 @@
 use crate::toolchain::run_command;
-use nanorust_ir::{Module, Type, Value, parse_module, print_module};
+use nanorust_index::DenseBitSet;
+use nanorust_ir::{Block, Module, Type, Value, parse_module, print_module};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -288,7 +289,7 @@ impl Reducer<'_> {
         let Some(module) = module else { return false };
         let lines: Vec<String> = current.lines().map(str::to_string).collect();
         let mut dead: Vec<usize> = Vec::new();
-        let mut reachable: Vec<bool> = Vec::new();
+        let mut reachable = DenseBitSet::default();
         let mut inside_dead = false;
         for (index, line) in lines.iter().enumerate() {
             if line.starts_with("func ") {
@@ -311,7 +312,7 @@ impl Reducer<'_> {
                     .split(['(', ':'])
                     .next()
                     .and_then(|digits| digits.parse().ok());
-                inside_dead = number.is_some_and(|number| number < reachable.len() && !reachable[number]);
+                inside_dead = number.is_some_and(|number| number < reachable.domain_size() && !reachable.contains(Block::new(number)));
             }
             if inside_dead {
                 dead.push(index);
@@ -457,14 +458,13 @@ fn without_argument(line: &str, block: &str, position: usize) -> String {
     out.replace(&format!("{block}()"), block)
 }
 
-fn reachable_blocks(body: &nanorust_ir::Body) -> Vec<bool> {
-    let mut reachable = vec![false; body.blocks.len()];
+fn reachable_blocks(body: &nanorust_ir::Body) -> DenseBitSet<Block> {
+    let mut reachable = DenseBitSet::new_empty(body.blocks.len());
     let mut stack = vec![body.entry()];
     while let Some(block) = stack.pop() {
-        if reachable[block.index()] {
+        if !reachable.insert(block) {
             continue;
         }
-        reachable[block.index()] = true;
         stack.extend(body.successor_blocks(block));
     }
     reachable

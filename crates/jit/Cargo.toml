@@ -10,6 +10,7 @@ name = "nanorust_jit"
 [dependencies]
 nanorust-backend = { path = "../backend" }
 nanorust-fncache = { path = "../fncache" }
+nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
 nanorust-opt = { path = "../opt" }
 nanorust-sys = { path = "../sys" }

@@ -1,5 +1,6 @@
 mod dedup;
 
+use nanorust_index::DenseBitSet;
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
@@ -1566,8 +1567,8 @@ struct IcfScratch {
     data_alias: Vec<u32>,
     func_alias: Vec<u32>,
     func_stub: Vec<u32>,
-    func_addr_taken: Vec<bool>,
-    data_extern_ref: Vec<bool>,
+    func_addr_taken: DenseBitSet<usize>,
+    data_extern_ref: DenseBitSet<usize>,
     local_aliases: Vec<Option<SymbolId>>,
     table: FlatIcfTable,
 }
@@ -1578,8 +1579,8 @@ impl IcfScratch {
             data_alias: Vec::new(),
             func_alias: Vec::new(),
             func_stub: Vec::new(),
-            func_addr_taken: Vec::new(),
-            data_extern_ref: Vec::new(),
+            func_addr_taken: DenseBitSet::new(),
+            data_extern_ref: DenseBitSet::new(),
             local_aliases: Vec::new(),
             table: FlatIcfTable::new(),
         }
@@ -1762,10 +1763,8 @@ fn run_object_icf(
         return;
     }
 
-    icf.func_addr_taken.clear();
-    icf.func_addr_taken.resize(n_funcs, false);
-    icf.data_extern_ref.clear();
-    icf.data_extern_ref.resize(n_datas, false);
+    icf.func_addr_taken.clear_to(n_funcs);
+    icf.data_extern_ref.clear_to(n_datas);
 
     let mut externs = ExternTable::new();
     for code in compiled.iter().flatten() {
@@ -1773,7 +1772,7 @@ fn run_object_icf(
             match &reloc.target {
                 CodeTarget::Symbol(SymbolRef::Func(f)) => {
                     if !is_direct_branch_reloc(reloc.kind) {
-                        icf.func_addr_taken[f.index()] = true;
+                        icf.func_addr_taken.insert(f.index());
                     }
                 }
                 CodeTarget::Extern(name) => externs.insert(name.as_str()),
@@ -1782,7 +1781,9 @@ fn run_object_icf(
         }
         if let Some(personality) = &code.personality {
             match personality {
-                CodeTarget::Symbol(SymbolRef::Func(f)) => icf.func_addr_taken[f.index()] = true,
+                CodeTarget::Symbol(SymbolRef::Func(f)) => {
+                    icf.func_addr_taken.insert(f.index());
+                }
                 CodeTarget::Extern(name) => externs.insert(name.as_str()),
                 _ => {}
             }
@@ -1799,14 +1800,14 @@ fn run_object_icf(
             Some(DataInit::Bytes { relocs, .. }) => {
                 for reloc in relocs {
                     if let SymbolRef::Func(f) = reloc.target {
-                        icf.func_addr_taken[f.index()] = true;
+                        icf.func_addr_taken.insert(f.index());
                     }
                 }
             }
             Some(DataInit::Alias(target)) => {
                 let resolved = module.resolve_data_alias(*target);
                 if resolved.index() < n_datas {
-                    icf.data_extern_ref[resolved.index()] = true;
+                    icf.data_extern_ref.insert(resolved.index());
                 }
             }
             _ => {}
@@ -1815,12 +1816,12 @@ fn run_object_icf(
     if !externs.names.is_empty() {
         for (i, func) in module.funcs.iter().enumerate() {
             if externs.get(&func.name).is_some() {
-                icf.func_addr_taken[i] = true;
+                icf.func_addr_taken.insert(i);
             }
         }
         for (i, data) in module.datas.iter().enumerate() {
             if externs.get(&data.name).is_some() {
-                icf.data_extern_ref[i] = true;
+                icf.data_extern_ref.insert(i);
             }
         }
     }
@@ -1852,7 +1853,7 @@ fn run_object_icf(
                 if !matches!(data.init, Some(DataInit::Bytes { .. })) {
                     continue;
                 }
-                let elim = can_elim_data(d, icf.data_extern_ref[d]);
+                let elim = can_elim_data(d, icf.data_extern_ref.contains(d));
                 let hash = icf_hash_data(module, d, &icf.func_alias, &icf.data_alias);
                 let mut matched = ICF_EMPTY;
                 let mut cur = icf.table.bucket_head(hash);
@@ -1871,7 +1872,7 @@ fn run_object_icf(
                         merged += 1;
                         continue;
                     }
-                    if can_elim_data(rep, icf.data_extern_ref[rep]) && data.linkage != Linkage::Weak {
+                    if can_elim_data(rep, icf.data_extern_ref.contains(rep)) && data.linkage != Linkage::Weak {
                         icf.data_alias[rep] = d as u32;
                         merged += 1;
                     }
@@ -1901,7 +1902,7 @@ fn run_object_icf(
                     continue;
                 }
                 let func = &module.funcs[f];
-                let elim = func.linkage == Linkage::Local && !icf.func_addr_taken[f];
+                let elim = func.linkage == Linkage::Local && !icf.func_addr_taken.contains(f);
                 let hash = icf_hash_func(module, compiled, f, &icf.func_alias, &icf.data_alias);
                 let mut matched = ICF_EMPTY;
                 let mut cur = icf.table.bucket_head(hash);
@@ -1923,7 +1924,7 @@ fn run_object_icf(
                         func_merged += 1;
                         continue;
                     }
-                    if module.funcs[rep].linkage == Linkage::Local && !icf.func_addr_taken[rep] && func.linkage != Linkage::Weak {
+                    if module.funcs[rep].linkage == Linkage::Local && !icf.func_addr_taken.contains(rep) && func.linkage != Linkage::Weak {
                         icf.func_alias[rep] = f as u32;
                         func_merged += 1;
                     }

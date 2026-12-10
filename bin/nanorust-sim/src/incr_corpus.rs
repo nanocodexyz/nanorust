@@ -1,4 +1,5 @@
 use crate::toolchain::run_command;
+use nanorust_index::DenseBitSet;
 use nanorust_sim_core::Prng;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -357,7 +358,7 @@ pub fn run(repo: &Path, seeds: (u64, u64), driver: &Driver, keep: bool) -> ExitC
     let mut failures = 0;
     let mut summary = String::new();
     let mut per_edit: BTreeMap<Edit, (u64, u64)> = BTreeMap::new();
-    let mut uncached_packages: Vec<bool> = vec![false; all.len()];
+    let mut uncached_packages = DenseBitSet::new_empty(all.len());
     for seed in seeds.0..seeds.1 {
         let mut prng = Prng::new(seed ^ 0x51ce_c0a5_0000_0001);
         let candidates = candidate_order(&all, &pairs, &mut prng);
@@ -371,7 +372,7 @@ pub fn run(repo: &Path, seeds: (u64, u64), driver: &Driver, keep: bool) -> ExitC
         let mut target = work.join("target0");
         let home = work.join("home");
         for &(dependency, dependent) in &candidates {
-            if uncached_packages[dependent] {
+            if uncached_packages.contains(dependent) {
                 continue;
             }
             let (source, tested) = (&all[dependency], &all[dependent]);
@@ -413,7 +414,7 @@ pub fn run(repo: &Path, seeds: (u64, u64), driver: &Driver, keep: bool) -> ExitC
                     break;
                 }
                 Ok(Outcome::OfflineCacheMissing(detail)) | Ok(Outcome::NetworkUnavailable(detail)) => {
-                    uncached_packages[dependent] = true;
+                    uncached_packages.insert(dependent);
                     last_offline_detail = detail;
                     let _ = writeln!(
                         summary,

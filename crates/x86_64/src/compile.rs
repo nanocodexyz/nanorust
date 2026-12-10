@@ -295,7 +295,7 @@ impl Compiler {
                     .collect();
                 ints.sort_by_key(|preg| pinned.contains(preg));
                 let floats: Vec<PReg> = (0..XMM_COUNT).map(xmm_preg).filter(|preg| scratch.contains(*preg)).collect();
-                let uses_floats = lowered.func.vreg_classes.contains(&RegClass::Float);
+                let uses_floats = lowered.func.vreg_classes.raw.contains(&RegClass::Float);
                 if uses_floats && floats.len() < STENCIL_FLOAT_REGISTERS_MIN {
                     return unsupported("a pinned float stencil needs STENCIL_FLOAT_REGISTERS_MIN allowed vector registers");
                 }
@@ -468,7 +468,7 @@ impl Compiler {
             .map(|reloc| CodeReloc {
                 offset: reloc.offset,
                 kind: reloc.kind,
-                target: lowered.symbols[reloc.symbol.0 as usize],
+                target: lowered.symbols[reloc.symbol],
                 addend: reloc.addend,
             })
             .collect();

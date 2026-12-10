@@ -6,6 +6,7 @@ use crate::ty::{K, Ty, Tys};
 use crate::world::{DefKind, Encoding, ImplsBySelfIndex, Layout, NONE, Pass, Prim, Repr, Scalar, WorkerWorldDelta, World, WorldSnapshot};
 use crate::{Error, R};
 use nanorust_export::{Builder as ExportBuilder, S as ExportSection, schema};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     Body, Callee, DataId, DataInit, FastMap, FastSet, FuncId, InstData, Linkage, Module, SigId, Signature, SymbolRef, Visibility,
 };
@@ -781,7 +782,7 @@ fn build_crate_with_deps_impl(
                                         &mut w_scratch,
                                     );
                                     let outcome = l.lower_fn_with_scratch(&mut w_scratch);
-                                    let symbol = w_module.funcs[abi.func.index()].name.clone();
+                                    let symbol = w_module.func(abi.func).name.clone();
                                     results.push(WorkerJobResult {
                                         def,
                                         symbol,
@@ -957,7 +958,7 @@ fn build_crate_with_deps_impl(
                     }
                     *count += 1;
                     let idx = def as usize;
-                    let symbol = module.funcs[abi.func.index()].name.clone();
+                    let symbol = module.func(abi.func).name.clone();
                     if checked_base_ref.get(idx).and_then(|o| o.as_ref()).is_some() && def < local_defs_end {
                         wave.push(MonoWaveSpec {
                             def,
@@ -1202,8 +1203,8 @@ fn build_crate_with_deps_impl(
         .collect();
     closure_ab.sort_by_key(|(id, abi)| (*id, abi.func.index()));
     for (cid, abi) in closure_ab {
-        let sym = &module.funcs[abi.func.index()].name;
-        if module.funcs[abi.func.index()].body.is_some() && !merged_closures.contains_key(sym) {
+        let sym = &module.func(abi.func).name;
+        if module.func(abi.func).body.is_some() && !merged_closures.contains_key(sym) {
             to_verify.push((abi.func, cid, 2));
         }
     }
@@ -1254,9 +1255,9 @@ fn build_crate_with_deps_impl(
         });
         all_errs
     };
-    let mut failed_verify = vec![false; to_verify.len()];
+    let mut failed_verify = DenseBitSet::new_empty(to_verify.len());
     for (idx, msg) in verify_errors {
-        failed_verify[idx] = true;
+        failed_verify.insert(idx);
         let (func, id, kind) = to_verify[idx];
         module.funcs[func.index()].body = None;
         module.funcs[func.index()].linkage = Linkage::Import;
@@ -1280,7 +1281,7 @@ fn build_crate_with_deps_impl(
         refused.push((label, err));
     }
     for (idx, &(_, _, kind)) in to_verify.iter().enumerate() {
-        if !failed_verify[idx] {
+        if !failed_verify.contains(idx) {
             if kind == 0 {
                 lowered += 1;
             } else if kind == 1 {
@@ -1436,9 +1437,9 @@ struct WorkerWaveDelta {
 
 #[derive(Default)]
 struct WorkerIdMap {
-    func_map: Vec<FuncId>,
-    data_map: Vec<DataId>,
-    sig_map: Vec<SigId>,
+    func_map: IndexVec<FuncId, FuncId>,
+    data_map: IndexVec<DataId, DataId>,
+    sig_map: IndexVec<SigId, SigId>,
 }
 
 struct ModuleMergeState {
@@ -1481,7 +1482,7 @@ fn build_decl_template(ctx: &Ctx, module: &Module) -> Vec<DeclTemplateEntry> {
         .iter()
         .map(|(&def, abi)| DeclTemplateEntry {
             def,
-            symbol: module.funcs[abi.func.index()].name.clone(),
+            symbol: module.func(abi.func).name.clone(),
             sig: abi.sig.clone(),
             args: abi.args.clone(),
             ret: abi.ret,
@@ -1551,7 +1552,7 @@ fn collect_worker_wave_delta(
         .collect();
     cl_entries.sort_by_key(|(id, _, abi)| (*id, abi.func.index()));
     for (cid, key_ty, abi) in cl_entries {
-        let sym = module.funcs[abi.func.index()].name.clone();
+        let sym = module.func(abi.func).name.clone();
         if seen_closures.contains_key(&sym) {
             continue;
         }
@@ -1575,7 +1576,7 @@ fn collect_worker_wave_delta(
 
     let mut mono_reqs: Vec<WorkerMonoReq> = Vec::with_capacity(ctx.mono_queue.len() - *prev_mono);
     for (def, subst, abi) in &ctx.mono_queue[*prev_mono..] {
-        let symbol = module.funcs[abi.func.index()].name.clone();
+        let symbol = module.func(abi.func).name.clone();
         mono_reqs.push(WorkerMonoReq {
             def: *def,
             subst: subst.clone(),
@@ -1611,14 +1612,19 @@ fn collect_worker_wave_delta(
     }
 }
 
-fn remap_body_ids(body: &mut Body, func_map: &[FuncId], data_map: &[DataId], sig_map: &[SigId]) {
+fn remap_body_ids(
+    body: &mut Body,
+    func_map: &IndexSlice<FuncId, FuncId>,
+    data_map: &IndexSlice<DataId, DataId>,
+    sig_map: &IndexSlice<SigId, SigId>,
+) {
     for inst in &mut body.insts {
         match inst {
-            InstData::FuncAddr { func } => *func = func_map[func.index()],
-            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = data_map[data.index()],
+            InstData::FuncAddr { func } => *func = func_map[*func],
+            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = data_map[*data],
             InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
-                Callee::Direct(func) => *func = func_map[func.index()],
-                Callee::Indirect(sig) => *sig = sig_map[sig.index()],
+                Callee::Direct(func) => *func = func_map[*func],
+                Callee::Indirect(sig) => *sig = sig_map[*sig],
             },
             _ => {}
         }
@@ -1713,13 +1719,13 @@ fn merge_wave_deltas(
                 Some(DataInit::Bytes { relocs, .. }) => {
                     for reloc in relocs {
                         reloc.target = match reloc.target {
-                            SymbolRef::Func(fid) => SymbolRef::Func(maps.func_map[fid.index()]),
-                            SymbolRef::Data(d) => SymbolRef::Data(maps.data_map[d.index()]),
+                            SymbolRef::Func(fid) => SymbolRef::Func(maps.func_map[fid]),
+                            SymbolRef::Data(d) => SymbolRef::Data(maps.data_map[d]),
                         };
                     }
                 }
                 Some(DataInit::Alias(d)) => {
-                    *d = maps.data_map[d.index()];
+                    *d = maps.data_map[*d];
                 }
                 _ => {}
             }
@@ -1736,7 +1742,7 @@ fn merge_wave_deltas(
     for (def, _, wi, ji) in flat_jobs {
         let maps = &worker_maps[wi];
         let job = &mut deltas[wi].results[ji];
-        let main_func = maps.func_map[job.func.index()];
+        let main_func = maps.func_map[job.func];
         match std::mem::replace(&mut job.outcome, Err(Error::Missing(String::new()))) {
             Ok(mut body) => {
                 remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
@@ -1774,7 +1780,7 @@ fn merge_wave_deltas(
             raw_key_ty
         };
         let cl = &mut deltas[wi].closures[ci];
-        let main_func = maps.func_map[cl.func.index()];
+        let main_func = maps.func_map[cl.func];
         let mut body = std::mem::take(&mut cl.body);
         remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
         module.funcs[main_func.index()].linkage = Linkage::Local;
@@ -1994,7 +2000,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             };
             let vname = builder.str(world.name(vdef));
             let discr = world.def_discr[vdef as usize];
-            let ctor = if world.def_ctor_fn[vdef as usize] {
+            let ctor = if world.def_ctor_fn.contains(vdef) {
                 schema::CTOR_FN
             } else if world.def_fields[vdef as usize].is_empty() {
                 schema::CTOR_CONST
@@ -2055,7 +2061,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         let arow = builder.rows(ExportSection::AssocDef);
         let name = builder.str(world.name(def_u32));
         let mut aflags = schema::ASSOC_HAS_VALUE;
-        if world.def_has_self[def] {
+        if world.def_has_self.contains(def_u32) {
             aflags |= schema::ASSOC_HAS_SELF;
             if world.kind(parent) == DefKind::Trait && kind == schema::ASSOC_FN {
                 trait_vtable_defs.entry(parent).or_default().push(def_map[def]);
@@ -2196,9 +2202,9 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
     let mut exported_layouts: FastMap<u32, u32> = FastMap::default();
     let mut ty_to_lay_row: FastMap<Ty, u32> = FastMap::default();
     let mut lay_pairs: Vec<(Ty, u32)> = Vec::new();
-    for (ty_idx, &lay_id) in world.layout_of.iter().enumerate() {
+    for (ty, &lay_id) in world.layout_of.iter_enumerated() {
         if lay_id != NONE && (lay_id as usize) < world.layouts.len() {
-            lay_pairs.push((Ty(ty_idx as u32), lay_id));
+            lay_pairs.push((ty, lay_id));
         }
     }
     for (ty, lay_id) in lay_pairs {
@@ -2383,7 +2389,7 @@ fn ensure_lowered_for_const_eval(
         return false;
     };
     let fid = abi.func;
-    if module.funcs[fid.index()].body.is_some() {
+    if module.func(fid).body.is_some() {
         return true;
     }
     let Some(t) = checked_map.get(def as usize).and_then(|o| o.as_ref()) else {
@@ -2417,7 +2423,7 @@ fn ensure_lowered_for_const_eval(
     to_verify.push((fid, def, 0));
     *lowered += 1;
     for target in callees {
-        if module.funcs[target.index()].body.is_none()
+        if module.func(target).body.is_none()
             && let Some(&cdef) = func_to_def.get(&target)
             && !ensure_lowered_for_const_eval(
                 cdef,
@@ -2688,7 +2694,7 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
         slots.push(vec![0u8; slot.size as usize]);
     }
     mem.frames.push(slots);
-    let mut vals: Vec<u128> = vec![0; body.values.len()];
+    let mut vals = IndexVec::from_elem_n(0u128, body.values.len());
     let mut block = body.entry();
     {
         let entry_params = body.block_params(block);
@@ -2697,7 +2703,7 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
             return None;
         }
         for (&param_val, &v) in entry_params.iter().zip(call_args) {
-            vals[param_val.index()] = v;
+            vals[param_val] = v;
         }
     }
     let mut out_ret: Option<Vec<u128>> = None;
@@ -2712,16 +2718,16 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
             let res_list = body.inst_results(inst_id);
             match inst_data {
                 InstData::Iconst { ty, imm } => {
-                    vals[res_list[0].index()] = imm & ty.mask();
+                    vals[res_list[0]] = imm & ty.mask();
                 }
                 InstData::Fconst { bits, .. } => {
-                    vals[res_list[0].index()] = bits as u128;
+                    vals[res_list[0]] = bits as u128;
                 }
                 InstData::Unary { op, arg } => {
                     let ty = body.value_type(arg);
                     let bits = eval_type_bits(ty);
                     let mask = ty.mask();
-                    let a = vals[arg.index()] & mask;
+                    let a = vals[arg] & mask;
                     let r = match op {
                         UnaryOp::Ineg => a.wrapping_neg() & mask,
                         UnaryOp::Bnot => (!a) & mask,
@@ -2744,14 +2750,14 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                         UnaryOp::Bitrev => a.reverse_bits() >> (128 - bits),
                         _ => break 'blocks,
                     };
-                    vals[res_list[0].index()] = r;
+                    vals[res_list[0]] = r;
                 }
                 InstData::Binary { op, args } => {
                     let ty = body.value_type(args[0]);
                     let bits = eval_type_bits(ty);
                     let mask = ty.mask();
-                    let a = vals[args[0].index()] & mask;
-                    let b = vals[args[1].index()] & mask;
+                    let a = vals[args[0]] & mask;
+                    let b = vals[args[1]] & mask;
                     let sh = (b as u32) & (bits - 1);
                     let r = match op {
                         BinaryOp::Iadd => a.wrapping_add(b) & mask,
@@ -2795,14 +2801,14 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                         BinaryOp::Rotr => ((a >> sh) | (a << ((bits - sh) & (bits - 1)))) & mask,
                         _ => break 'blocks,
                     };
-                    vals[res_list[0].index()] = r;
+                    vals[res_list[0]] = r;
                 }
                 InstData::Overflow { op, args } => {
                     let ty = body.value_type(args[0]);
                     let bits = eval_type_bits(ty);
                     let mask = ty.mask();
-                    let a = vals[args[0].index()] & mask;
-                    let b = vals[args[1].index()] & mask;
+                    let a = vals[args[0]] & mask;
+                    let b = vals[args[1]] & mask;
                     let (r, ov) = match op {
                         OverflowOp::Uadd => {
                             let sum = a.wrapping_add(b) & mask;
@@ -2858,17 +2864,17 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                             }
                         }
                     };
-                    vals[res_list[0].index()] = r;
+                    vals[res_list[0]] = r;
                     if res_list.len() > 1 {
-                        vals[res_list[1].index()] = u128::from(ov);
+                        vals[res_list[1]] = u128::from(ov);
                     }
                 }
                 InstData::Icmp { cond, args } => {
                     let ty = body.value_type(args[0]);
                     let bits = eval_type_bits(ty);
                     let mask = ty.mask();
-                    let a = vals[args[0].index()] & mask;
-                    let b = vals[args[1].index()] & mask;
+                    let a = vals[args[0]] & mask;
+                    let b = vals[args[1]] & mask;
                     let sa = eval_sign_extend(a, bits);
                     let sb = eval_sign_extend(b, bits);
                     let ok = match cond {
@@ -2883,38 +2889,38 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                         IntCC::Sgt => sa > sb,
                         IntCC::Sge => sa >= sb,
                     };
-                    vals[res_list[0].index()] = u128::from(ok);
+                    vals[res_list[0]] = u128::from(ok);
                 }
                 InstData::Select { args } => {
-                    let c = vals[args[0].index()] != 0;
-                    vals[res_list[0].index()] = if c { vals[args[1].index()] } else { vals[args[2].index()] };
+                    let c = vals[args[0]] != 0;
+                    vals[res_list[0]] = if c { vals[args[1]] } else { vals[args[2]] };
                 }
                 InstData::Cast { op, to, arg } => {
                     let from_ty = body.value_type(arg);
                     let from_bits = eval_type_bits(from_ty);
-                    let a = vals[arg.index()] & from_ty.mask();
+                    let a = vals[arg] & from_ty.mask();
                     let r = match op {
                         CastOp::Zext | CastOp::Trunc | CastOp::Bitcast => a & to.mask(),
                         CastOp::Sext => (eval_sign_extend(a, from_bits) as u128) & to.mask(),
                         _ => break 'blocks,
                     };
-                    vals[res_list[0].index()] = r;
+                    vals[res_list[0]] = r;
                 }
                 InstData::Load { ty, offset, addr, .. } => {
-                    let base = vals[addr.index()] as u64;
+                    let base = vals[addr] as u64;
                     let ea = base.wrapping_add(offset as i64 as u64);
                     let sz = ty.bytes() as usize;
                     let mut buf = [0u8; 16];
                     if sz == 0 || sz > 16 || mem.read_bytes(ea, &mut buf[..sz]).is_none() {
                         break 'blocks;
                     }
-                    vals[res_list[0].index()] = u128::from_le_bytes(buf) & ty.mask();
+                    vals[res_list[0]] = u128::from_le_bytes(buf) & ty.mask();
                 }
                 InstData::Store { offset, args, .. } => {
                     let vty = body.value_type(args[0]);
                     let sz = vty.bytes() as usize;
-                    let val = vals[args[0].index()];
-                    let base = vals[args[1].index()] as u64;
+                    let val = vals[args[0]];
+                    let base = vals[args[1]] as u64;
                     let ea = base.wrapping_add(offset as i64 as u64);
                     let le = val.to_le_bytes();
                     if sz == 0 || sz > 16 || mem.write_bytes(ea, &le[..sz]).is_none() {
@@ -2923,16 +2929,16 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                 }
                 InstData::StackAddr { slot, offset } => {
                     let base = CONST_EVAL_STACK_TAG | ((frame_idx as u64) << 36) | ((slot.index() as u64) << 24);
-                    vals[res_list[0].index()] = base.wrapping_add(offset as i64 as u64) as u128;
+                    vals[res_list[0]] = base.wrapping_add(offset as i64 as u64) as u128;
                 }
                 InstData::DataAddr { data, offset } => {
                     let base = CONST_EVAL_DATA_TAG | ((data.index() as u64) << 32);
-                    vals[res_list[0].index()] = base.wrapping_add(offset as i64 as u64) as u128;
+                    vals[res_list[0]] = base.wrapping_add(offset as i64 as u64) as u128;
                 }
                 InstData::Memcpy { args } | InstData::Memmove { args } => {
-                    let dst = vals[args[0].index()] as u64;
-                    let src_addr = vals[args[1].index()] as u64;
-                    let len = vals[args[2].index()] as usize;
+                    let dst = vals[args[0]] as u64;
+                    let src_addr = vals[args[1]] as u64;
+                    let len = vals[args[2]] as usize;
                     if len > (1 << 20) {
                         break 'blocks;
                     }
@@ -2942,9 +2948,9 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                     }
                 }
                 InstData::Memset { args } => {
-                    let dst = vals[args[0].index()] as u64;
-                    let byte = vals[args[1].index()] as u8;
-                    let len = vals[args[2].index()] as usize;
+                    let dst = vals[args[0]] as u64;
+                    let byte = vals[args[1]] as u8;
+                    let len = vals[args[2]] as usize;
                     if len > (1 << 20) {
                         break 'blocks;
                     }
@@ -2957,19 +2963,19 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                     let Callee::Direct(target) = callee else {
                         break 'blocks;
                     };
-                    let cargs: Vec<u128> = body.list(args).iter().map(|v| vals[v.index()]).collect();
+                    let cargs: Vec<u128> = body.list(args).iter().map(|v| vals[*v]).collect();
                     let Some(rets) = eval_ir_call(mem, target, &cargs, depth + 1) else {
                         break 'blocks;
                     };
                     for (&rv, &r) in res_list.iter().zip(&rets) {
-                        vals[rv.index()] = r;
+                        vals[rv] = r;
                     }
                 }
                 InstData::Jump { dest } => {
                     let target = body.block_call(dest).block;
-                    let next_params: Vec<u128> = body.block_call_args(dest).iter().map(|v| vals[v.index()]).collect();
+                    let next_params: Vec<u128> = body.block_call_args(dest).iter().map(|v| vals[*v]).collect();
                     for (&pv, v) in body.block_params(target).iter().zip(next_params) {
-                        vals[pv.index()] = v;
+                        vals[pv] = v;
                     }
                     block = target;
                     continue 'blocks;
@@ -2979,29 +2985,29 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                     then_dest,
                     else_dest,
                 } => {
-                    let chosen = if vals[cond.index()] != 0 { then_dest } else { else_dest };
+                    let chosen = if vals[cond] != 0 { then_dest } else { else_dest };
                     let target = body.block_call(chosen).block;
-                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[v.index()]).collect();
+                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[*v]).collect();
                     for (&pv, v) in body.block_params(target).iter().zip(next_params) {
-                        vals[pv.index()] = v;
+                        vals[pv] = v;
                     }
                     block = target;
                     continue 'blocks;
                 }
                 InstData::Switch { arg, table } => {
                     let jt = &body.jump_tables[table];
-                    let key = vals[arg.index()];
+                    let key = vals[arg];
                     let chosen = jt.cases.iter().find(|(k, _)| *k == key).map(|(_, bc)| *bc).unwrap_or(jt.default);
                     let target = body.block_call(chosen).block;
-                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[v.index()]).collect();
+                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[*v]).collect();
                     for (&pv, v) in body.block_params(target).iter().zip(next_params) {
-                        vals[pv.index()] = v;
+                        vals[pv] = v;
                     }
                     block = target;
                     continue 'blocks;
                 }
                 InstData::Return { args } => {
-                    let rets: Vec<u128> = body.list(args).iter().map(|v| vals[v.index()]).collect();
+                    let rets: Vec<u128> = body.list(args).iter().map(|v| vals[*v]).collect();
                     out_ret = Some(rets);
                     break 'blocks;
                 }

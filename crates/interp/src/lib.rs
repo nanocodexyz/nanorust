@@ -1,6 +1,7 @@
+use nanorust_index::{IndexSlice, IndexVec};
 use nanorust_ir::{
-    BinaryOp, Block, Callee, CastOp, DataInit, FloatCC, FuncId, InstData, IntCC, Linkage, Module, OverflowOp, RmwOp, SymbolRef, Type,
-    UnaryOp, Value,
+    BinaryOp, Block, Callee, CastOp, DataId, DataInit, FloatCC, FuncId, InstData, IntCC, Linkage, Module, OverflowOp, RmwOp, StackSlot,
+    SymbolRef, Type, UnaryOp, Value,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -262,8 +263,8 @@ pub struct Interp<'m, H: Host> {
     pub memory: Memory,
     pub host: H,
     pub fuel: u64,
-    data_addrs: Vec<u64>,
-    func_addrs: Vec<u64>,
+    data_addrs: IndexVec<DataId, u64>,
+    func_addrs: IndexVec<FuncId, u64>,
     addr_funcs: BTreeMap<u64, FuncId>,
     depth: u32,
 }
@@ -609,7 +610,7 @@ enum Flow {
 impl<'m, H: Host> Interp<'m, H> {
     pub fn new(module: &'m Module, host: H, fuel: u64) -> Result<Interp<'m, H>, Trap> {
         let mut memory = Memory::new();
-        let mut func_addrs = Vec::with_capacity(module.funcs.len());
+        let mut func_addrs = IndexVec::with_capacity(module.funcs.len());
         let mut addr_funcs = BTreeMap::new();
         for index in 0..module.funcs.len() {
             let func = FuncId::new(index);
@@ -617,28 +618,28 @@ impl<'m, H: Host> Interp<'m, H> {
             func_addrs.push(addr);
             addr_funcs.insert(addr, func);
         }
-        let mut data_addrs = vec![0u64; module.datas.len()];
-        for (index, data) in module.datas.iter().enumerate() {
+        let mut data_addrs = IndexVec::from_elem_n(0u64, module.datas.len());
+        for (index, data) in data_addrs.indices().zip(&module.datas) {
             if matches!(data.init, Some(DataInit::Alias(_))) {
                 continue;
             }
             let size = data.init.as_ref().map_or(0, |init| init.size());
             data_addrs[index] = memory.alloc(size, u64::from(data.align), RegionKind::Data)?;
         }
-        for (index, data) in module.datas.iter().enumerate() {
+        for (index, data) in data_addrs.indices().zip(&module.datas) {
             if matches!(data.init, Some(DataInit::Alias(_))) {
-                let target = module.resolve_data_alias(nanorust_ir::DataId::new(index));
-                data_addrs[index] = data_addrs[target.index()];
+                let target = module.resolve_data_alias(index);
+                data_addrs[index] = data_addrs[target];
             }
         }
-        for (index, data) in module.datas.iter().enumerate() {
+        for (index, data) in data_addrs.indices().zip(&module.datas) {
             if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
                 let base = data_addrs[index];
                 memory.write(base, bytes)?;
                 for reloc in relocs {
                     let target = match reloc.target {
-                        SymbolRef::Func(func) => func_addrs[func.index()],
-                        SymbolRef::Data(data) => data_addrs[data.index()],
+                        SymbolRef::Func(func) => func_addrs[func],
+                        SymbolRef::Data(data) => data_addrs[data],
                     };
                     let value = target.wrapping_add(reloc.addend as u64);
                     memory.write_uint(base + u64::from(reloc.offset), 8, u128::from(value))?;
@@ -658,11 +659,11 @@ impl<'m, H: Host> Interp<'m, H> {
     }
 
     pub fn func_addr(&self, func: FuncId) -> u64 {
-        self.func_addrs[func.index()]
+        self.func_addrs[func]
     }
 
-    pub fn data_addr(&self, data: nanorust_ir::DataId) -> u64 {
-        self.data_addrs[data.index()]
+    pub fn data_addr(&self, data: DataId) -> u64 {
+        self.data_addrs[data]
     }
 
     pub fn call_by_name(&mut self, name: &str, args: &[u128]) -> Result<Vec<u128>, Trap> {
@@ -712,10 +713,12 @@ impl<'m, H: Host> Interp<'m, H> {
                 self.depth += 1;
                 entered = true;
             }
-            let mut slots = Vec::with_capacity(body.slots.len());
+            let mut slots = IndexVec::with_capacity(body.slots.len());
             for slot in &body.slots {
                 match self.memory.alloc(u64::from(slot.size), u64::from(slot.align), RegionKind::Stack) {
-                    Ok(addr) => slots.push(addr),
+                    Ok(addr) => {
+                        slots.push(addr);
+                    }
                     Err(err) => {
                         for addr in slots {
                             self.memory.free(addr, RegionKind::Stack).expect("stack slot freed once");
@@ -758,15 +761,15 @@ impl<'m, H: Host> Interp<'m, H> {
         }
     }
 
-    fn run_body(&mut self, func: FuncId, slots: &[u64], args: &[u128]) -> Result<Flow, Trap> {
+    fn run_body(&mut self, func: FuncId, slots: &IndexSlice<StackSlot, u64>, args: &[u128]) -> Result<Flow, Trap> {
         let module = self.module;
         let body = module.func(func).body.as_ref().expect("body");
-        let mut values: Vec<u128> = vec![0; body.values.len()];
+        let mut values = IndexVec::from_elem_n(0u128, body.values.len());
         let mut block = body.entry();
         let mut incoming: Vec<u128> = args.to_vec();
         loop {
             for (param, value) in body.block_params(block).iter().zip(&incoming) {
-                values[param.index()] = *value;
+                values[*param] = *value;
             }
             let mut flow: Option<Flow> = None;
             for inst in &body.blocks[block].insts {
@@ -774,11 +777,11 @@ impl<'m, H: Host> Interp<'m, H> {
                     return Err(Trap::OutOfFuel);
                 }
                 self.fuel -= 1;
-                let get = |values: &Vec<u128>, value: Value| values[value.index()];
+                let get = |values: &IndexVec<Value, u128>, value: Value| values[value];
                 let ty_of = |value: Value| body.value_type(value);
                 let results = body.inst_results(*inst);
                 let data = body.insts[*inst];
-                let set1 = |values: &mut Vec<u128>, value: u128| values[results[0].index()] = value;
+                let set1 = |values: &mut IndexVec<Value, u128>, value: u128| values[results[0]] = value;
                 match data {
                     InstData::Iconst { imm, .. } => set1(&mut values, imm),
                     InstData::Fconst { bits, .. } => set1(&mut values, u128::from(bits)),
@@ -804,8 +807,8 @@ impl<'m, H: Host> Interp<'m, H> {
                     }
                     InstData::Overflow { op, args } => {
                         let (r, flag) = overflow(ty_of(args[0]), op, get(&values, args[0]), get(&values, args[1]));
-                        values[results[0].index()] = r;
-                        values[results[1].index()] = u128::from(flag);
+                        values[results[0]] = r;
+                        values[results[1]] = u128::from(flag);
                     }
                     InstData::Icmp { cond, args } => {
                         let r = icmp(ty_of(args[0]), cond, get(&values, args[0]), get(&values, args[1]));
@@ -839,9 +842,9 @@ impl<'m, H: Host> Interp<'m, H> {
                         self.memory.write_uint(at, ty_of(args[0]).bytes(), get(&values, args[0]))?;
                     }
                     InstData::StackAddr { slot, offset } => {
-                        set1(&mut values, u128::from(slots[slot.index()].wrapping_add(offset as i64 as u64)));
+                        set1(&mut values, u128::from(slots[slot].wrapping_add(offset as i64 as u64)));
                     }
-                    InstData::FuncAddr { func } => set1(&mut values, u128::from(self.func_addrs[func.index()])),
+                    InstData::FuncAddr { func } => set1(&mut values, u128::from(self.func_addrs[func])),
                     InstData::DataAddr { data, offset } => {
                         let addr = self.data_addr_checked(data)?;
                         set1(&mut values, u128::from(addr.wrapping_add(offset as i64 as u64)));
@@ -854,7 +857,7 @@ impl<'m, H: Host> Interp<'m, H> {
                         let list: Vec<u128> = body.list(args).iter().map(|value| get(&values, *value)).collect();
                         let returned = self.call_callee(callee, &list)?;
                         for (value, r) in results.iter().zip(returned) {
-                            values[value.index()] = r;
+                            values[*value] = r;
                         }
                     }
                     InstData::TailCall { callee, args } => {
@@ -911,8 +914,8 @@ impl<'m, H: Host> Interp<'m, H> {
                         if success {
                             self.memory.write_uint(at, ty.bytes(), get(&values, args[2]))?;
                         }
-                        values[results[0].index()] = old;
-                        values[results[1].index()] = u128::from(success);
+                        values[results[0]] = old;
+                        values[results[1]] = u128::from(success);
                     }
                     InstData::Fence { .. } => {}
                     InstData::Jump { dest } => {
@@ -998,7 +1001,7 @@ impl<'m, H: Host> Interp<'m, H> {
                         match self.call_callee(callee, &list) {
                             Ok(returned) => {
                                 for (value, r) in results.iter().zip(returned) {
-                                    values[value.index()] = r;
+                                    values[*value] = r;
                                 }
                                 flow = Some(self.take_edge(body, &values, normal));
                             }
@@ -1030,12 +1033,12 @@ impl<'m, H: Host> Interp<'m, H> {
         if object.init.is_none() {
             return Err(Trap::ImportData { name: object.name.clone() });
         }
-        Ok(self.data_addrs[data.index()])
+        Ok(self.data_addrs[data])
     }
 
-    fn take_edge(&self, body: &nanorust_ir::Body, values: &[u128], call: nanorust_ir::BlockCall) -> Flow {
+    fn take_edge(&self, body: &nanorust_ir::Body, values: &IndexSlice<Value, u128>, call: nanorust_ir::BlockCall) -> Flow {
         let data = body.block_call(call);
-        let args = body.list(data.args).iter().map(|value| values[value.index()]).collect();
+        let args = body.list(data.args).iter().map(|value| values[*value]).collect();
         Flow::Next(data.block, args)
     }
 

@@ -10,6 +10,7 @@ name = "nanorust_lto"
 [dependencies]
 nanorust-backend = { path = "../backend" }
 nanorust-fncache = { path = "../fncache" }
+nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
 nanorust-object = { path = "../object" }
 nanorust-sim-core = { path = "../sim-core" }

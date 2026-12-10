@@ -334,7 +334,7 @@ pub fn splice_crate_with_upstream(
                 Ok(body) => {
                     module.funcs[abi.func.index()].body = Some(body);
                     module.funcs[abi.func.index()].linkage = Linkage::Export;
-                    let name = module.funcs[abi.func.index()].name.clone();
+                    let name = module.func(abi.func).name.clone();
                     if let Some(key) = items.def_key(&world, t.def) {
                         keys.insert(name.clone(), key);
                     }

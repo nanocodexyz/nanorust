@@ -5,6 +5,7 @@ use crate::regs::{Cond, Gpr, Precision, Width, Xmm};
 use nanorust_codegen::reg::PREG_COUNT;
 use nanorust_codegen::regalloc::EDIT_STAGE_OPERAND;
 use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind, PReg, PRegSet, Reg, RegClass};
+use nanorust_index::DenseBitSet;
 use nanorust_object::unwind::{Cfi, X86_64_RBP};
 use nanorust_sim_core::{Canary, armed};
 
@@ -1133,16 +1134,16 @@ pub struct EmitScratch {
     position: Vec<u32>,
     inherit: Vec<u32>,
     heirs: Vec<u32>,
-    many: Vec<bool>,
-    referenced: Vec<bool>,
-    plain: Vec<bool>,
-    cold: Vec<bool>,
-    placed: Vec<bool>,
+    many: DenseBitSet<usize>,
+    referenced: DenseBitSet<usize>,
+    plain: DenseBitSet<usize>,
+    cold: DenseBitSet<usize>,
+    placed: DenseBitSet<usize>,
     targets: Vec<u32>,
     edges: Vec<u32>,
     saved: Vec<(u32, Mirrors)>,
     duplicate: Vec<u32>,
-    loop_heads: Vec<bool>,
+    loop_heads: DenseBitSet<usize>,
     loop_depth: Vec<u16>,
     loop_header: Vec<u32>,
     loop_succs: Vec<[u32; 2]>,
@@ -1158,17 +1159,17 @@ pub struct EmitScratch {
     hdr_blocks_start: Vec<u32>,
     hdr_blocks: Vec<u32>,
     hdr_cursor: Vec<u32>,
-    wide_slot: Vec<bool>,
+    wide_slot: DenseBitSet<usize>,
     slot_weights: Vec<u32>,
     spill_weights: Vec<u32>,
     frame_items: Vec<(u32, u32, u32, u32, bool)>,
     stack_accesses: Vec<(i32, bool)>,
     slot_accesses: Vec<(u32, i32, bool)>,
     pub calls: Vec<(u32, u32, u32)>,
-    pinned: Vec<bool>,
+    pinned: DenseBitSet<usize>,
     edit_starts: Vec<u32>,
     dedup_hashes: Vec<u64>,
-    dedup_merged: Vec<bool>,
+    dedup_merged: DenseBitSet<usize>,
     dedup_table: Vec<(u64, u32)>,
     tm_prefilter: Vec<(u64, u32)>,
     rem_preds: Vec<u32>,
@@ -1477,18 +1478,18 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing
     let mut preds = std::mem::take(&mut s.inherit);
     refill(&mut preds, count, BLOCK_NONE);
     let mut many = std::mem::take(&mut s.many);
-    refill(&mut many, count, false);
+    many.clear_to(count);
     let mut referenced = std::mem::take(&mut s.referenced);
-    refill(&mut referenced, count, false);
+    referenced.clear_to(count);
     let mut plain = std::mem::take(&mut s.plain);
-    refill(&mut plain, count, false);
+    plain.clear_to(count);
     let mut targets = std::mem::take(&mut s.targets);
     let mut edges = std::mem::take(&mut s.edges);
-    referenced[0] = true;
+    referenced.insert(0);
     for table in tables {
         for target in table {
-            referenced[*target as usize] = true;
-            referenced[forward[*target as usize] as usize] = true;
+            referenced.insert(*target as usize);
+            referenced.insert(forward[*target as usize] as usize);
         }
     }
     for (index, block) in func.blocks.iter().enumerate() {
@@ -1497,8 +1498,8 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing
                 if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
                     && landing_pad != LANDING_PAD_NONE
                 {
-                    referenced[landing_pad as usize] = true;
-                    referenced[forward[landing_pad as usize] as usize] = true;
+                    referenced.insert(landing_pad as usize);
+                    referenced.insert(forward[landing_pad as usize] as usize);
                 }
             }
         }
@@ -1507,24 +1508,27 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing
         terminator.branch_targets(&mut targets);
         edges.clear();
         edges.extend(func.block_edges(index as u32).iter().map(|edge| edge.block));
-        plain[index] = !terminator.has_table_targets() && same_u32_multiset(&mut edges, &mut targets);
-        if !plain[index] {
+        plain.set(
+            index,
+            !terminator.has_table_targets() && same_u32_multiset(&mut edges, &mut targets),
+        );
+        if !plain.contains(index) {
             for &successor in &edges {
-                referenced[successor as usize] = true;
-                referenced[forward[successor as usize] as usize] = true;
-                many[successor as usize] = true;
-                many[forward[successor as usize] as usize] = true;
+                referenced.insert(successor as usize);
+                referenced.insert(forward[successor as usize] as usize);
+                many.insert(successor as usize);
+                many.insert(forward[successor as usize] as usize);
             }
         }
     }
-    for index in 0..count {
-        if !plain[index] || (index > 0 && forward[index] as usize != index) {
+    for index in plain.iter() {
+        if index > 0 && forward[index] as usize != index {
             continue;
         }
         for edge in func.block_edges(index as u32) {
             let slot = forward[edge.block as usize] as usize;
             if preds[slot] != BLOCK_NONE || position[slot] <= position[index] {
-                many[slot] = true;
+                many.insert(slot);
             }
             preds[slot] = index as u32;
         }
@@ -1532,7 +1536,7 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing
     let mut heirs = std::mem::take(&mut s.heirs);
     refill(&mut heirs, count, 0);
     for index in 0..count {
-        if many[index] || referenced[index] {
+        if many.contains(index) || referenced.contains(index) {
             preds[index] = BLOCK_NONE;
         } else if preds[index] != BLOCK_NONE {
             heirs[preds[index] as usize] += 1;
@@ -1599,13 +1603,13 @@ fn tail_duplicates(func: &MachFunction<MInst>, allocation: &Allocation, s: &mut 
             let MInst::Jmp { target } = func.insts[end as usize - 1] else {
                 continue;
             };
-            if s.cold[block as usize] {
+            if s.cold.contains(block as usize) {
                 continue;
             }
             let target = s.forward[target as usize];
             if target != block
                 && s.order.get(at + 1) != Some(&target)
-                && s.loop_heads[target as usize]
+                && s.loop_heads.contains(target as usize)
                 && duplicable(func, allocation, target)
             {
                 duplicate[block as usize] = target;
@@ -1621,7 +1625,7 @@ struct Code<'a> {
     forward: &'a [u32],
     order: &'a [u32],
     position: &'a [u32],
-    cold: &'a [bool],
+    cold: &'a DenseBitSet<usize>,
     fold_spills: bool,
 }
 
@@ -3139,8 +3143,8 @@ fn emit_insts(
                 if next_block != Some(*taken) && next_block != Some(*not_taken) {
                     let taken_back = code.position[*taken as usize] <= cur_pos;
                     let fall_back = code.position[*not_taken as usize] <= cur_pos;
-                    let taken_cold = code.cold[*taken as usize];
-                    let fall_cold = code.cold[*not_taken as usize];
+                    let taken_cold = code.cold.contains(*taken as usize);
+                    let fall_cold = code.cold.contains(*not_taken as usize);
                     if (fall_back && !taken_back) || (taken_cold && !fall_cold) {
                         *cond = cond.invert();
                         std::mem::swap(taken, not_taken);
@@ -5007,15 +5011,15 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
     true
 }
 
-fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pads: bool, s: &mut EmitScratch) {
+fn block_order(func: &MachFunction<MInst>, cold_blocks: &DenseBitSet<usize>, has_landing_pads: bool, s: &mut EmitScratch) {
     let count = func.blocks.len();
     let forward = std::mem::take(&mut s.forward);
     let mut cold = std::mem::take(&mut s.cold);
-    refill(&mut cold, count, false);
+    cold.clear_to(count);
     let mut any_cold = false;
-    for (index, flag) in cold_blocks.iter().enumerate() {
-        if index < count && *flag {
-            cold[index] = true;
+    for index in cold_blocks.iter() {
+        if index < count {
+            cold.insert(index);
             any_cold = true;
         }
     }
@@ -5029,18 +5033,18 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                 if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
                     && landing_pad != LANDING_PAD_NONE
                 {
-                    cold[landing_pad as usize] = true;
-                    cold[forward[landing_pad as usize] as usize] = true;
+                    cold.insert(landing_pad as usize);
+                    cold.insert(forward[landing_pad as usize] as usize);
                     any_cold = true;
                 }
             }
         }
         if !has_jump_table && count > 1 {
             let mut reach = std::mem::take(&mut s.placed);
-            refill(&mut reach, count, false);
+            reach.clear_to(count);
             let mut stack = std::mem::take(&mut s.ready_stack);
             stack.clear();
-            reach[0] = true;
+            reach.insert(0);
             stack.push(0);
             while let Some(b) = stack.pop() {
                 let blk = func.blocks[b as usize];
@@ -5050,16 +5054,14 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                 match func.insts[blk.insts_end as usize - 1] {
                     MInst::Jmp { target } => {
                         for t in [target, forward[target as usize]] {
-                            if !reach[t as usize] {
-                                reach[t as usize] = true;
+                            if reach.insert(t as usize) {
                                 stack.push(t);
                             }
                         }
                     }
                     MInst::Jcc { taken, not_taken, .. } => {
                         for t in [taken, forward[taken as usize], not_taken, forward[not_taken as usize]] {
-                            if !reach[t as usize] {
-                                reach[t as usize] = true;
+                            if reach.insert(t as usize) {
                                 stack.push(t);
                             }
                         }
@@ -5067,9 +5069,9 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                     _ => {}
                 }
             }
-            for (index, &seen) in reach.iter().enumerate() {
-                if !seen {
-                    cold[index] = true;
+            for index in 0..count {
+                if !reach.contains(index) {
+                    cold.insert(index);
                     any_cold = true;
                 }
             }
@@ -5079,7 +5081,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
     }
     for (index, block) in func.blocks.iter().enumerate() {
         if matches!(func.insts[block.insts_end as usize - 1], MInst::Trap | MInst::Unreachable) {
-            cold[index] = true;
+            cold.insert(index);
             any_cold = true;
         }
     }
@@ -5087,19 +5089,19 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
         for _ in 0..8 {
             let mut changed = false;
             for index in (1..count).rev() {
-                if cold[index] {
+                if cold.contains(index) {
                     continue;
                 }
                 let block = func.blocks[index];
                 let all_cold = match func.insts[block.insts_end as usize - 1] {
-                    MInst::Jmp { target } => cold[forward[target as usize] as usize],
+                    MInst::Jmp { target } => cold.contains(forward[target as usize] as usize),
                     MInst::Jcc { taken, not_taken, .. } => {
-                        cold[forward[taken as usize] as usize] && cold[forward[not_taken as usize] as usize]
+                        cold.contains(forward[taken as usize] as usize) && cold.contains(forward[not_taken as usize] as usize)
                     }
                     _ => false,
                 };
                 if all_cold {
-                    cold[index] = true;
+                    cold.insert(index);
                     changed = true;
                 }
             }
@@ -5108,21 +5110,21 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
             }
         }
     }
-    for index in 1..count {
-        if forward[index] != index as u32 {
-            cold[index] = true;
+    for (index, &target) in forward.iter().enumerate().take(count).skip(1) {
+        if target != index as u32 {
+            cold.insert(index);
         }
     }
-    cold[0] = false;
+    cold.remove(0);
     let has_loops = compute_machine_loops(func, &forward, s);
     let mut loop_heads = std::mem::take(&mut s.loop_heads);
-    refill(&mut loop_heads, count, false);
+    loop_heads.clear_to(count);
     if has_loops {
         refill(&mut s.hdr_blocks_start, count + 1, 0);
         for (block, &header) in s.loop_header.iter().enumerate() {
-            if header != u32::MAX && !cold[block] {
-                if !cold[header as usize] {
-                    loop_heads[header as usize] = true;
+            if header != u32::MAX && !cold.contains(block) {
+                if !cold.contains(header as usize) {
+                    loop_heads.insert(header as usize);
                 }
                 s.hdr_blocks_start[header as usize + 1] += 1;
             }
@@ -5135,7 +5137,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
         s.hdr_cursor.clear();
         s.hdr_cursor.extend_from_slice(&s.hdr_blocks_start[..count]);
         for (block, &header) in s.loop_header.iter().enumerate() {
-            if header != u32::MAX && !cold[block] {
+            if header != u32::MAX && !cold.contains(block) {
                 let pos = &mut s.hdr_cursor[header as usize];
                 s.hdr_blocks[*pos as usize] = block as u32;
                 *pos += 1;
@@ -5150,24 +5152,27 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
     let mut rem_preds = std::mem::take(&mut s.rem_preds);
     refill(&mut rem_preds, count, 0);
     for (index, block) in func.blocks.iter().enumerate() {
-        if (index > 0 && forward[index] != index as u32) || cold[index] {
+        if (index > 0 && forward[index] != index as u32) || cold.contains(index) {
             continue;
         }
         let idx = index as u32;
         match func.insts[block.insts_end as usize - 1] {
             MInst::Jmp { target } => {
                 let t = forward[target as usize];
-                if t != idx && (!has_loops || !s.loop_heads[t as usize] || loop_depth[idx as usize] < loop_depth[t as usize]) {
+                if t != idx && (!has_loops || !s.loop_heads.contains(t as usize) || loop_depth[idx as usize] < loop_depth[t as usize]) {
                     rem_preds[t as usize] += 1;
                 }
             }
             MInst::Jcc { taken, not_taken, .. } => {
                 let a = forward[not_taken as usize];
                 let b = forward[taken as usize];
-                if a != idx && (!has_loops || !s.loop_heads[a as usize] || loop_depth[idx as usize] < loop_depth[a as usize]) {
+                if a != idx && (!has_loops || !s.loop_heads.contains(a as usize) || loop_depth[idx as usize] < loop_depth[a as usize]) {
                     rem_preds[a as usize] += 1;
                 }
-                if b != idx && b != a && (!has_loops || !s.loop_heads[b as usize] || loop_depth[idx as usize] < loop_depth[b as usize]) {
+                if b != idx
+                    && b != a
+                    && (!has_loops || !s.loop_heads.contains(b as usize) || loop_depth[idx as usize] < loop_depth[b as usize])
+                {
                     rem_preds[b as usize] += 1;
                 }
             }
@@ -5177,7 +5182,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
     let mut ready_stack = std::mem::take(&mut s.ready_stack);
     ready_stack.clear();
     let mut placed = std::mem::take(&mut s.placed);
-    refill(&mut placed, count, false);
+    placed.clear_to(count);
     let mut order = std::mem::take(&mut s.order);
     order.clear();
     let mut seed = 0usize;
@@ -5192,7 +5197,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
             while *cur < end {
                 let candidate = s.hdr_blocks[*cur as usize];
                 *cur += 1;
-                if !placed[candidate as usize] && !cold[candidate as usize] {
+                if !placed.contains(candidate as usize) && !cold.contains(candidate as usize) {
                     chosen = Some(candidate);
                     break;
                 }
@@ -5200,7 +5205,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
         }
         if chosen.is_none() && !cold_pass {
             while let Some(candidate) = ready_stack.pop() {
-                if !placed[candidate as usize] && !cold[candidate as usize] {
+                if !placed.contains(candidate as usize) && !cold.contains(candidate as usize) {
                     chosen = Some(candidate);
                     break;
                 }
@@ -5209,7 +5214,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
         let mut current = match chosen {
             Some(block) => block,
             None => {
-                while seed < count && (placed[seed] || cold[seed] != cold_pass) {
+                while seed < count && (placed.contains(seed) || cold.contains(seed) != cold_pass) {
                     seed += 1;
                 }
                 if seed == count {
@@ -5223,7 +5228,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
             }
         };
         loop {
-            placed[current as usize] = true;
+            placed.insert(current as usize);
             order.push(current);
             if has_loops {
                 last_header = loop_header[current as usize];
@@ -5234,13 +5239,16 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                     let t = forward[target as usize];
                     if !cold_pass && t != current && rem_preds[t as usize] > 0 {
                         rem_preds[t as usize] -= 1;
-                        if rem_preds[t as usize] == 0 && !placed[t as usize] && !cold[t as usize] {
+                        if rem_preds[t as usize] == 0 && !placed.contains(t as usize) && !cold.contains(t as usize) {
                             ready_stack.push(t);
                         }
                     }
-                    if !placed[t as usize]
-                        && cold[t as usize] == cold_pass
-                        && (cold_pass || rem_preds[t as usize] == 0 || ready_stack.is_empty() || (has_loops && s.loop_heads[t as usize]))
+                    if !placed.contains(t as usize)
+                        && cold.contains(t as usize) == cold_pass
+                        && (cold_pass
+                            || rem_preds[t as usize] == 0
+                            || ready_stack.is_empty()
+                            || (has_loops && s.loop_heads.contains(t as usize)))
                     {
                         Some(t)
                     } else {
@@ -5258,8 +5266,8 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                             rem_preds[b as usize] -= 1;
                         }
                     }
-                    let a_ok = !placed[a as usize] && cold[a as usize] == cold_pass;
-                    let b_ok = !placed[b as usize] && cold[b as usize] == cold_pass;
+                    let a_ok = !placed.contains(a as usize) && cold.contains(a as usize) == cold_pass;
+                    let b_ok = !placed.contains(b as usize) && cold.contains(b as usize) == cold_pass;
                     let (first, second) = if has_loops {
                         let cur_hdr = loop_header[current as usize];
                         let score_a = (
@@ -5278,9 +5286,9 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                     } else {
                         (a, b)
                     };
-                    let chosen_next = if !placed[first as usize] && cold[first as usize] == cold_pass {
+                    let chosen_next = if !placed.contains(first as usize) && cold.contains(first as usize) == cold_pass {
                         Some(first)
-                    } else if !placed[second as usize] && cold[second as usize] == cold_pass {
+                    } else if !placed.contains(second as usize) && cold.contains(second as usize) == cold_pass {
                         Some(second)
                     } else {
                         None
@@ -5288,8 +5296,8 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                     if !cold_pass {
                         for other in [a, b] {
                             if Some(other) != chosen_next
-                                && !placed[other as usize]
-                                && !cold[other as usize]
+                                && !placed.contains(other as usize)
+                                && !cold.contains(other as usize)
                                 && rem_preds[other as usize] == 0
                             {
                                 ready_stack.push(other);
@@ -5344,7 +5352,7 @@ impl Frame {
         callee_saved: &[u8],
     ) -> Option<Frame> {
         let mut frame = Frame::default();
-        let mut wide_slot = Vec::new();
+        let mut wide_slot = DenseBitSet::new_empty(0);
         if frame.layout_into(
             slots,
             spill_slots,
@@ -5402,7 +5410,7 @@ impl Frame {
         used: PRegSet,
         leaf: bool,
         callee_saved: &[u8],
-        wide_slot: &mut Vec<bool>,
+        wide_slot: &mut DenseBitSet<usize>,
     ) -> bool {
         self.saved.clear();
         for gpr in callee_saved.iter().map(|&number| Gpr::from_number(number)) {
@@ -5411,34 +5419,32 @@ impl Frame {
             }
         }
         let saved_bytes = 8 * self.saved.len() as u64;
-        refill(wide_slot, spill_slots as usize, false);
+        wide_slot.clear_to(spill_slots as usize);
         for edit in edits {
             if edit.class == RegClass::Float {
                 if let Location::Slot(slot) = edit.from
-                    && (slot as usize) < wide_slot.len()
+                    && (slot as usize) < wide_slot.domain_size()
                 {
-                    wide_slot[slot as usize] = true;
+                    wide_slot.insert(slot as usize);
                 }
                 if let Location::Slot(slot) = edit.to
-                    && (slot as usize) < wide_slot.len()
+                    && (slot as usize) < wide_slot.domain_size()
                 {
-                    wide_slot[slot as usize] = true;
+                    wide_slot.insert(slot as usize);
                 }
             }
         }
         let mut cursor = u64::from(outgoing_bytes);
         refill(&mut self.spill_offsets, spill_slots as usize, 0);
-        for (slot, &wide) in wide_slot.iter().enumerate() {
-            if wide {
-                cursor = cursor.next_multiple_of(u64::from(SPILL_SLOT_BYTES));
-                self.spill_offsets[slot] = cursor as u32;
-                cursor += u64::from(SPILL_SLOT_BYTES);
-            }
+        for slot in wide_slot.iter() {
+            cursor = cursor.next_multiple_of(u64::from(SPILL_SLOT_BYTES));
+            self.spill_offsets[slot] = cursor as u32;
+            cursor += u64::from(SPILL_SLOT_BYTES);
         }
-        for (slot, &wide) in wide_slot.iter().enumerate() {
-            if !wide {
+        for (slot, offset) in self.spill_offsets.iter_mut().enumerate() {
+            if !wide_slot.contains(slot) {
                 cursor = cursor.next_multiple_of(8);
-                self.spill_offsets[slot] = cursor as u32;
+                *offset = cursor as u32;
                 cursor += 8;
             }
         }
@@ -5534,7 +5540,7 @@ impl Frame {
         let mut accesses = std::mem::take(&mut scratch.stack_accesses);
         let mut slot_accesses = std::mem::take(&mut scratch.slot_accesses);
         slot_accesses.clear();
-        refill(&mut wide_slot, spill_slots as usize, false);
+        wide_slot.clear_to(spill_slots as usize);
         refill(&mut spill_weights, spill_slots as usize, 0);
         refill(&mut slot_weights, slots.len(), 0);
         for edit in edits {
@@ -5543,7 +5549,7 @@ impl Frame {
             {
                 spill_weights[slot as usize] = spill_weights[slot as usize].saturating_add(1);
                 if edit.class == RegClass::Float {
-                    wide_slot[slot as usize] = true;
+                    wide_slot.insert(slot as usize);
                 }
             }
             if let Location::Slot(slot) = edit.to
@@ -5551,7 +5557,7 @@ impl Frame {
             {
                 spill_weights[slot as usize] = spill_weights[slot as usize].saturating_add(1);
                 if edit.class == RegClass::Float {
-                    wide_slot[slot as usize] = true;
+                    wide_slot.insert(slot as usize);
                 }
             }
         }
@@ -5580,10 +5586,11 @@ impl Frame {
             }
         }
         items.clear();
-        for (slot, &wide) in wide_slot.iter().enumerate() {
+        for (slot, &weight) in spill_weights.iter().enumerate() {
+            let wide = wide_slot.contains(slot);
             let size = if wide { SPILL_SLOT_BYTES } else { 8 };
             let align = if wide { SPILL_SLOT_BYTES } else { 8 };
-            items.push((slot as u32, size, align, spill_weights[slot], true));
+            items.push((slot as u32, size, align, weight, true));
         }
         let mut align_max = STACK_ALIGN_BYTES.max(outgoing_align);
         for (index, &(size, align)) in slots.iter().enumerate() {
@@ -7793,7 +7800,7 @@ fn blocks_phys_equal(func: &MachFunction<MInst>, allocation: &Allocation, forwar
 fn dedup_blocks(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
-    cold_blocks: &[bool],
+    cold_blocks: &DenseBitSet<usize>,
     catch_pads: &[u32],
     has_landing_pads: bool,
     s: &mut EmitScratch,
@@ -7803,11 +7810,11 @@ fn dedup_blocks(
         return;
     }
     let mut pinned = std::mem::take(&mut s.pinned);
-    refill(&mut pinned, count, false);
-    pinned[0] = true;
+    pinned.clear_to(count);
+    pinned.insert(0);
     for &cp in catch_pads {
         if (cp as usize) < count {
-            pinned[cp as usize] = true;
+            pinned.insert(cp as usize);
         }
     }
     if has_landing_pads {
@@ -7816,7 +7823,7 @@ fn dedup_blocks(
                 if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
                     && landing_pad != LANDING_PAD_NONE
                 {
-                    pinned[landing_pad as usize] = true;
+                    pinned.insert(landing_pad as usize);
                 }
             }
         }
@@ -7829,10 +7836,10 @@ fn dedup_blocks(
     let mut hashes = std::mem::take(&mut s.dedup_hashes);
     refill(&mut hashes, count, 0);
     let mut merged = std::mem::take(&mut s.dedup_merged);
-    refill(&mut merged, count, false);
+    merged.clear_to(count);
     let cap = (count * 2).next_power_of_two().max(16);
     let mask = cap - 1;
-    let has_multi_cold = cold_blocks.iter().skip(1).filter(|&&c| c).take(2).count() >= 2;
+    let has_multi_cold = cold_blocks.iter().filter(|&b| b != 0).take(2).count() >= 2;
     table.clear();
     table.resize(cap, (0, BLOCK_NONE));
     let mut any_dup_term = false;
@@ -7878,7 +7885,7 @@ fn dedup_blocks(
                 if forward[b] != b as u32 {
                     continue;
                 }
-                let is_cold = b < cold_blocks.len() && cold_blocks[b];
+                let is_cold = b < cold_blocks.domain_size() && cold_blocks.contains(b);
                 if is_cold != pass_cold {
                     continue;
                 }
@@ -7893,8 +7900,8 @@ fn dedup_blocks(
                     true
                 } else {
                     match func.insts[blk.insts_end as usize - 1] {
-                        MInst::Jmp { target } => merged[target as usize],
-                        MInst::Jcc { taken, not_taken, .. } => merged[taken as usize] || merged[not_taken as usize],
+                        MInst::Jmp { target } => merged.contains(target as usize),
+                        MInst::Jcc { taken, not_taken, .. } => merged.contains(taken as usize) || merged.contains(not_taken as usize),
                         _ => false,
                     }
                 };
@@ -7926,13 +7933,15 @@ fn dedup_blocks(
                         break;
                     }
                     if eh == h && blocks_phys_equal(func, allocation, &forward, &edit_starts, eb, b as u32) {
-                        if !pinned[b] {
+                        if !pinned.contains(b) {
                             forward[b] = eb;
-                            merged[b] = true;
+                            merged.insert(b);
                             changed = true;
-                        } else if !pinned[eb as usize] && (eb as usize >= cold_blocks.len() || cold_blocks[eb as usize] == is_cold) {
+                        } else if !pinned.contains(eb as usize)
+                            && (eb as usize >= cold_blocks.domain_size() || cold_blocks.contains(eb as usize) == is_cold)
+                        {
                             forward[eb as usize] = b as u32;
-                            merged[eb as usize] = true;
+                            merged.insert(eb as usize);
                             table[slot] = (h, b as u32);
                             changed = true;
                         }
@@ -7951,7 +7960,7 @@ fn dedup_blocks(
                 cur = forward[cur as usize];
             }
             if cur != forward[i] {
-                merged[i] = true;
+                merged.insert(i);
             }
             forward[i] = cur;
         }
@@ -7969,7 +7978,7 @@ fn tail_merge_blocks(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
     forward: &[u32],
-    cold: &[bool],
+    cold: &DenseBitSet<usize>,
     duplicate: &[u32],
     inherit: &mut [u32],
     heirs: &mut [u32],
@@ -8009,7 +8018,7 @@ fn tail_merge_blocks(
             continue;
         }
         let last = blk.insts_end - 1;
-        let cold_bit = (cold[b] as u64) << 32;
+        let cold_bit = (cold.contains(b) as u64) << 32;
         let key = match func.insts[last as usize] {
             MInst::Jmp { target } => cold_bit | (forward[target as usize] as u64),
             MInst::Ret { .. } => (1u64 << 33) | cold_bit,
@@ -8400,14 +8409,14 @@ pub fn emit_function(
             emitter.prologue(cfi);
         }
         const ZERO_U32: [u32; 1] = [0];
-        const ZERO_BOOL: [bool; 1] = [false];
+        scratch.cold.clear_to(1);
         let code = Code {
             func,
             allocation,
             forward: &ZERO_U32,
             order: &ZERO_U32,
             position: &ZERO_U32,
-            cold: &ZERO_BOOL,
+            cold: &scratch.cold,
             fold_spills: scratch.fold_spills,
         };
         emitter.encoder.reserve_bytes(func.insts.len() * 6);
@@ -8462,8 +8471,8 @@ pub fn emit_function(
             scratch.order.push(i as u32);
             scratch.position.push(i as u32);
         }
-        refill(&mut scratch.cold, count, false);
-        refill(&mut scratch.loop_heads, count, false);
+        scratch.cold.clear_to(count);
+        scratch.loop_heads.clear_to(count);
         refill(&mut scratch.duplicate, count, BLOCK_NONE);
         refill(&mut scratch.inherit, count, BLOCK_NONE);
         refill(&mut scratch.heirs, count, 0);
@@ -8628,12 +8637,12 @@ pub fn emit_function(
     } else if !scratch.stencil {
         emitter.prologue(cfi);
     }
-    if !scratch.stencil && scratch.loop_heads.iter().any(|&h| h) {
+    if !scratch.stencil && !scratch.loop_heads.is_empty() {
         let mut live_backedge = std::mem::take(&mut scratch.placed);
-        refill(&mut live_backedge, func.blocks.len(), false);
+        live_backedge.clear_to(func.blocks.len());
         for &b in &order {
             let bi = b as usize;
-            if scratch.cold[bi] {
+            if scratch.cold.contains(bi) {
                 continue;
             }
             if elide_forwarded && bi > 0 && forward[bi] != b && heirs[bi] == 0 {
@@ -8651,26 +8660,24 @@ pub fn emit_function(
             match func.insts[blk.insts_end as usize - 1] {
                 MInst::Jmp { target } => {
                     let t = forward[target as usize] as usize;
-                    if scratch.loop_heads[t] && position[t] <= bpos {
-                        live_backedge[t] = true;
+                    if scratch.loop_heads.contains(t) && position[t] <= bpos {
+                        live_backedge.insert(t);
                     }
                 }
                 MInst::Jcc { taken, not_taken, .. } => {
                     let t1 = forward[taken as usize] as usize;
                     let t2 = forward[not_taken as usize] as usize;
-                    if scratch.loop_heads[t1] && position[t1] <= bpos {
-                        live_backedge[t1] = true;
+                    if scratch.loop_heads.contains(t1) && position[t1] <= bpos {
+                        live_backedge.insert(t1);
                     }
-                    if scratch.loop_heads[t2] && position[t2] <= bpos {
-                        live_backedge[t2] = true;
+                    if scratch.loop_heads.contains(t2) && position[t2] <= bpos {
+                        live_backedge.insert(t2);
                     }
                 }
                 _ => {}
             }
         }
-        for (h, &live) in scratch.loop_heads.iter_mut().zip(live_backedge.iter()) {
-            *h &= live;
-        }
+        scratch.loop_heads.intersect(&live_backedge);
         scratch.placed = live_backedge;
     }
     let code = Code {
@@ -8693,7 +8700,7 @@ pub fn emit_function(
             continue;
         }
         let block = &func.blocks[block_index];
-        if at > 0 && !scratch.stencil && scratch.loop_heads[block_index] && !scratch.cold[block_index] {
+        if at > 0 && !scratch.stencil && scratch.loop_heads.contains(block_index) && !scratch.cold.contains(block_index) {
             emitter.encoder.align_code_max(LOOP_ALIGN_BYTES, LOOP_ALIGN_MAX_PAD);
         }
         emitter.encoder.bind(Label(block_index as u32));

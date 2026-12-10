@@ -9,6 +9,7 @@ crate-type = ["dylib"]
 
 [dependencies]
 nanorust-sim-core = { path = "../sim-core" }
+nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
 nanorust-backend = { path = "../backend" }
 nanorust-opt = { path = "../opt" }

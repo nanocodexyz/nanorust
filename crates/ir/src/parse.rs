@@ -4,6 +4,7 @@ use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, I
 use crate::module::{AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility};
 use crate::types::Type;
 use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
+use nanorust_index::DenseBitSet;
 use std::fmt;
 
 pub const PARSE_TOKENS_MAX: usize = 1 << 28;
@@ -323,9 +324,9 @@ fn split_index(text: &str, prefix: &str) -> Option<u32> {
 
 struct BodyState {
     body: Body,
-    defined_values: Vec<bool>,
+    defined_values: DenseBitSet<Value>,
     used_values: Vec<(Value, u32)>,
-    defined_blocks: Vec<bool>,
+    defined_blocks: DenseBitSet<Block>,
     used_blocks: Vec<(Block, u32)>,
 }
 
@@ -336,15 +337,15 @@ impl BodyState {
                 ty: Type::I8,
                 def: ValueDef::Unused,
             });
-            self.defined_values.push(false);
         }
+        self.defined_values.resize(self.body.values.len());
     }
 
     fn block_slot(&mut self, block: Block) {
         while self.body.blocks.len() <= block.index() {
             self.body.blocks.push(Default::default());
-            self.defined_blocks.push(false);
         }
+        self.defined_blocks.resize(self.body.blocks.len());
     }
 }
 
@@ -855,9 +856,9 @@ impl Parser<'_> {
         self.punct('{')?;
         let mut state = BodyState {
             body: Body::default(),
-            defined_values: Vec::new(),
+            defined_values: DenseBitSet::new_empty(0),
             used_values: Vec::new(),
-            defined_blocks: Vec::new(),
+            defined_blocks: DenseBitSet::new_empty(0),
             used_blocks: Vec::new(),
         };
         while let Some(Token::Ident(text)) = self.peek() {
@@ -887,10 +888,9 @@ impl Parser<'_> {
                 let index = self.entity("block")?;
                 let block = Block(index);
                 state.block_slot(block);
-                if state.defined_blocks[block.index()] {
+                if !state.defined_blocks.insert(block) {
                     return self.error(ParseReason::Redefined { name: block.to_string() });
                 }
-                state.defined_blocks[block.index()] = true;
                 state.body.layout.push(block);
                 if self.is_punct('(') {
                     self.at += 1;
@@ -930,7 +930,7 @@ impl Parser<'_> {
             state.body.blocks[block].insts.push(inst);
         }
         for (value, line) in &state.used_values {
-            if !state.defined_values[value.index()] {
+            if !state.defined_values.contains(*value) {
                 return Err(ParseError {
                     line: *line,
                     reason: ParseReason::Undefined { name: value.to_string() },
@@ -938,7 +938,7 @@ impl Parser<'_> {
             }
         }
         for (block, line) in &state.used_blocks {
-            if !state.defined_blocks[block.index()] {
+            if !state.defined_blocks.contains(*block) {
                 return Err(ParseError {
                     line: *line,
                     reason: ParseReason::Undefined { name: block.to_string() },
@@ -950,10 +950,9 @@ impl Parser<'_> {
 
     fn define_value(&self, state: &mut BodyState, value: Value, ty: Type, def: ValueDef) -> Result<(), ParseError> {
         state.value_slot(value);
-        if state.defined_values[value.index()] {
+        if !state.defined_values.insert(value) {
             return self.error(ParseReason::Redefined { name: value.to_string() });
         }
-        state.defined_values[value.index()] = true;
         state.body.values[value] = ValueData { ty, def };
         Ok(())
     }

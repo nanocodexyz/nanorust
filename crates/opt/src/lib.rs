@@ -18,7 +18,8 @@ mod unroll;
 mod util;
 mod vecopt;
 
-use nanorust_ir::{Body, FuncId, Module, ParamKind};
+use nanorust_index::{DenseBitSet, GrowableBitSet, IndexSlice, IndexVec};
+use nanorust_ir::{Block, Body, FuncId, Module, ParamKind};
 use nanorust_sim_core::{Canary, armed};
 
 pub const LATE_ROUNDS_MAX: u32 = 2;
@@ -237,8 +238,8 @@ fn step_facts(
     pass: Pass,
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
-    readonly: &[bool],
-    nocapture: &[u64],
+    readonly: &DenseBitSet<FuncId>,
+    nocapture: &IndexSlice<FuncId, u64>,
 ) -> bool {
     if !gate_allows(pass) {
         return false;
@@ -253,12 +254,19 @@ fn step_facts(
     changed
 }
 
-fn step_ro(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
-    step_facts(module, body, pass, observer, noalias, readonly, &[])
+fn step_ro(
+    module: &Module,
+    body: &mut Body,
+    pass: Pass,
+    observer: &mut dyn Observer,
+    noalias: &[Option<u32>],
+    readonly: &DenseBitSet<FuncId>,
+) -> bool {
+    step_facts(module, body, pass, observer, noalias, readonly, IndexSlice::from_raw(&[]))
 }
 
 fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
-    step_ro(module, body, pass, observer, noalias, &[])
+    step_ro(module, body, pass, observer, noalias, &DenseBitSet::new())
 }
 
 fn branchy(body: &Body) -> bool {
@@ -272,7 +280,7 @@ fn simplify(
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
-    nounwind: &[bool],
+    nounwind: &GrowableBitSet<FuncId>,
 ) {
     early(module, func, body, observer, noalias, resume, nounwind);
     if module.func(func).cold || crate::util::placed_insts(body) > SIMPLIFY_INSTS_MAX {
@@ -308,7 +316,7 @@ fn early(
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
-    nounwind: &[bool],
+    nounwind: &GrowableBitSet<FuncId>,
 ) {
     if inline::is_stub(body) {
         return;
@@ -321,7 +329,7 @@ fn early(
     let mut dirty = cfgopt::tco(module, func, body);
     dirty |= step(module, body, Pass::Fold, observer, noalias);
     let sret = sret_param_of(module, func, body);
-    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, &[]) {
+    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, IndexSlice::from_raw(&[])) {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
@@ -340,7 +348,7 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, &[]) {
+    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, IndexSlice::from_raw(&[])) {
         dirty = true;
         step(module, body, Pass::Gvn, observer, noalias);
         step(module, body, Pass::Fold, observer, noalias);
@@ -372,20 +380,20 @@ fn early(
 }
 
 struct CycleScratch {
-    state: Vec<u8>,
-    stack: Vec<(nanorust_ir::Block, u32)>,
-    succ_start: Vec<u32>,
-    succ_end: Vec<u32>,
-    succs: Vec<nanorust_ir::Block>,
+    state: IndexVec<Block, u8>,
+    stack: Vec<(Block, u32)>,
+    succ_start: IndexVec<Block, u32>,
+    succ_end: IndexVec<Block, u32>,
+    succs: Vec<Block>,
 }
 
 impl CycleScratch {
     const fn new() -> Self {
         Self {
-            state: Vec::new(),
+            state: IndexVec::new(),
             stack: Vec::new(),
-            succ_start: Vec::new(),
-            succ_end: Vec::new(),
+            succ_start: IndexVec::new(),
+            succ_end: IndexVec::new(),
             succs: Vec::new(),
         }
     }
@@ -410,34 +418,33 @@ fn has_cycle(body: &Body) -> bool {
         sc.succ_end.resize(n, 0);
         sc.succs.clear();
         for &b in &body.layout {
-            let bi = b.index();
-            sc.succ_start[bi] = sc.succs.len() as u32;
+            sc.succ_start[b] = sc.succs.len() as u32;
             cfg::for_each_successor_block(body, b, |succ| sc.succs.push(succ));
-            sc.succ_end[bi] = sc.succs.len() as u32;
+            sc.succ_end[b] = sc.succs.len() as u32;
         }
         sc.stack.clear();
         let entry = body.entry();
-        sc.state[entry.index()] = 1;
+        sc.state[entry] = 1;
         sc.stack.push((entry, 0));
         while let Some(&(block, next)) = sc.stack.last() {
-            let s = sc.succ_start[block.index()] as usize;
-            let e = sc.succ_end[block.index()] as usize;
+            let s = sc.succ_start[block] as usize;
+            let e = sc.succ_end[block] as usize;
             let idx = next as usize;
             if s + idx < e {
                 let succ = sc.succs[s + idx];
                 if let Some(top) = sc.stack.last_mut() {
                     top.1 = next + 1;
                 }
-                match sc.state[succ.index()] {
+                match sc.state[succ] {
                     0 => {
-                        sc.state[succ.index()] = 1;
+                        sc.state[succ] = 1;
                         sc.stack.push((succ, 0));
                     }
                     1 => return true,
                     _ => {}
                 }
             } else {
-                sc.state[block.index()] = 2;
+                sc.state[block] = 2;
                 sc.stack.pop();
             }
         }
@@ -453,9 +460,9 @@ fn late(
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
-    nounwind: &[bool],
-    readonly: &[bool],
-    nocapture: &[u64],
+    nounwind: &GrowableBitSet<FuncId>,
+    readonly: &DenseBitSet<FuncId>,
+    nocapture: &IndexSlice<FuncId, u64>,
 ) {
     if inline::is_stub(body) {
         return;
@@ -649,14 +656,15 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run_parallel(module, threads, &|module: &Module,
-                                            func: FuncId,
-                                            body: &mut Body,
-                                            nounwind: &[bool]| {
-        let noalias = noalias_params(module, func);
-        enter(&module.func(func).name);
-        simplify(module, func, body, &mut Quiet, &noalias, resume, nounwind);
-    });
+    inline::run_parallel(
+        module,
+        threads,
+        &|module: &Module, func: FuncId, body: &mut Body, nounwind: &GrowableBitSet<FuncId>| {
+            let noalias = noalias_params(module, func);
+            enter(&module.func(func).name);
+            simplify(module, func, body, &mut Quiet, &noalias, resume, nounwind);
+        },
+    );
     ipcp::run(module);
     inline::strip_noop_calls(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
@@ -685,9 +693,9 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     let sync_cells = SyncCells(cells);
     {
         let shared: &Module = module;
-        let nounwind_ref: &[bool] = &late_nounwind;
-        let readonly_ref: &[bool] = &late_readonly;
-        let nocapture_ref: &[u64] = &late_nocapture;
+        let nounwind_ref: &GrowableBitSet<FuncId> = &late_nounwind;
+        let readonly_ref: &DenseBitSet<FuncId> = &late_readonly;
+        let nocapture_ref: &IndexSlice<FuncId, u64> = &late_nocapture;
         let work_slice: &[(u32, u32)] = &work;
         let heavy_end = work_slice.partition_point(|&(_, w)| w >= 64);
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
@@ -762,7 +770,10 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
+    inline::run(module, &mut |module: &Module,
+                              func: FuncId,
+                              body: &mut Body,
+                              nounwind: &GrowableBitSet<FuncId>| {
         let noalias = noalias_params(module, func);
         enter(&module.func(func).name);
         simplify(module, func, body, observer, &noalias, resume, nounwind);

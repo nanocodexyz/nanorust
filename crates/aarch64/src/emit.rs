@@ -9,6 +9,7 @@ use crate::regmap::map_regs;
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_abi::STACK_ALIGN_BYTES;
 use nanorust_codegen::{Allocation, Edit, Location, MachFunction, PReg, PRegSet, RegClass};
+use nanorust_index::DenseBitSet;
 use nanorust_ir::CallConv;
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::Cfi;
@@ -2438,7 +2439,7 @@ impl Emitter<'_> {
     }
 
     pub fn inst(&mut self, inst: &MInst, pregs: &[PReg], labels: &[Label], next_block: Option<u32>) -> Result<(), EncodeError> {
-        self.emit_inst(inst, pregs, labels, &[], &[], next_block)
+        self.emit_inst(inst, pregs, labels, &[], &DenseBitSet::new_empty(0), next_block)
     }
 
     fn emit_inst(
@@ -2447,7 +2448,7 @@ impl Emitter<'_> {
         pregs: &[PReg],
         labels: &[Label],
         redirect: &[u32],
-        bare_ret: &[bool],
+        bare_ret: &DenseBitSet<usize>,
         next_block: Option<u32>,
     ) -> Result<(), EncodeError> {
         match *inst {
@@ -2749,8 +2750,8 @@ fn resolve_target(target: u32, redirect: &[u32]) -> u32 {
 }
 
 #[inline(always)]
-fn is_bare_ret(target: u32, bare_ret: &[bool]) -> bool {
-    bare_ret.get(target as usize).copied().unwrap_or(false)
+fn is_bare_ret(target: u32, bare_ret: &DenseBitSet<usize>) -> bool {
+    (target as usize) < bare_ret.domain_size() && bare_ret.contains(target as usize)
 }
 
 #[derive(Default)]
@@ -2758,40 +2759,36 @@ pub struct Emitted {
     pub labels: Vec<Label>,
     pub cfi: Vec<(u32, Cfi)>,
     pub calls: Vec<(u32, u32, u32)>,
-    cold: Vec<bool>,
-    landing_pad: Vec<bool>,
+    cold: DenseBitSet<usize>,
+    landing_pad: DenseBitSet<usize>,
     raw_jump: Vec<Option<u32>>,
     redirect: Vec<u32>,
-    skip: Vec<bool>,
-    bare_ret: Vec<bool>,
-    placed: Vec<bool>,
+    skip: DenseBitSet<usize>,
+    bare_ret: DenseBitSet<usize>,
+    placed: DenseBitSet<usize>,
     order: Vec<u32>,
 }
 
 fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, frameless: bool, has_landing_pads: bool, out: &mut Emitted) {
     let all_edits = allocation.edits.as_slice();
     let count = func.blocks.len();
-    out.cold.clear();
-    out.landing_pad.clear();
+    out.cold.clear_to(count);
+    out.landing_pad.clear_to(count);
     out.raw_jump.clear();
     out.redirect.clear();
-    out.skip.clear();
-    out.bare_ret.clear();
-    out.placed.clear();
+    out.skip.clear_to(count);
+    out.bare_ret.clear_to(count);
+    out.placed.clear_to(count);
     out.order.clear();
     if count == 0 {
         return;
     }
-    out.cold.resize(count, false);
-    out.landing_pad.resize(count, false);
     out.raw_jump.resize(count, None);
     out.redirect.resize(count, 0);
-    out.skip.resize(count, false);
-    out.bare_ret.resize(count, false);
     let mut any_cold = false;
-    for (index, &flag) in func.cold.iter().enumerate() {
-        if index < count && flag {
-            out.cold[index] = true;
+    for index in func.cold.iter() {
+        if index < count {
+            out.cold.insert(index);
             any_cold = true;
         }
     }
@@ -2802,8 +2799,8 @@ fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, framele
                     && landing_pad != crate::minst::LANDING_PAD_NONE
                     && (landing_pad as usize) < count
                 {
-                    out.cold[landing_pad as usize] = true;
-                    out.landing_pad[landing_pad as usize] = true;
+                    out.cold.insert(landing_pad as usize);
+                    out.landing_pad.insert(landing_pad as usize);
                     any_cold = true;
                 }
             }
@@ -2843,13 +2840,15 @@ fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, framele
                 if trivial {
                     match kind {
                         Some(target) => out.raw_jump[index] = Some(target),
-                        None => out.bare_ret[index] = true,
+                        None => {
+                            out.bare_ret.insert(index);
+                        }
                     }
                 }
             }
         }
         if block.insts_start < block.insts_end && matches!(func.insts[(block.insts_end - 1) as usize], MInst::Trap) {
-            out.cold[index] = true;
+            out.cold.insert(index);
             any_cold = true;
         }
     }
@@ -2879,13 +2878,14 @@ fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, framele
             cur = rep;
         }
         out.redirect[index] = cur;
-        out.skip[index] = index != 0 && !out.landing_pad[index] && cur != index as u32;
+        out.skip
+            .set(index, index != 0 && !out.landing_pad.contains(index) && cur != index as u32);
     }
     if any_cold {
         for _ in 0..count {
             let mut changed = false;
             for index in (1..count).rev() {
-                if out.cold[index] || out.skip[index] {
+                if out.cold.contains(index) || out.skip.contains(index) {
                     continue;
                 }
                 let block = func.blocks[index];
@@ -2893,16 +2893,17 @@ fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, framele
                     continue;
                 }
                 let all_cold = match func.insts[(block.insts_end - 1) as usize] {
-                    MInst::Jump { target } => out.cold[out.redirect[target as usize] as usize],
+                    MInst::Jump { target } => out.cold.contains(out.redirect[target as usize] as usize),
                     MInst::CondJump { taken, not_taken, .. }
                     | MInst::CbzJump { taken, not_taken, .. }
                     | MInst::TbzJump { taken, not_taken, .. } => {
-                        out.cold[out.redirect[taken as usize] as usize] && out.cold[out.redirect[not_taken as usize] as usize]
+                        out.cold.contains(out.redirect[taken as usize] as usize)
+                            && out.cold.contains(out.redirect[not_taken as usize] as usize)
                     }
                     _ => false,
                 };
                 if all_cold {
-                    out.cold[index] = true;
+                    out.cold.insert(index);
                     changed = true;
                 }
             }
@@ -2911,25 +2912,20 @@ fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, framele
             }
         }
     }
-    out.cold[0] = false;
-    out.placed.resize(count, false);
-    for index in 0..count {
-        if out.skip[index] {
-            out.placed[index] = true;
-        }
-    }
+    out.cold.remove(0);
+    out.placed.union(&out.skip);
     if out.order.capacity() < count {
         out.order.reserve(count - out.order.len());
     }
     let passes: &[bool] = if any_cold { &[false, true] } else { &[false] };
     for &cold_pass in passes {
         for seed in 0..count {
-            if out.placed[seed] || out.cold[seed] != cold_pass {
+            if out.placed.contains(seed) || out.cold.contains(seed) != cold_pass {
                 continue;
             }
             let mut current = seed as u32;
-            while !out.placed[current as usize] && out.cold[current as usize] == cold_pass {
-                out.placed[current as usize] = true;
+            while !out.placed.contains(current as usize) && out.cold.contains(current as usize) == cold_pass {
+                out.placed.insert(current as usize);
                 out.order.push(current);
                 let block = func.blocks[current as usize];
                 if block.insts_start >= block.insts_end {
@@ -2942,7 +2938,7 @@ fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, framele
                     | MInst::TbzJump { taken, not_taken, .. } => {
                         let taken = out.redirect[taken as usize];
                         let not_taken = out.redirect[not_taken as usize];
-                        let ok = |t: u32| !out.placed[t as usize] && out.cold[t as usize] == cold_pass;
+                        let ok = |t: u32| !out.placed.contains(t as usize) && out.cold.contains(t as usize) == cold_pass;
                         if ok(not_taken) {
                             Some(not_taken)
                         } else if ok(taken) {
@@ -2954,7 +2950,7 @@ fn fill_block_order(func: &MachFunction<MInst>, allocation: &Allocation, framele
                     _ => None,
                 };
                 match next {
-                    Some(t) if !out.placed[t as usize] && out.cold[t as usize] == cold_pass => current = t,
+                    Some(t) if !out.placed.contains(t as usize) && out.cold.contains(t as usize) == cold_pass => current = t,
                     _ => break,
                 }
             }

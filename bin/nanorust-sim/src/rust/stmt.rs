@@ -90,7 +90,9 @@ impl Gen {
             .iter()
             .all(|field| matches!(field, Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char));
         let packed = scalar && self.chance(250);
-        self.packed.push(packed);
+        if packed {
+            self.packed.insert(index);
+        }
         let repr = if packed {
             self.prng
                 .pick(&[

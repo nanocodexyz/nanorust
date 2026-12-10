@@ -1,3 +1,4 @@
+use nanorust_index::{DenseBitSet, IndexVec};
 use nanorust_ir::{Body, Callee, DataId, FuncId, InstData, Linkage, Module, SymbolRef, Type, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,13 +56,13 @@ fn const_of(body: &Body, value: Value) -> Option<ConstVal> {
     }
 }
 
-fn collect_address_taken(module: &Module) -> Vec<bool> {
-    let mut taken = vec![false; module.funcs.len()];
+fn collect_address_taken(module: &Module) -> DenseBitSet<FuncId> {
+    let mut taken = DenseBitSet::new_empty(module.funcs.len());
     for data in &module.datas {
         if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &data.init {
             for reloc in relocs {
                 if let SymbolRef::Func(func) = reloc.target {
-                    taken[func.index()] = true;
+                    taken.insert(func);
                 }
             }
         }
@@ -71,7 +72,7 @@ fn collect_address_taken(module: &Module) -> Vec<bool> {
         for &block in &body.layout {
             for &inst in &body.blocks[block].insts {
                 if let InstData::FuncAddr { func } = body.insts[inst] {
-                    taken[func.index()] = true;
+                    taken.insert(func);
                 }
             }
         }
@@ -79,10 +80,10 @@ fn collect_address_taken(module: &Module) -> Vec<bool> {
     taken
 }
 
-fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool]) -> bool {
+fn propagate_args(module: &mut Module, address_taken: &DenseBitSet<FuncId>, dirty: &mut DenseBitSet<FuncId>) -> bool {
     let n = module.funcs.len();
-    let mut param_states: Vec<Vec<Lattice>> = Vec::with_capacity(n);
-    let mut eligible = vec![false; n];
+    let mut param_states: IndexVec<FuncId, Vec<Lattice>> = IndexVec::with_capacity(n);
+    let mut eligible = DenseBitSet::new_empty(n);
     for (idx, function) in module.funcs.iter().enumerate() {
         let Some(body) = &function.body else {
             param_states.push(Vec::new());
@@ -90,7 +91,7 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
         };
         if function.linkage != Linkage::Local
             || function.sig.variadic.is_some()
-            || address_taken[idx]
+            || address_taken.contains(FuncId::new(idx))
             || crate::inline::is_stub(body)
             || body.layout.is_empty()
         {
@@ -102,7 +103,7 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
             param_states.push(Vec::new());
             continue;
         }
-        eligible[idx] = true;
+        eligible.insert(FuncId::new(idx));
         param_states.push(vec![Lattice::Unseen; params.len()]);
     }
     for function in &module.funcs {
@@ -116,12 +117,11 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
                     _ => continue,
                 };
                 let Callee::Direct(target) = callee else { continue };
-                let ti = target.index();
-                if !eligible[ti] {
+                if !eligible.contains(target) {
                     continue;
                 }
                 let args = body.list(args_list);
-                let states = &mut param_states[ti];
+                let states = &mut param_states[target];
                 if args.len() != states.len() {
                     for s in states.iter_mut() {
                         *s = Lattice::Varying;
@@ -137,15 +137,14 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
         }
     }
     let mut any = false;
-    for (idx, function) in module.funcs.iter_mut().enumerate() {
-        if !eligible[idx] {
-            continue;
-        }
-        let states = &param_states[idx];
+    for func in eligible.iter() {
+        let states = &param_states[func];
         if !states.iter().any(|s| matches!(s, Lattice::Const(_))) {
             continue;
         }
-        let Some(body) = &mut function.body else { continue };
+        let Some(body) = &mut module.funcs[func.index()].body else {
+            continue;
+        };
         let entry = body.entry();
         let params = body.blocks[entry].params.clone();
         let mut repl = crate::util::Repl::new(body);
@@ -181,15 +180,15 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
         let old = std::mem::take(&mut body.blocks[entry].insts);
         prepend.extend(old);
         body.blocks[entry].insts = prepend;
-        dirty[idx] = true;
+        dirty.insert(func);
         any = true;
     }
     any
 }
 
-fn propagate_returns(module: &mut Module, dirty: &mut [bool]) -> bool {
+fn propagate_returns(module: &mut Module, dirty: &mut DenseBitSet<FuncId>) -> bool {
     let n = module.funcs.len();
-    let mut ret_consts: Vec<Vec<Option<ConstVal>>> = Vec::with_capacity(n);
+    let mut ret_consts: IndexVec<FuncId, Vec<Option<ConstVal>>> = IndexVec::with_capacity(n);
     let mut any_const_fn = false;
     for function in &module.funcs {
         let Some(body) = &function.body else {
@@ -260,7 +259,7 @@ fn propagate_returns(module: &mut Module, dirty: &mut [bool]) -> bool {
                     _ => continue,
                 };
                 let Callee::Direct(target) = callee else { continue };
-                let rcs = &ret_consts[target.index()];
+                let rcs = &ret_consts[target];
                 if rcs.is_empty() {
                     continue;
                 }
@@ -313,7 +312,7 @@ fn propagate_returns(module: &mut Module, dirty: &mut [bool]) -> bool {
             let at = pos.min(insts.len());
             insts.insert(at, cinst);
         }
-        dirty[idx] = true;
+        dirty.insert(FuncId::new(idx));
         any = true;
     }
     any
@@ -323,19 +322,17 @@ pub fn run(module: &mut Module) -> bool {
     let address_taken = collect_address_taken(module);
     let mut any_total = false;
     for _ in 0..2 {
-        let mut dirty = vec![false; module.funcs.len()];
+        let mut dirty = DenseBitSet::new_empty(module.funcs.len());
         let mut changed = propagate_args(module, &address_taken, &mut dirty);
         changed |= propagate_returns(module, &mut dirty);
         if !changed {
             break;
         }
         any_total = true;
-        for idx in 0..module.funcs.len() {
-            if !dirty[idx] {
-                continue;
-            }
+        for func in dirty.iter() {
+            let idx = func.index();
             let Some(mut body) = module.funcs[idx].body.take() else { continue };
-            let noalias = crate::noalias_params(module, FuncId::new(idx));
+            let noalias = crate::noalias_params(module, func);
             crate::fold::run(module, &mut body);
             crate::cfgopt::run_with_facts(module, &mut body, &noalias);
             crate::dce::run(&mut body);
