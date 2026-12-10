@@ -12,6 +12,9 @@ pub const KERNEL_SEED_SALT: u64 = 0x6b65_726e_656c_0001;
 pub const KERNEL_MODULE_PER_MILLE: u64 = 250;
 pub const KERNEL_PER_MILLE: u64 = 40;
 pub const KERNEL_CONSTANT_PER_MILLE: u64 = 500;
+pub const KERNEL_SHIFT_EDGE_PER_MILLE: u64 = 500;
+pub const KERNEL_SHARED_LIMBS_PER_MILLE: u64 = 300;
+pub const KERNEL_SHIFT_EDGES: [u64; 14] = [0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 257, u64::MAX];
 pub const PARAMS_MAX: u64 = 9;
 pub const DATAS_MAX: u64 = 2;
 pub const DATA_BYTES: u32 = 64;
@@ -854,6 +857,20 @@ impl FunctionGen<'_> {
                 candidates[self.kernel_prng.index(candidates.len())]
             };
             operands.push(operand);
+        }
+        if kernel.is_shift() && self.kernel_prng.chance(KERNEL_SHIFT_EDGE_PER_MILLE) {
+            let amount = KERNEL_SHIFT_EDGES[self.kernel_prng.index(KERNEL_SHIFT_EDGES.len())];
+            let last = operands.len() - 1;
+            operands[last] = builder.iconst(Type::I64, u128::from(amount));
+        }
+        let half = operands.len() / 2;
+        if operands.len() % 2 == 0 && half > 1 && self.kernel_prng.chance(KERNEL_SHARED_LIMBS_PER_MILLE) {
+            let kept = self.kernel_prng.index(half + 1);
+            for index in 0..half {
+                if index != kept {
+                    operands[half + index] = operands[index];
+                }
+            }
         }
         let results = builder.kernel(kernel, &operands);
         self.pool.extend(results);

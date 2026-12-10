@@ -1,0 +1,231 @@
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <_sub256>:
+; CHECK-NEXT: subs {{x[0-9]+}}, x0, x4
+; CHECK-NEXT: sbcs {{x[0-9]+}}, x1, x5
+; CHECK-NEXT: sbcs {{x[0-9]+}}, x2, x6
+; CHECK-NEXT: sbc {{x[0-9]+}}, x3, x7
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8]
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8, #0x10]
+; CHECK-NEXT: ret
+func f0 "sub256" export default c (ptr sret, i64, i64, i64, i64, i64, i64, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
+    v9, v10, v11, v12 = kernel.u256.sub v1, v2, v3, v4, v5, v6, v7, v8
+    store v9, [v0 + 0] align 8
+    store v10, [v0 + 8] align 8
+    store v11, [v0 + 16] align 8
+    store v12, [v0 + 24] align 8
+    return
+}
+
+; CHECK-LABEL: <_mul256>:
+; CHECK-NEXT: mul {{x[0-9]+}}, x4, x3
+; CHECK-NEXT: umulh {{x[0-9]+}}, x4, x2
+; CHECK-NEXT: mul {{x[0-9]+}}, x4, x2
+; CHECK-NEXT: umulh {{x[0-9]+}}, x4, x1
+; CHECK-NEXT: mul {{x[0-9]+}}, x4, x1
+; CHECK-NEXT: mul {{x[0-9]+}}, x4, x0
+; CHECK-NEXT: umulh {{x[0-9]+}}, x4, x0
+; CHECK-NEXT: adds {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: cinc {{x[0-9]+}}, {{x[0-9]+}}, hs
+; CHECK-NEXT: adds {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: adc {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: umulh {{x[0-9]+}}, x5, x1
+; CHECK-NEXT: mul {{x[0-9]+}}, x5, x1
+; CHECK-NEXT: umulh {{x[0-9]+}}, x5, x0
+; CHECK-NEXT: mul x3, x5, x0
+; CHECK-NEXT: adds {{x[0-9]+}}, x3, {{x[0-9]+}}
+; CHECK-NEXT: cinc {{x[0-9]+}}, {{x[0-9]+}}, hs
+; CHECK-NEXT: adds {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: cinc {{x[0-9]+}}, {{x[0-9]+}}, hs
+; CHECK-NEXT: adds {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: adc {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: madd {{x[0-9]+}}, x5, x2, {{x[0-9]+}}
+; CHECK-NEXT: umulh {{x[0-9]+}}, x6, x0
+; CHECK-NEXT: mul {{x[0-9]+}}, x6, x0
+; CHECK-NEXT: adds {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: adc {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: madd {{x[0-9]+}}, x6, x1, {{x[0-9]+}}
+; CHECK-NEXT: madd {{x[0-9]+}}, x7, x0, {{x[0-9]+}}
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8]
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8, #0x10]
+; CHECK-NEXT: ret
+func f1 "mul256" export default c (ptr sret, i64, i64, i64, i64, i64, i64, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
+    v9, v10, v11, v12 = kernel.u256.mul v1, v2, v3, v4, v5, v6, v7, v8
+    store v9, [v0 + 0] align 8
+    store v10, [v0 + 8] align 8
+    store v11, [v0 + 16] align 8
+    store v12, [v0 + 24] align 8
+    return
+}
+
+; CHECK-LABEL: <_lt256>:
+; CHECK-NEXT: cmp x0, x4
+; CHECK-NEXT: sbcs xzr, x1, x5
+; CHECK-NEXT: sbcs xzr, x2, x6
+; CHECK-NEXT: sbcs xzr, x3, x7
+; CHECK-NEXT: cset w0, lo
+; CHECK-NEXT: ret
+func f2 "lt256" export default c (i64, i64, i64, i64, i64, i64, i64, i64) -> (i8) {
+block0(v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
+    v9 = kernel.u256.lt v1, v2, v3, v4, v5, v6, v7, v8
+    return v9
+}
+
+; CHECK-LABEL: <_eq256>:
+; CHECK-NEXT: cmp x0, x4
+; CHECK-NEXT: ccmp x1, x5, #0x0, eq
+; CHECK-NEXT: ccmp x2, x6, #0x0, eq
+; CHECK-NEXT: ccmp x3, x7, #0x0, eq
+; CHECK-NEXT: cset w0, eq
+; CHECK-NEXT: ret
+func f3 "eq256" export default c (i64, i64, i64, i64, i64, i64, i64, i64) -> (i8) {
+block0(v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
+    v9 = kernel.u256.eq v1, v2, v3, v4, v5, v6, v7, v8
+    return v9
+}
+
+; CHECK-LABEL: <_is_zero256>:
+; CHECK-NEXT: orr [[LOW:x[0-9]+]], x0, x1
+; CHECK-NEXT: orr [[HIGH:x[0-9]+]], x2, x3
+; CHECK-NEXT: orr [[ANY:x[0-9]+]], [[LOW]], [[HIGH]]
+; CHECK-NEXT: cmp [[ANY]], #0x0
+; CHECK-NEXT: cset w0, eq
+; CHECK-NEXT: ret
+func f4 "is_zero256" export default c (i64, i64, i64, i64) -> (i8) {
+block0(v1: i64, v2: i64, v3: i64, v4: i64):
+    v9 = kernel.u256.is_zero v1, v2, v3, v4
+    return v9
+}
+
+; CHECK-LABEL: <_shl256>:
+; CHECK-NEXT: mvn {{x[0-9]+}}, x4
+; CHECK-NEXT: lsl {{x[0-9]+}}, x0, x4
+; CHECK-NEXT: lsl {{x[0-9]+}}, x1, x4
+; CHECK-NEXT: lsr {{x[0-9]+}}, x0, #1
+; CHECK-NEXT: lsr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: lsl {{x[0-9]+}}, x2, x4
+; CHECK-NEXT: lsr {{x[0-9]+}}, x1, #1
+; CHECK-NEXT: lsr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: lsl {{x[0-9]+}}, x3, x4
+; CHECK-NEXT: lsr {{x[0-9]+}}, x2, #1
+; CHECK-NEXT: lsr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: tst x4, #0x40
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: tst x4, #0x80
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: tst x4, #0xffffffffffffff00
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8]
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8, #0x10]
+; CHECK-NEXT: ret
+func f5 "shl256" export default c (ptr sret, i64, i64, i64, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v9, v10, v11, v12 = kernel.u256.shl v1, v2, v3, v4, v5
+    store v9, [v0 + 0] align 8
+    store v10, [v0 + 8] align 8
+    store v11, [v0 + 16] align 8
+    store v12, [v0 + 24] align 8
+    return
+}
+
+; CHECK-LABEL: <_shr256>:
+; CHECK-NEXT: mvn {{x[0-9]+}}, x4
+; CHECK-NEXT: lsr {{x[0-9]+}}, x0, x4
+; CHECK-NEXT: lsl {{x[0-9]+}}, x1, #1
+; CHECK-NEXT: lsl {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: lsr {{x[0-9]+}}, x1, x4
+; CHECK-NEXT: lsl {{x[0-9]+}}, x2, #1
+; CHECK-NEXT: lsl {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: lsr {{x[0-9]+}}, x2, x4
+; CHECK-NEXT: lsl {{x[0-9]+}}, x3, #1
+; CHECK-NEXT: lsl {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: lsr {{x[0-9]+}}, x3, x4
+; CHECK-NEXT: tst x4, #0x40
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: tst x4, #0x80
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: tst x4, #0xffffffffffffff00
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, xzr, {{x[0-9]+}}, ne
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8]
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8, #0x10]
+; CHECK-NEXT: ret
+func f6 "shr256" export default c (ptr sret, i64, i64, i64, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v9, v10, v11, v12 = kernel.u256.shr v1, v2, v3, v4, v5
+    store v9, [v0 + 0] align 8
+    store v10, [v0 + 8] align 8
+    store v11, [v0 + 16] align 8
+    store v12, [v0 + 24] align 8
+    return
+}
+
+; CHECK-LABEL: <_sar256>:
+; CHECK-NEXT: mvn {{x[0-9]+}}, x4
+; CHECK-NEXT: asr {{x[0-9]+}}, x3, #63
+; CHECK-NEXT: lsr {{x[0-9]+}}, x0, x4
+; CHECK-NEXT: lsl {{x[0-9]+}}, x1, #1
+; CHECK-NEXT: lsl {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: lsr {{x[0-9]+}}, x1, x4
+; CHECK-NEXT: lsl {{x[0-9]+}}, x2, #1
+; CHECK-NEXT: lsl {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: lsr {{x[0-9]+}}, x2, x4
+; CHECK-NEXT: lsl {{x[0-9]+}}, x3, #1
+; CHECK-NEXT: lsl {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: orr {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}
+; CHECK-NEXT: asr {{x[0-9]+}}, x3, x4
+; CHECK-NEXT: tst x4, #0x40
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: tst x4, #0x80
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: tst x4, #0xffffffffffffff00
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: csel {{x[0-9]+}}, {{x[0-9]+}}, {{x[0-9]+}}, ne
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8]
+; CHECK-NEXT: stp {{x[0-9]+}}, {{x[0-9]+}}, [x8, #0x10]
+; CHECK-NEXT: ret
+func f7 "sar256" export default c (ptr sret, i64, i64, i64, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v9, v10, v11, v12 = kernel.u256.sar v1, v2, v3, v4, v5
+    store v9, [v0 + 0] align 8
+    store v10, [v0 + 8] align 8
+    store v11, [v0 + 16] align 8
+    store v12, [v0 + 24] align 8
+    return
+}

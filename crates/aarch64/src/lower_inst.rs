@@ -4059,30 +4059,337 @@ impl Lower<'_> {
     fn lower_kernel(&mut self, inst: IrInst, kernel: Kernel, args: &[Value]) -> Lowered<()> {
         let info = kernel.info();
         assert_eq!(args.len(), info.operands.len(), "kernel {kernel} operand count");
+        let mut operands = Vec::with_capacity(args.len());
+        for arg in args {
+            operands.push(self.get_one(*arg)?);
+        }
+        let mut results = Vec::with_capacity(info.results.len());
+        for index in 0..info.results.len() {
+            results.push(self.result(inst, index).one());
+        }
+        let limbs = |values: &[VReg], at: usize| -> [VReg; KERNEL_LIMBS] {
+            values[at..at + KERNEL_LIMBS].try_into().expect("kernel operands hold whole words")
+        };
+        let a = limbs(&operands, 0);
         match kernel {
             Kernel::U256Add => {
-                let limbs = info.results.len();
-                let mut operands = Vec::with_capacity(args.len());
-                for arg in args {
-                    operands.push(self.get_one(*arg)?);
-                }
-                let mut results = Vec::with_capacity(limbs);
-                for index in 0..limbs {
-                    results.push(self.result(inst, index).one());
-                }
-                let (a, b) = operands.split_at(limbs);
-                let last = limbs - 1;
-                self.add3(AddOp::Add, true, Size::X, results[0], a[0], b[0]);
-                for index in 1..last {
-                    self.carry3(AddOp::Add, true, results[index], a[index], b[index]);
-                }
-                if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelCarryDropped) {
-                    self.add3(AddOp::Add, false, Size::X, results[last], a[last], b[last]);
-                } else {
-                    self.carry3(AddOp::Add, false, results[last], a[last], b[last]);
-                }
-                Ok(())
+                let canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelCarryDropped);
+                self.kernel_carry_chain(AddOp::Add, limbs(&results, 0), a, limbs(&operands, KERNEL_LIMBS), canary);
             }
+            Kernel::U256Sub => {
+                let canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelBorrowDropped);
+                self.kernel_carry_chain(AddOp::Sub, limbs(&results, 0), a, limbs(&operands, KERNEL_LIMBS), canary);
+            }
+            Kernel::U256Mul => self.kernel_mul(limbs(&results, 0), a, limbs(&operands, KERNEL_LIMBS)),
+            Kernel::U256Lt => {
+                let b = limbs(&operands, KERNEL_LIMBS);
+                self.cmp_rr(Size::X, a[0], b[0]);
+                for index in 1..KERNEL_LIMBS {
+                    self.op(
+                        Inst::AddCarry {
+                            op: AddOp::Sub,
+                            flags: true,
+                            size: Size::X,
+                            rd: Hw::ZR,
+                            rn: x(0),
+                            rm: x(1),
+                        },
+                        &[use_(a[index]), use_(b[index])],
+                    );
+                }
+                let signed = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelLtSigned);
+                self.kernel_flag(results[0], if signed { Cond::Lt } else { Cond::Lo });
+            }
+            Kernel::U256Eq => {
+                let b = limbs(&operands, KERNEL_LIMBS);
+                let skip = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelEqSkipsLimb);
+                let compared = if skip { KERNEL_LIMBS - 1 } else { KERNEL_LIMBS };
+                self.cmp_rr(Size::X, a[0], b[0]);
+                for index in 1..compared {
+                    let inst = Inst::CondCmp {
+                        negate: false,
+                        size: Size::X,
+                        rn: x(0),
+                        operand: crate::inst::CcmpOperand::Reg(x(1)),
+                        nzcv: 0,
+                        cond: Cond::Eq,
+                    };
+                    self.op(inst, &[use_(a[index]), use_(b[index])]);
+                }
+                self.kernel_flag(results[0], Cond::Eq);
+            }
+            Kernel::U256IsZero => {
+                let low = self.int();
+                self.logic(LogicOp::Orr, Size::X, low, a[0], a[1]);
+                let high = if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelIsZeroSkipsLimb) {
+                    a[2]
+                } else {
+                    let high = self.int();
+                    self.logic(LogicOp::Orr, Size::X, high, a[2], a[3]);
+                    high
+                };
+                let any = self.int();
+                self.logic(LogicOp::Orr, Size::X, any, low, high);
+                self.cmp_imm(Size::X, any, 0);
+                self.kernel_flag(results[0], Cond::Eq);
+            }
+            Kernel::U256Shl => self.kernel_shl(limbs(&results, 0), a, operands[KERNEL_LIMBS]),
+            Kernel::U256Shr | Kernel::U256Sar => {
+                self.kernel_shift_right(kernel == Kernel::U256Sar, limbs(&results, 0), a, operands[KERNEL_LIMBS])
+            }
+        }
+        Ok(())
+    }
+
+    fn kernel_carry_chain(&mut self, op: AddOp, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], b: [VReg; KERNEL_LIMBS], canary: bool) {
+        let last = KERNEL_LIMBS - 1;
+        self.add3(op, true, Size::X, out[0], a[0], b[0]);
+        for index in 1..last {
+            self.carry3(op, true, out[index], a[index], b[index]);
+        }
+        if canary {
+            self.add3(op, false, Size::X, out[last], a[last], b[last]);
+        } else {
+            self.carry3(op, false, out[last], a[last], b[last]);
+        }
+    }
+
+    fn kernel_mul(&mut self, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], b: [VReg; KERNEL_LIMBS]) {
+        let low03 = self.kernel_mul_op(MulOp::Madd, b[0], a[3], None);
+        let high02 = self.kernel_mul_op(MulOp::Umulh, b[0], a[2], None);
+        let low02 = self.kernel_mul_op(MulOp::Madd, b[0], a[2], None);
+        let high01 = self.kernel_mul_op(MulOp::Umulh, b[0], a[1], None);
+        let low01 = self.kernel_mul_op(MulOp::Madd, b[0], a[1], None);
+        self.op(
+            Inst::MulAdd {
+                op: MulOp::Madd,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                rm: x(2),
+                ra: Hw::ZR,
+            },
+            &[def(out[0]), use_(b[0]), use_(a[0])],
+        );
+        let high00 = self.kernel_mul_op(MulOp::Umulh, b[0], a[0], None);
+        let sum1 = self.int();
+        self.add3(AddOp::Add, true, Size::X, sum1, low01, high00);
+        let carry1 = self.int();
+        self.kernel_cinc(carry1, high01);
+        let sum2 = self.int();
+        self.add3(AddOp::Add, true, Size::X, sum2, low02, carry1);
+        let sum3 = self.int();
+        self.carry3(AddOp::Add, false, sum3, low03, high02);
+        let high11 = self.kernel_mul_op(MulOp::Umulh, b[1], a[1], None);
+        let low11 = self.kernel_mul_op(MulOp::Madd, b[1], a[1], None);
+        let high10 = self.kernel_mul_op(MulOp::Umulh, b[1], a[0], None);
+        let low10 = self.kernel_mul_op(MulOp::Madd, b[1], a[0], None);
+        self.add3(AddOp::Add, true, Size::X, out[1], low10, sum1);
+        let carry2 = self.int();
+        self.kernel_cinc(carry2, high10);
+        let middle = self.int();
+        self.add3(AddOp::Add, true, Size::X, middle, low11, carry2);
+        let carry3 = self.int();
+        if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelMulCarryDropped) {
+            self.copy(RegClass::Int, carry3, high11);
+        } else {
+            self.kernel_cinc(carry3, high11);
+        }
+        let sum2b = self.int();
+        self.add3(AddOp::Add, true, Size::X, sum2b, middle, sum2);
+        let sum3b = self.int();
+        self.carry3(AddOp::Add, false, sum3b, sum3, carry3);
+        let sum3c = self.kernel_mul_op(MulOp::Madd, b[1], a[2], Some(sum3b));
+        let high20 = self.kernel_mul_op(MulOp::Umulh, b[2], a[0], None);
+        let low20 = self.kernel_mul_op(MulOp::Madd, b[2], a[0], None);
+        self.add3(AddOp::Add, true, Size::X, out[2], low20, sum2b);
+        let sum3d = self.int();
+        self.carry3(AddOp::Add, false, sum3d, sum3c, high20);
+        let sum3e = self.kernel_mul_op(MulOp::Madd, b[2], a[1], Some(sum3d));
+        self.op(
+            Inst::MulAdd {
+                op: MulOp::Madd,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                rm: x(2),
+                ra: x(3),
+            },
+            &[def(out[3]), use_(b[3]), use_(a[0]), use_(sum3e)],
+        );
+    }
+
+    fn kernel_mul_op(&mut self, op: MulOp, a: VReg, b: VReg, addend: Option<VReg>) -> VReg {
+        let dst = self.int();
+        let inst = Inst::MulAdd {
+            op,
+            size: Size::X,
+            rd: x(0),
+            rn: x(1),
+            rm: x(2),
+            ra: if addend.is_some() { x(3) } else { Hw::ZR },
+        };
+        match addend {
+            Some(addend) => self.op(inst, &[def(dst), use_(a), use_(b), use_(addend)]),
+            None => self.op(inst, &[def(dst), use_(a), use_(b)]),
+        }
+        dst
+    }
+
+    fn kernel_cinc(&mut self, dst: VReg, src: VReg) {
+        let inst = Inst::CondSel {
+            op: CselOp::Csinc,
+            size: Size::X,
+            rd: x(0),
+            rn: x(1),
+            rm: x(1),
+            cond: Cond::Lo,
+        };
+        self.op(inst, &[def(dst), use_(src)]);
+    }
+
+    fn kernel_flag(&mut self, dst: VReg, cond: Cond) {
+        let inst = Inst::CondSel {
+            op: CselOp::Csinc,
+            size: Size::W,
+            rd: x(0),
+            rn: Hw::ZR,
+            rm: Hw::ZR,
+            cond: cond.invert(),
+        };
+        self.op(inst, &[def(dst)]);
+    }
+
+    fn kernel_select_zero(&mut self, dst: VReg, value: VReg, cond: Cond) {
+        let inst = Inst::CondSel {
+            op: CselOp::Csel,
+            size: Size::X,
+            rd: x(0),
+            rn: Hw::ZR,
+            rm: x(1),
+            cond,
+        };
+        self.op(inst, &[def(dst), use_(value)]);
+    }
+
+    fn kernel_select_fill(&mut self, dst: VReg, fill: Option<VReg>, value: VReg, cond: Cond) {
+        match fill {
+            Some(fill) => self.csel(Size::X, dst, fill, value, cond),
+            None => self.kernel_select_zero(dst, value, cond),
+        }
+    }
+
+    fn kernel_inverse(&mut self, amount: VReg) -> VReg {
+        let inverse = self.int();
+        let inst = Inst::Logical {
+            op: LogicOp::Orn,
+            size: Size::X,
+            rd: x(0),
+            rn: Hw::ZR,
+            rm: x(1),
+            shift: Shift::Lsl,
+            amount: 0,
+        };
+        self.rr(inst, inverse, amount);
+        inverse
+    }
+
+    fn kernel_wide_test(&mut self, amount: VReg) -> Option<Cond> {
+        if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelShiftKeepsWide) {
+            return None;
+        }
+        self.tst_imm(Size::X, amount, !(KERNEL_BITS - 1));
+        Some(Cond::Ne)
+    }
+
+    fn kernel_shl(&mut self, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], amount: VReg) {
+        let inverse = self.kernel_inverse(amount);
+        let mut words = Vec::with_capacity(KERNEL_LIMBS);
+        for index in 0..KERNEL_LIMBS {
+            let shifted = self.int();
+            self.dp2(Op2::Lslv, Size::X, shifted, a[index], amount);
+            if index == 0 {
+                words.push(shifted);
+                continue;
+            }
+            let half = self.int();
+            self.lsr_imm(Size::X, half, a[index - 1], 1);
+            let carried = self.int();
+            self.dp2(Op2::Lsrv, Size::X, carried, half, inverse);
+            let combined = self.int();
+            self.logic(LogicOp::Orr, Size::X, combined, shifted, carried);
+            words.push(combined);
+        }
+        for (bit, step) in [(64, 1), (128, 2)] {
+            self.tst_imm(Size::X, amount, bit);
+            let mut moved = Vec::with_capacity(KERNEL_LIMBS);
+            for index in 0..KERNEL_LIMBS {
+                let word = self.int();
+                if index < step {
+                    self.kernel_select_zero(word, words[index], Cond::Ne);
+                } else {
+                    self.csel(Size::X, word, words[index - step], words[index], Cond::Ne);
+                }
+                moved.push(word);
+            }
+            words = moved;
+        }
+        self.kernel_finish_shift(out, &words, None, amount);
+    }
+
+    fn kernel_shift_right(&mut self, arithmetic: bool, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], amount: VReg) {
+        let inverse = self.kernel_inverse(amount);
+        let last = KERNEL_LIMBS - 1;
+        let fill = if arithmetic && !nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelSarFillsZero) {
+            let sign = self.int();
+            self.asr_imm(Size::X, sign, a[last], 63);
+            Some(sign)
+        } else {
+            None
+        };
+        let mut words = Vec::with_capacity(KERNEL_LIMBS);
+        for index in 0..KERNEL_LIMBS {
+            let shifted = self.int();
+            let op = if arithmetic && index == last { Op2::Asrv } else { Op2::Lsrv };
+            self.dp2(op, Size::X, shifted, a[index], amount);
+            if index == last {
+                words.push(shifted);
+                continue;
+            }
+            let half = self.int();
+            self.lsl_imm(Size::X, half, a[index + 1], 1);
+            let carried = self.int();
+            self.dp2(Op2::Lslv, Size::X, carried, half, inverse);
+            let combined = self.int();
+            self.logic(LogicOp::Orr, Size::X, combined, shifted, carried);
+            words.push(combined);
+        }
+        for (bit, step) in [(64, 1), (128, 2)] {
+            self.tst_imm(Size::X, amount, bit);
+            let mut moved = Vec::with_capacity(KERNEL_LIMBS);
+            for index in 0..KERNEL_LIMBS {
+                let word = self.int();
+                if index + step > last {
+                    self.kernel_select_fill(word, fill, words[index], Cond::Ne);
+                } else {
+                    self.csel(Size::X, word, words[index + step], words[index], Cond::Ne);
+                }
+                moved.push(word);
+            }
+            words = moved;
+        }
+        self.kernel_finish_shift(out, &words, fill, amount);
+    }
+
+    fn kernel_finish_shift(&mut self, out: [VReg; KERNEL_LIMBS], words: &[VReg], fill: Option<VReg>, amount: VReg) {
+        let Some(wide) = self.kernel_wide_test(amount) else {
+            for index in 0..KERNEL_LIMBS {
+                self.copy(RegClass::Int, out[index], words[index]);
+            }
+            return;
+        };
+        for index in 0..KERNEL_LIMBS {
+            self.kernel_select_fill(out[index], fill, words[index], wide);
         }
     }
 }
@@ -4096,3 +4403,7 @@ fn shifted(address: MemAddr, by: i64) -> MemAddr {
         }
     }
 }
+
+const KERNEL_LIMBS: usize = 4;
+
+const KERNEL_BITS: u64 = 256;

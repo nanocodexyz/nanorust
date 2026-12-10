@@ -3,7 +3,7 @@ use crate::ir::native;
 use crate::toolchain::run_command;
 use crate::{Stats, Violation};
 use nanorust_backend::OptLevel;
-use nanorust_ir::{Module, parse_module, print_module, verify_module};
+use nanorust_ir::{Kernel, Module, parse_module, print_module, verify_module};
 use nanorust_object::Target;
 use nanorust_sim_core::Check;
 use std::process::Command;
@@ -956,6 +956,117 @@ pub fn check_carry_chains(seed: u64, settings: &crate::programs::Settings, stats
         other => Err(native_violation(
             seed,
             "CarryChainFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+fn kernel_function_name(kernel: Kernel, result: usize) -> String {
+    format!("{}_r{result}", kernel.name().replace('.', "_"))
+}
+
+pub fn kernel_module() -> String {
+    let mut text = String::new();
+    let mut id = 0;
+    for kernel in Kernel::ALL {
+        let info = kernel.info();
+        let params: Vec<String> = info.operands.iter().map(|ty| ty.to_string()).collect();
+        let args: Vec<String> = (0..info.operands.len()).map(|index| format!("v{index}")).collect();
+        let block: Vec<String> = info
+            .operands
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| format!("v{index}: {ty}"))
+            .collect();
+        let first = info.operands.len();
+        let results: Vec<String> = (0..info.results.len()).map(|index| format!("v{}", first + index)).collect();
+        for (index, ty) in info.results.iter().enumerate() {
+            text.push_str(&format!(
+                "func f{id} \"{}\" export default c ({}) -> ({ty}) {{\nblock0({}):\n    {} = kernel.{kernel} {}\n    return {}\n}}\n",
+                kernel_function_name(*kernel, index),
+                params.join(", "),
+                block.join(", "),
+                results.join(", "),
+                args.join(", "),
+                results[index],
+            ));
+            id += 1;
+        }
+    }
+    text
+}
+
+fn kernel_inputs(kernel: Kernel, seed: u64) -> Vec<Vec<u128>> {
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let q = (seed ^ 0x5bd1_e995).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let max = u64::MAX;
+    let sign = 1u64 << 63;
+    let word = [r, q, r ^ q, q | 1];
+    let mut top = word;
+    top[3] = top[3].wrapping_add(1);
+    let pairs: [([u64; 4], [u64; 4]); 9] = [
+        ([max, max, max, 0], [1, 0, 0, 0]),
+        ([0, 0, 0, 0], [1, 0, 0, 0]),
+        ([max, max, max, max], [max, max, max, max]),
+        ([0, 0, 0, sign], [0, 0, 0, 0]),
+        ([0, 0, 0, 0], [0, 0, 0, sign]),
+        (word, word),
+        (word, top),
+        ([max, 0, max, 0], [max, 1, 0, max]),
+        (word, [q, r, q.rotate_left(17), r ^ max]),
+    ];
+    let words: [[u64; 4]; 3] = [[0, 0, 0, 1], word, [r | 1, max, 0, q | sign]];
+    let wide = |limbs: &[u64]| limbs.iter().map(|limb| u128::from(*limb)).collect::<Vec<u128>>();
+    let info = kernel.info();
+    if kernel.is_shift() {
+        let mut amounts = super::generate::KERNEL_SHIFT_EDGES.to_vec();
+        amounts.push(r % 512);
+        let mut inputs = Vec::new();
+        for limbs in &words[1..] {
+            for amount in &amounts {
+                let mut input = wide(limbs);
+                input.push(u128::from(*amount));
+                inputs.push(input);
+            }
+        }
+        return inputs;
+    }
+    if info.operands.len() == 8 {
+        return pairs.iter().map(|(a, b)| wide(&[a.as_slice(), b.as_slice()].concat())).collect();
+    }
+    let mut inputs: Vec<Vec<u128>> = words.iter().map(|limbs| wide(limbs)).collect();
+    inputs.push(vec![0; 4]);
+    inputs.push(wide(&[1, 0, 0, 0]));
+    inputs.push(wide(&[0, sign, 0, 0]));
+    inputs
+}
+
+pub fn check_kernels(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(&kernel_module()).expect("valid kernel module");
+    verify_module(&module).expect("kernel module verifies");
+    let mut calls = Vec::new();
+    for kernel in Kernel::ALL {
+        let inputs = kernel_inputs(*kernel, seed);
+        for result in 0..kernel.info().results.len() {
+            for input in &inputs {
+                calls.push((kernel_function_name(*kernel, result), input.clone()));
+            }
+        }
+    }
+    let dir = settings.work.join(format!("kernels-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        NativeOutcome::Unsupported(_) => Ok(()),
+        other => Err(native_violation(
+            seed,
+            "KernelWorkloadFailed",
             format!("{}: {}", other.class(), other.detail()),
             &module,
         )),

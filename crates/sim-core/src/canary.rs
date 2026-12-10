@@ -75,6 +75,13 @@ pub enum Canary {
     Aarch64CarryBorrowNotInverted,
     Aarch64CarryKeptAcrossClobber,
     Aarch64KernelCarryDropped,
+    Aarch64KernelBorrowDropped,
+    Aarch64KernelMulCarryDropped,
+    Aarch64KernelLtSigned,
+    Aarch64KernelEqSkipsLimb,
+    Aarch64KernelIsZeroSkipsLimb,
+    Aarch64KernelShiftKeepsWide,
+    Aarch64KernelSarFillsZero,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -304,6 +311,13 @@ impl Canary {
         Canary::Aarch64CarryBorrowNotInverted,
         Canary::Aarch64CarryKeptAcrossClobber,
         Canary::Aarch64KernelCarryDropped,
+        Canary::Aarch64KernelBorrowDropped,
+        Canary::Aarch64KernelMulCarryDropped,
+        Canary::Aarch64KernelLtSigned,
+        Canary::Aarch64KernelEqSkipsLimb,
+        Canary::Aarch64KernelIsZeroSkipsLimb,
+        Canary::Aarch64KernelShiftKeepsWide,
+        Canary::Aarch64KernelSarFillsZero,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -513,6 +527,13 @@ impl Canary {
             Canary::Aarch64CarryBorrowNotInverted => "aarch64-carry-borrow-not-inverted",
             Canary::Aarch64CarryKeptAcrossClobber => "aarch64-carry-kept-across-clobber",
             Canary::Aarch64KernelCarryDropped => "aarch64-kernel-carry-dropped",
+            Canary::Aarch64KernelBorrowDropped => "aarch64-kernel-borrow-dropped",
+            Canary::Aarch64KernelMulCarryDropped => "aarch64-kernel-mul-carry-dropped",
+            Canary::Aarch64KernelLtSigned => "aarch64-kernel-lt-signed",
+            Canary::Aarch64KernelEqSkipsLimb => "aarch64-kernel-eq-skips-limb",
+            Canary::Aarch64KernelIsZeroSkipsLimb => "aarch64-kernel-is-zero-skips-limb",
+            Canary::Aarch64KernelShiftKeepsWide => "aarch64-kernel-shift-keeps-wide",
+            Canary::Aarch64KernelSarFillsZero => "aarch64-kernel-sar-fills-zero",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -749,6 +770,13 @@ impl Canary {
             | Canary::Aarch64CarryBorrowNotInverted
             | Canary::Aarch64CarryKeptAcrossClobber
             | Canary::Aarch64KernelCarryDropped
+            | Canary::Aarch64KernelBorrowDropped
+            | Canary::Aarch64KernelMulCarryDropped
+            | Canary::Aarch64KernelLtSigned
+            | Canary::Aarch64KernelEqSkipsLimb
+            | Canary::Aarch64KernelIsZeroSkipsLimb
+            | Canary::Aarch64KernelShiftKeepsWide
+            | Canary::Aarch64KernelSarFillsZero
             | Canary::RegallocEdgeMoveCycle
             | Canary::RegallocRematLiveRangeSplit
             | Canary::AllocatorReloadKeepsClobbered => Check::Native,
