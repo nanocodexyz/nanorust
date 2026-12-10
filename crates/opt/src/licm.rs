@@ -1,4 +1,4 @@
-use crate::alias::{Loc, Memory, Root, escapes_nc, root_of};
+use crate::alias::{Loc, LoopMemoryBase, Memory, Root, escapes_with_owners_nc, root_of};
 use crate::cfg::Cfg;
 use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
 use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, Type, Value};
@@ -158,6 +158,9 @@ fn select_candidates(
     candidates: &[(Block, Inst)],
     trap_deps: &[Option<usize>],
 ) -> Vec<(Block, Inst)> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
     if armed(Canary::OptLicm) {
         return candidates.to_vec();
     }
@@ -385,10 +388,69 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
 }
 
 struct Writes {
-    locs: Vec<Loc>,
+    slot_head: Vec<u32>,
+    slot_next: Vec<u32>,
+    slot_locs: Vec<Loc>,
+    escaped_slot_locs: Vec<Loc>,
+    data_locs: Vec<Loc>,
+    value_locs: Vec<Loc>,
     calls: bool,
     hot_calls: bool,
     unknown: bool,
+}
+
+impl Writes {
+    fn push(&mut self, memory: &Memory, loc: Loc) {
+        match loc.root {
+            Root::Slot(s) => {
+                let si = s as usize;
+                let idx = self.slot_locs.len() as u32;
+                self.slot_locs.push(loc);
+                self.slot_next.push(self.slot_head[si]);
+                self.slot_head[si] = idx;
+                if memory.escaped.get(si).copied().unwrap_or(false) {
+                    self.escaped_slot_locs.push(loc);
+                }
+            }
+            Root::Data(_) => self.data_locs.push(loc),
+            Root::Value(_) => self.value_locs.push(loc),
+        }
+    }
+
+    fn may_alias(&self, memory: &Memory, loc: Loc) -> bool {
+        match loc.root {
+            Root::Slot(s) => {
+                let mut cur = self.slot_head.get(s as usize).copied().unwrap_or(u32::MAX);
+                while cur != u32::MAX {
+                    if memory.may_alias(self.slot_locs[cur as usize], loc) {
+                        return true;
+                    }
+                    cur = self.slot_next[cur as usize];
+                }
+                self.value_locs.iter().any(|w| memory.may_alias(*w, loc))
+            }
+            Root::Data(_) => {
+                self.data_locs.iter().any(|w| memory.may_alias(*w, loc)) || self.value_locs.iter().any(|w| memory.may_alias(*w, loc))
+            }
+            Root::Value(v) => {
+                let s = memory.slot_of_value(v);
+                if s != crate::alias::NO_OWNER {
+                    let mut cur = self.slot_head.get(s as usize).copied().unwrap_or(u32::MAX);
+                    while cur != u32::MAX {
+                        if memory.may_alias(self.slot_locs[cur as usize], loc) {
+                            return true;
+                        }
+                        cur = self.slot_next[cur as usize];
+                    }
+                    self.value_locs.iter().any(|w| memory.may_alias(*w, loc))
+                } else {
+                    self.value_locs.iter().any(|w| memory.may_alias(*w, loc))
+                        || self.data_locs.iter().any(|w| memory.may_alias(*w, loc))
+                        || self.escaped_slot_locs.iter().any(|w| memory.may_alias(*w, loc))
+                }
+            }
+        }
+    }
 }
 
 fn mem_span(body: &Body, pointer: Value, len: Value) -> Loc {
@@ -562,9 +624,14 @@ fn collect_dom_derefs(
     }
 }
 
-fn loop_writes(module: &Module, body: &Body, lp: &Loop, readonly: &[bool]) -> Writes {
+fn loop_writes(module: &Module, body: &Body, lp: &Loop, memory: &Memory, readonly: &[bool]) -> Writes {
     let mut writes = Writes {
-        locs: Vec::new(),
+        slot_head: vec![u32::MAX; body.slots.len()],
+        slot_next: Vec::new(),
+        slot_locs: Vec::new(),
+        escaped_slot_locs: Vec::new(),
+        data_locs: Vec::new(),
+        value_locs: Vec::new(),
         calls: false,
         hot_calls: false,
         unknown: false,
@@ -576,14 +643,17 @@ fn loop_writes(module: &Module, body: &Body, lp: &Loop, readonly: &[bool]) -> Wr
             match data {
                 InstData::Store { flags, offset, args } if !flags.volatile => {
                     let (root, base) = root_of(body, args[1], i64::from(offset));
-                    writes.locs.push(Loc {
-                        root,
-                        offset: base,
-                        size: body.value_type(args[0]).bytes(),
-                    });
+                    writes.push(
+                        memory,
+                        Loc {
+                            root,
+                            offset: base,
+                            size: body.value_type(args[0]).bytes(),
+                        },
+                    );
                 }
                 InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
-                    writes.locs.push(mem_span(body, args[0], args[2]));
+                    writes.push(memory, mem_span(body, args[0], args[2]));
                 }
                 InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
                     if !is_readonly_call(module, readonly, data) {
@@ -632,7 +702,7 @@ impl Hoist<'_> {
             if self.writes.calls && self.memory.call_clobbers(loc) {
                 return (false, false);
             }
-            if self.writes.locs.iter().any(|write| self.memory.may_alias(*write, loc)) {
+            if self.writes.may_alias(self.memory, loc) {
                 return (false, false);
             }
         }
@@ -736,7 +806,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
     }
     let mut escape_blocks: Vec<Vec<Block>> = vec![Vec::new(); body.slots.len()];
     let mut call_arg_blocks: Vec<Vec<Block>> = vec![Vec::new(); body.slots.len()];
-    let _escaped_all = escapes_nc(
+    let (slot_owner, escaped_all) = escapes_with_owners_nc(
         body,
         &cfg,
         nocapture,
@@ -753,6 +823,8 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             }
         },
     );
+    let has_any_escape = escaped_all.iter().any(|&e| e) || call_arg_blocks.iter().any(|v| !v.is_empty());
+    let mem_base = LoopMemoryBase::new(module, body, &cfg, noalias, slot_owner, has_any_escape);
 
     LICM_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
@@ -792,7 +864,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                 .zip(call_arg_blocks.iter())
                 .map(|(esc, carg)| esc.iter().any(|block| reaches[block.index()]) || carg.iter().any(|block| in_loop[block.index()]))
                 .collect();
-            let memory = Memory::with_loop_scope(early_slots, &reaches, module, body, &cfg, noalias);
+            let memory = mem_base.for_loop(early_slots, &reaches, body, &cfg, noalias);
             ordered_blocks.clear();
             ordered_blocks.extend_from_slice(&lp.blocks);
             ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);
@@ -804,7 +876,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                 module,
                 memory: &memory,
                 noalias,
-                writes: loop_writes(module, body, lp, readonly),
+                writes: loop_writes(module, body, lp, &memory, readonly),
                 dom_derefs,
                 dom_nonnull,
             };
@@ -1026,15 +1098,36 @@ fn promote(
         }
     }
 
+    let mut slot_head: Vec<u32> = vec![u32::MAX; body.slots.len()];
+    let mut slot_next: Vec<u32> = vec![u32::MAX; accesses.len()];
+    let mut escaped_slot_accesses: Vec<usize> = Vec::new();
+    let mut other_accesses: Vec<usize> = Vec::new();
+    for (idx, access) in accesses.iter().enumerate() {
+        match access.loc.root {
+            Root::Slot(s) => {
+                let si = s as usize;
+                slot_next[idx] = slot_head[si];
+                slot_head[si] = idx as u32;
+                if memory.escaped.get(si).copied().unwrap_or(false) {
+                    escaped_slot_accesses.push(idx);
+                }
+            }
+            _ => other_accesses.push(idx),
+        }
+    }
     let invariant = |value: Value| -> bool {
         let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
         block_of == u32::MAX || !in_loop[block_of as usize]
     };
-    for candidate in &accesses {
-        if !invariant(candidate.addr) {
+    let mut tested: Vec<bool> = vec![false; accesses.len()];
+    for (cand_idx, candidate) in accesses.iter().enumerate() {
+        if tested[cand_idx] || !invariant(candidate.addr) {
             continue;
         }
-        let mut needs_dirty = false;
+        let same = |other: &Access| other.loc == candidate.loc && other.ty == candidate.ty;
+        let mut group: Vec<Access> = Vec::new();
+        let mut has_store = false;
+        let mut aliased = false;
         match candidate.loc.root {
             Root::Slot(slot) => {
                 let size = i64::from(body.slots[slot as usize].size);
@@ -1044,57 +1137,91 @@ fn promote(
                 if has_calls && memory.escaped[slot as usize] {
                     continue;
                 }
+                let mut cur = slot_head[slot as usize];
+                while cur != u32::MAX {
+                    let i = cur as usize;
+                    let other = accesses[i];
+                    if same(&other) {
+                        tested[i] = true;
+                        has_store |= other.store;
+                        group.push(other);
+                    } else if memory.may_alias(other.loc, candidate.loc) {
+                        aliased = true;
+                    }
+                    cur = slot_next[i];
+                }
+                if !has_store || aliased {
+                    continue;
+                }
+                if other_accesses.iter().any(|&i| memory.may_alias(accesses[i].loc, candidate.loc)) {
+                    continue;
+                }
             }
             Root::Value(v) => {
                 if has_calls && memory.call_clobbers(candidate.loc) {
                     continue;
                 }
-                let deref_before = (dom_nonnull.get(v.index()).copied().unwrap_or(false)
-                    && memory.noalias_param_bytes(v, noalias).is_some_and(|bytes| {
-                        candidate.loc.offset >= 0
-                            && (candidate.loc.offset as u64)
-                                .checked_add(u64::from(candidate.ty.bytes()))
-                                .is_some_and(|end| end <= u64::from(bytes))
-                    }))
-                    || dom_derefs.iter().any(|&(dloc, dalign)| {
-                        dloc.root == candidate.loc.root
-                            && dloc.offset <= candidate.loc.offset
-                            && candidate.loc.offset + i64::from(candidate.loc.size) <= dloc.offset + i64::from(dloc.size)
-                            && dalign >= candidate.flags.align()
-                            && ((candidate.loc.offset - dloc.offset) as u64).is_multiple_of(u64::from(candidate.flags.align().max(1)))
-                    });
-                let header_deref = deref_before
-                    || body.blocks[lp.header.index()]
-                        .insts
-                        .iter()
-                        .take_while(|&&inst| {
-                            !can_trap(body, &body.insts[inst.index()])
-                                || accesses
-                                    .iter()
-                                    .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
-                        })
-                        .any(|&inst| {
-                            accesses
-                                .iter()
-                                .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
-                        });
-                if !header_deref {
+                for &i in &other_accesses {
+                    let other = accesses[i];
+                    if same(&other) {
+                        tested[i] = true;
+                        has_store |= other.store;
+                        group.push(other);
+                    } else if memory.may_alias(other.loc, candidate.loc) {
+                        aliased = true;
+                    }
+                }
+                if !has_store || aliased {
                     continue;
                 }
-                needs_dirty = true;
+                let s = memory.slot_of_value(v);
+                if s != crate::alias::NO_OWNER {
+                    let mut cur = slot_head[s as usize];
+                    while cur != u32::MAX {
+                        if memory.may_alias(accesses[cur as usize].loc, candidate.loc) {
+                            aliased = true;
+                            break;
+                        }
+                        cur = slot_next[cur as usize];
+                    }
+                } else if escaped_slot_accesses
+                    .iter()
+                    .any(|&i| memory.may_alias(accesses[i].loc, candidate.loc))
+                {
+                    aliased = true;
+                }
+                if aliased {
+                    continue;
+                }
             }
             _ => continue,
         }
-        let same = |other: &Access| other.loc == candidate.loc && other.ty == candidate.ty;
-        let group: Vec<Access> = accesses.iter().copied().filter(|other| same(other)).collect();
-        if !group.iter().any(|access| access.store) {
-            continue;
-        }
-        if accesses
-            .iter()
-            .any(|other| !same(other) && memory.may_alias(other.loc, candidate.loc))
-        {
-            continue;
+        let mut needs_dirty = false;
+        if let Root::Value(v) = candidate.loc.root {
+            let deref_before = (dom_nonnull.get(v.index()).copied().unwrap_or(false)
+                && memory.noalias_param_bytes(v, noalias).is_some_and(|bytes| {
+                    candidate.loc.offset >= 0
+                        && (candidate.loc.offset as u64)
+                            .checked_add(u64::from(candidate.ty.bytes()))
+                            .is_some_and(|end| end <= u64::from(bytes))
+                }))
+                || dom_derefs.iter().any(|&(dloc, dalign)| {
+                    dloc.root == candidate.loc.root
+                        && dloc.offset <= candidate.loc.offset
+                        && candidate.loc.offset + i64::from(candidate.loc.size) <= dloc.offset + i64::from(dloc.size)
+                        && dalign >= candidate.flags.align()
+                        && ((candidate.loc.offset - dloc.offset) as u64).is_multiple_of(u64::from(candidate.flags.align().max(1)))
+                });
+            let header_deref = deref_before
+                || body.blocks[lp.header.index()]
+                    .insts
+                    .iter()
+                    .take_while(|&&inst| !can_trap(body, &body.insts[inst.index()]) || group.iter().any(|a| a.inst == inst))
+                    .any(|&inst| group.iter().any(|a| a.inst == inst));
+            if !header_deref {
+                continue;
+            }
+            needs_dirty = true;
         }
         if memops
             .iter()

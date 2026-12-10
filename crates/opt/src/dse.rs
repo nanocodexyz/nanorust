@@ -6,6 +6,7 @@ use std::cell::RefCell;
 struct DseScratch {
     read_mask: Vec<ByteMask>,
     ever_read: Vec<bool>,
+    ever_stored: Vec<bool>,
     large_idx: Vec<u8>,
     large_use: Vec<u64>,
     large_live_in: Vec<u64>,
@@ -27,6 +28,7 @@ impl DseScratch {
         Self {
             read_mask: Vec::new(),
             ever_read: Vec::new(),
+            ever_stored: Vec::new(),
             large_idx: Vec::new(),
             large_use: Vec::new(),
             large_live_in: Vec::new(),
@@ -242,6 +244,7 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
         let DseScratch {
             read_mask,
             ever_read,
+            ever_stored,
             large_idx,
             large_use,
             large_live_in,
@@ -261,6 +264,8 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
         read_mask.resize(slot_count, ByteMask::ZERO);
         ever_read.clear();
         ever_read.resize(slot_count, false);
+        ever_stored.clear();
+        ever_stored.resize(slot_count, false);
         let mut has_trackable_slot = false;
         let mut has_unescaped_slot = false;
         for s in 0..slot_count {
@@ -299,6 +304,11 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                             }
                         }
                         InstData::Memcpy { args } | InstData::Memmove { args } => {
+                            if let Root::Slot(s) = root_of(body, args[0], 0).0
+                                && !memory.escaped[s as usize]
+                            {
+                                ever_stored[s as usize] = true;
+                            }
                             let (root, off) = root_of(body, args[1], 0);
                             match root {
                                 Root::Slot(s) if !memory.escaped[s as usize] => {
@@ -321,6 +331,13 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                                 _ => {}
                             }
                         }
+                        InstData::Memset { args } => {
+                            if let Root::Slot(s) = root_of(body, args[0], 0).0
+                                && !memory.escaped[s as usize]
+                            {
+                                ever_stored[s as usize] = true;
+                            }
+                        }
                         InstData::AtomicLoad { addr, .. }
                         | InstData::AtomicRmw { args: [addr, _], .. }
                         | InstData::AtomicCas { args: [addr, _, _], .. } => {
@@ -330,15 +347,21 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                                 read_mask[s as usize] = ByteMask::ALL;
                             }
                         }
-                        InstData::Store { flags, offset, args } if flags.volatile => {
+                        InstData::Store { flags, offset, args } => {
                             let (root, _) = root_of(body, args[1], i64::from(offset));
-                            if let Root::Slot(s) = root {
-                                ever_read[s as usize] = true;
-                            } else {
-                                let s = memory.slot_of_value(args[1]);
-                                if s != NO_OWNER {
+                            if flags.volatile {
+                                if let Root::Slot(s) = root {
                                     ever_read[s as usize] = true;
+                                } else {
+                                    let s = memory.slot_of_value(args[1]);
+                                    if s != NO_OWNER {
+                                        ever_read[s as usize] = true;
+                                    }
                                 }
+                            } else if let Root::Slot(s) = root
+                                && !memory.escaped[s as usize]
+                            {
+                                ever_stored[s as usize] = true;
                             }
                         }
                         _ => {}
@@ -352,6 +375,7 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
         if has_trackable_slot {
             for s in 0..slot_count {
                 if !memory.escaped[s]
+                    && ever_stored[s]
                     && (body.slots[s].size as usize) <= SLOT_BYTES_MAX
                     && !read_mask[s].disjoint(ByteMask::ALL)
                     && tracked_slots.len() < 64

@@ -230,61 +230,63 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
         return false;
     }
     let mut fwd_in = vec![0u64; n_blocks * words];
-    let mut fwd_out = vec![0u64; n_blocks * words];
-    let mut tmp = vec![0u64; words];
-    loop {
-        let mut dirty = false;
-        for &block in &cfg.rpo {
-            let bi = block.index();
-            let base = bi * words;
-            for w in 0..words {
-                tmp[w] = fwd_in[base + w] | has_use[base + w];
+    let mut bwd_in = vec![0u64; n_blocks * words];
+    let mut bwd_out = vec![0u64; n_blocks * words];
+    if cfg.rpo.len() > 1 {
+        let mut fwd_out = vec![0u64; n_blocks * words];
+        let mut tmp = vec![0u64; words];
+        loop {
+            let mut dirty = false;
+            for &block in &cfg.rpo {
+                let bi = block.index();
+                let base = bi * words;
+                for w in 0..words {
+                    tmp[w] = fwd_in[base + w] | has_use[base + w];
+                }
+                if tmp[..] != fwd_out[base..base + words] {
+                    fwd_out[base..base + words].copy_from_slice(&tmp);
+                    for_each_successor_block(body, block, |succ| {
+                        let si = succ.index();
+                        if cfg.order[si] != crate::cfg::NONE {
+                            let sbase = si * words;
+                            if or_assign(&mut fwd_in[sbase..sbase + words], &tmp) {
+                                dirty = true;
+                            }
+                        }
+                    });
+                }
             }
-            if tmp[..] != fwd_out[base..base + words] {
-                fwd_out[base..base + words].copy_from_slice(&tmp);
+            if !dirty {
+                break;
+            }
+        }
+        loop {
+            let mut dirty = false;
+            for &block in cfg.rpo.iter().rev() {
+                let bi = block.index();
+                let base = bi * words;
+                tmp.fill(0);
                 for_each_successor_block(body, block, |succ| {
                     let si = succ.index();
                     if cfg.order[si] != crate::cfg::NONE {
                         let sbase = si * words;
-                        if or_assign(&mut fwd_in[sbase..sbase + words], &tmp) {
-                            dirty = true;
+                        for w in 0..words {
+                            tmp[w] |= bwd_in[sbase + w];
                         }
                     }
                 });
-            }
-        }
-        if !dirty {
-            break;
-        }
-    }
-    let mut bwd_in = vec![0u64; n_blocks * words];
-    let mut bwd_out = vec![0u64; n_blocks * words];
-    loop {
-        let mut dirty = false;
-        for &block in cfg.rpo.iter().rev() {
-            let bi = block.index();
-            let base = bi * words;
-            tmp.fill(0);
-            for_each_successor_block(body, block, |succ| {
-                let si = succ.index();
-                if cfg.order[si] != crate::cfg::NONE {
-                    let sbase = si * words;
-                    for w in 0..words {
-                        tmp[w] |= bwd_in[sbase + w];
-                    }
+                bwd_out[base..base + words].copy_from_slice(&tmp);
+                for w in 0..words {
+                    tmp[w] |= has_use[base + w];
                 }
-            });
-            bwd_out[base..base + words].copy_from_slice(&tmp);
-            for w in 0..words {
-                tmp[w] |= has_use[base + w];
+                if tmp[..] != bwd_in[base..base + words] {
+                    bwd_in[base..base + words].copy_from_slice(&tmp);
+                    dirty = true;
+                }
             }
-            if tmp[..] != bwd_in[base..base + words] {
-                bwd_in[base..base + words].copy_from_slice(&tmp);
-                dirty = true;
+            if !dirty {
+                break;
             }
-        }
-        if !dirty {
-            break;
         }
     }
     let mut interfere = vec![0u64; k * words];
