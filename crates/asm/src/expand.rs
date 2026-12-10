@@ -323,9 +323,237 @@ fn expand_list(lines: &[String], depth: usize, out: &mut Vec<String>) -> Result<
 
 pub fn expand(text: &str, hash_comments: bool) -> Result<Vec<String>, AsmError> {
     let lines = split_statements(text, hash_comments);
+    let mut repeated = Vec::with_capacity(lines.len());
+    expand_list(&lines, 0, &mut repeated)?;
+    select_conditionals(repeated)
+}
+
+pub const CONDITIONAL_NEST_DEPTH_MAX: usize = 32;
+pub const EXPRESSION_DEPTH_MAX: usize = 32;
+
+struct Conditional {
+    enclosing: bool,
+    taken: bool,
+    active: bool,
+}
+
+fn select_conditionals(lines: Vec<String>) -> Result<Vec<String>, AsmError> {
+    let mut stack: Vec<Conditional> = Vec::new();
     let mut out = Vec::with_capacity(lines.len());
-    expand_list(&lines, 0, &mut out)?;
+    for line in lines {
+        let active = stack.last().is_none_or(|frame| frame.active);
+        let Some((head, tail)) = directive_head(&line) else {
+            if active {
+                out.push(line);
+            }
+            continue;
+        };
+        match head.as_str() {
+            ".if" | ".ifeq" | ".ifne" | ".ifge" | ".ifgt" | ".ifle" | ".iflt" | ".ifc" | ".ifnc" | ".ifeqs" | ".ifnes" | ".ifb"
+            | ".ifnb" | ".ifdef" | ".ifndef" | ".ifnotdef" => {
+                if stack.len() >= CONDITIONAL_NEST_DEPTH_MAX {
+                    return Err(AsmError::Unsupported("nested conditional directives too deep".to_string()));
+                }
+                let holds = active && condition_holds(&head, tail, &line)?;
+                stack.push(Conditional {
+                    enclosing: active,
+                    taken: holds,
+                    active: holds,
+                });
+            }
+            ".elseif" => {
+                let Some(frame) = stack.last_mut() else {
+                    return Err(AsmError::Syntax(format!("{line} without .if")));
+                };
+                let holds = frame.enclosing && !frame.taken && condition_holds(".if", tail, &line)?;
+                frame.active = holds;
+                frame.taken |= holds;
+            }
+            ".else" => {
+                let Some(frame) = stack.last_mut() else {
+                    return Err(AsmError::Syntax(format!("{line} without .if")));
+                };
+                frame.active = frame.enclosing && !frame.taken;
+                frame.taken = true;
+            }
+            ".endif" => {
+                if stack.pop().is_none() {
+                    return Err(AsmError::Syntax(format!("{line} without .if")));
+                }
+            }
+            _ => {
+                if active {
+                    out.push(line);
+                }
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return Err(AsmError::Syntax("unterminated .if".to_string()));
+    }
     Ok(out)
+}
+
+fn condition_holds(head: &str, tail: &str, line: &str) -> Result<bool, AsmError> {
+    match head {
+        ".ifc" | ".ifnc" | ".ifeqs" | ".ifnes" => {
+            let (left, right) = string_operands(tail).ok_or_else(|| AsmError::Syntax(format!("directive {line}")))?;
+            Ok((left == right) == matches!(head, ".ifc" | ".ifeqs"))
+        }
+        ".ifb" => Ok(tail.trim().is_empty()),
+        ".ifnb" => Ok(!tail.trim().is_empty()),
+        ".ifdef" | ".ifndef" | ".ifnotdef" => Err(AsmError::Unsupported(format!("directive {line}"))),
+        _ => {
+            let value = evaluate(tail).ok_or_else(|| AsmError::Unsupported(format!("directive {line}")))?;
+            Ok(match head {
+                ".if" | ".ifne" => value != 0,
+                ".ifeq" => value == 0,
+                ".ifge" => value >= 0,
+                ".ifgt" => value > 0,
+                ".ifle" => value <= 0,
+                ".iflt" => value < 0,
+                _ => unreachable!("conditional head {head}"),
+            })
+        }
+    }
+}
+
+fn string_operands(tail: &str) -> Option<(String, String)> {
+    let (left, rest) = string_operand(tail.trim_start())?;
+    let rest = rest.trim_start().strip_prefix(',')?;
+    let (right, rest) = string_operand(rest.trim_start())?;
+    rest.trim().is_empty().then_some((left, right))
+}
+
+fn string_operand(text: &str) -> Option<(String, &str)> {
+    for quote in ['\'', '"'] {
+        if let Some(body) = text.strip_prefix(quote) {
+            let end = body.find(quote)?;
+            return Some((body[..end].to_string(), &body[end + 1..]));
+        }
+    }
+    let end = text.find(',').unwrap_or(text.len());
+    Some((text[..end].trim_end().to_string(), &text[end..]))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+    Number(i64),
+    Op(&'static str),
+    Open,
+    Close,
+}
+
+const OPERATORS: [&str; 20] = [
+    "<<", ">>", "==", "!=", "<>", "<=", ">=", "&&", "||", "*", "/", "%", "|", "&", "^", "+", "-", "<", ">", "~",
+];
+
+fn tokenize(text: &str) -> Option<Vec<Token>> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let byte = bytes[i];
+        if byte.is_ascii_whitespace() {
+            i += 1;
+        } else if byte == b'(' {
+            tokens.push(Token::Open);
+            i += 1;
+        } else if byte == b')' {
+            tokens.push(Token::Close);
+            i += 1;
+        } else if byte.is_ascii_digit() {
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
+            tokens.push(Token::Number(parse_int(&rest[..end])?));
+            i += end;
+        } else if byte == b'!' && !rest.starts_with("!=") {
+            tokens.push(Token::Op("!"));
+            i += 1;
+        } else {
+            let op = OPERATORS.iter().find(|op| rest.starts_with(**op))?;
+            tokens.push(Token::Op(op));
+            i += op.len();
+        }
+    }
+    Some(tokens)
+}
+
+fn evaluate(text: &str) -> Option<i64> {
+    let tokens = tokenize(text)?;
+    let mut at = 0usize;
+    let value = binary(&tokens, &mut at, 4, 0)?;
+    (at == tokens.len()).then_some(value)
+}
+
+fn precedence(op: &str) -> Option<u8> {
+    match op {
+        "*" | "/" | "%" | "<<" | ">>" => Some(1),
+        "|" | "&" | "^" => Some(2),
+        "+" | "-" | "==" | "!=" | "<>" | "<" | ">" | "<=" | ">=" => Some(3),
+        "&&" | "||" => Some(4),
+        _ => None,
+    }
+}
+
+fn binary(tokens: &[Token], at: &mut usize, level: u8, depth: usize) -> Option<i64> {
+    if depth > EXPRESSION_DEPTH_MAX {
+        return None;
+    }
+    if level == 0 {
+        return unary(tokens, at, depth + 1);
+    }
+    let mut left = binary(tokens, at, level - 1, depth + 1)?;
+    while let Some(Token::Op(op)) = tokens.get(*at).copied()
+        && precedence(op) == Some(level)
+    {
+        *at += 1;
+        let right = binary(tokens, at, level - 1, depth + 1)?;
+        let truth = |holds: bool| if holds { -1 } else { 0 };
+        left = match op {
+            "*" => left.checked_mul(right)?,
+            "/" => left.checked_div(right)?,
+            "%" => left.checked_rem(right)?,
+            "<<" => left.checked_shl(u32::try_from(right).ok()?)?,
+            ">>" => left.checked_shr(u32::try_from(right).ok()?)?,
+            "|" => left | right,
+            "&" => left & right,
+            "^" => left ^ right,
+            "+" => left.checked_add(right)?,
+            "-" => left.checked_sub(right)?,
+            "==" => truth(left == right),
+            "!=" | "<>" => truth(left != right),
+            "<" => truth(left < right),
+            ">" => truth(left > right),
+            "<=" => truth(left <= right),
+            ">=" => truth(left >= right),
+            "&&" => i64::from(left != 0 && right != 0),
+            "||" => i64::from(left != 0 || right != 0),
+            _ => unreachable!("binary operator {op}"),
+        };
+    }
+    Some(left)
+}
+
+fn unary(tokens: &[Token], at: &mut usize, depth: usize) -> Option<i64> {
+    if depth > EXPRESSION_DEPTH_MAX {
+        return None;
+    }
+    let token = *tokens.get(*at)?;
+    *at += 1;
+    match token {
+        Token::Number(value) => Some(value),
+        Token::Open => {
+            let value = binary(tokens, at, 4, depth + 1)?;
+            (tokens.get(*at) == Some(&Token::Close)).then(|| *at += 1)?;
+            Some(value)
+        }
+        Token::Op("-") => unary(tokens, at, depth + 1)?.checked_neg(),
+        Token::Op("+") => unary(tokens, at, depth + 1),
+        Token::Op("~") => Some(!unary(tokens, at, depth + 1)?),
+        Token::Op("!") => Some(i64::from(unary(tokens, at, depth + 1)? == 0)),
+        Token::Op(_) | Token::Close => None,
+    }
 }
 
 #[derive(Clone, Default)]
