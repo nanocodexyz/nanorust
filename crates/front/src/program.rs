@@ -89,6 +89,7 @@ pub struct ColdProgram {
     pub lowered: usize,
     pub monomorphized: usize,
     pub unresolved_extern_calls: usize,
+    pub unresolved_extern_counts: BTreeMap<String, usize>,
     pub signature_errors: usize,
     pub refused: Vec<(String, Error)>,
 }
@@ -494,6 +495,7 @@ fn build_crate_with_deps_impl(
                 lowered: 0,
                 monomorphized: 0,
                 unresolved_extern_calls: 0,
+                unresolved_extern_counts: BTreeMap::new(),
                 signature_errors,
                 refused,
             },
@@ -636,6 +638,7 @@ fn build_crate_with_deps_impl(
                 lowered: 0,
                 monomorphized: 0,
                 unresolved_extern_calls: ctx.unresolved_extern_calls,
+                unresolved_extern_counts: ctx.unresolved_extern_counts,
                 signature_errors,
                 refused,
             },
@@ -684,6 +687,7 @@ fn build_crate_with_deps_impl(
                             lowered: 0,
                             monomorphized: 0,
                             unresolved_extern_calls: ctx.unresolved_extern_calls,
+                            unresolved_extern_counts: ctx.unresolved_extern_counts,
                             signature_errors,
                             refused,
                         },
@@ -703,6 +707,7 @@ fn build_crate_with_deps_impl(
                         lowered: 0,
                         monomorphized: 0,
                         unresolved_extern_calls: ctx.unresolved_extern_calls,
+                        unresolved_extern_counts: ctx.unresolved_extern_counts,
                         signature_errors,
                         refused,
                     },
@@ -787,7 +792,7 @@ fn build_crate_with_deps_impl(
                                 let wave_delta = collect_worker_wave_delta(
                                     &w_world,
                                     &mut w_module,
-                                    &w_ctx,
+                                    &mut w_ctx,
                                     results,
                                     &mut prev_sigs,
                                     &mut prev_funcs,
@@ -887,7 +892,7 @@ fn build_crate_with_deps_impl(
                                 let wave_delta = collect_worker_wave_delta(
                                     &w_world,
                                     &mut w_module,
-                                    &w_ctx,
+                                    &mut w_ctx,
                                     results,
                                     &mut prev_sigs,
                                     &mut prev_funcs,
@@ -1181,6 +1186,7 @@ fn build_crate_with_deps_impl(
                 lowered,
                 monomorphized,
                 unresolved_extern_calls: ctx.unresolved_extern_calls,
+                unresolved_extern_counts: ctx.unresolved_extern_counts,
                 signature_errors,
                 refused,
             },
@@ -1300,6 +1306,7 @@ fn build_crate_with_deps_impl(
             lowered,
             monomorphized,
             unresolved_extern_calls: ctx.unresolved_extern_calls,
+            unresolved_extern_counts: ctx.unresolved_extern_counts,
             signature_errors,
             refused,
         },
@@ -1424,6 +1431,7 @@ struct WorkerWaveDelta {
     mono_reqs: Vec<WorkerMonoReq>,
     delta: Option<WorkerWorldDelta>,
     unresolved_extern_calls: usize,
+    unresolved_extern_counts: BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -1513,7 +1521,7 @@ fn seed_worker_ctx(module: &mut Module, decls: &[DeclTemplateEntry], paths: &[St
 fn collect_worker_wave_delta(
     world: &World,
     module: &mut Module,
-    ctx: &Ctx,
+    ctx: &mut Ctx,
     results: Vec<WorkerJobResult>,
     prev_sigs: &mut usize,
     prev_funcs: &mut usize,
@@ -1588,6 +1596,7 @@ fn collect_worker_wave_delta(
     };
     let unresolved_extern_calls = ctx.unresolved_extern_calls - *prev_unresolved;
     *prev_unresolved = ctx.unresolved_extern_calls;
+    let unresolved_extern_counts = std::mem::take(&mut ctx.unresolved_extern_counts);
     WorkerWaveDelta {
         new_sigs,
         new_funcs,
@@ -1598,6 +1607,7 @@ fn collect_worker_wave_delta(
         mono_reqs,
         delta,
         unresolved_extern_calls,
+        unresolved_extern_counts,
     }
 }
 
@@ -1635,6 +1645,9 @@ fn merge_wave_deltas(
 ) {
     for (wi, wd) in deltas.iter().enumerate() {
         ctx.unresolved_extern_calls += wd.unresolved_extern_calls;
+        for (path, count) in &wd.unresolved_extern_counts {
+            *ctx.unresolved_extern_counts.entry(path.clone()).or_default() += *count;
+        }
         for (sym, pc) in &wd.precompiled {
             ctx.precompiled.entry(sym.clone()).or_insert_with(|| pc.clone());
         }

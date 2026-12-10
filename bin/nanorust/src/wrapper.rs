@@ -18,6 +18,58 @@ use std::time::{Instant, SystemTime};
 pub const REMAPPED_WS: &str = "/nanorust/ws";
 pub const REMAPPED_TARGET: &str = "/nanorust/target";
 
+fn append_ws_remaps(extra: &mut Vec<String>, ws: Option<&str>, cwd: &str, target: Option<&str>) {
+    let mut canonical_ws: Option<String> = None;
+    if let Some(ws) = ws {
+        extra.push(format!("--remap-path-prefix={ws}={REMAPPED_WS}"));
+        if let Ok(canon) = fs::canonicalize(ws)
+            && let Some(canon_str) = canon.to_str()
+        {
+            let plain = nanorust::roots::plain(canon_str);
+            if plain != ws {
+                extra.push(format!("--remap-path-prefix={plain}={REMAPPED_WS}"));
+                canonical_ws = Some(plain);
+            }
+        }
+        let plain_cwd = nanorust::roots::plain(cwd);
+        if Path::new(ws) == Path::new(&plain_cwd) {
+            extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
+        } else if under(&plain_cwd, ws) {
+            let tail = plain_cwd[ws.len()..].trim_start_matches('/');
+            if tail.is_empty() {
+                extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
+            } else {
+                extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}/{tail}"));
+            }
+        } else if let Some(canon) = &canonical_ws {
+            if Path::new(canon) == Path::new(&plain_cwd) {
+                extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
+            } else if under(&plain_cwd, canon) {
+                let tail = plain_cwd[canon.len()..].trim_start_matches('/');
+                if tail.is_empty() {
+                    extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
+                } else {
+                    extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}/{tail}"));
+                }
+            }
+        }
+    }
+    if let Some(target) = target
+        && !ws.is_some_and(|w| under(target, w))
+        && !canonical_ws.as_deref().is_some_and(|w| under(target, w))
+    {
+        extra.push(format!("--remap-path-prefix={target}={REMAPPED_TARGET}"));
+        if let Ok(canon) = fs::canonicalize(target)
+            && let Some(canon_str) = canon.to_str()
+        {
+            let plain = nanorust::roots::plain(canon_str);
+            if plain != target && !ws.is_some_and(|w| under(&plain, w)) && !canonical_ws.as_deref().is_some_and(|w| under(&plain, w)) {
+                extra.push(format!("--remap-path-prefix={plain}={REMAPPED_TARGET}"));
+            }
+        }
+    }
+}
+
 pub fn rustdoc_like(program: &str) -> bool {
     Path::new(program)
         .file_name()
@@ -2381,14 +2433,12 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     };
     let mut extra: Vec<String> = frontend.clone();
     if let Ok(prepared) = &prepared {
-        if let Some(ws) = prepared.roots.get(Root::Ws) {
-            extra.push(crate::incremental::ws_remap(ws, &prepared.cwd, REMAPPED_WS));
-        }
-        if let Some(target) = prepared.roots.get(Root::Target)
-            && !prepared.roots.get(Root::Ws).is_some_and(|ws| under(target, ws))
-        {
-            extra.push(format!("--remap-path-prefix={target}={REMAPPED_TARGET}"));
-        }
+        append_ws_remaps(
+            &mut extra,
+            prepared.roots.get(Root::Ws),
+            &prepared.cwd,
+            prepared.roots.get(Root::Target),
+        );
         if !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
             extra.push("-Zbinary-dep-depinfo".to_string());
         }
@@ -3363,6 +3413,16 @@ fn format_cold_refusals(program: &nanorust_front::program::ColdProgram, missing_
         let (first_fn, _) = &program.refused[0];
         parts.push(format!("top=[{}]; first={first_fn}", top.join(", ")));
     }
+    if !program.unresolved_extern_counts.is_empty() {
+        let mut ranked: Vec<(usize, &str)> = program
+            .unresolved_extern_counts
+            .iter()
+            .map(|(path, count)| (*count, path.as_str()))
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let top: Vec<String> = ranked.iter().take(12).map(|(count, path)| format!("{count}x {path}")).collect();
+        parts.push(format!("top_ext=[{}]", top.join(", ")));
+    }
     format!("nanorust-front: {}", parts.join(" "))
 }
 
@@ -3541,7 +3601,19 @@ fn discover_alloc_shim_prefix(syslib: &Path) -> Option<String> {
     std::str::from_utf8(&bytes[start..pos]).ok().map(str::to_string)
 }
 
+static ALLOC_SHIM_PREFIX_CACHE: std::sync::OnceLock<(PathBuf, Option<String>)> = std::sync::OnceLock::new();
 static ALLOC_SHIM_CACHE: std::sync::OnceLock<(PathBuf, Vec<u8>)> = std::sync::OnceLock::new();
+
+fn cached_alloc_shim_prefix(syslib: &Path) -> Option<String> {
+    if let Some((cached_dir, cached)) = ALLOC_SHIM_PREFIX_CACHE.get()
+        && *cached_dir == syslib
+    {
+        return cached.clone();
+    }
+    let found = discover_alloc_shim_prefix(syslib);
+    let _ = ALLOC_SHIM_PREFIX_CACHE.set((syslib.to_path_buf(), found.clone()));
+    found
+}
 
 fn alloc_shim_object(syslib: &Path) -> Result<Vec<u8>, String> {
     if let Some((cached_dir, cached)) = ALLOC_SHIM_CACHE.get()
@@ -4113,11 +4185,52 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         }
         None
     };
+    let mut panic_symbols = std::collections::HashMap::new();
+    if let Some(syslib) = sysroot_lib_dir(rustc, !config.no_rustc)
+        && let Some(prefix) = cached_alloc_shim_prefix(&syslib)
+    {
+        panic_symbols.insert(
+            "__rust_alloc".to_string(),
+            (
+                format!("{prefix}12___rust_alloc"),
+                nanorust_ir::Signature::new(&[nanorust_ir::Type::I64, nanorust_ir::Type::I64], &[nanorust_ir::Type::Ptr]),
+            ),
+        );
+        panic_symbols.insert(
+            "__rust_dealloc".to_string(),
+            (
+                format!("{prefix}14___rust_dealloc"),
+                nanorust_ir::Signature::new(&[nanorust_ir::Type::Ptr, nanorust_ir::Type::I64, nanorust_ir::Type::I64], &[]),
+            ),
+        );
+        panic_symbols.insert(
+            "__rust_realloc".to_string(),
+            (
+                format!("{prefix}14___rust_realloc"),
+                nanorust_ir::Signature::new(
+                    &[
+                        nanorust_ir::Type::Ptr,
+                        nanorust_ir::Type::I64,
+                        nanorust_ir::Type::I64,
+                        nanorust_ir::Type::I64,
+                    ],
+                    &[nanorust_ir::Type::Ptr],
+                ),
+            ),
+        );
+        panic_symbols.insert(
+            "__rust_alloc_zeroed".to_string(),
+            (
+                format!("{prefix}19___rust_alloc_zeroed"),
+                nanorust_ir::Signature::new(&[nanorust_ir::Type::I64, nanorust_ir::Type::I64], &[nanorust_ir::Type::Ptr]),
+            ),
+        );
+    }
     let cold_config = nanorust_front::program::ColdConfig {
         crate_name: crate_name.clone(),
         cfg: Some(cfg.clone()),
         overflow_checks: true,
-        panic_symbols: std::collections::HashMap::new(),
+        panic_symbols,
         workspace_deps,
     };
     let fail_fast = !config.trace_rustc && !config.no_rustc;

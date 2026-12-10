@@ -10,6 +10,9 @@ use nanorust_ir::{
 };
 use nanorust_syntax::{N, T};
 
+#[path = "stdlib.rs"]
+mod stdlib;
+
 #[derive(Clone, Copy, Debug)]
 pub enum V {
     Scalar(Value),
@@ -45,6 +48,7 @@ pub struct Ctx {
     pub allow_cold_mono: bool,
     pub allow_extern_import: bool,
     pub unresolved_extern_calls: usize,
+    pub unresolved_extern_counts: std::collections::BTreeMap<String, usize>,
     pub imports: FastMap<String, FuncId>,
     pub datas: FastMap<Vec<u8>, nanorust_ir::DataId>,
     pub location_datas: FastMap<(u32, u32, u32), nanorust_ir::DataId>,
@@ -68,6 +72,7 @@ impl Ctx {
             allow_cold_mono: false,
             allow_extern_import: false,
             unresolved_extern_calls: 0,
+            unresolved_extern_counts: std::collections::BTreeMap::new(),
             imports: FastMap::default(),
             datas: FastMap::default(),
             location_datas: FastMap::default(),
@@ -644,7 +649,8 @@ impl<'a> Lower<'a> {
     }
 
     fn drop_glue(&mut self, addr: Value, ty: Ty, pad: Option<Block>) -> R<()> {
-        self.drop_glue_depth(addr, ty, pad, 0)
+        let mut state = stdlib::DropState::new(pad);
+        self.drop_glue_depth(addr, ty, &mut state)
     }
 
     fn has_explicit_drop_impl(&mut self, ty: Ty) -> bool {
@@ -663,7 +669,7 @@ impl<'a> Lower<'a> {
         false
     }
 
-    fn drop_glue_depth(&mut self, addr: Value, ty: Ty, pad: Option<Block>, depth: u8) -> R<()> {
+    fn drop_glue_depth(&mut self, addr: Value, ty: Ty, state: &mut stdlib::DropState) -> R<()> {
         if !self.needs_drop(ty)? {
             return Ok(());
         }
@@ -673,6 +679,7 @@ impl<'a> Lower<'a> {
             let args = self.world.tys.args_small(ty);
             let captures = self.world.closures[id].captures.clone();
             let lay = self.lay(ty)?;
+            state.depth += 1;
             for (idx, cap) in captures.iter().enumerate() {
                 if cap.mode == CaptureMode::ByValue {
                     let field_ty = self.world.subst_ty(cap.ty, &args);
@@ -684,132 +691,23 @@ impl<'a> Lower<'a> {
                             let o = self.b.iconst(Type::Ptr, off as u128);
                             self.b.binary(BinaryOp::Iadd, addr, o)
                         };
-                        self.drop_glue_depth(faddr, field_ty, pad, depth + 1)?;
+                        self.drop_glue_depth(faddr, field_ty, state)?;
                     }
                 }
             }
+            state.depth -= 1;
             return Ok(());
         }
         let drop_in_place = self.world.lang_def("drop_glue").or_else(|| self.world.lang_def("drop_in_place"));
         let args = self.world.tys.tuple(&[ty]);
         let has_ext_mono = drop_in_place.is_some_and(|d| self.world.ext_mono(d, args).is_some());
-        if !has_ext_mono && depth < 8 {
-            if kind == K::Tuple {
-                let elems = self.world.tys.args_of(ty).to_vec();
-                let lay = self.lay(ty)?;
-                for (idx, elem_ty) in elems.into_iter().enumerate() {
-                    if self.needs_drop(elem_ty)? {
-                        let off = lay.offsets[idx];
-                        let faddr = if off == 0 {
-                            addr
-                        } else {
-                            let o = self.b.iconst(Type::Ptr, off as u128);
-                            self.b.binary(BinaryOp::Iadd, addr, o)
-                        };
-                        self.drop_glue_depth(faddr, elem_ty, pad, depth + 1)?;
-                    }
-                }
+        if !has_ext_mono && state.depth < 4 && state.budget > 0 && !state.visiting.contains(&ty) {
+            state.budget -= 1;
+            state.visiting.push(ty);
+            let handled = self.drop_glue_inline(addr, ty, kind, state)?;
+            state.visiting.pop();
+            if handled {
                 return Ok(());
-            }
-            if kind == K::Array {
-                let count = self.world.tys.b(ty) as u64;
-                let elem_ty = self.world.tys.inner(ty);
-                if count > 0 && self.needs_drop(elem_ty)? {
-                    let elem_lay = self.lay(elem_ty)?;
-                    let idx_var = self.b.declare_var(Type::I64);
-                    let zero = self.b.iconst(Type::I64, 0);
-                    let len_val = self.b.iconst(Type::I64, count as u128);
-                    self.b.def_var(idx_var, zero);
-                    let header = self.b.create_block();
-                    let body_block = self.b.create_block();
-                    let exit = self.b.create_block();
-                    self.b.jump(header, &[]);
-                    self.b.switch_to_block(header);
-                    let idx = self.b.use_var(idx_var);
-                    let more = self.b.icmp(IntCC::Ult, idx, len_val);
-                    self.b.brif(more, body_block, &[], exit, &[]);
-                    self.b.switch_to_block(body_block);
-                    let one = self.b.iconst(Type::I64, 1);
-                    let next_idx = self.b.binary(BinaryOp::Iadd, idx, one);
-                    self.b.def_var(idx_var, next_idx);
-                    let elem_size = self.b.iconst(Type::I64, elem_lay.size as u128);
-                    let offset = self.b.binary(BinaryOp::Imul, idx, elem_size);
-                    let offset = self.b.cast(CastOp::Bitcast, Type::Ptr, offset);
-                    let elem_addr = self.b.binary(BinaryOp::Iadd, addr, offset);
-                    self.drop_glue_depth(elem_addr, elem_ty, pad, depth + 1)?;
-                    self.b.jump(header, &[]);
-                    self.b.switch_to_block(exit);
-                }
-                return Ok(());
-            }
-            if kind == K::Adt {
-                let def = self.world.tys.a(ty);
-                let manually_drop = self
-                    .world
-                    .def_hash
-                    .get(&def)
-                    .is_some_and(|h| self.world.ext.lang.get("manually_drop").copied() == Some(*h));
-                if !manually_drop && !self.has_explicit_drop_impl(ty) {
-                    let adt_kind = self.world.kind(def);
-                    let loaded = !self.world.ext.def_src.contains_key(&def) || self.world.load_adt(def);
-                    if loaded && adt_kind == DefKind::Struct {
-                        let (lay, field_tys) = self.field_layout(ty, NONE)?;
-                        for (idx, field_ty) in field_tys.into_iter().enumerate() {
-                            if self.needs_drop(field_ty)? {
-                                let off = lay.offsets[idx];
-                                let faddr = if off == 0 {
-                                    addr
-                                } else {
-                                    let o = self.b.iconst(Type::Ptr, off as u128);
-                                    self.b.binary(BinaryOp::Iadd, addr, o)
-                                };
-                                self.drop_glue_depth(faddr, field_ty, pad, depth + 1)?;
-                            }
-                        }
-                        return Ok(());
-                    }
-                    if loaded && adt_kind == DefKind::Enum {
-                        let variants = self.world.def_variants[def as usize].clone();
-                        let type_args = self.world.tys.args_of(ty).to_vec();
-                        let mut droppable_variants: Vec<(u32, Vec<(usize, Ty)>)> = Vec::new();
-                        for variant in variants {
-                            let fields = self.world.def_fields[variant as usize].clone();
-                            let mut to_drop = Vec::new();
-                            for (fi, f) in fields.into_iter().enumerate() {
-                                let fty = self.world.tys.subst(f.ty, &type_args);
-                                if !self.world.tys.has_param(fty) && self.needs_drop(fty)? {
-                                    to_drop.push((fi, fty));
-                                }
-                            }
-                            if !to_drop.is_empty() {
-                                droppable_variants.push((variant, to_drop));
-                            }
-                        }
-                        if droppable_variants.is_empty() {
-                            return Ok(());
-                        }
-                        let exit = self.b.create_block();
-                        for (variant, fields) in droppable_variants {
-                            let arm = self.b.create_block();
-                            let next = self.b.create_block();
-                            match self.variant_test(Place::Mem(addr, None), ty, variant)? {
-                                Some(cond) => self.b.brif(cond, arm, &[], next, &[]),
-                                None => self.b.jump(arm, &[]),
-                            }
-                            self.b.switch_to_block(arm);
-                            for (fi, fty) in fields {
-                                let fplace = self.project_field_any(Place::Mem(addr, None), ty, variant, fi as u32, NONE)?;
-                                let faddr = self.place_addr(fplace, fty, NONE)?;
-                                self.drop_glue_depth(faddr, fty, pad, depth + 1)?;
-                            }
-                            self.b.jump(exit, &[]);
-                            self.b.switch_to_block(next);
-                        }
-                        self.b.jump(exit, &[]);
-                        self.b.switch_to_block(exit);
-                        return Ok(());
-                    }
-                }
             }
         }
         let Some(drop_in_place) = drop_in_place else {
@@ -819,7 +717,7 @@ impl<'a> Lower<'a> {
         if abi.args.len() != 1 || abi.args[0] != Pass::Direct || !abi.sig.returns.is_empty() {
             return unsupported("drop glue with an unexpected signature", NONE);
         }
-        match (pad, abi.can_unwind) {
+        match (state.pad, abi.can_unwind) {
             (Some(pad), true) => {
                 let next = self.b.create_block();
                 self.b
@@ -2461,6 +2359,9 @@ impl<'a> Lower<'a> {
                     index_def
                 };
                 let output = self.node_ty(expr);
+                if let Some(inlined) = self.try_lower_vec_index(place, base_ty, index, index_ty, output, expr)? {
+                    return Ok(inlined);
+                }
                 let addr = self.place_addr(place, base_ty, expr)?;
                 let (eff_base_ty, base_value) = if self.world.tys.kind(base_ty) == K::Array {
                     let slice_ty = self.world.tys.slice(self.world.tys.inner(base_ty));
@@ -4479,6 +4380,9 @@ impl<'a> Lower<'a> {
         if self.is_zero_default_ty(ty) {
             return self.lower_zero_value(ty);
         }
+        if let Some(val) = self.try_lower_default_std(ty, default_def, expr)? {
+            return Ok(val);
+        }
         if self.world.tys.kind(ty) == K::Array {
             let elem_ty = self.world.tys.inner(ty);
             let count = self.world.tys.b(ty) as u64;
@@ -4568,6 +4472,9 @@ impl<'a> Lower<'a> {
     fn lower_clone_value(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<V> {
         if self.is_bitwise_copy(ty) {
             return self.read(Place::Mem(ptr, None), ty);
+        }
+        if let Some(val) = self.try_lower_clone_std(ptr, ty, clone_def, expr)? {
+            return Ok(val);
         }
         if self.world.tys.kind(ty) == K::Array {
             let elem_ty = self.world.tys.inner(ty);
@@ -4974,6 +4881,30 @@ impl<'a> Lower<'a> {
                 self.release_held(&held);
             }
             let args = self.node_args(expr);
+            if matches!(op.as_str(), "==" | "!=")
+                && values.len() == 2
+                && let Some(val) = self.try_inline_eq(values[0], values[1], op == "!=", expr)?
+            {
+                return Ok(val);
+            }
+            if op == "!=" && self.is_default_external_ne(def, args) {
+                let parent = self.world.def_parent[def as usize];
+                if let Some(eq_def) = self.world.trait_method(parent, "eq") {
+                    let eq_abi = self.abi_for(eq_def, args, expr)?;
+                    if eq_abi.args.len() == values.len() + 1 {
+                        let location = self.location(expr)?;
+                        let location_ty = self.world.tys.ptr(Tys::UNIT, false);
+                        values.push((V::Scalar(location), location_ty));
+                    }
+                    let eq_val = self.call_args(&eq_abi, &values, ty)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    let b = self.scalar(eq_val, Tys::BOOL)?;
+                    let one = self.b.iconst(Type::I8, 1);
+                    return Ok(V::Scalar(self.b.binary(BinaryOp::Bxor, b, one)));
+                }
+            }
             match self.abi_for(def, args, expr) {
                 Ok(abi) => {
                     if abi.args.len() == values.len() + 1 {
@@ -5477,6 +5408,9 @@ impl<'a> Lower<'a> {
                 }
                 self.release_held(&held);
                 let args = self.node_args(callee);
+                if let Some(val) = self.try_lower_std_call(def, &values, ty, expr)? {
+                    return Ok(val);
+                }
                 if let Some(val) = self.try_vec_or_string_ctor(def, &values, ty, expr)? {
                     return Ok(val);
                 }
@@ -5811,6 +5745,9 @@ impl<'a> Lower<'a> {
                 self.release_held(&held);
                 if self.dead() {
                     return Ok(V::Zst);
+                }
+                if let Some(inlined) = self.try_lower_vec_from_elem(elem, elem_ty, count, ty, expr)? {
+                    return Ok(inlined);
                 }
                 let Some(def) = self.world.path_def("alloc::vec::from_elem_global") else {
                     return unsupported("alloc::vec::from_elem_global", expr);
@@ -6809,6 +6746,9 @@ impl<'a> Lower<'a> {
             return Ok(val);
         }
         if let Some(val) = self.try_vec_or_string_method(def, &values, ty)? {
+            return Ok(val);
+        }
+        if let Some(val) = self.try_lower_std_method(def, &values, ty, expr)? {
             return Ok(val);
         }
         if values.len() == 1
@@ -10578,7 +10518,7 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Zst));
             }
         }
-        Ok(None)
+        self.try_lower_for_slice_array_owned_vec(expr, pat, iter, iter_ty, body)
     }
 
     fn try_num_intrinsic(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
@@ -11042,6 +10982,7 @@ impl<'a> Lower<'a> {
                             self.ctx.mono_fns.insert((orig_def, orig_args), std::rc::Rc::clone(&abi));
                         }
                         self.ctx.unresolved_extern_calls += 1;
+                        *self.ctx.unresolved_extern_counts.entry(self.world.path(def)).or_default() += 1;
                         return Ok(abi);
                     }
                 }
