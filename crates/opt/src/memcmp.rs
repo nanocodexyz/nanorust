@@ -1,5 +1,6 @@
 use crate::util::def_data;
 use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, Inst, InstData, IntCC, Linkage, MemFlags, Module, Type, UnaryOp, Value};
+use nanorust_sim_core::{Canary, armed};
 
 pub const MEMCMP_INLINE_BYTES_MAX: u64 = 64;
 pub const MEMCMP_ORDER_INLINE_BYTES_MAX: u64 = 8;
@@ -89,6 +90,9 @@ fn collect_zero_cmps(body: &Body, val: Value) -> Option<Vec<Inst>> {
                     cond: IntCC::Eq | IntCC::Ne,
                     args: [x, y],
                 } if (x == val && is_zero_const(body, y)) || (y == val && is_zero_const(body, x)) => {
+                    cmps.push(inst);
+                }
+                InstData::Brif { cond, .. } if cond == val && !armed(Canary::MemcmpSkipsBranchUse) => {
                     cmps.push(inst);
                 }
                 _ => return None,
@@ -214,8 +218,16 @@ fn expand_site(body: &mut Body, site: &MemcmpSite) {
     let pos = block_insts.iter().position(|&i| i == site.inst).expect("memcmp call in block");
     block_insts.splice(pos..=pos, inserted);
     for &cmp_inst in site.cmps.as_deref().unwrap_or(&[]) {
-        if let InstData::Icmp { cond, .. } = body.insts[cmp_inst.index()] {
-            body.insts[cmp_inst.index()] = InstData::Icmp { cond, args: [acc, zero] };
+        match body.insts[cmp_inst.index()] {
+            InstData::Icmp { cond, .. } => body.insts[cmp_inst.index()] = InstData::Icmp { cond, args: [acc, zero] },
+            InstData::Brif { then_dest, else_dest, .. } => {
+                body.insts[cmp_inst.index()] = InstData::Brif {
+                    cond: acc,
+                    then_dest,
+                    else_dest,
+                }
+            }
+            _ => {}
         }
     }
 }

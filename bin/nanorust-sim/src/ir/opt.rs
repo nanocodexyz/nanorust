@@ -156,6 +156,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_idiom_opts(seed, stats)?;
     check_table_dispatch_inline(seed, stats)?;
     check_pruned_site_inline(seed, stats)?;
+    check_memcmp_branch(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -774,6 +775,75 @@ fn check_pruned_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violatio
             "PrunedSiteNotInlined",
             seed,
             format!("{} keep their calls to push_like", kept.join(", ")),
+            &optimized,
+        ));
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const MEMCMP_BRANCH_MODULE: &str = r#"func f0 "memcmp" import default c (ptr, ptr, ptr) -> (i32)
+data d0 "zero_word" local default align 8 const bytes "0000000000000000000000000000000000000000000000000000000000000000"
+func f1 "word_is_nonzero" export default c (i64, i64, i64, i64) -> (i64) {
+    ss0 = slot 32 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = stack_addr ss0 + 0
+    store v0, [v4 + 0] align 8
+    store v1, [v4 + 8] align 8
+    store v2, [v4 + 16] align 8
+    store v3, [v4 + 24] align 8
+    v5 = data_addr d0 + 0
+    v6 = iconst.ptr 32
+    v7 = call f0(v4, v5, v6)
+    brif v7, block1, block2
+block1:
+    v8 = iconst.i64 1
+    return v8
+block2:
+    v9 = iconst.i64 0
+    return v9
+}
+"#;
+
+fn check_memcmp_branch(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(MEMCMP_BRANCH_MODULE).expect("valid memcmp branch module");
+    verify_module(&module).expect("memcmp branch module verifies");
+    let limb = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let calls = vec![
+        ("word_is_nonzero".to_string(), vec![0, 0, 0, 0]),
+        ("word_is_nonzero".to_string(), vec![limb, 0, 0, 0]),
+        ("word_is_nonzero".to_string(), vec![0, 0, 0, limb]),
+        ("word_is_nonzero".to_string(), vec![limb, limb, limb, limb]),
+    ];
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation(
+            "MemcmpBranchTrap",
+            seed,
+            "memcmp branch module trapped".to_string(),
+            &module,
+        ));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "memcmp-branch", &module, &optimized, &calls, &expected)?;
+    let entry = optimized
+        .funcs
+        .iter()
+        .find(|function| function.name == "word_is_nonzero")
+        .and_then(|function| function.body.as_ref())
+        .expect("word_is_nonzero keeps its body");
+    let calls_left = entry
+        .layout
+        .iter()
+        .flat_map(|&block| entry.blocks[block.index()].insts.iter())
+        .filter(|&&inst| matches!(entry.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+        .count();
+    if calls_left != 0 {
+        return Err(violation(
+            "MemcmpBranchNotExpanded",
+            seed,
+            format!("word_is_nonzero keeps {calls_left} memcmp calls"),
             &optimized,
         ));
     }
