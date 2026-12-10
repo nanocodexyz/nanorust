@@ -52,60 +52,60 @@ box:
 ## Live Scoreboard
 
 Last measured on 96-core `c7i.metal-24xl` x86_64 Linux (`jobs=default (96)`,
-`rustc 1.102.0-nightly (8eb778d04 2026-11-12)`) at `8127818`:
-- **Core builds & ecosystem debug (`8127818`, `--runs 1`):** all **10/10** measured repos (6/6 core + 4/4 ecosystem) passed end-to-end with **`0` nanorust fallbacks everywhere** (including `foundry` `978` nr / `0` fallbacks in `75.94 s` and `tempo` `1,065` nr / `0` fallbacks in `94.36 s`). `nanocode` body edit dropped from `43.23 s` to **`791 ms`** (`11.1x` faster than LLVM `8.82 s`).
-- **Release runtime (`8127818`, `--runs 2` median):** **`1.115x`** 6-spec geomean (6/6 stdout hash match; 4/6 specs `<= 1.07x`; `harnesslang` `1.05x` and `nanocode` executor `1.00x` pass `<= 1.05x`).
+`rustc 1.102.0-nightly (8eb778d04 2026-11-12)`) at `bb92d67b`:
+- **Core debug (`bb92d67b`, `--runs 2`):** all 5 measured core repos passed with **`0` nanorust fallbacks**. `libnanocode` body edit dropped from `9.40 s` to **`56 ms`** (`33.7x` faster than LLVM `1.88 s`), `harnesslang` **`16 ms`**, `nanograde` **`20 ms`**, `nanoversion` **`40 ms`**, `nanocode` **`930 ms`** (`9.4x` faster than LLVM `8.76 s`).
+- **Ecosystem debug (`bb92d67b`, `--runs 1`):** `alloy`, `alloy-core`, `foundry`, `nanoevolve`, and `tempo` all passed with **`0` nanorust fallbacks** (`reth` failed only on missing system `m4` for `gmp-mpfr-sys`, `0` fallbacks across `409/414` crates).
+- **Release runtime (`bb92d67b`, `--runs 3` median):** **`1.121x`** 6-spec geomean with **6/6** deterministic stdout hash match (`hash_match = yes`, `0` fallbacks; `nanocode` executor `1.00x`, `nanograde` `1.04x`, `harnesslang` `1.07x`, `nanoversion` `1.08x`).
+- **Release test (`bb92d67b`):** `harnesslang`, `libnanocode`, `nanograde`, and `nanoversion` passed 100% (`0` failures, `0` crashes, `0` fallbacks, `same_as_llvm=yes`).
 
-Active targets on head (`8127818`):
-1. **`opt-level = "s"` / `"z"` & binary size parity:** `OptLevel` currently maps `"s"`/`"z"` straight to `OptLevel::Speed` (`-O3`), inflating 40+ `opt-level = "s"` crates in `nanocode` and all of `libnanocode` (`1.92x` L1I misses on `turns`, `1.27 / 0.63 GiB` release total, `136.8 / 91.9 MiB` `libnanocode`). Implement dedicated `OptLevel::Size`/`SizeMin` and verify `-C strip=symbols` in `nanorust-ld`.
-2. **Release runtime `<= 1.00x` geomean:** hardware counters show nanorust already matches/beats LLVM on L1D misses (`0.90x-1.02x`) while losing on dynamic instructions (`1.10x-1.77x`), branches (`1.09x-1.24x`), and L1I misses (`1.06x-1.92x`). Fix `nanocode-turns` `1.28x -> 1.33x` regression, prevent inliner frame-spill blowups (`decode_symbols`, `select_content`), inline tiny hot helpers/drop glue, and cut x86_64 dead `setcc`+redundant `xor/lea/mov`+spills.
-3. **Sub-100ms edits everywhere:** fix `libnanocode` mixed `staticlib`+`cdylib` edit (`9.40 s` vs `1.87 s`), add `.rmeta`/interface-hash early cutoff for library body edits (`alloy-core` `2.11 s`, `alloy` `1.07 s`), and cut `rustc-delta` live-patch overhead (`nanocode` `791 ms`, `foundry` `583 ms`, `tempo` `660 ms` -> `< 150 ms`).
-4. **Cold build speed on heavy workspaces:** `nanocode` `91.57 s` debug / `91.17 s` release (`60.7 s` build scripts, `35.7 s` critical-path bound), `foundry` `75.94 s`, `tempo` `94.36 s`, `libnanocode` release `34.81 s` (`52.9 s` summed optimize).
+Active targets on head (`bb92d67b` -> Cycle 4):
+1. **Release runtime `<= 1.00x` geomean:** widen SIMD lowering to 256/512-bit chunked V128 ops, tune `OptProfile::Size` / ThinLTO cross-CGU `nocapture`/`readonly`/`nounwind` summaries, and eliminate x86_64 instruction-density and spill gaps on `nanocode` default (`1.25x`) and `turns` (`1.33x`).
+2. **Sub-100ms edits everywhere:** fix the `FastHasher` 4-lane vs 1-lane mismatch in `fastpath.rs` and `crates/front/src/patch.rs`, fix macro/fn name collisions in `crates/front/src/import.rs`, and cut `rustc-delta` cache invalidation and cold-link latency.
+3. **Cold build speed:** cut front-end/lowering overhead and MIR/SSA compilation time on heavy workspaces (`nanocode` `94.12 s` debug / `91.50 s` release, `foundry` `78.69 s`, `tempo` `109.07 s`).
+4. **JIT test runner soundness:** defer the `Running` status banner until JIT exits cleanly (avoiding duplicate banners on cargo fallback) and force main-thread execution for JIT modules with local `TPOFF`/`GOTTPOFF` TLS relocations.
 
-### Build Wall-Clock & Artifact Sizes (`8127818`, `--runs 1`, `LLVM / nanorust`)
+### Build Wall-Clock & Artifact Sizes (`bb92d67b`, core debug `--runs 2` / release `--runs 1`, `LLVM / nanorust`)
 
-All 6/6 measured core repos passed both debug and release with **`0` nanorust fallbacks**.
+All measured core repos passed with **`0` nanorust fallbacks**.
 
-| Repo | Cold debug | Cold release | No-op | Body edit | Comment edit | Fresh worktree | Debug size | Rel size |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `harnesslang` | 11.48s / **6.78s** | 19.23s / **7.33s** | 33ms / **1ms** | 330ms / **16ms** | 217ms / **1ms** | 11.55s / **2ms** | 92.7 / **20.8 MiB** | 45.5 / **7.1 MiB** |
-| `nanoevolve` | 4.55s / **3.93s** | 7.26s / **4.07s** | 28ms / **1ms** | 185ms / **137ms** | 116ms / **1ms** | 4.57s / **1ms** | 23.3 / **6.4 MiB** | 14.3 / **2.0 MiB** |
-| `nanograde` | 14.81s / **10.16s** | 22.99s / **10.84s** | 88ms / **2ms** | 716ms / **19ms** | 530ms / **1ms** | 14.80s / **3ms** | 137.2 / **4.6 MiB** | 2.3 / **1.5 MiB** |
-| `nanoversion` | 3.22s / **2.43s** | 5.86s / **2.73s** | 34ms / **1ms** | 943ms / **42ms** | 553ms / **1ms** | 3.16s / **2ms** | 125.6 / **33.2 MiB** | 64.0 / **7.7 MiB** |
-| `libnanocode` | 26.49s / **16.80s** | 173.64s / **34.81s** | 137ms / **2ms** | 1.87s / 9.40s | 1.47s / **2ms** | 26.59s / **7ms** | 563.6 / 679.5 MiB | 91.9 / 136.8 MiB |
-| `nanocode` | 106.13s / **91.57s** | 146.97s / **91.17s** | 228ms / **3ms** | 8.82s / **791ms** | 8.17s / **5ms** | 99.53s / **168ms** | 1711.6 / 2362.6 MiB | 627.3 / 1266.6 MiB |
-| `libkrun` | not in this sweep | — | — | — | — | — | — | — |
-| `nanofactory` | not attempted (private repo) | — | — | — | — | — | — | — |
-| **North-Star** | **`<=10s` nanocode (`10-30x` LLVM)** | **`<=15-20s` nanocode (`5-10x` LLVM)** | **`<5ms` everywhere** | **`<25ms` body / `<100ms` any edit** | **`<10ms` everywhere** | **`<100ms` everywhere** | **LLVM parity** | **LLVM parity** |
-
-### Expanded Ecosystem Corpus (`8127818`, `--runs 1`, debug `LLVM / nanorust`)
-
-All 4/4 attempted ecosystem repos passed end-to-end with **`0` nanorust fallbacks** and beat LLVM on cold debug, no-op, comment, fresh worktree, and binary size.
-
-| Repo | Cold debug | No-op | Body edit | Comment edit | Fresh worktree | Debug size | Status / Notes |
+| Repo | Cold debug | Cold release | No-op | Body edit | Comment edit | Debug size | Rel size |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `alloy-core` | 7.99s / **7.01s** | 106ms / **2ms** | 1.22s / 2.11s | 989ms / **2ms** | 7.99s / **3ms** | 29.5 / **6.4 MiB** | PASS (`0` fallbacks; `2,663x` worktree) |
-| `alloy` | 22.63s / **17.54s** | 250ms / **3ms** | 1.16s / **1.07s** | 954ms / **2ms** | 23.43s / **8ms** | 11.9 / **3.0 MiB** | PASS (`0` fallbacks; `2,929x` worktree) |
-| `foundry` | 108.11s / **75.94s** | 608ms / **4ms** | 2.55s / **583ms** | 2.44s / **3ms** | 108.21s / **10ms** | 587.9 / **354.5 MiB** | PASS (`0` fallbacks, `978` nr; `1.42x` cold, `4.4x` edit, `10,821x` worktree) |
-| `tempo` | 162.01s / **94.36s** | 821ms / **4ms** | 2.82s / **660ms** | 2.71s / **4ms** | 163.72s / **13ms** | 777.1 / **388.9 MiB** | PASS (`0` fallbacks, `1,065` nr; `1.72x` cold, `4.3x` edit, `12,594x` worktree) |
-| `reth` | not attempted | — | — | — | — | — | not attempted in this run |
+| `harnesslang` | 11.46s / **6.03s** | 19.17s / **7.28s** | 34ms / **1ms** | 324ms / **16ms** | 216ms / **1ms** | 92.6 / **20.6 MiB** | 47.7 / **7.4 MB** |
+| `nanograde` | 14.37s / **8.47s** | 23.03s / **10.87s** | 88ms / **2ms** | 712ms / **20ms** | 532ms / **1ms** | 137.2 / **4.4 MiB** | 2.4 / **1.5 MB** |
+| `nanoversion` | 3.07s / **2.52s** | 5.90s / **2.69s** | 34ms / **1ms** | 941ms / **40ms** | 556ms / **1ms** | 125.6 / **27.8 MiB** | 67.1 / **7.8 MB** |
+| `libnanocode` | 26.28s / **21.76s** | not in this sweep | 137ms / **3ms** | 1.88s / **56ms** | 1.47s / **2ms** | 563.3 / 695.7 MiB | — |
+| `nanocode` | 108.25s / **94.12s** | 146.50s / **91.50s** | 229ms / **3ms** | 8.76s / **930ms** | 8.15s / **5ms** | 1711.6 / 2385.3 MiB | 658 / 1315 MB |
+| **North-Star** | **`<=10s` nanocode (`10-30x` LLVM)** | **`<=15-20s` nanocode (`5-10x` LLVM)** | **`<5ms` everywhere** | **`<25ms` body / `<100ms` any edit** | **`<10ms` everywhere** | **LLVM parity** | **LLVM parity** |
 
-### Generated-Code Release Runtime (`nanorust-bench runtime`, `8127818`, median of 2 runs)
+### Expanded Ecosystem Corpus (`bb92d67b`, `--runs 1`, debug nanorust)
 
-Both arms (LLVM `-O3` and nanorust `8127818`) measured together in the same
+All 5/5 buildable ecosystem repos passed end-to-end with **`0` nanorust fallbacks**.
+
+| Repo | Cold debug | Body edit | Status / Notes |
+| --- | --- | --- | --- |
+| `nanoevolve` | **3.97s** | **137ms** | PASS (`0` fallbacks) |
+| `alloy-core` | **7.06s** | 1.78s | PASS (`0` fallbacks) |
+| `alloy` | **17.58s** | **868ms** | PASS (`0` fallbacks) |
+| `foundry` | **78.69s** | **591ms** | PASS (`0` fallbacks) |
+| `tempo` | **109.07s** | **678ms** | PASS (`0` fallbacks) |
+| `reth` | blocked (missing host `m4`) | — | `0` fallbacks across `409/414` crates (`gmp-mpfr-sys` requires `m4`) |
+
+### Generated-Code Release Runtime (`nanorust-bench runtime`, `bb92d67b`, median of 3 runs)
+
+Both arms (LLVM `-O3` and nanorust `bb92d67b`) measured together in the same
 run on the same box and commit. All **6/6** specs ran and matched LLVM `-O3`
-stdout FNV-1a hash (`hash_match = yes`). 6-spec geomean: **`1.115x`**
-(4/6 specs `<= 1.07x`; 2/6 pass `<= 1.05x`). Target: **`<= 1.00x` geomean**
+stdout FNV-1a hash (`hash_match = yes`). 6-spec geomean: **`1.121x`**
+(4/6 specs `<= 1.08x`; 2/6 pass `<= 1.05x`). Target: **`<= 1.00x` geomean**
 (`<= 1.05x` worst-case spec).
 
-| Repo | Spec | LLVM `-O3` | nanorust `8127818` | nanorust / LLVM | `<= 1.05x` | Hash match |
+| Repo | Spec | LLVM `-O3` | nanorust `bb92d67b` | nanorust / LLVM | `<= 1.05x` | Hash match |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| `harnesslang` | `hl sim --target cloudflare --seeds 0..200 examples/agent.hl` | 1226.8 ms | **1283.0 ms** | **1.05x** | PASS | yes |
-| `nanograde` | `nanograde-sim --seeds 64` | 3679.1 ms | **3916.9 ms** | **1.06x** | FAIL | yes |
-| `nanoversion` | `nanoversion-sim --seeds 0..32` | 17986.5 ms | **19226.4 ms** | **1.07x** | FAIL | yes |
-| `nanocode` | `nanocode-sim --seeds 0..16` | 954.6 ms | **1153.6 ms** | **1.21x** | FAIL | yes |
-| `nanocode` | `nanocode-sim --scenario turns --seeds 0..16` | 15.3 ms | **20.4 ms** | **1.33x** | FAIL | yes |
-| `nanocode` | `nanocode-sim --scenario executor --seeds 0..16` | 2993.2 ms | **3003.7 ms** | **1.00x** | PASS | yes |
+| `harnesslang` | `hl sim --target cloudflare --seeds 0..200 examples/agent.hl` | 1226.0 ms | **1305.9 ms** | **1.07x** | FAIL | yes |
+| `nanograde` | `nanograde-sim --seeds 64` | 3658.7 ms | **3802.8 ms** | **1.04x** | PASS | yes |
+| `nanoversion` | `nanoversion-sim --seeds 0..32` | 17972.7 ms | **19383.4 ms** | **1.08x** | FAIL | yes |
+| `nanocode` | `nanocode-sim --seeds 0..16` | 951.3 ms | **1188.7 ms** | **1.25x** | FAIL | yes |
+| `nanocode` | `nanocode-sim --scenario turns --seeds 0..16` | 15.6 ms | **20.7 ms** | **1.33x** | FAIL | yes |
+| `nanocode` | `nanocode-sim --scenario executor --seeds 0..16` | 3004.0 ms | **2994.2 ms** | **1.00x** | PASS | yes |
 
 ### JIT Microbenchmarks (`nanorust-jit bench`, `dd36597`)
 

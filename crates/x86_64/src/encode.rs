@@ -998,9 +998,18 @@ impl Encoder {
                 let (prefix, opcode) = op.encoding();
                 self.op_rr(prefix, false, opcode, dst.number(), src.number(), false);
             }
+            Inst::PackedRM { op, dst, src } => {
+                let (prefix, opcode) = op.encoding();
+                self.op_rm(prefix, false, opcode, dst.number(), &src, false, 0);
+            }
             Inst::PackedImm { op, dst, src, imm } => {
                 let (prefix, opcode) = op.encoding();
                 self.op_rr(prefix, false, opcode, dst.number(), src.number(), false);
+                self.put(imm);
+            }
+            Inst::PackedImmRM { op, dst, src, imm } => {
+                let (prefix, opcode) = op.encoding();
+                self.op_rm(prefix, false, opcode, dst.number(), &src, false, 1);
                 self.put(imm);
             }
             Inst::PackedShiftImm { op, dst, imm } => {
@@ -1014,6 +1023,26 @@ impl Encoder {
             }
             Inst::Pinsrw { dst, src, imm } => {
                 self.op_rr(&[0x66], false, &[0x0f, 0xc4], dst.number(), src.number(), false);
+                self.put(imm);
+            }
+            Inst::Pextr { width, dst, src, imm } => {
+                let (rex_w, op) = match width {
+                    Width::W8 => (false, 0x14),
+                    Width::W32 => (false, 0x16),
+                    Width::W64 => (true, 0x16),
+                    Width::W16 => unreachable!("use Pextrw for 16-bit extract"),
+                };
+                self.op_rr(&[0x66], rex_w, &[0x0f, 0x3a, op], src.number(), dst.number(), false);
+                self.put(imm);
+            }
+            Inst::Pinsr { width, dst, src, imm } => {
+                let (rex_w, op) = match width {
+                    Width::W8 => (false, 0x20),
+                    Width::W32 => (false, 0x22),
+                    Width::W64 => (true, 0x22),
+                    Width::W16 => unreachable!("use Pinsrw for 16-bit insert"),
+                };
+                self.op_rr(&[0x66], rex_w, &[0x0f, 0x3a, op], dst.number(), src.number(), false);
                 self.put(imm);
             }
             Inst::Movmsk { op, dst, src } => {

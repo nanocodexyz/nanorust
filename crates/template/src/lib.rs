@@ -4123,6 +4123,27 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     e.order.clear();
     e.back_edges.clear();
     e.live_list.clear();
+    for block in &body.layout {
+        let bi = block.index();
+        for &inst in &body.blocks[bi].insts {
+            let inst_data = body.insts[inst.index()];
+            let def = match inst_data {
+                InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
+                InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+                    let idx = e.stacks.len() as i32;
+                    e.stacks.push((body.inst_results(inst)[0], stack.index(), offset));
+                    Def::Stack(idx)
+                }
+                _ => Def::None,
+            };
+            if def != Def::None {
+                let ri = body.inst_results(inst)[0].index();
+                e.defs[ri] = def;
+                e.def_stamps[ri] = serial;
+            }
+        }
+    }
     let mut pos = 1u32;
     for block in &body.layout {
         let bi = block.index();
@@ -4156,53 +4177,50 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             }
             calls |= inst_needs_call(inst_data, body);
             let results = body.inst_results(inst);
-            let def = match inst_data {
-                InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
-                InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
-                    let idx = e.stacks.len() as i32;
-                    e.stacks.push((results[0], stack.index(), offset));
-                    Def::Stack(idx)
-                }
-                InstData::Binary {
-                    op: BinaryOp::Iadd,
-                    args: [a, b],
-                } if matches!(body.value_type(results[0]), Type::Ptr | Type::I64) => {
-                    let ra = if has_alias { body.resolve(a) } else { a };
-                    let rb = if has_alias { body.resolve(b) } else { b };
-                    let da = if e.def_stamps[ra.index()] == serial {
-                        e.defs[ra.index()]
-                    } else {
-                        Def::None
-                    };
-                    let db = if e.def_stamps[rb.index()] == serial {
-                        e.defs[rb.index()]
-                    } else {
-                        Def::None
-                    };
-                    let folded = match (da, db) {
-                        (Def::Stack(idx), Def::Const(c)) | (Def::Const(c), Def::Stack(idx))
-                            if (-0x1000_0000..=0x1000_0000).contains(&c) =>
-                        {
-                            let (_, sidx, off1) = e.stacks[idx as usize];
-                            off1.checked_add(c as i32).filter(|s| s.abs() <= 0x1000_0000).map(|sum| (sidx, sum))
-                        }
-                        _ => None,
-                    };
-                    if let Some((sidx, sum)) = folded {
-                        let idx = e.stacks.len() as i32;
-                        e.stacks.push((results[0], sidx, sum));
-                        Def::Stack(idx)
-                    } else {
-                        Def::None
+            let is_deferred = if let Some(&res) = results.first()
+                && e.def_stamps[res.index()] == serial
+            {
+                true
+            } else if let InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            } = inst_data
+                && matches!(body.value_type(results[0]), Type::Ptr | Type::I64)
+            {
+                let ra = if has_alias { body.resolve(a) } else { a };
+                let rb = if has_alias { body.resolve(b) } else { b };
+                let da = if e.def_stamps[ra.index()] == serial {
+                    e.defs[ra.index()]
+                } else {
+                    Def::None
+                };
+                let db = if e.def_stamps[rb.index()] == serial {
+                    e.defs[rb.index()]
+                } else {
+                    Def::None
+                };
+                let folded = match (da, db) {
+                    (Def::Stack(idx), Def::Const(c)) | (Def::Const(c), Def::Stack(idx)) if (-0x1000_0000..=0x1000_0000).contains(&c) => {
+                        let (_, sidx, off1) = e.stacks[idx as usize];
+                        off1.checked_add(c as i32).filter(|s| s.abs() <= 0x1000_0000).map(|sum| (sidx, sum))
                     }
+                    _ => None,
+                };
+                if let Some((sidx, sum)) = folded {
+                    let ri = results[0].index();
+                    let idx = e.stacks.len() as i32;
+                    e.stacks.push((results[0], sidx, sum));
+                    e.defs[ri] = Def::Stack(idx);
+                    e.def_stamps[ri] = serial;
+                    true
+                } else {
+                    false
                 }
-                _ => Def::None,
+            } else {
+                false
             };
-            if def != Def::None {
+            if is_deferred {
                 let ri = results[0].index();
-                e.defs[ri] = def;
-                e.def_stamps[ri] = serial;
                 e.def_block[ri] = bi_u32;
                 e.def_pos[ri] = pos;
                 e.order.push(results[0]);

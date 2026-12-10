@@ -505,19 +505,30 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             dst: xmm(rng),
             src: xmm(rng),
         },
-        59 => match rng.below(4) {
+        59 => match rng.below(6) {
             0 => Inst::Packed {
                 op: rng.pick(&crate::packed::PACKED_OPS),
                 dst: xmm(rng),
                 src: xmm(rng),
             },
-            1 => Inst::PackedImm {
+            1 => Inst::PackedRM {
+                op: rng.pick(&crate::packed::PACKED_OPS),
+                dst: xmm(rng),
+                src: mem(rng),
+            },
+            2 => Inst::PackedImm {
                 op: rng.pick(&crate::packed::PACKED_IMM_OPS),
                 dst: xmm(rng),
                 src: xmm(rng),
                 imm: rng.below(256) as u8,
             },
-            2 => Inst::PackedShiftImm {
+            3 => Inst::PackedImmRM {
+                op: rng.pick(&crate::packed::PACKED_IMM_OPS),
+                dst: xmm(rng),
+                src: mem(rng),
+                imm: rng.below(256) as u8,
+            },
+            4 => Inst::PackedShiftImm {
                 op: rng.pick(&crate::packed::PACKED_SHIFT_OPS),
                 dst: xmm(rng),
                 imm: rng.below(256) as u8,
@@ -532,7 +543,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src: xmm(rng),
             },
         },
-        60 => match rng.below(3) {
+        60 => match rng.below(5) {
             0 => Inst::Pextrw {
                 dst: gpr(rng),
                 src: xmm(rng),
@@ -543,6 +554,34 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src: gpr(rng),
                 imm: rng.below(8) as u8,
             },
+            2 => {
+                let w = rng.pick(&[Width::W8, Width::W32, Width::W64]);
+                let lim = match w {
+                    Width::W8 => 16,
+                    Width::W32 => 4,
+                    _ => 2,
+                };
+                Inst::Pextr {
+                    width: w,
+                    dst: gpr(rng),
+                    src: xmm(rng),
+                    imm: rng.below(lim) as u8,
+                }
+            }
+            3 => {
+                let w = rng.pick(&[Width::W8, Width::W32, Width::W64]);
+                let lim = match w {
+                    Width::W8 => 16,
+                    Width::W32 => 4,
+                    _ => 2,
+                };
+                Inst::Pinsr {
+                    width: w,
+                    dst: xmm(rng),
+                    src: gpr(rng),
+                    imm: rng.below(lim) as u8,
+                }
+            }
             _ => Inst::Crc32 {
                 width: rng.pick(&WIDTHS),
                 dst: gpr(rng),

@@ -26,12 +26,12 @@ impl State {
 }
 
 // CHECK-LABEL: <sequence_non_rpo>:
+// CHECK: R_X86_64_PLT32 {{.*}}Vec<u64>>::len
+// CHECK-NEXT: movq %rax, [[IDX:-0x[0-9a-f]+]](%rbp)
 // CHECK: callq *%r11
 // CHECK: sete %al
-// CHECK-NEXT: movq %rax, [[ERR_SETE:-0x[0-9a-f]+]](%rbp)
-// CHECK: R_X86_64_PLT32 {{.*}}Vec<u64>>::len
-// CHECK-NOT: movq %rax, [[ERR_SETE]](%rbp)
-// CHECK-NEXT: movq %rax, [[IDX:-0x[0-9a-f]+]](%rbp)
+// CHECK-NOT: movq %rax, [[IDX]](%rbp)
+// CHECK-NEXT: movq %rax, -0x{{[0-9a-f]+}}(%rbp)
 // CHECK: movq [[IDX]](%rbp), %rsi
 // CHECK-NEXT: callq
 // CHECK-NEXT: R_X86_64_PLT32 {{.*}}Vec<u64>>::truncate

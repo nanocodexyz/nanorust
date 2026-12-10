@@ -2599,6 +2599,7 @@ fn invoke_jit_runner(
     parsed: &ParsedJitArgs,
     pkg_dir: &Path,
     force_run_all: bool,
+    running_banner: Option<&str>,
 ) -> JitExecOutcome {
     let cache_path = session_dir.join(JIT_PASS_CACHE_FILE);
     let index_cache_path = session_dir.join(format!("{JIT_PASS_CACHE_FILE}.idx"));
@@ -2615,6 +2616,9 @@ fn invoke_jit_runner(
         && let Some(total) = check_fast_pass_cache(&cache_path, session)
         && (parsed.filter.is_none() || total == 0)
     {
+        if let Some(banner) = running_banner {
+            status("Running", banner);
+        }
         emit_cached_cargo_pass(total, parsed.quiet);
         return JitExecOutcome::Exit(0);
     }
@@ -2679,11 +2683,17 @@ fn invoke_jit_runner(
         Err(err) => return JitExecOutcome::Fallback(format!("failed to launch {}: {err}", jit_bin.display())),
     };
     if output.status.success() {
+        if let Some(banner) = running_banner {
+            status("Running", banner);
+        }
         let _ = std::io::stdout().write_all(&output.stdout);
         return JitExecOutcome::Exit(0);
     }
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     if stdout_str.contains("test result: FAILED.") {
+        if let Some(banner) = running_banner {
+            status("Running", banner);
+        }
         let _ = std::io::stdout().write_all(&output.stdout);
         let _ = std::io::stderr().write_all(&output.stderr);
         return JitExecOutcome::Exit(101);
@@ -3328,21 +3338,20 @@ fn try_run_jit_crate(args: &[String], subcommand: usize, no_store: bool, forced:
                 write_base_syntax(&item.pkg, &item.session_dir);
                 save_jit_session(&item.pkg, &session, &item.session_dir, &item.cur_stamps);
             }
-            if !parsed.quiet && !parsed.json {
+            let running_banner = if !parsed.quiet && !parsed.json {
                 let bin_name = match &item.pkg.kind {
                     JitTargetKind::Lib => item.pkg.lib_crate_name.as_str(),
                     JitTargetKind::Bin(name) | JitTargetKind::IntegrationTest(name) => name.as_str(),
                 };
-                status(
-                    "Running",
-                    &format!(
-                        "{} ({}/debug/deps/{})",
-                        item.pkg.display_label,
-                        item.pkg.target_dir.display(),
-                        bin_name
-                    ),
-                );
-            }
+                Some(format!(
+                    "{} ({}/debug/deps/{})",
+                    item.pkg.display_label,
+                    item.pkg.target_dir.display(),
+                    bin_name
+                ))
+            } else {
+                None
+            };
             match invoke_jit_runner(
                 &jit_bin,
                 &session,
@@ -3350,6 +3359,7 @@ fn try_run_jit_crate(args: &[String], subcommand: usize, no_store: bool, forced:
                 &parsed,
                 &item.pkg.pkg_dir,
                 item.force_run_all,
+                running_banner.as_deref(),
             ) {
                 JitExecOutcome::Exit(0) => {}
                 JitExecOutcome::Exit(code) => {

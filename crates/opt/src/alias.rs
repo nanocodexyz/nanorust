@@ -1295,17 +1295,14 @@ pub fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> b
         | InstData::TailCall {
             callee: nanorust_ir::Callee::Direct(f),
             ..
+        }
+        | InstData::Invoke {
+            callee: nanorust_ir::Callee::Direct(f),
+            ..
         } => {
             if let Some(&flag) = readonly.get(f.index()) {
                 return flag;
             }
-            let func = module.func(f);
-            func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name)
-        }
-        InstData::Invoke {
-            callee: nanorust_ir::Callee::Direct(f),
-            ..
-        } => {
             let func = module.func(f);
             func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name)
         }
@@ -1344,7 +1341,83 @@ fn local_slot_of(body: &Body, mut value: Value) -> Option<u32> {
     None
 }
 
+fn compute_local_slot_escaped(body: &Body, slot_escaped: &mut Vec<bool>) {
+    slot_escaped.clear();
+    slot_escaped.resize(body.slots.len(), false);
+    if body.slots.is_empty() {
+        return;
+    }
+    for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            let data = body.insts[inst.index()];
+            match data {
+                InstData::Load { .. } | InstData::Icmp { .. } => {}
+                InstData::Cast {
+                    op: CastOp::Bitcast,
+                    to: Type::Ptr,
+                    arg,
+                } if body.value_type(arg) == Type::Ptr => {}
+                InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub,
+                    args,
+                } => {
+                    let c0 = iconst_of(body, args[0]).is_some();
+                    let c1 = iconst_of(body, args[1]).is_some();
+                    if !c1 {
+                        if let Some(s) = local_slot_of(body, args[1]) {
+                            slot_escaped[s as usize] = true;
+                        }
+                        if (!c0 || matches!(data, InstData::Binary { op: BinaryOp::Isub, .. }))
+                            && let Some(s) = local_slot_of(body, args[0])
+                        {
+                            slot_escaped[s as usize] = true;
+                        }
+                    }
+                }
+                InstData::Store { args, .. } => {
+                    if let Some(s) = local_slot_of(body, args[0]) {
+                        slot_escaped[s as usize] = true;
+                    }
+                }
+                InstData::Memcpy { args } | InstData::Memmove { args } => {
+                    if let Some(s) = local_slot_of(body, args[2]) {
+                        slot_escaped[s as usize] = true;
+                    }
+                }
+                InstData::Memset { args } => {
+                    if let Some(s) = local_slot_of(body, args[1]) {
+                        slot_escaped[s as usize] = true;
+                    }
+                    if let Some(s) = local_slot_of(body, args[2]) {
+                        slot_escaped[s as usize] = true;
+                    }
+                }
+                _ => {
+                    body.for_each_arg(inst, |v| {
+                        if let Some(s) = local_slot_of(body, v) {
+                            slot_escaped[s as usize] = true;
+                        }
+                    });
+                    if data.is_terminator() {
+                        crate::cfg::for_each_successor(body, inst, |call| {
+                            for &v in body.block_call_args(call) {
+                                if let Some(s) = local_slot_of(body, v) {
+                                    slot_escaped[s as usize] = true;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn compute_readonly(module: &Module) -> Vec<bool> {
+    compute_readonly_with_external(module, &[])
+}
+
+pub fn compute_readonly_with_external(module: &Module, ext_readonly: &[bool]) -> Vec<bool> {
     let count = module.funcs.len();
     let mut readonly = vec![false; count];
     let mut edge_start = vec![0u32; count + 1];
@@ -1353,81 +1426,15 @@ pub fn compute_readonly(module: &Module) -> Vec<bool> {
     for (idx, func) in module.funcs.iter().enumerate() {
         edge_start[idx] = edges.len() as u32;
         let Some(body) = func.body.as_ref() else {
-            readonly[idx] = func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name);
+            readonly[idx] = ext_readonly.get(idx).copied().unwrap_or(false)
+                || (func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name));
             continue;
         };
         if body.blocks.is_empty() {
             readonly[idx] = true;
             continue;
         }
-        slot_escaped.clear();
-        slot_escaped.resize(body.slots.len(), false);
-        if !body.slots.is_empty() {
-            for &block in &body.layout {
-                for &inst in &body.blocks[block.index()].insts {
-                    let data = body.insts[inst.index()];
-                    match data {
-                        InstData::Load { .. } | InstData::Icmp { .. } => {}
-                        InstData::Cast {
-                            op: CastOp::Bitcast,
-                            to: Type::Ptr,
-                            arg,
-                        } if body.value_type(arg) == Type::Ptr => {}
-                        InstData::Binary {
-                            op: BinaryOp::Iadd | BinaryOp::Isub,
-                            args,
-                        } => {
-                            let c0 = iconst_of(body, args[0]).is_some();
-                            let c1 = iconst_of(body, args[1]).is_some();
-                            if !c1 {
-                                if let Some(s) = local_slot_of(body, args[1]) {
-                                    slot_escaped[s as usize] = true;
-                                }
-                                if (!c0 || matches!(data, InstData::Binary { op: BinaryOp::Isub, .. }))
-                                    && let Some(s) = local_slot_of(body, args[0])
-                                {
-                                    slot_escaped[s as usize] = true;
-                                }
-                            }
-                        }
-                        InstData::Store { args, .. } => {
-                            if let Some(s) = local_slot_of(body, args[0]) {
-                                slot_escaped[s as usize] = true;
-                            }
-                        }
-                        InstData::Memcpy { args } | InstData::Memmove { args } => {
-                            if let Some(s) = local_slot_of(body, args[2]) {
-                                slot_escaped[s as usize] = true;
-                            }
-                        }
-                        InstData::Memset { args } => {
-                            if let Some(s) = local_slot_of(body, args[1]) {
-                                slot_escaped[s as usize] = true;
-                            }
-                            if let Some(s) = local_slot_of(body, args[2]) {
-                                slot_escaped[s as usize] = true;
-                            }
-                        }
-                        _ => {
-                            body.for_each_arg(inst, |v| {
-                                if let Some(s) = local_slot_of(body, v) {
-                                    slot_escaped[s as usize] = true;
-                                }
-                            });
-                            if data.is_terminator() {
-                                crate::cfg::for_each_successor(body, inst, |call| {
-                                    for &v in body.block_call_args(call) {
-                                        if let Some(s) = local_slot_of(body, v) {
-                                            slot_escaped[s as usize] = true;
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        compute_local_slot_escaped(body, &mut slot_escaped);
         let mut ok = true;
         let start = edges.len();
         'blocks: for &block in &body.layout {
@@ -1514,17 +1521,24 @@ fn is_nocapture_import(name: &str) -> bool {
 }
 
 pub fn compute_nocapture(module: &Module) -> Vec<u64> {
+    compute_nocapture_with_external(module, &[])
+}
+
+pub fn compute_nocapture_with_external(module: &Module, ext_nocapture: &[u64]) -> Vec<u64> {
     let count = module.funcs.len();
     let mut nc: Vec<u64> = vec![0; count];
     let mut deps: Vec<(u32, u64, u32, u8)> = Vec::new();
     let mut derived: Vec<u64> = Vec::new();
+    let mut slot_escaped: Vec<bool> = Vec::new();
+    let mut slot_derived: Vec<u64> = Vec::new();
     for (idx, func) in module.funcs.iter().enumerate() {
         let Some(body) = &func.body else {
             let libc = func.linkage == nanorust_ir::Linkage::Import && is_nocapture_import(&func.name);
+            let ext = ext_nocapture.get(idx).copied().unwrap_or(0);
             let mut mask = 0u64;
             for (p, param) in func.sig.params.iter().enumerate() {
                 let sret = matches!(param.kind, nanorust_ir::ParamKind::Sret);
-                if p < 64 && param.ty == Type::Ptr && (libc || sret) {
+                if p < 64 && param.ty == Type::Ptr && (libc || sret || ((ext >> p) & 1) != 0) {
                     mask |= 1u64 << p;
                 }
             }
@@ -1545,6 +1559,10 @@ pub fn compute_nocapture(module: &Module) -> Vec<u64> {
         if init_mask == 0 {
             continue;
         }
+        compute_local_slot_escaped(body, &mut slot_escaped);
+        slot_derived.clear();
+        slot_derived.resize(body.slots.len(), 0);
+        let mut converged = false;
         for iter in 0..8 {
             let mut grew_inst = false;
             let mut grew_param = false;
@@ -1587,6 +1605,46 @@ pub fn compute_nocapture(module: &Module) -> Vec<u64> {
                                 }
                             }
                         }
+                        InstData::Store { args, .. } => {
+                            let m = derived[args[0].index()];
+                            if m != 0
+                                && let Some(s) = local_slot_of(body, args[1])
+                                && !slot_escaped[s as usize]
+                                && (slot_derived[s as usize] | m) != slot_derived[s as usize]
+                            {
+                                slot_derived[s as usize] |= m;
+                                grew_param = true;
+                            }
+                        }
+                        InstData::Load { addr, .. } => {
+                            if let Some(s) = local_slot_of(body, addr)
+                                && !slot_escaped[s as usize]
+                            {
+                                let m = slot_derived[s as usize];
+                                if m != 0 {
+                                    let res = body.inst_results(inst)[0];
+                                    if (derived[res.index()] | m) != derived[res.index()] {
+                                        derived[res.index()] |= m;
+                                        grew_inst = true;
+                                    }
+                                }
+                            }
+                        }
+                        InstData::Memcpy { args } | InstData::Memmove { args } => {
+                            if let Some(src_s) = local_slot_of(body, args[1])
+                                && !slot_escaped[src_s as usize]
+                            {
+                                let m = slot_derived[src_s as usize];
+                                if m != 0
+                                    && let Some(dst_s) = local_slot_of(body, args[0])
+                                    && !slot_escaped[dst_s as usize]
+                                    && (slot_derived[dst_s as usize] | m) != slot_derived[dst_s as usize]
+                                {
+                                    slot_derived[dst_s as usize] |= m;
+                                    grew_param = true;
+                                }
+                            }
+                        }
                         InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
                             crate::cfg::for_each_successor(body, inst, |call| {
                                 let target = body.block_call(call).block;
@@ -1608,15 +1666,20 @@ pub fn compute_nocapture(module: &Module) -> Vec<u64> {
                 }
             }
             if !grew_param && (iter > 0 || body.layout.len() <= 1 || !grew_inst) {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            nc[idx] = 0;
+            continue;
         }
         let mut bad = 0u64;
         for &block in &body.layout {
             for &inst in &body.blocks[block.index()].insts {
                 let data = body.insts[inst.index()];
                 match data {
-                    InstData::Load { .. } | InstData::Icmp { .. } | InstData::Jump { .. } => {}
+                    InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::Icmp { .. } | InstData::Jump { .. } => {}
                     InstData::Brif { cond, .. } => {
                         bad |= derived[cond.index()];
                     }
@@ -1624,10 +1687,30 @@ pub fn compute_nocapture(module: &Module) -> Vec<u64> {
                         bad |= derived[arg.index()];
                     }
                     InstData::Store { args, .. } => {
+                        let m = derived[args[0].index()];
+                        if m != 0 && !local_slot_of(body, args[1]).is_some_and(|s| !slot_escaped[s as usize]) {
+                            bad |= m;
+                        }
+                    }
+                    InstData::AtomicStore { args, .. } => {
                         bad |= derived[args[0].index()];
+                    }
+                    InstData::AtomicRmw { args, .. } => {
+                        bad |= derived[args[1].index()];
+                    }
+                    InstData::AtomicCas { args, .. } => {
+                        bad |= derived[args[2].index()];
                     }
                     InstData::Memcpy { args } | InstData::Memmove { args } => {
                         bad |= derived[args[2].index()];
+                        if let Some(src_s) = local_slot_of(body, args[1])
+                            && !slot_escaped[src_s as usize]
+                        {
+                            let m = slot_derived[src_s as usize];
+                            if m != 0 && !local_slot_of(body, args[0]).is_some_and(|s| !slot_escaped[s as usize]) {
+                                bad |= m;
+                            }
+                        }
                     }
                     InstData::Memset { args } => {
                         bad |= derived[args[1].index()] | derived[args[2].index()];

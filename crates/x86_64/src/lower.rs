@@ -3610,14 +3610,23 @@ impl<'a> Lower<'a> {
         self.prev_inst
     }
 
-    pub fn emit_flag(&mut self, inst: Inst, index: usize, cond: Cond) {
+    pub fn fuses_brif(&self, inst: Inst, index: usize) -> Option<Value> {
         let value = self.body.inst_results(inst)[index];
         let fuses = self.use_count(value) == 1
             && self.next_inst.is_some_and(
                 |next| matches!(self.body.insts[next.index()], InstData::Brif { cond: tested, .. } if self.body.resolve(tested) == value),
             )
             && self.sunk_adds_keep_flags();
-        if fuses {
+        fuses.then_some(value)
+    }
+
+    pub fn set_pending_flag(&mut self, value: Value, cond: Cond) {
+        self.pending_flag = Some((value, cond));
+    }
+
+    pub fn emit_flag(&mut self, inst: Inst, index: usize, cond: Cond) {
+        let value = self.body.inst_results(inst)[index];
+        if self.fuses_brif(inst, index).is_some() {
             self.pending_flag = Some((value, cond));
             return;
         }

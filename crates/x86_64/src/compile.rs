@@ -424,10 +424,61 @@ fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &
             writes.insert(preg);
         }
     }
-    for edit in &allocation.edits {
-        if let nanorust_codegen::Location::Reg(preg) = edit.to {
-            writes.insert(preg);
+    let edits = &allocation.edits;
+    let mut ei = 0usize;
+    while ei < edits.len() {
+        let inst = edits[ei].inst;
+        let mut end = ei + 1;
+        while end < edits.len() && edits[end].inst == inst {
+            end += 1;
         }
+        let slice = &edits[ei..end];
+        let is_branch = matches!(func.insts[inst as usize], MInst::Jmp { .. } | MInst::Jcc { .. });
+        let mut k = 0usize;
+        while k < slice.len() {
+            let e0 = slice[k];
+            if is_branch
+                && !e0.after
+                && e0.stage == nanorust_codegen::regalloc::EDIT_STAGE_EDGE
+                && e0.class == RegClass::Int
+                && let (nanorust_codegen::Location::Reg(a_p), nanorust_codegen::Location::Reg(tmp_p)) = (e0.from, e0.to)
+                && a_p != tmp_p
+                && let Some(j1) = ((k + 1)..slice.len()).find(|&j| !slice[j].after)
+                && let Some(j2) = ((j1 + 1)..slice.len()).find(|&j| !slice[j].after)
+                && slice[j1].stage == nanorust_codegen::regalloc::EDIT_STAGE_EDGE
+                && slice[j2].stage == nanorust_codegen::regalloc::EDIT_STAGE_EDGE
+                && slice[j1].class == RegClass::Int
+                && slice[j2].class == RegClass::Int
+                && let (nanorust_codegen::Location::Reg(b_p), nanorust_codegen::Location::Reg(a2_p)) = (slice[j1].from, slice[j1].to)
+                && let (nanorust_codegen::Location::Reg(tmp2_p), nanorust_codegen::Location::Reg(b2_p)) = (slice[j2].from, slice[j2].to)
+                && a2_p == a_p
+                && tmp2_p == tmp_p
+                && b2_p == b_p
+                && b_p != a_p
+                && b_p != tmp_p
+                && !allocation.inst_pregs(inst).contains(&tmp_p)
+                && !slice[(j2 + 1)..]
+                    .iter()
+                    .any(|e| !e.after && e.from == nanorust_codegen::Location::Reg(tmp_p))
+            {
+                writes.insert(a_p);
+                writes.insert(b_p);
+                for mid in &slice[(k + 1)..j2] {
+                    if mid.after
+                        && let nanorust_codegen::Location::Reg(preg) = mid.to
+                    {
+                        writes.insert(preg);
+                    }
+                }
+                k = j2 + 1;
+                continue;
+            }
+            if let nanorust_codegen::Location::Reg(preg) = e0.to {
+                writes.insert(preg);
+            }
+            k += 1;
+        }
+        ei = end;
     }
     for preg in env.scratch.into_iter().flatten() {
         writes.insert(preg);

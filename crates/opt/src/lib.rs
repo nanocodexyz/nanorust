@@ -36,6 +36,37 @@ impl OptProfile {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct ExternalFacts {
+    pub readonly: Vec<bool>,
+    pub nounwind: Vec<bool>,
+    pub nocapture: Vec<u64>,
+}
+
+pub fn compute_readonly(module: &Module) -> Vec<bool> {
+    alias::compute_readonly(module)
+}
+
+pub fn compute_readonly_with_external(module: &Module, ext_readonly: &[bool]) -> Vec<bool> {
+    alias::compute_readonly_with_external(module, ext_readonly)
+}
+
+pub fn compute_nounwind(module: &Module) -> Vec<bool> {
+    inline::compute_nounwind(module)
+}
+
+pub fn compute_nounwind_with_external(module: &Module, ext_nounwind: &[bool]) -> Vec<bool> {
+    inline::compute_nounwind_with_external(module, ext_nounwind)
+}
+
+pub fn compute_nocapture(module: &Module) -> Vec<u64> {
+    alias::compute_nocapture(module)
+}
+
+pub fn compute_nocapture_with_external(module: &Module, ext_nocapture: &[u64]) -> Vec<u64> {
+    alias::compute_nocapture_with_external(module, ext_nocapture)
+}
+
 pub fn preopt_name_flags(name: &str) -> u8 {
     let mut flags = 0u8;
     if cfgopt::is_cold_symbol(name) {
@@ -285,6 +316,8 @@ fn early(
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
     nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
     profile: OptProfile,
 ) {
     if inline::is_stub(body) {
@@ -302,7 +335,7 @@ fn early(
     let mut dirty = cfgopt::tco(module, func, body);
     dirty |= step(module, body, Pass::Fold, observer, noalias);
     let sret = sret_param_of(module, func, body);
-    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, &[]) {
+    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, nocapture) {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
@@ -311,7 +344,7 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    let gvn_changed = step(module, body, Pass::Gvn, observer, noalias);
+    let gvn_changed = step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
     if gvn_changed {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
@@ -321,12 +354,12 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, &[]) {
+    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, nocapture) {
         dirty = true;
-        step(module, body, Pass::Gvn, observer, noalias);
+        step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
         step(module, body, Pass::Fold, observer, noalias);
     }
-    dirty |= dse::run(module, body, noalias, nounwind);
+    dirty |= dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
     dirty |= step(module, body, Pass::Dce, observer, noalias);
     if inline::simplify_invokes(body, resume, nounwind) {
         dirty = true;
@@ -479,7 +512,9 @@ fn late(
                     if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
                         break;
                     }
-                    early(module, func, body, observer, noalias, resume, nounwind, profile);
+                    early(
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, profile,
+                    );
                     step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                     changed = true;
                     cyc = has_cycle(body);
@@ -487,7 +522,16 @@ fn late(
             }
         }
         let thread_limit = if cyc { 2048 } else { 512 };
-        if !size_opt && body.blocks.len() <= thread_limit && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
+        let threaded = if body.blocks.len() <= thread_limit {
+            if size_opt {
+                cfgopt::thread_pass_for_size(body)
+            } else {
+                step_ro(module, body, Pass::Thread, observer, noalias, readonly)
+            }
+        } else {
+            false
+        };
+        if threaded {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
@@ -503,11 +547,11 @@ fn late(
                 loop_changed = true;
             }
             let mut loop_xformed = false;
+            if vecopt::run(body) {
+                changed = true;
+                loop_changed = true;
+            }
             if !size_opt {
-                if vecopt::run(body) {
-                    changed = true;
-                    loop_changed = true;
-                }
                 if vecopt::vectorize_loops(body) {
                     loop_xformed = true;
                     changed = true;
@@ -518,7 +562,9 @@ fn late(
                         if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
                             break;
                         }
-                        early(module, func, body, observer, noalias, resume, nounwind, profile);
+                        early(
+                            module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, profile,
+                        );
                         step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                         loop_xformed = true;
                         changed = true;
@@ -536,16 +582,18 @@ fn late(
                 step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
                 step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                 changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
+                if vecopt::run(body) {
+                    changed = true;
+                }
                 if !size_opt {
-                    if vecopt::run(body) {
-                        changed = true;
-                    }
                     if !loop_xformed && vecopt::vectorize_loops(body) {
                         loop_xformed = true;
                         changed = true;
                     }
                     if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-                        early(module, func, body, observer, noalias, resume, nounwind, profile);
+                        early(
+                            module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, profile,
+                        );
                         step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                         changed = true;
                     }
@@ -659,32 +707,56 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
 }
 
 pub fn optimize_threads_marked_with_profile(module: &mut Module, threads: usize, profile: OptProfile, after_inline: &mut dyn FnMut()) {
+    optimize_threads_marked_with_profile_and_facts(module, threads, profile, &ExternalFacts::default(), after_inline);
+}
+
+pub fn optimize_threads_marked_with_profile_and_facts(
+    module: &mut Module,
+    threads: usize,
+    profile: OptProfile,
+    facts: &ExternalFacts,
+    after_inline: &mut dyn FnMut(),
+) {
     assert!(threads >= 1);
     if threads == 1 {
-        return optimize_observed_with_profile(module, profile, &mut Quiet);
+        return optimize_observed_with_profile_and_facts(module, profile, facts, &mut Quiet);
     }
     resolve_all(module);
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run_parallel_with_profile(
+    let ext_readonly: &[bool] = &facts.readonly;
+    let ext_nocapture: &[u64] = &facts.nocapture;
+    inline::run_parallel_with_profile_and_facts(
         module,
         threads,
         profile,
+        &facts.nounwind,
         &|module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
             let noalias = noalias_params(module, func);
             enter(&module.func(func).name);
-            early(module, func, body, &mut Quiet, &noalias, resume, nounwind, profile);
+            early(
+                module,
+                func,
+                body,
+                &mut Quiet,
+                &noalias,
+                resume,
+                nounwind,
+                ext_readonly,
+                ext_nocapture,
+                profile,
+            );
         },
     );
     ipcp::run(module);
     inline::strip_noop_calls(module);
-    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
+    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module, &facts.nounwind);
     inline::strip_dead_locals(module);
     let (late_readonly, late_nocapture) = std::thread::scope(|scope| {
         let shared: &Module = module;
-        let nc_handle = scope.spawn(|| alias::compute_nocapture(shared));
-        let ro = alias::compute_readonly(shared);
+        let nc_handle = scope.spawn(|| alias::compute_nocapture_with_external(shared, ext_nocapture));
+        let ro = alias::compute_readonly_with_external(shared, ext_readonly);
         let nc = nc_handle.join().expect("nocapture thread");
         (ro, nc)
     });
@@ -774,7 +846,7 @@ pub fn optimize_threads_marked_with_profile(module: &mut Module, threads: usize,
         function.body = cell.into_inner();
     }
     inline::strip_noop_calls(module);
-    inline::lower_nounwind_invokes(module);
+    inline::lower_nounwind_invokes_with_external(module, &facts.nounwind);
     inline::dedup_local_funcs(module, false);
     inline::strip_dead_locals(module);
 }
@@ -784,25 +856,48 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
 }
 
 pub fn optimize_observed_with_profile(module: &mut Module, profile: OptProfile, observer: &mut dyn Observer) {
+    optimize_observed_with_profile_and_facts(module, profile, &ExternalFacts::default(), observer);
+}
+
+pub fn optimize_observed_with_profile_and_facts(
+    module: &mut Module,
+    profile: OptProfile,
+    facts: &ExternalFacts,
+    observer: &mut dyn Observer,
+) {
     resolve_all(module);
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run_with_profile(
+    let ext_readonly: &[bool] = &facts.readonly;
+    let ext_nocapture: &[u64] = &facts.nocapture;
+    inline::run_with_profile_and_facts(
         module,
         profile,
+        &facts.nounwind,
         &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
             let noalias = noalias_params(module, func);
             enter(&module.func(func).name);
-            early(module, func, body, observer, &noalias, resume, nounwind, profile);
+            early(
+                module,
+                func,
+                body,
+                observer,
+                &noalias,
+                resume,
+                nounwind,
+                ext_readonly,
+                ext_nocapture,
+                profile,
+            );
         },
     );
     ipcp::run(module);
     inline::strip_noop_calls(module);
-    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
+    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module, &facts.nounwind);
     inline::strip_dead_locals(module);
-    let late_readonly = alias::compute_readonly(module);
-    let late_nocapture = alias::compute_nocapture(module);
+    let late_readonly = alias::compute_readonly_with_external(module, ext_readonly);
+    let late_nocapture = alias::compute_nocapture_with_external(module, ext_nocapture);
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
@@ -824,7 +919,7 @@ pub fn optimize_observed_with_profile(module: &mut Module, profile: OptProfile, 
         module.funcs[index].body = Some(body);
     }
     inline::strip_noop_calls(module);
-    inline::lower_nounwind_invokes(module);
+    inline::lower_nounwind_invokes_with_external(module, &facts.nounwind);
     inline::dedup_local_funcs(module, false);
     inline::strip_dead_locals(module);
 }

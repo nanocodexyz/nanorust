@@ -182,6 +182,7 @@ dependencies = [
  "nanorust-fncache",
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-opt",
  "nanorust-sim-core",
 ]
 

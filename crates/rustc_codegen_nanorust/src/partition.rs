@@ -132,6 +132,25 @@ const NON_LTO_DEDUP_WEIGHT_MIN: usize = 512;
 
 pub type MirWeightCache<'tcx> = rustc_data_structures::fx::FxHashMap<rustc_middle::ty::InstanceKind<'tcx>, usize>;
 
+#[inline]
+fn weight_from_estimate(optimized: bool, size_estimate: usize) -> usize {
+    let base = size_estimate.max(1);
+    if optimized {
+        let superlinear = base.saturating_mul(base) / 2048;
+        base.saturating_add(superlinear).max(1)
+    } else {
+        base
+    }
+}
+
+#[inline]
+fn item_weight_with_data<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: &MonoItemData, cache: &mut MirWeightCache<'tcx>) -> usize {
+    if data.size_estimate > 0 {
+        return weight_from_estimate(tcx.sess.opts.optimize != rustc_session::config::OptLevel::No, data.size_estimate);
+    }
+    item_weight_cached(tcx, item, cache)
+}
+
 pub fn item_weight_cached<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, cache: &mut MirWeightCache<'tcx>) -> usize {
     match item {
         MonoItem::Fn(instance) => *cache.entry(instance.def).or_insert_with(|| {
@@ -155,9 +174,14 @@ pub fn item_weight_cached<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, cache: 
 }
 
 pub fn cgu_weight_cached<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cache: &mut MirWeightCache<'tcx>) -> usize {
+    let optimized = tcx.sess.opts.optimize != rustc_session::config::OptLevel::No;
     let mut total = 0usize;
-    for &item in cgu.items().keys() {
-        total += item_weight_cached(tcx, item, cache);
+    for (&item, data) in cgu.items() {
+        total += if data.size_estimate > 0 {
+            weight_from_estimate(optimized, data.size_estimate)
+        } else {
+            item_weight_cached(tcx, item, cache)
+        };
     }
     total
 }
@@ -191,7 +215,7 @@ fn split_cgu_lpt<'tcx>(
             adjusted.visibility = Visibility::Hidden;
             adjusted.inlined = false;
         }
-        let weight = item_weight_cached(tcx, item, mir_weights);
+        let weight = item_weight_with_data(tcx, item, &data, mir_weights);
         let sym = item.symbol_name(tcx).name;
         let locality = local_def(tcx, item);
         total_weight += weight;
@@ -307,7 +331,13 @@ fn split_cgu_lpt<'tcx>(
     units
 }
 
-fn can_dedup_inlined_item<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, dedup_all: bool, mir_weights: &mut MirWeightCache<'tcx>) -> bool {
+fn can_dedup_inlined_item<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item: MonoItem<'tcx>,
+    data: Option<&MonoItemData>,
+    dedup_all: bool,
+    mir_weights: &mut MirWeightCache<'tcx>,
+) -> bool {
     let MonoItem::Fn(instance) = item else {
         return false;
     };
@@ -318,7 +348,11 @@ fn can_dedup_inlined_item<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, dedup_a
     if !matches!(inline_attr, rustc_attr_ir::InlineAttr::None | rustc_attr_ir::InlineAttr::Never) {
         return false;
     }
-    item_weight_cached(tcx, item, mir_weights) >= NON_LTO_DEDUP_WEIGHT_MIN
+    let weight = match data {
+        Some(d) => item_weight_with_data(tcx, item, d, mir_weights),
+        None => item_weight_cached(tcx, item, mir_weights),
+    };
+    weight >= NON_LTO_DEDUP_WEIGHT_MIN
 }
 
 fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>>, mir_weights: &mut MirWeightCache<'tcx>) -> bool {
@@ -346,8 +380,9 @@ fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>
     let mut dup_items: Vec<(usize, &str, MonoItem<'tcx>, Vec<usize>)> = Vec::new();
     let mut redundant_with_primary: rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>> = rustc_data_structures::fx::FxHashSet::default();
     for (item, holders) in inlined_cgus {
+        let sample = holders.first().and_then(|&idx| units[idx].items().get(&item));
         if has_non_internal.contains(&item) {
-            if can_dedup_inlined_item(tcx, item, dedup_all, mir_weights) {
+            if can_dedup_inlined_item(tcx, item, sample, dedup_all, mir_weights) {
                 redundant_with_primary.insert(item);
             }
             continue;
@@ -355,10 +390,13 @@ fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>
         if holders.len() <= 1 {
             continue;
         }
-        if !can_dedup_inlined_item(tcx, item, dedup_all, mir_weights) {
+        if !can_dedup_inlined_item(tcx, item, sample, dedup_all, mir_weights) {
             continue;
         }
-        let weight = item_weight_cached(tcx, item, mir_weights);
+        let weight = match sample {
+            Some(d) => item_weight_with_data(tcx, item, d, mir_weights),
+            None => item_weight_cached(tcx, item, mir_weights),
+        };
         let sym = item.symbol_name(tcx).name;
         dup_items.push((weight, sym, item, holders));
     }
@@ -373,9 +411,9 @@ fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>
     }
     for (idx, cgu) in units.iter().enumerate() {
         let mut load = 0usize;
-        for &item in cgu.items().keys() {
+        for (&item, data) in cgu.items() {
             if !dup_set.contains(&item) && !redundant_with_primary.contains(&item) {
-                load += item_weight_cached(tcx, item, mir_weights);
+                load += item_weight_with_data(tcx, item, data, mir_weights);
             }
         }
         cgu_loads[idx] = load;
@@ -451,8 +489,8 @@ fn balance_cold_partition<'tcx>(tcx: TyCtxt<'tcx>, partitions: MonoItemPartition
         for cgu in &base_units {
             let mut w = 0usize;
             let mut m = 0usize;
-            for &item in cgu.items().keys() {
-                let iw = item_weight_cached(tcx, item, &mut mir_weights);
+            for (&item, data) in cgu.items() {
+                let iw = item_weight_with_data(tcx, item, data, &mut mir_weights);
                 w = w.saturating_add(iw);
                 m = m.max(iw);
             }

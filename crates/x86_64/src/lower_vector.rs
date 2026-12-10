@@ -59,6 +59,21 @@ impl Lower<'_> {
     }
 
     fn blend(&mut self, mask: VReg, when_set: VReg, when_clear: VReg) -> VReg {
+        if self.has(features::SSE41) {
+            let dst = self.float();
+            self.push(MInst::Copy {
+                class: RegClass::Float,
+                dst: crate::minst::xmm_reg(0),
+                src: virt(mask),
+            });
+            self.copy(RegClass::Float, dst, when_clear);
+            self.push(MInst::Packed {
+                op: PackedOp::Pblendvb,
+                dst: virt(dst),
+                src: virt(when_set),
+            });
+            return dst;
+        }
         let set = self.packed(PackedOp::Pand, mask, when_set);
         let clear = self.packed(PackedOp::Pandn, mask, when_clear);
         self.packed(PackedOp::Por, set, clear)
@@ -164,8 +179,31 @@ impl Lower<'_> {
     }
 
     pub fn lower_vector(&mut self, inst: Inst, op: VectorOp, lanes: Lanes, args: [Value; 2]) -> Lowered<()> {
-        let a = self.get_one(args[0])?;
-        let b = self.get_one(args[1])?;
+        let commutative = matches!(
+            op,
+            VectorOp::And
+                | VectorOp::Or
+                | VectorOp::Xor
+                | VectorOp::Add
+                | VectorOp::Mul
+                | VectorOp::AvgU
+                | VectorOp::AddSatS
+                | VectorOp::AddSatU
+                | VectorOp::MulHiS
+                | VectorOp::MulHiU
+                | VectorOp::MinS
+                | VectorOp::MaxS
+                | VectorOp::MinU
+                | VectorOp::MaxU
+                | VectorOp::CmpEq
+        );
+        let (a_val, b_val) = if commutative && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1 {
+            (args[1], args[0])
+        } else {
+            (args[0], args[1])
+        };
+        let a = self.get_one(a_val)?;
+        let b = self.get_one(b_val)?;
         let result = self.vector_op(op, lanes, a, b)?;
         if !self.alias_result(inst, Vals::One(result)) {
             let dst = self.result(inst, 0).one();
@@ -503,6 +541,14 @@ impl Lower<'_> {
                 src: virt(vector),
                 imm: lane,
             }),
+            Lanes::I32x4 if lane != 0 && self.has(features::SSE41) => {
+                self.push(MInst::Pextr {
+                    width: Width::W32,
+                    dst: virt(dst),
+                    src: virt(vector),
+                    imm: lane,
+                });
+            }
             Lanes::I32x4 | Lanes::F32x4 => {
                 let shuffled = if lane == 0 { vector } else { self.pshufd(vector, lane) };
                 if lanes == Lanes::F32x4 {
@@ -514,6 +560,14 @@ impl Lower<'_> {
                         src: virt(shuffled),
                     });
                 }
+            }
+            Lanes::I64x2 if lane == 1 && self.has(features::SSE41) => {
+                self.push(MInst::Pextr {
+                    width: Width::W64,
+                    dst: virt(dst),
+                    src: virt(vector),
+                    imm: 1,
+                });
             }
             Lanes::I64x2 | Lanes::F64x2 => {
                 let source = if lane == 0 {
@@ -536,6 +590,14 @@ impl Lower<'_> {
                         src: virt(source),
                     });
                 }
+            }
+            Lanes::I8x16 if self.has(features::SSE41) => {
+                self.push(MInst::Pextr {
+                    width: Width::W8,
+                    dst: virt(dst),
+                    src: virt(vector),
+                    imm: lane,
+                });
             }
             Lanes::I8x16 => {
                 self.push(MInst::Pextrw {
@@ -569,22 +631,31 @@ impl Lower<'_> {
             {
                 let lo = self.get_one(lo_val)?;
                 let hi = self.get_one(args[1])?;
-                let tmp = self.float();
                 self.push(MInst::MovToXmm {
                     width: Width::W64,
                     dst: virt(dst),
                     src: virt(lo),
                 });
-                self.push(MInst::MovToXmm {
-                    width: Width::W64,
-                    dst: virt(tmp),
-                    src: virt(hi),
-                });
-                self.push(MInst::Packed {
-                    op: PackedOp::Punpcklqdq,
-                    dst: virt(dst),
-                    src: virt(tmp),
-                });
+                if self.has(features::SSE41) {
+                    self.push(MInst::Pinsr {
+                        width: Width::W64,
+                        dst: virt(dst),
+                        src: virt(hi),
+                        imm: 1,
+                    });
+                } else {
+                    let tmp = self.float();
+                    self.push(MInst::MovToXmm {
+                        width: Width::W64,
+                        dst: virt(tmp),
+                        src: virt(hi),
+                    });
+                    self.push(MInst::Packed {
+                        op: PackedOp::Punpcklqdq,
+                        dst: virt(dst),
+                        src: virt(tmp),
+                    });
+                }
                 return Ok(());
             }
         }
@@ -594,6 +665,16 @@ impl Lower<'_> {
             Lanes::I16x8 => {
                 self.copy(RegClass::Float, dst, vector);
                 self.push(MInst::Pinsrw {
+                    dst: virt(dst),
+                    src: virt(scalar),
+                    imm: lane,
+                });
+                return Ok(());
+            }
+            Lanes::I64x2 if self.has(features::SSE41) => {
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsr {
+                    width: Width::W64,
                     dst: virt(dst),
                     src: virt(scalar),
                     imm: lane,
@@ -646,6 +727,16 @@ impl Lower<'_> {
                         imm: 0xe4,
                     });
                 }
+                return Ok(());
+            }
+            Lanes::I32x4 if self.has(features::SSE41) => {
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsr {
+                    width: Width::W32,
+                    dst: virt(dst),
+                    src: virt(scalar),
+                    imm: lane,
+                });
                 return Ok(());
             }
             Lanes::I32x4 | Lanes::F32x4 => {
@@ -729,6 +820,16 @@ impl Lower<'_> {
                 }
                 return Ok(());
             }
+            Lanes::I8x16 if self.has(features::SSE41) => {
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsr {
+                    width: Width::W8,
+                    dst: virt(dst),
+                    src: virt(scalar),
+                    imm: lane,
+                });
+                return Ok(());
+            }
             Lanes::I8x16 => {}
         }
         let slot = self.vector_temp(vector);
@@ -767,13 +868,21 @@ impl Lower<'_> {
         let a = self.get_one(args[0])?;
         let b = self.get_one(args[1])?;
         let bytes = self.body.shuffles[mask as usize];
-        let dst = self.result(inst, 0).one();
         let result = self.shuffle_bytes(a, b, &bytes);
-        self.copy(RegClass::Float, dst, result);
+        if !self.alias_result(inst, Vals::One(result)) {
+            let dst = self.result(inst, 0).one();
+            self.copy(RegClass::Float, dst, result);
+        }
         Ok(())
     }
 
     fn shuffle_bytes(&mut self, a: VReg, b: VReg, bytes: &[u8; 16]) -> VReg {
+        if bytes.iter().enumerate().all(|(index, &select)| select == index as u8) {
+            return a;
+        }
+        if bytes.iter().enumerate().all(|(index, &select)| select == (index as u8) + 16) {
+            return b;
+        }
         let dwords: Option<[u8; 4]> = (|| {
             let mut out = [0u8; 4];
             for (index, chunk) in bytes.chunks(4).enumerate() {
@@ -785,6 +894,17 @@ impl Lower<'_> {
             Some(out)
         })();
         if let Some(dwords) = dwords {
+            match dwords {
+                [0, 1, 4, 5] => return self.packed(PackedOp::Punpcklqdq, a, b),
+                [4, 5, 0, 1] => return self.packed(PackedOp::Punpcklqdq, b, a),
+                [2, 3, 6, 7] => return self.packed(PackedOp::Punpckhqdq, a, b),
+                [6, 7, 2, 3] => return self.packed(PackedOp::Punpckhqdq, b, a),
+                [0, 4, 1, 5] => return self.packed(PackedOp::Punpckldq, a, b),
+                [4, 0, 5, 1] => return self.packed(PackedOp::Punpckldq, b, a),
+                [2, 6, 3, 7] => return self.packed(PackedOp::Punpckhdq, a, b),
+                [6, 2, 7, 3] => return self.packed(PackedOp::Punpckhdq, b, a),
+                _ => {}
+            }
             let imm = |selection: [u8; 4]| {
                 selection
                     .iter()
@@ -808,25 +928,108 @@ impl Lower<'_> {
                 return self.packed_imm(PackedImmOp::Shufps, b, a, imm(dwords));
             }
         }
-        if bytes.iter().enumerate().all(|(index, &select)| select == index as u8) {
-            return a;
+        let words: Option<[u8; 8]> = (|| {
+            let mut out = [0u8; 8];
+            for (index, chunk) in bytes.chunks(2).enumerate() {
+                if chunk[0] % 2 != 0 || chunk[1] != chunk[0] + 1 {
+                    return None;
+                }
+                out[index] = chunk[0] / 2;
+            }
+            Some(out)
+        })();
+        if let Some(words) = words {
+            match words {
+                [0, 8, 1, 9, 2, 10, 3, 11] => return self.packed(PackedOp::Punpcklwd, a, b),
+                [8, 0, 9, 1, 10, 2, 11, 3] => return self.packed(PackedOp::Punpcklwd, b, a),
+                [4, 12, 5, 13, 6, 14, 7, 15] => return self.packed(PackedOp::Punpckhwd, a, b),
+                [12, 4, 13, 5, 14, 6, 15, 7] => return self.packed(PackedOp::Punpckhwd, b, a),
+                _ => {}
+            }
+            let one_src = if words.iter().all(|&w| w < 8) {
+                Some((a, 0u8))
+            } else if words.iter().all(|&w| w >= 8) {
+                Some((b, 8u8))
+            } else {
+                None
+            };
+            if let Some((src, base)) = one_src {
+                let norm = [
+                    words[0] - base,
+                    words[1] - base,
+                    words[2] - base,
+                    words[3] - base,
+                    words[4] - base,
+                    words[5] - base,
+                    words[6] - base,
+                    words[7] - base,
+                ];
+                if norm[4] == 4 && norm[5] == 5 && norm[6] == 6 && norm[7] == 7 && norm[..4].iter().all(|&w| w < 4) {
+                    let imm = norm[0] | (norm[1] << 2) | (norm[2] << 4) | (norm[3] << 6);
+                    let dst = self.float();
+                    self.push(MInst::PackedImm {
+                        op: PackedImmOp::Pshuflw,
+                        dst: virt(dst),
+                        src: virt(src),
+                        imm,
+                    });
+                    return dst;
+                }
+                if norm[0] == 0 && norm[1] == 1 && norm[2] == 2 && norm[3] == 3 && norm[4..].iter().all(|&w| w >= 4) {
+                    let imm = (norm[4] - 4) | ((norm[5] - 4) << 2) | ((norm[6] - 4) << 4) | ((norm[7] - 4) << 6);
+                    let dst = self.float();
+                    self.push(MInst::PackedImm {
+                        op: PackedImmOp::Pshufhw,
+                        dst: virt(dst),
+                        src: virt(src),
+                        imm,
+                    });
+                    return dst;
+                }
+            }
         }
-        if bytes.iter().enumerate().all(|(index, &select)| select == (index as u8) + 16) {
-            return b;
+        if bytes == &[0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23] {
+            return self.packed(PackedOp::Punpcklbw, a, b);
+        }
+        if bytes == &[16, 0, 17, 1, 18, 2, 19, 3, 20, 4, 21, 5, 22, 6, 23, 7] {
+            return self.packed(PackedOp::Punpcklbw, b, a);
+        }
+        if bytes == &[8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31] {
+            return self.packed(PackedOp::Punpckhbw, a, b);
+        }
+        if bytes == &[24, 8, 25, 9, 26, 10, 27, 11, 28, 12, 29, 13, 30, 14, 31, 15] {
+            return self.packed(PackedOp::Punpckhbw, b, a);
         }
         if self.has(features::SSSE3) {
             let start = bytes[0];
-            if start > 0 && start < 16 && bytes.iter().enumerate().all(|(index, &select)| select == start + index as u8) {
-                return self.packed_imm(PackedImmOp::Palignr, b, a, start);
+            if start > 0 && start < 16 {
+                if bytes.iter().enumerate().all(|(index, &select)| select == start + index as u8) {
+                    return self.packed_imm(PackedImmOp::Palignr, b, a, start);
+                }
+                if bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &select)| usize::from(select) == (usize::from(start) + index) % 16)
+                {
+                    return self.packed_imm(PackedImmOp::Palignr, a, a, start);
+                }
             }
-            if start > 16
-                && start < 32
-                && bytes
+            if start > 16 && start < 32 {
+                let k = start - 16;
+                if bytes
                     .iter()
                     .enumerate()
                     .all(|(index, &select)| usize::from(select) == (usize::from(start) + index) % 32)
-            {
-                return self.packed_imm(PackedImmOp::Palignr, a, b, start - 16);
+                {
+                    return self.packed_imm(PackedImmOp::Palignr, a, b, k);
+                }
+                if bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &select)| usize::from(select) == 16 + ((usize::from(k) + index) % 16))
+                {
+                    return self.packed_imm(PackedImmOp::Palignr, b, b, k);
+                }
             }
         }
         if self.has(features::SSE41) {
@@ -860,11 +1063,16 @@ impl Lower<'_> {
                     from_b[index] = select - 16;
                 }
             }
+            if bytes.iter().all(|select| *select < 16) {
+                let mask_a = self.vector_const(u128::from_le_bytes(from_a));
+                return self.packed(PackedOp::Pshufb, a, mask_a);
+            }
+            if bytes.iter().all(|select| *select >= 16) {
+                let mask_b = self.vector_const(u128::from_le_bytes(from_b));
+                return self.packed(PackedOp::Pshufb, b, mask_b);
+            }
             let mask_a = self.vector_const(u128::from_le_bytes(from_a));
             let left = self.packed(PackedOp::Pshufb, a, mask_a);
-            if bytes.iter().all(|select| *select < 16) {
-                return left;
-            }
             let mask_b = self.vector_const(u128::from_le_bytes(from_b));
             let right = self.packed(PackedOp::Pshufb, b, mask_b);
             return self.packed(PackedOp::Por, left, right);

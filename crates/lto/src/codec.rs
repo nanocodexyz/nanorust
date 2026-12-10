@@ -231,6 +231,8 @@ impl Writer {
         self.uv32(summary.func);
         self.uv32(summary.cost);
         self.u8(summary.flags);
+        self.u8(summary.attrs);
+        self.uv(summary.nocapture_mask);
         self.uv(summary.const_param_mask);
         self.uv(summary.unused_param_mask);
         match summary.ret_info {
@@ -884,6 +886,8 @@ impl<'a> Reader<'a> {
         let func = self.uv32()?;
         let cost = self.uv32()?;
         let flags = self.u8()?;
+        let attrs = self.u8()?;
+        let nocapture_mask = self.uv()?;
         let const_param_mask = self.uv()?;
         let unused_param_mask = self.uv()?;
         let ret_info = match self.u8()? {
@@ -900,6 +904,8 @@ impl<'a> Reader<'a> {
             func,
             cost,
             flags,
+            attrs,
+            nocapture_mask,
             const_param_mask,
             unused_param_mask,
             ret_info,

@@ -42,6 +42,7 @@ pub struct FunctionCx<'m, 'tcx> {
     pub empty_cleanup: Vec<bool>,
     pub pending_unwind: Option<(UnwindAction, Span)>,
     pub const_locals: Vec<Option<&'tcx ConstOperand<'tcx>>>,
+    pub ssa_args: Vec<Option<CValue<'tcx>>>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub call_args: Vec<Value>,
     pub call_values: Vec<(CValue<'tcx>, bool)>,
@@ -84,6 +85,7 @@ const CONST_LOCAL_BYTES_MIN: u64 = 32;
 
 struct BodyScan<'a, 'tcx> {
     mir: &'tcx Body<'tcx>,
+    arg_count: usize,
     reachable: &'a [bool],
     local_used: &'a mut [bool],
     needs_addr: IndexVec<Local, bool>,
@@ -91,6 +93,7 @@ struct BodyScan<'a, 'tcx> {
     stores: IndexVec<Local, u32>,
     constants: IndexVec<Local, Option<&'tcx ConstOperand<'tcx>>>,
     disqualified: IndexVec<Local, bool>,
+    ssa_arg_disq: &'a mut [bool],
 }
 
 impl<'tcx> BodyScan<'_, 'tcx> {
@@ -351,100 +354,136 @@ fn assert_always_succeeds<'tcx>(fx: &FunctionCx<'_, 'tcx>, cond: &Operand<'tcx>,
     }
 }
 
-fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<BasicBlock>, reachable: &mut Vec<bool>) {
+fn push_block_succs<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, bb: BasicBlock, succ_data: &mut Vec<BasicBlock>) {
+    let mir = fx.mir;
+    let unwind = fx.mcx.unwind;
+    let data = &mir.basic_blocks[bb];
+    let term = data.terminator();
+    match &term.kind {
+        TerminatorKind::SwitchInt { .. } => {
+            if let Some((bits, targets)) = const_mono_switchint(fx, data) {
+                let succ = targets.target_for_value(bits);
+                if unwind || !mir.basic_blocks[succ].is_cleanup {
+                    succ_data.push(succ);
+                }
+                return;
+            }
+        }
+        TerminatorKind::Drop {
+            place,
+            target,
+            unwind: UnwindAction::Cleanup(_),
+            ..
+        } if unwind => {
+            if place_is_noop_drop(fx, *place) {
+                succ_data.push(*target);
+                return;
+            }
+        }
+        TerminatorKind::Assert {
+            cond,
+            expected,
+            msg,
+            target,
+            unwind: UnwindAction::Cleanup(_),
+            ..
+        } if unwind
+            && ((!fx.tcx.sess.overflow_checks() && msg.is_optional_overflow_check()) || assert_always_succeeds(fx, cond, *expected)) =>
+        {
+            succ_data.push(*target);
+            return;
+        }
+        _ => {}
+    }
+    let elided_unwind = if unwind {
+        match term.unwind() {
+            Some(UnwindAction::Cleanup(target)) if fx.empty_cleanup.get(target.index()).copied().unwrap_or(false) => Some(*target),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    for succ in term.successors() {
+        if !unwind && mir.basic_blocks[succ].is_cleanup {
+            continue;
+        }
+        if elided_unwind == Some(succ) && !data.is_cleanup {
+            continue;
+        }
+        if elided_unwind == Some(succ) && data.is_cleanup {
+            let is_normal_succ = match &term.kind {
+                TerminatorKind::Call { target: Some(t), .. }
+                | TerminatorKind::Drop { target: t, .. }
+                | TerminatorKind::Assert { target: t, .. } => *t == succ,
+                TerminatorKind::InlineAsm { targets, .. } => targets.contains(&succ),
+                _ => false,
+            };
+            if !is_normal_succ {
+                continue;
+            }
+        }
+        succ_data.push(succ);
+    }
+}
+
+fn compute_reachable_rpo<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    reachable: &mut Vec<bool>,
+    rpo: &mut Vec<BasicBlock>,
+    unsealed_preds: &mut Vec<u32>,
+    succ_offsets: &mut Vec<u32>,
+    succ_data: &mut Vec<BasicBlock>,
+    dfs_stack: &mut Vec<(BasicBlock, usize)>,
+) {
     let mir = fx.mir;
     let unwind = fx.mcx.unwind;
     let n = mir.basic_blocks.len();
     reachable.clear();
     reachable.resize(n, false);
-    if n == 0 {
+    rpo.clear();
+    unsealed_preds.clear();
+    unsealed_preds.resize(n, 0);
+    succ_offsets.clear();
+    succ_offsets.resize(n * 2, 0);
+    succ_data.clear();
+    if n == 0 || (mir.basic_blocks[START_BLOCK].is_cleanup && !unwind) {
         return;
     }
-    worklist.clear();
     reachable[START_BLOCK.index()] = true;
-    worklist.push(START_BLOCK);
-    while let Some(bb) = worklist.pop() {
-        let data = &mir.basic_blocks[bb];
-        let term = data.terminator();
-        match &term.kind {
-            TerminatorKind::SwitchInt { .. } => {
-                if let Some((bits, targets)) = const_mono_switchint(fx, data) {
-                    let succ = targets.target_for_value(bits);
-                    if (unwind || !mir.basic_blocks[succ].is_cleanup) && !reachable[succ.index()] {
-                        reachable[succ.index()] = true;
-                        worklist.push(succ);
-                    }
-                    continue;
-                }
-            }
-            TerminatorKind::Drop {
-                place,
-                target,
-                unwind: UnwindAction::Cleanup(_),
-                ..
-            } if unwind => {
-                if place_is_noop_drop(fx, *place) {
-                    let succ = *target;
-                    if !reachable[succ.index()] {
-                        reachable[succ.index()] = true;
-                        worklist.push(succ);
-                    }
-                    continue;
-                }
-            }
-            TerminatorKind::Assert {
-                cond,
-                expected,
-                msg,
-                target,
-                unwind: UnwindAction::Cleanup(_),
-                ..
-            } if unwind
-                && ((!fx.tcx.sess.overflow_checks() && msg.is_optional_overflow_check())
-                    || assert_always_succeeds(fx, cond, *expected)) =>
-            {
-                let succ = *target;
-                if !reachable[succ.index()] {
-                    reachable[succ.index()] = true;
-                    worklist.push(succ);
-                }
-                continue;
-            }
-            _ => {}
-        }
-        let elided_unwind = if unwind {
-            match term.unwind() {
-                Some(UnwindAction::Cleanup(target)) if fx.empty_cleanup.get(target.index()).copied().unwrap_or(false) => Some(*target),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        for succ in term.successors() {
-            if !unwind && mir.basic_blocks[succ].is_cleanup {
-                continue;
-            }
-            if elided_unwind == Some(succ) && !data.is_cleanup {
-                continue;
-            }
-            if elided_unwind == Some(succ) && data.is_cleanup {
-                let is_normal_succ = match &term.kind {
-                    TerminatorKind::Call { target: Some(t), .. }
-                    | TerminatorKind::Drop { target: t, .. }
-                    | TerminatorKind::Assert { target: t, .. } => *t == succ,
-                    TerminatorKind::InlineAsm { targets, .. } => targets.contains(&succ),
-                    _ => false,
-                };
-                if !is_normal_succ {
-                    continue;
-                }
-            }
+    let s0 = succ_data.len();
+    push_block_succs(fx, START_BLOCK, succ_data);
+    let e0 = succ_data.len();
+    succ_offsets[START_BLOCK.index() * 2] = s0 as u32;
+    succ_offsets[START_BLOCK.index() * 2 + 1] = e0 as u32;
+    for &succ in &succ_data[s0..e0] {
+        unsealed_preds[succ.index()] += 1;
+    }
+    dfs_stack.clear();
+    dfs_stack.push((START_BLOCK, s0));
+    while let Some((bb, idx)) = dfs_stack.last_mut() {
+        let end = succ_offsets[bb.index() * 2 + 1] as usize;
+        if *idx < end {
+            let succ = succ_data[*idx];
+            *idx += 1;
             if !reachable[succ.index()] {
                 reachable[succ.index()] = true;
-                worklist.push(succ);
+                let ss = succ_data.len();
+                push_block_succs(fx, succ, succ_data);
+                let se = succ_data.len();
+                succ_offsets[succ.index() * 2] = ss as u32;
+                succ_offsets[succ.index() * 2 + 1] = se as u32;
+                for &next in &succ_data[ss..se] {
+                    unsealed_preds[next.index()] += 1;
+                }
+                dfs_stack.push((succ, ss));
             }
+        } else {
+            let done_bb = *bb;
+            dfs_stack.pop();
+            rpo.push(done_bb);
         }
     }
+    rpo.reverse();
 }
 
 impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
@@ -481,7 +520,11 @@ impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
             && let StatementKind::Assign(assign) = &self.mir.basic_blocks[location.block].statements[location.statement_index].kind
             && let (_, Rvalue::Use(Operand::Constant(constant), _)) = &**assign
         {
-            self.local_used[place.local.index()] = true;
+            let idx = place.local.index();
+            self.local_used[idx] = true;
+            if idx <= self.arg_count {
+                self.ssa_arg_disq[idx] = true;
+            }
             self.stores[place.local] += 1;
             self.constants[place.local] = Some(&**constant);
             return;
@@ -496,8 +539,32 @@ impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
         self.super_operand(operand, location);
     }
 
+    fn visit_local(&mut self, local: Local, context: PlaceContext, _location: Location) {
+        let idx = local.index();
+        if idx <= self.arg_count
+            && !matches!(
+                context,
+                PlaceContext::NonMutatingUse(NonMutatingUseContext::Copy | NonMutatingUseContext::Move) | PlaceContext::NonUse(_)
+            )
+        {
+            self.ssa_arg_disq[idx] = true;
+        }
+    }
+
     fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
         self.check_local_use(place, context);
+        let idx = place.local.index();
+        if idx <= self.arg_count {
+            let allowed = place.projection.first() == Some(&PlaceElem::Deref)
+                || (place.projection.is_empty()
+                    && matches!(
+                        context,
+                        PlaceContext::NonMutatingUse(NonMutatingUseContext::Copy | NonMutatingUseContext::Move)
+                    ));
+            if !allowed {
+                self.ssa_arg_disq[idx] = true;
+            }
+        }
         let raw = matches!(
             context,
             PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) | PlaceContext::MutatingUse(_)
@@ -583,7 +650,13 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
     let mut needs_addr = std::mem::take(&mut scratch.needs_addr);
     let mut const_stores = std::mem::take(&mut scratch.const_stores);
     let mut const_disqualified = std::mem::take(&mut scratch.const_disqualified);
-    let mut worklist = std::mem::take(&mut scratch.worklist);
+    let mut ssa_arg_disq = std::mem::take(&mut scratch.ssa_arg_disq);
+    let worklist = std::mem::take(&mut scratch.worklist);
+    let mut rpo = std::mem::take(&mut scratch.rpo);
+    let mut unsealed_preds = std::mem::take(&mut scratch.unsealed_preds);
+    let mut succ_offsets = std::mem::take(&mut scratch.succ_offsets);
+    let mut succ_data = std::mem::take(&mut scratch.succ_data);
+    let mut dfs_stack = std::mem::take(&mut scratch.dfs_stack);
     let mut reachable = std::mem::take(&mut scratch.reachable);
     let mut cold = std::mem::take(&mut scratch.cold);
     let mut local_used = std::mem::take(&mut scratch.local_used);
@@ -611,6 +684,7 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         empty_cleanup: scratch.empty_cleanup,
         pending_unwind: None,
         const_locals: scratch.const_operands,
+        ssa_args: scratch.ssa_args,
         mono_tys: scratch.mono_tys,
         call_args: scratch.call_args,
         call_values: scratch.call_values,
@@ -623,8 +697,13 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         &mut needs_addr,
         &mut const_stores,
         &mut const_disqualified,
-        &mut worklist,
+        &mut ssa_arg_disq,
         &mut reachable,
+        &mut rpo,
+        &mut unsealed_preds,
+        &mut succ_offsets,
+        &mut succ_data,
+        &mut dfs_stack,
         &mut cold,
         &mut local_used,
         &mut field_checks,
@@ -642,6 +721,7 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         terminate_pads,
         empty_cleanup,
         const_locals,
+        ssa_args,
         mono_tys,
         call_args,
         call_values,
@@ -670,12 +750,19 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         const_stores,
         const_operands: const_locals,
         const_disqualified,
+        ssa_arg_disq,
+        ssa_args,
         entry_params,
         call_results,
         pads,
         terminate_pads,
         empty_cleanup,
         worklist,
+        rpo,
+        unsealed_preds,
+        succ_offsets,
+        succ_data,
+        dfs_stack,
         mono_tys,
         call_args,
         call_values,
@@ -809,8 +896,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         needs_addr_buf: &mut Vec<bool>,
         const_stores_buf: &mut Vec<u32>,
         const_disqualified_buf: &mut Vec<bool>,
-        worklist: &mut Vec<BasicBlock>,
+        ssa_arg_disq: &mut Vec<bool>,
         reachable: &mut Vec<bool>,
+        rpo: &mut Vec<BasicBlock>,
+        unsealed_preds: &mut Vec<u32>,
+        succ_offsets: &mut Vec<u32>,
+        succ_data: &mut Vec<BasicBlock>,
+        dfs_stack: &mut Vec<(BasicBlock, usize)>,
         cold: &mut Vec<bool>,
         local_used: &mut Vec<bool>,
         field_checks: &mut Vec<(Local, FieldIdx)>,
@@ -838,29 +930,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             }
         }
         let bb_count = mir.basic_blocks.len();
-        if bb_count <= 1 {
-            reachable.clear();
-            reachable.resize(bb_count, true);
-            if bb_count == 1 && mir.basic_blocks[START_BLOCK].is_cleanup && !self.mcx.unwind {
-                reachable[0] = false;
-            }
-        } else {
-            if self.mcx.unwind {
-                compute_empty_cleanup(self, cleanup_state, cleanup_path);
-            }
-            compute_reachable(self, worklist, reachable);
+        if bb_count > 1 && self.mcx.unwind {
+            compute_empty_cleanup(self, cleanup_state, cleanup_path);
         }
-        let mut reachable_count = 0usize;
-        for &is_reach in reachable.iter() {
-            if is_reach {
-                reachable_count += 1;
-            }
-        }
-        self.b.reserve_blocks(reachable_count + 1);
-        for bb in mir.basic_blocks.indices() {
-            if reachable[bb.index()] {
-                self.blocks[bb] = Some(self.b.create_block());
-            }
+        compute_reachable_rpo(self, reachable, rpo, unsealed_preds, succ_offsets, succ_data, dfs_stack);
+        self.b.reserve_blocks(rpo.len() + 1);
+        for &bb in rpo.iter() {
+            self.blocks[bb] = Some(self.b.create_block());
         }
         let local_count = mir.local_decls.len();
         local_used.clear();
@@ -881,8 +957,14 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         self.const_locals.resize(local_count, None);
         const_disqualified_buf.clear();
         const_disqualified_buf.resize(local_count, false);
+        ssa_arg_disq.clear();
+        ssa_arg_disq.resize(mir.arg_count + 1, false);
+        ssa_arg_disq[0] = true;
+        self.ssa_args.clear();
+        self.ssa_args.resize(mir.arg_count + 1, None);
         let mut scan = BodyScan {
             mir,
+            arg_count: mir.arg_count,
             reachable: reachable.as_slice(),
             local_used: local_used.as_mut_slice(),
             needs_addr: IndexVec::from_raw(std::mem::take(needs_addr_buf)),
@@ -890,6 +972,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             stores: IndexVec::from_raw(std::mem::take(const_stores_buf)),
             constants: IndexVec::from_raw(std::mem::take(&mut self.const_locals)),
             disqualified: IndexVec::from_raw(std::mem::take(const_disqualified_buf)),
+            ssa_arg_disq: ssa_arg_disq.as_mut_slice(),
         };
         scan.visit_body(mir);
         let BodyScan {
@@ -972,18 +1055,43 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         }
         *const_stores_buf = stores.raw;
         *const_disqualified_buf = disqualified.raw;
-        plan_stack_slots(self, &layouts, &needs_addr, local_used.as_slice(), reachable, slot_plan_scratch);
-        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used.as_slice(), &slot_plan_scratch.plan);
+        plan_stack_slots(
+            self,
+            &layouts,
+            &needs_addr,
+            local_used.as_slice(),
+            reachable,
+            rpo.as_slice(),
+            slot_plan_scratch,
+        );
+        let prelude_res = crate::abi::prelude(
+            self,
+            &layouts,
+            &needs_addr,
+            local_used.as_slice(),
+            ssa_arg_disq.as_slice(),
+            &slot_plan_scratch.plan,
+        );
         *layouts_buf = layouts.raw;
         *needs_addr_buf = needs_addr.raw;
         prelude_res?;
+        if let Some(entry_block) = self.b.current_block() {
+            self.b.seal_block(entry_block);
+        }
         let start = self.block(START_BLOCK);
+        if START_BLOCK.index() < unsealed_preds.len() {
+            unsealed_preds[START_BLOCK.index()] += 1;
+        }
         self.b.jump(start, &[]);
-        compute_cold_blocks(self.mcx, mir, reachable, cold, self.mcx.fast_debug);
-        for (bb, data) in mir.basic_blocks.iter_enumerated() {
-            if !reachable[bb.index()] {
-                continue;
+        if START_BLOCK.index() < unsealed_preds.len() {
+            unsealed_preds[START_BLOCK.index()] -= 1;
+            if unsealed_preds[START_BLOCK.index()] == 0 {
+                self.b.seal_block(start);
             }
+        }
+        compute_cold_blocks(self.mcx, mir, reachable, cold, self.mcx.fast_debug);
+        for &bb in rpo.iter() {
+            let data = &mir.basic_blocks[bb];
             let block = self.blocks[bb].expect("reachable block created");
             self.b.switch_to_block(block);
             if cold[bb.index()] {
@@ -993,6 +1101,17 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 self.lower_statement(statement)?;
             }
             self.lower_terminator(data)?;
+            let start_edge = succ_offsets[bb.index() * 2] as usize;
+            let end_edge = succ_offsets[bb.index() * 2 + 1] as usize;
+            for &succ in &succ_data[start_edge..end_edge] {
+                let rem = &mut unsealed_preds[succ.index()];
+                *rem -= 1;
+                if *rem == 0
+                    && let Some(sb) = self.blocks[succ]
+                {
+                    self.b.seal_block(sb);
+                }
+            }
         }
         let mut idx = 0;
         while idx < self.extra_trap_blocks.len() {
@@ -1089,13 +1208,34 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     }
 
     pub fn lower_place(&mut self, place: Place<'tcx>) -> R<CPlace<'tcx>> {
-        let mut current = self.local_place(place.local);
-        for elem in place.projection {
+        let (mut current, proj_slice) = if place.projection.first() == Some(&PlaceElem::Deref)
+            && let Some(val) = self.ssa_args.get(place.local.index()).copied().flatten()
+        {
+            let Some(pointee) = val.layout.ty.builtin_deref(true) else {
+                return unsupported(format!("deref of {}", val.layout.ty));
+            };
+            let pointee_layout = self.layout_of(pointee);
+            let derefed = if self.has_metadata(pointee) {
+                let (ptr, meta) = val.load_scalar_pair(self)?;
+                CPlace::for_ptr_with_meta(ptr, meta, pointee_layout)
+            } else {
+                let ptr = val.load_scalar(self)?;
+                CPlace::for_ptr(ptr, pointee_layout)
+            };
+            (derefed, &place.projection.as_slice()[1..])
+        } else {
+            (self.local_place(place.local), place.projection.as_slice())
+        };
+        for &elem in proj_slice {
             current = match elem {
                 PlaceElem::Deref => current.place_deref(self)?,
                 PlaceElem::Field(field, _) => current.place_field(self, field)?,
                 PlaceElem::Index(local) => {
-                    let index = self.local_place(local).to_cvalue(self)?.load_scalar(self)?;
+                    let index = if let Some(val) = self.ssa_args.get(local.index()).copied().flatten() {
+                        val.load_scalar(self)?
+                    } else {
+                        self.local_place(local).to_cvalue(self)?.load_scalar(self)?
+                    };
                     current.place_index(self, index)?
                 }
                 PlaceElem::ConstantIndex {
@@ -1159,6 +1299,11 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     pub fn lower_operand(&mut self, operand: &Operand<'tcx>) -> R<CValue<'tcx>> {
         match operand {
             Operand::Move(place) | Operand::Copy(place) => {
+                if place.projection.is_empty()
+                    && let Some(val) = self.ssa_args.get(place.local.index()).copied().flatten()
+                {
+                    return Ok(val);
+                }
                 let place = self.lower_place(*place)?;
                 place.to_cvalue(self)
             }
@@ -2277,6 +2422,11 @@ impl BitSet256 {
     }
 
     #[inline]
+    fn is_empty(&self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline]
     fn for_each_bit(self, mut f: impl FnMut(usize)) {
         for (w, &word) in self.0.iter().enumerate() {
             let mut mask = word;
@@ -2600,12 +2750,15 @@ fn stmt_borrow_change(stmt: &Statement<'_>, cand_of: &[u16], has_storage_live: &
     }
 }
 
-fn add_interference_edges(interfere: &mut [BitSet256], u: usize, mask: BitSet256) {
-    mask.for_each_bit(|v| {
-        if v != u {
-            interfere[u].set(v);
-            interfere[v].set(u);
-        }
+fn add_interference_edges(interfere: &mut [BitSet256], u: usize, mut mask: BitSet256) {
+    mask.clear(u);
+    let new_bits = mask.and_not(interfere[u]);
+    if new_bits.is_empty() {
+        return;
+    }
+    interfere[u].or_assign(new_bits);
+    new_bits.for_each_bit(|v| {
+        interfere[v].set(u);
     });
 }
 
@@ -2654,6 +2807,7 @@ pub struct SlotPlanScratch {
     colorable: Vec<usize>,
     root_slot: Vec<SlotKind>,
     color_idx: Vec<usize>,
+    cand_to_color: Vec<u16>,
     interfere: Vec<BitSet256>,
     order: Vec<usize>,
     color_members: Vec<BitSet256>,
@@ -2666,6 +2820,7 @@ fn plan_stack_slots<'tcx>(
     needs_addr: &IndexVec<Local, bool>,
     local_used: &[bool],
     reachable: &[bool],
+    rpo: &[BasicBlock],
     s: &mut SlotPlanScratch,
 ) {
     s.plan.locals.clear();
@@ -2802,11 +2957,10 @@ fn plan_stack_slots<'tcx>(
         s.term_reads.resize(block_count, BitSet256::default());
         s.term_call_norm.clear();
         s.term_call_norm.resize(block_count, (u16::MAX, u32::MAX, u32::MAX));
-        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+        let mut any_borrow = false;
+        for &bb in rpo {
             let bi = bb.index();
-            if !reachable[bi] {
-                continue;
-            }
+            let data = &fx.mir.basic_blocks[bb];
             let mut bgen = BitSet256::default();
             let mut bkill = BitSet256::default();
             for stmt in &data.statements {
@@ -2814,6 +2968,7 @@ fn plan_stack_slots<'tcx>(
                 if let Some(c) = gen_c {
                     bgen.set(c);
                     bkill.clear(c);
+                    any_borrow = true;
                 }
                 if let Some(c) = kill_c {
                     bgen.clear(c);
@@ -2836,6 +2991,7 @@ fn plan_stack_slots<'tcx>(
                         if c != u16::MAX {
                             bgen.set(usize::from(c));
                             bkill.clear(usize::from(c));
+                            any_borrow = true;
                         }
                     }
                 }
@@ -2852,47 +3008,49 @@ fn plan_stack_slots<'tcx>(
                 };
                 s.term_call_norm[bi] = (kill_d as u16, nb, cb);
             }
-            let mut blk_use = BitSet256::default();
-            let mut blk_kill = BitSet256::default();
-            for stmt in data.statements.iter().rev() {
-                let (reads, _, full_kill, _, _) = stmt_effects(stmt, &s.cand_of);
-                if let Some(d) = full_kill {
-                    blk_use.clear(d);
-                    blk_kill.set(d);
+            if !s.bb_uses[bi].is_empty() {
+                let mut blk_use = BitSet256::default();
+                let mut blk_kill = BitSet256::default();
+                for stmt in data.statements.iter().rev() {
+                    let (reads, _, full_kill, _, _) = stmt_effects(stmt, &s.cand_of);
+                    if let Some(d) = full_kill {
+                        blk_use.clear(d);
+                        blk_kill.set(d);
+                    }
+                    blk_use.or_assign(reads);
                 }
-                blk_use.or_assign(reads);
+                s.val_use[bi] = blk_use;
+                s.val_kill[bi] = blk_kill;
             }
-            s.val_use[bi] = blk_use;
-            s.val_kill[bi] = blk_kill;
         }
         s.borrow_in.clear();
         s.borrow_in.resize(block_count, BitSet256::default());
         s.borrow_out.clear();
         s.borrow_out.resize(block_count, BitSet256::default());
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for bi in 0..block_count {
-                if !reachable[bi] {
-                    continue;
-                }
-                let bin = s.borrow_in[bi];
-                let bgen = s.borrow_gen[bi];
-                let bkill = s.borrow_kill[bi];
-                let cur = BitSet256([
-                    (bin.0[0] & !bkill.0[0]) | bgen.0[0],
-                    (bin.0[1] & !bkill.0[1]) | bgen.0[1],
-                    (bin.0[2] & !bkill.0[2]) | bgen.0[2],
-                    (bin.0[3] & !bkill.0[3]) | bgen.0[3],
-                ]);
-                if cur != s.borrow_out[bi] {
-                    s.borrow_out[bi] = cur;
-                    let start = s.succ_offsets[bi] as usize;
-                    let end = s.succ_offsets[bi + 1] as usize;
-                    for idx in start..end {
-                        let succ = s.succ_data[idx];
-                        if s.borrow_in[succ].or_assign(cur) {
-                            changed = true;
+        if any_borrow {
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &bb in rpo {
+                    let bi = bb.index();
+                    let bin = s.borrow_in[bi];
+                    let bgen = s.borrow_gen[bi];
+                    let bkill = s.borrow_kill[bi];
+                    let cur = BitSet256([
+                        (bin.0[0] & !bkill.0[0]) | bgen.0[0],
+                        (bin.0[1] & !bkill.0[1]) | bgen.0[1],
+                        (bin.0[2] & !bkill.0[2]) | bgen.0[2],
+                        (bin.0[3] & !bkill.0[3]) | bgen.0[3],
+                    ]);
+                    if cur != s.borrow_out[bi] {
+                        s.borrow_out[bi] = cur;
+                        let start = s.succ_offsets[bi] as usize;
+                        let end = s.succ_offsets[bi + 1] as usize;
+                        for idx in start..end {
+                            let succ = s.succ_data[idx];
+                            if s.borrow_in[succ].or_assign(cur) {
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -2905,10 +3063,8 @@ fn plan_stack_slots<'tcx>(
         let mut val_changed = true;
         while val_changed {
             val_changed = false;
-            for bi in (0..block_count).rev() {
-                if !reachable[bi] {
-                    continue;
-                }
+            for &bb in rpo.iter().rev() {
+                let bi = bb.index();
                 let mut out = BitSet256::default();
                 let start = s.succ_offsets[bi] as usize;
                 let end = s.succ_offsets[bi + 1] as usize;
@@ -2940,29 +3096,35 @@ fn plan_stack_slots<'tcx>(
         }
         s.copy_interfere.clear();
         s.copy_interfere.resize(n, BitSet256::default());
-        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+        for &bb in rpo {
             let bi = bb.index();
-            if !reachable[bi] {
+            let block_has_borrow = any_borrow && (!s.borrow_in[bi].is_empty() || !s.borrow_gen[bi].is_empty());
+            if s.bb_uses[bi].is_empty() && !block_has_borrow {
                 continue;
             }
+            let data = &fx.mir.basic_blocks[bb];
             let stmt_count = data.statements.len();
-            s.borrow_before.clear();
-            s.borrow_after.clear();
-            s.borrow_before.reserve(stmt_count);
-            s.borrow_after.reserve(stmt_count);
-            let mut cur_borrow = s.borrow_in[bi];
-            for stmt in &data.statements {
-                s.borrow_before.push(cur_borrow);
-                let (gen_c, kill_c) = stmt_borrow_change(stmt, &s.cand_of, &s.has_storage_live);
-                if let Some(c) = gen_c {
-                    cur_borrow.set(c);
+            let borrow_at_term = if block_has_borrow {
+                s.borrow_before.clear();
+                s.borrow_after.clear();
+                s.borrow_before.reserve(stmt_count);
+                s.borrow_after.reserve(stmt_count);
+                let mut cur_borrow = s.borrow_in[bi];
+                for stmt in &data.statements {
+                    s.borrow_before.push(cur_borrow);
+                    let (gen_c, kill_c) = stmt_borrow_change(stmt, &s.cand_of, &s.has_storage_live);
+                    if let Some(c) = gen_c {
+                        cur_borrow.set(c);
+                    }
+                    if let Some(c) = kill_c {
+                        cur_borrow.clear(c);
+                    }
+                    s.borrow_after.push(cur_borrow);
                 }
-                if let Some(c) = kill_c {
-                    cur_borrow.clear(c);
-                }
-                s.borrow_after.push(cur_borrow);
-            }
-            let borrow_at_term = cur_borrow;
+                cur_borrow
+            } else {
+                BitSet256::default()
+            };
             let term = data.terminator();
             let te = term_effects(term, &s.cand_of);
             let out = s.val_live_out[bi];
@@ -2991,12 +3153,21 @@ fn plan_stack_slots<'tcx>(
                 let (reads, defs, full_kill, copy_pair, is_noop) = stmt_effects(stmt, &s.cand_of);
                 if !is_noop {
                     if let Some((dc, sc)) = copy_pair {
-                        let mut other_live = cur_val.union(s.borrow_after[si]);
+                        let ba = if block_has_borrow {
+                            s.borrow_after[si]
+                        } else {
+                            BitSet256::default()
+                        };
+                        let mut other_live = cur_val.union(ba);
                         other_live.clear(dc);
                         other_live.clear(sc);
                         add_interference_edges(&mut s.copy_interfere, dc, other_live);
                     } else {
-                        let all_borrow = s.borrow_before[si].union(s.borrow_after[si]);
+                        let all_borrow = if block_has_borrow {
+                            s.borrow_before[si].union(s.borrow_after[si])
+                        } else {
+                            BitSet256::default()
+                        };
                         let all_live = cur_val.union(reads).union(defs).union(all_borrow);
                         defs.for_each_bit(|d| add_interference_edges(&mut s.copy_interfere, d, all_live));
                         all_borrow.for_each_bit(|b| add_interference_edges(&mut s.copy_interfere, b, all_live));
@@ -3071,22 +3242,33 @@ fn plan_stack_slots<'tcx>(
         }
     }
     if s.colorable.len() >= 2 {
+        s.color_idx.clear();
+        s.color_idx.resize(n, usize::MAX);
+        for (idx, &root) in s.colorable.iter().enumerate() {
+            s.color_idx[root] = idx;
+        }
+        s.cand_to_color.clear();
+        s.cand_to_color.resize(n, u16::MAX);
+        for c in 0..n {
+            let ci = s.color_idx[s.cand_root[c]];
+            if ci != usize::MAX {
+                s.cand_to_color[c] = ci as u16;
+            }
+        }
         s.block_gen.clear();
         s.block_gen.resize(block_count, BitSet256::default());
         s.block_kill.clear();
         s.block_kill.resize(block_count, BitSet256::default());
-        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+        for &bb in rpo {
             let bi = bb.index();
-            if !reachable[bi] {
-                continue;
-            }
+            let data = &fx.mir.basic_blocks[bb];
             let mut bgen = BitSet256::default();
             let mut kill = BitSet256::default();
             for stmt in &data.statements {
                 match stmt.kind {
                     StatementKind::StorageLive(l) => {
                         let c = s.cand_of[l.index()];
-                        if c != u16::MAX {
+                        if c != u16::MAX && s.cand_to_color[usize::from(c)] != u16::MAX {
                             let ci = usize::from(c);
                             bgen.set(ci);
                             kill.clear(ci);
@@ -3094,7 +3276,7 @@ fn plan_stack_slots<'tcx>(
                     }
                     StatementKind::StorageDead(l) => {
                         let c = s.cand_of[l.index()];
-                        if c != u16::MAX && !always_live.get(usize::from(c)) {
+                        if c != u16::MAX && s.cand_to_color[usize::from(c)] != u16::MAX {
                             let ci = usize::from(c);
                             bgen.clear(ci);
                             kill.set(ci);
@@ -3110,22 +3292,19 @@ fn plan_stack_slots<'tcx>(
         s.live_in.resize(block_count, BitSet256::default());
         s.live_out.clear();
         s.live_out.resize(block_count, BitSet256::default());
-        s.live_in[START_BLOCK.index()] = always_live;
         let mut changed = true;
         while changed {
             changed = false;
-            for bi in 0..block_count {
-                if !reachable[bi] {
-                    continue;
-                }
+            for &bb in rpo {
+                let bi = bb.index();
                 let lin = s.live_in[bi];
                 let bgen = s.block_gen[bi];
                 let kill = s.block_kill[bi];
                 let cur = BitSet256([
-                    ((lin.0[0] | always_live.0[0]) & !kill.0[0]) | bgen.0[0],
-                    ((lin.0[1] | always_live.0[1]) & !kill.0[1]) | bgen.0[1],
-                    ((lin.0[2] | always_live.0[2]) & !kill.0[2]) | bgen.0[2],
-                    ((lin.0[3] | always_live.0[3]) & !kill.0[3]) | bgen.0[3],
+                    (lin.0[0] & !kill.0[0]) | bgen.0[0],
+                    (lin.0[1] & !kill.0[1]) | bgen.0[1],
+                    (lin.0[2] & !kill.0[2]) | bgen.0[2],
+                    (lin.0[3] & !kill.0[3]) | bgen.0[3],
                 ]);
                 if cur != s.live_out[bi] {
                     s.live_out[bi] = cur;
@@ -3140,70 +3319,78 @@ fn plan_stack_slots<'tcx>(
                 }
             }
         }
-        s.color_idx.clear();
-        s.color_idx.resize(n, usize::MAX);
-        for (idx, &root) in s.colorable.iter().enumerate() {
-            s.color_idx[root] = idx;
-        }
         let k = s.colorable.len();
         s.interfere.clear();
         s.interfere.resize(k, BitSet256::default());
-        let color_idx = &s.color_idx;
+        let cand_to_color = &s.cand_to_color;
         let cand_root = &s.cand_root;
+        let class_members_bits = &s.class_members_bits;
         let interfere = &mut s.interfere;
-        let mut add_clique = |bits: BitSet256| {
-            let mut active = BitSet256::default();
-            for (w, &word) in bits.0.iter().enumerate() {
-                let mut mask = word;
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let c = (w << 6) + bit;
-                    let ci = color_idx[cand_root[c]];
-                    if ci != usize::MAX {
-                        active.set(ci);
-                    }
-                }
-            }
-            for w in 0..4 {
-                let mut mask = active.0[w];
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let ci = (w << 6) + bit;
-                    interfere[ci].or_assign(active);
-                }
-            }
-        };
-        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+        for &bb in rpo {
             let bi = bb.index();
-            if !reachable[bi] {
-                continue;
-            }
+            let data = &fx.mir.basic_blocks[bb];
             let mut cur = s.live_in[bi];
-            cur.or_assign(always_live);
-            add_clique(cur);
+            let mut active = BitSet256::default();
+            cur.for_each_bit(|c| {
+                let ci = cand_to_color[c];
+                if ci != u16::MAX {
+                    active.set(usize::from(ci));
+                }
+            });
+            if !active.is_empty() {
+                active.for_each_bit(|ci| {
+                    interfere[ci].or_assign(active);
+                });
+            }
             for stmt in &data.statements {
                 match stmt.kind {
                     StatementKind::StorageLive(l) => {
                         let c = s.cand_of[l.index()];
                         if c != u16::MAX {
-                            cur.set(usize::from(c));
-                            add_clique(cur);
+                            let c = usize::from(c);
+                            let ci = cand_to_color[c];
+                            if ci != u16::MAX {
+                                cur.set(c);
+                                let ci = usize::from(ci);
+                                if !active.get(ci) {
+                                    active.set(ci);
+                                    interfere[ci].or_assign(active);
+                                    active.for_each_bit(|b| interfere[b].set(ci));
+                                }
+                            }
                         }
                     }
                     StatementKind::StorageDead(l) => {
                         let c = s.cand_of[l.index()];
-                        if c != u16::MAX && !always_live.get(usize::from(c)) {
-                            cur.clear(usize::from(c));
+                        if c != u16::MAX {
+                            let c = usize::from(c);
+                            let ci = cand_to_color[c];
+                            if ci != u16::MAX {
+                                cur.clear(c);
+                                if !cur.intersects(class_members_bits[cand_root[c]]) {
+                                    active.clear(usize::from(ci));
+                                }
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            let mut with_uses = cur;
-            with_uses.or_assign(s.bb_uses[bi]);
-            add_clique(with_uses);
+            let uses = s.bb_uses[bi];
+            if !uses.is_empty() {
+                let mut with_uses = active;
+                uses.for_each_bit(|c| {
+                    let ci = cand_to_color[c];
+                    if ci != u16::MAX {
+                        with_uses.set(usize::from(ci));
+                    }
+                });
+                if with_uses != active {
+                    with_uses.for_each_bit(|ci| {
+                        interfere[ci].or_assign(with_uses);
+                    });
+                }
+            }
         }
         s.order.clear();
         s.order.extend(0..k);

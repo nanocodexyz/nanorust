@@ -3,7 +3,7 @@ use crate::inst::{AluOp, ExtendFrom, Inst, Label, LogicOp, Mem, Scale, ShiftOp, 
 use crate::minst::{Amode, CallTarget, Extend, LANDING_PAD_NONE, MInst};
 use crate::regs::{Cond, Gpr, Precision, Width, Xmm};
 use nanorust_codegen::reg::PREG_COUNT;
-use nanorust_codegen::regalloc::EDIT_STAGE_OPERAND;
+use nanorust_codegen::regalloc::{EDIT_STAGE_EDGE, EDIT_STAGE_OPERAND};
 use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind, PReg, PRegSet, Reg, RegClass, is_remat_slot};
 use nanorust_object::unwind::{Cfi, X86_64_RBP};
 use nanorust_sim_core::{Canary, armed};
@@ -51,6 +51,8 @@ enum CmpFlags {
 pub struct Mirrors {
     slots: [u32; PREG_COUNT],
     held: PRegSet,
+    slots2: [u32; PREG_COUNT],
+    held2: PRegSet,
     alias: [u8; PREG_COUNT],
     aliased: PRegSet,
     zeroed: PRegSet,
@@ -66,6 +68,8 @@ pub struct Mirrors {
     flags: Option<(PReg, Width, bool)>,
     cmp_flags: Option<CmpFlags>,
     setcc_flags: Option<(PReg, Cond)>,
+    known_cond: Option<(Cond, bool)>,
+    last_jcc: Option<(Cond, u32, u32)>,
     slot_stores_len: u8,
     slot_stores: [(u32, i32, PReg, StoreKind); 4],
 }
@@ -81,6 +85,8 @@ impl Mirrors {
         Mirrors {
             slots: [MIRROR_SLOT_NONE; PREG_COUNT],
             held: PRegSet::EMPTY,
+            slots2: [MIRROR_SLOT_NONE; PREG_COUNT],
+            held2: PRegSet::EMPTY,
             alias: [MIRROR_ALIAS_NONE; PREG_COUNT],
             aliased: PRegSet::EMPTY,
             zeroed: PRegSet::EMPTY,
@@ -96,6 +102,8 @@ impl Mirrors {
             flags: None,
             cmp_flags: None,
             setcc_flags: None,
+            known_cond: None,
+            last_jcc: None,
             slot_stores_len: 0,
             slot_stores: [(0, 0, PReg::from_index(0), StoreKind::Vec128); 4],
         }
@@ -148,6 +156,10 @@ impl Mirrors {
             self.slots[preg.index()] = MIRROR_SLOT_NONE;
         }
         self.held = PRegSet::EMPTY;
+        for preg in self.held2.iter() {
+            self.slots2[preg.index()] = MIRROR_SLOT_NONE;
+        }
+        self.held2 = PRegSet::EMPTY;
         for preg in self.aliased.iter() {
             self.alias[preg.index()] = MIRROR_ALIAS_NONE;
         }
@@ -163,6 +175,8 @@ impl Mirrors {
         self.flags = None;
         self.cmp_flags = None;
         self.setcc_flags = None;
+        self.known_cond = None;
+        self.last_jcc = None;
         self.slot_stores_len = 0;
     }
 
@@ -359,8 +373,8 @@ impl Mirrors {
         None
     }
 
-    fn slot_of(&self, preg: PReg) -> u32 {
-        self.slots[preg.index()]
+    fn has_slot(&self, preg: PReg, slot: u32) -> bool {
+        slot != MIRROR_SLOT_NONE && (self.slots[preg.index()] == slot || self.slots2[preg.index()] == slot)
     }
 
     fn set(&mut self, preg: PReg, slot: u32) {
@@ -369,6 +383,23 @@ impl Mirrors {
         } else {
             self.slots[preg.index()] = slot;
             self.held.insert(preg);
+            if self.slots2[preg.index()] == slot {
+                self.slots2[preg.index()] = MIRROR_SLOT_NONE;
+                self.held2 = PRegSet(self.held2.0 & !(1u64 << preg.index()));
+            }
+        }
+    }
+
+    fn add_slot(&mut self, preg: PReg, slot: u32) {
+        if slot == MIRROR_SLOT_NONE {
+            self.forget(preg);
+        } else if self.slots[preg.index()] == slot || self.slots2[preg.index()] == slot {
+        } else if self.slots[preg.index()] == MIRROR_SLOT_NONE {
+            self.slots[preg.index()] = slot;
+            self.held.insert(preg);
+        } else {
+            self.slots2[preg.index()] = slot;
+            self.held2.insert(preg);
         }
     }
 
@@ -389,7 +420,8 @@ impl Mirrors {
     }
 
     fn record_copy(&mut self, dst: PReg, src: PReg) {
-        let slot = self.slot_of(src);
+        let slot = self.slots[src.index()];
+        let slot2 = self.slots2[src.index()];
         let was_zero = self.zeroed.contains(src);
         let was_z8 = self.zext8.contains(src);
         let was_z16 = self.zext16.contains(src);
@@ -416,6 +448,10 @@ impl Mirrors {
         if slot != MIRROR_SLOT_NONE {
             self.slots[dst.index()] = slot;
             self.held.insert(dst);
+        }
+        if slot2 != MIRROR_SLOT_NONE {
+            self.slots2[dst.index()] = slot2;
+            self.held2.insert(dst);
         }
         self.set_alias(dst, src);
         if was_zero {
@@ -461,11 +497,15 @@ impl Mirrors {
                 }
             }
         }
-        let tracked = self.held.0 | self.aliased.0 | self.zeroed.0 | self.zext8.0 | self.zext16.0 | self.zext32.0;
+        let tracked = self.held.0 | self.held2.0 | self.aliased.0 | self.zeroed.0 | self.zext8.0 | self.zext16.0 | self.zext32.0;
         if tracked & bit != 0 {
             if self.held.0 & bit != 0 {
                 self.slots[preg.index()] = MIRROR_SLOT_NONE;
                 self.held.0 &= !bit;
+            }
+            if self.held2.0 & bit != 0 {
+                self.slots2[preg.index()] = MIRROR_SLOT_NONE;
+                self.held2.0 &= !bit;
             }
             self.zeroed.0 &= !bit;
             self.zext8.0 &= !bit;
@@ -540,6 +580,13 @@ impl Mirrors {
             }
             self.held.0 &= !mask;
         }
+        let clear_held2 = self.held2.0 & mask;
+        if clear_held2 != 0 {
+            for preg in PRegSet(clear_held2).iter() {
+                self.slots2[preg.index()] = MIRROR_SLOT_NONE;
+            }
+            self.held2.0 &= !mask;
+        }
         self.zeroed.0 &= !mask;
         self.zext8.0 &= !mask;
         self.zext16.0 &= !mask;
@@ -595,12 +642,23 @@ impl Mirrors {
                 self.held = PRegSet(self.held.0 & !(1u64 << preg.index()));
             }
         }
+        for preg in self.held2.iter() {
+            if self.slots2[preg.index()] == slot {
+                self.slots2[preg.index()] = MIRROR_SLOT_NONE;
+                self.held2 = PRegSet(self.held2.0 & !(1u64 << preg.index()));
+            }
+        }
     }
 
     fn holder(&self, slot: u32, class: RegClass) -> Option<PReg> {
         self.held
             .iter()
             .find(|preg| self.slots[preg.index()] == slot && preg.class() == class)
+            .or_else(|| {
+                self.held2
+                    .iter()
+                    .find(|preg| self.slots2[preg.index()] == slot && preg.class() == class)
+            })
     }
 
     fn after_inst(&mut self, inst: &MInst, keeps_defs: bool) {
@@ -771,6 +829,7 @@ impl Mirrors {
             | MInst::PackedImm { dst: Reg::Physical(d), .. }
             | MInst::PackedShiftImm { dst: Reg::Physical(d), .. }
             | MInst::Pinsrw { dst: Reg::Physical(d), .. }
+            | MInst::Pinsr { dst: Reg::Physical(d), .. }
             | MInst::Punpcklqdq { dst: Reg::Physical(d), .. }
             | MInst::Movhlps { dst: Reg::Physical(d), .. } => {
                 self.forget(d);
@@ -828,6 +887,24 @@ impl Mirrors {
                 self.forget(d);
                 self.zext16.insert(d);
                 self.zext32.insert(d);
+            }
+            MInst::Pextr {
+                width,
+                dst: Reg::Physical(d),
+                ..
+            } => {
+                self.forget(d);
+                match width {
+                    Width::W8 => {
+                        self.zext8.insert(d);
+                        self.zext16.insert(d);
+                        self.zext32.insert(d);
+                    }
+                    Width::W32 => {
+                        self.zext32.insert(d);
+                    }
+                    _ => {}
+                }
             }
             MInst::Alu {
                 op,
@@ -1179,7 +1256,7 @@ pub struct EmitScratch {
     loop_preds_start: Vec<u32>,
     loop_preds: Vec<u32>,
     loop_state: Vec<u8>,
-    loop_stack: Vec<(u32, u8)>,
+    loop_stack: Vec<(u32, u32)>,
     loop_backedges: Vec<(u32, u32)>,
     loop_best_size: Vec<usize>,
     loop_seen: Vec<u32>,
@@ -2069,6 +2146,66 @@ fn rewrite_pure_def_gpr(inst: &mut MInst, new_dst: PReg) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn can_elide_copy_store(
+    code: &Code,
+    allocation: &Allocation,
+    inst: u32,
+    seg_end: u32,
+    copied: u32,
+    edit_cursor: usize,
+    class: RegClass,
+    src_p: PReg,
+    slot: u32,
+) -> bool {
+    if is_remat_slot(slot).is_some() || inst + 1 >= seg_end || copied != BLOCK_NONE || allocation.is_remat_dead(inst + 1) {
+        return false;
+    }
+    let next_ok = match code.func.insts[inst as usize + 1] {
+        MInst::Alu { op, .. } | MInst::AluImm { op, .. } => op != AluOp::Cmp,
+        MInst::Cmov { .. }
+        | MInst::Shift { .. }
+        | MInst::ShiftCl { .. }
+        | MInst::Unary { .. }
+        | MInst::Imul { .. }
+        | MInst::BitImm { .. }
+        | MInst::Sse { .. }
+        | MInst::Packed { .. }
+        | MInst::PackedShiftImm { .. }
+        | MInst::Pinsrw { .. }
+        | MInst::Pinsr { .. } => true,
+        _ => false,
+    };
+    if !next_ok || edit_cursor >= allocation.edits.len() || allocation.edits[edit_cursor].inst != inst + 1 {
+        return false;
+    }
+    let mut next_end = edit_cursor;
+    while next_end < allocation.edits.len() && allocation.edits[next_end].inst == inst + 1 {
+        next_end += 1;
+    }
+    let next_edits = &allocation.edits[edit_cursor..next_end];
+    let mut use_idx = None;
+    for (ni, ne) in next_edits.iter().enumerate() {
+        if ne.after {
+            continue;
+        }
+        if ne.from == Location::Slot(slot) {
+            if use_idx.is_some() || !matches!(ne.to, Location::Reg(_)) || ne.class != class {
+                return false;
+            }
+            use_idx = Some(ni);
+        } else if ne.to == Location::Slot(slot) {
+            return false;
+        } else if use_idx.is_none() && ne.to == Location::Reg(src_p) {
+            return false;
+        }
+    }
+    use_idx.is_some()
+        && next_edits
+            .iter()
+            .any(|ne| ne.after && ne.class == class && ne.to == Location::Slot(slot))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_insts(
     emitter: &mut Emitter,
     code: &Code,
@@ -2090,6 +2227,8 @@ fn emit_insts(
         allocation.edits.partition_point(|edit| edit.inst < insts.0)
     };
     let mut override_jcc: Option<Cond> = None;
+    let mut pending_copy_slot: Option<(u32, RegClass, PReg)> = None;
+    let mut elided_slot: Option<u32> = None;
     let mut tail_idx = 0usize;
     let loop_end = tail_jump.map_or(insts.1, |(split, _)| split);
     live.reset(insts.0, loop_end);
@@ -2099,9 +2238,19 @@ fn emit_insts(
         while tail_idx < tail_labels.len() && tail_labels[tail_idx].1 == inst {
             mirrors.clear();
             override_jcc = None;
+            pending_copy_slot = None;
+            elided_slot = None;
             emitter.encoder.bind(Label(tail_labels[tail_idx].2));
             tail_idx += 1;
         }
+        let pending_copy = pending_copy_slot.take();
+        let prev_elided = elided_slot.take();
+        let eff_from = |from: Location| -> Location {
+            match pending_copy {
+                Some((ps, _, pr)) if from == Location::Slot(ps) => Location::Reg(pr),
+                _ => from,
+            }
+        };
         let seg_end = if tail_idx < tail_labels.len() {
             tail_labels[tail_idx].1.min(loop_end)
         } else {
@@ -2193,6 +2342,16 @@ fn emit_insts(
                             src: Reg::Virtual(_),
                             ..
                         }
+                        | MInst::Packed {
+                            dst: Reg::Virtual(_),
+                            src: Reg::Virtual(_),
+                            ..
+                        }
+                        | MInst::PackedImm {
+                            dst: Reg::Virtual(_),
+                            src: Reg::Virtual(_),
+                            ..
+                        }
                         | MInst::Ucomi {
                             left: Reg::Virtual(_),
                             right: Reg::Virtual(_),
@@ -2207,13 +2366,23 @@ fn emit_insts(
                     }
                     if let (Location::Slot(slot), Location::Reg(reg)) = (edit.from, edit.to)
                         && is_remat_slot(slot).is_none()
+                        && !matches!(pending_copy, Some((ps, _, _)) if ps == slot)
                     {
                         let clobbered = inst_edits[idx + 1..].iter().any(|later| {
                             !later.after
                                 && (later.from == Location::Reg(reg) || later.to == Location::Reg(reg) || later.to == Location::Slot(slot))
                         });
-                        let overwritten_by_def = matches!(code.func.insts[inst as usize], MInst::ImulImm { .. } | MInst::Extend { .. })
-                            && allocation.inst_pregs(inst)[1] == reg;
+                        let overwritten_by_def = matches!(
+                            code.func.insts[inst as usize],
+                            MInst::ImulImm { .. }
+                                | MInst::Extend { .. }
+                                | MInst::PackedImm {
+                                    op: crate::packed::PackedImmOp::Pshufd
+                                        | crate::packed::PackedImmOp::Pshuflw
+                                        | crate::packed::PackedImmOp::Pshufhw,
+                                    ..
+                                }
+                        ) && allocation.inst_pregs(inst)[1] == reg;
                         let read_by_after = !overwritten_by_def && inst_edits.iter().any(|e| e.after && e.from == Location::Reg(reg));
                         if !clobbered
                             && !read_by_after
@@ -2234,7 +2403,7 @@ fn emit_insts(
             let emit_other_before = |emitter: &mut Emitter, mirrors: &mut Mirrors, skip_idx: usize| {
                 for (idx, edit) in inst_edits.iter().enumerate() {
                     if !edit.after && idx != skip_idx {
-                        emitter.edit_move(edit.class, edit.from, edit.to, mirrors);
+                        emitter.edit_move(edit.class, eff_from(edit.from), edit.to, mirrors);
                     }
                 }
             };
@@ -2667,6 +2836,65 @@ fn emit_insts(
                             folded_done = true;
                         }
                     }
+                    MInst::Packed {
+                        op,
+                        dst: Reg::Virtual(_),
+                        src: Reg::Virtual(_),
+                    } if fclass == RegClass::Float => {
+                        let pregs = allocation.inst_pregs(inst);
+                        if pregs[1] == freg && pregs[0] != freg && (!op.implicit_xmm0() || freg != crate::minst::xmm_preg(0)) {
+                            emit_other_before(emitter, mirrors, fidx);
+                            if let Some(holder) = mirrors.holder(fslot, RegClass::Float) {
+                                emitter.put(Inst::Packed {
+                                    op,
+                                    dst: preg_xmm(pregs[0]),
+                                    src: preg_xmm(holder),
+                                });
+                            } else {
+                                let src = emitter.spill_mem_mirrored(fslot, 0, mirrors);
+                                emitter.put(Inst::PackedRM {
+                                    op,
+                                    dst: preg_xmm(pregs[0]),
+                                    src,
+                                });
+                            }
+                            mirrors.forget(pregs[0]);
+                            folded_done = true;
+                        }
+                    }
+                    MInst::PackedImm {
+                        op,
+                        dst: Reg::Virtual(_),
+                        src: Reg::Virtual(_),
+                        imm,
+                    } if fclass == RegClass::Float => {
+                        let pregs = allocation.inst_pregs(inst);
+                        let is_def = matches!(
+                            op,
+                            crate::packed::PackedImmOp::Pshufd | crate::packed::PackedImmOp::Pshuflw | crate::packed::PackedImmOp::Pshufhw
+                        );
+                        if pregs[0] == freg && (is_def || pregs[1] != freg) {
+                            emit_other_before(emitter, mirrors, fidx);
+                            if let Some(holder) = mirrors.holder(fslot, RegClass::Float) {
+                                emitter.put(Inst::PackedImm {
+                                    op,
+                                    dst: preg_xmm(pregs[1]),
+                                    src: preg_xmm(holder),
+                                    imm,
+                                });
+                            } else {
+                                let src = emitter.spill_mem_mirrored(fslot, 0, mirrors);
+                                emitter.put(Inst::PackedImmRM {
+                                    op,
+                                    dst: preg_xmm(pregs[1]),
+                                    src,
+                                    imm,
+                                });
+                            }
+                            mirrors.forget(pregs[1]);
+                            folded_done = true;
+                        }
+                    }
                     MInst::Ucomi {
                         precision,
                         left: Reg::Virtual(_),
@@ -2719,6 +2947,12 @@ fn emit_insts(
                         && edit.from == Location::Reg(dst_p)
                         && let Location::Slot(slot) = edit.to
                     {
+                        if can_elide_copy_store(code, allocation, inst, seg_end, copied, edit_cursor, class, src_p, slot) {
+                            mirrors.forget_slot(slot);
+                            pending_copy_slot = Some((slot, class, src_p));
+                            inst += 1;
+                            continue;
+                        }
                         emitter.edit_move(class, Location::Reg(src_p), Location::Slot(slot), mirrors);
                         inst += 1;
                         continue;
@@ -2753,9 +2987,19 @@ fn emit_insts(
                     {
                         if is_remat_slot(s1).is_some() {
                             emitter.edit_move(class, Location::Slot(s1), Location::Slot(s2), mirrors);
+                        } else if let Some(held) = mirrors.holder(s1, class)
+                            && can_elide_copy_store(code, allocation, inst, seg_end, copied, edit_cursor, class, held, s2)
+                        {
+                            mirrors.forget_slot(s2);
+                            pending_copy_slot = Some((s2, class, held));
                         } else {
                             emitter.edit_move(class, Location::Slot(s1), Location::Reg(src_p), mirrors);
-                            emitter.edit_move(class, Location::Reg(src_p), Location::Slot(s2), mirrors);
+                            if can_elide_copy_store(code, allocation, inst, seg_end, copied, edit_cursor, class, src_p, s2) {
+                                mirrors.forget_slot(s2);
+                                pending_copy_slot = Some((s2, class, src_p));
+                            } else {
+                                emitter.edit_move(class, Location::Reg(src_p), Location::Slot(s2), mirrors);
+                            }
                         }
                         inst += 1;
                         continue;
@@ -2813,6 +3057,8 @@ fn emit_insts(
                         && be.class == RegClass::Int
                         && ae.class == RegClass::Int
                         && let (Location::Slot(slot), Location::Reg(reg)) = (be.from, be.to)
+                        && !matches!(pending_copy, Some((ps, _, _)) if ps == slot)
+                        && prev_elided != Some(slot)
                         && ae.from == Location::Reg(reg)
                         && ae.to == Location::Slot(slot)
                         && pregs[0] == reg
@@ -2851,6 +3097,8 @@ fn emit_insts(
                         && be.class == RegClass::Int
                         && ae.class == RegClass::Int
                         && let (Location::Slot(slot), Location::Reg(reg)) = (be.from, be.to)
+                        && !matches!(pending_copy, Some((ps, _, _)) if ps == slot)
+                        && prev_elided != Some(slot)
                         && ae.from == Location::Reg(reg)
                         && ae.to == Location::Slot(slot)
                         && pregs[0] == reg
@@ -2899,7 +3147,7 @@ fn emit_insts(
             if let Some(last_bi) = inst_edits.iter().rposition(|e| !e.after && e.from != e.to) {
                 let last_edit = inst_edits[last_bi];
                 if last_edit.class == RegClass::Int
-                    && let (Location::Reg(src_p), Location::Reg(dst_p)) = (last_edit.from, last_edit.to)
+                    && let (Location::Reg(src_p), Location::Reg(dst_p)) = (eff_from(last_edit.from), last_edit.to)
                     && src_p != dst_p
                     && live.flags_dead_after(inst, &code.func.insts, allocation, dst_p)
                 {
@@ -2961,11 +3209,12 @@ fn emit_insts(
             let before_limit = fused_before_lea.map_or(inst_edits.len(), |(idx, _, _, _)| idx);
             let mut ei = 0usize;
             while ei < before_limit {
-                let edit = inst_edits[ei];
+                let mut edit = inst_edits[ei];
                 ei += 1;
                 if edit.after {
                     continue;
                 }
+                edit.from = eff_from(edit.from);
                 if edit.class == RegClass::Int
                     && let (Location::Reg(a_p), Location::Reg(tmp_p)) = (edit.from, edit.to)
                     && a_p != tmp_p
@@ -2980,18 +3229,26 @@ fn emit_insts(
                     && b2_p == b_p
                     && b_p != a_p
                     && b_p != tmp_p
-                    && reg_dead_at_before_edit(
-                        &EditScan {
-                            insts: &code.func.insts,
-                            allocation,
-                            inst,
-                            end: seg_end,
-                            inst_edits,
-                            next_edit_cursor: edit_cursor,
-                        },
-                        tmp_p,
-                        j2 + 1,
-                    )
+                    && ((edit.stage == EDIT_STAGE_EDGE
+                        && inst_edits[j1].stage == EDIT_STAGE_EDGE
+                        && inst_edits[j2].stage == EDIT_STAGE_EDGE
+                        && matches!(code.func.insts[inst as usize], MInst::Jmp { .. } | MInst::Jcc { .. })
+                        && !allocation.inst_pregs(inst).contains(&tmp_p)
+                        && !inst_edits[(j2 + 1)..before_limit]
+                            .iter()
+                            .any(|e| !e.after && e.from == Location::Reg(tmp_p)))
+                        || reg_dead_at_before_edit(
+                            &EditScan {
+                                insts: &code.func.insts,
+                                allocation,
+                                inst,
+                                end: seg_end,
+                                inst_edits,
+                                next_edit_cursor: edit_cursor,
+                            },
+                            tmp_p,
+                            j2 + 1,
+                        ))
                 {
                     emitter.put(Inst::XchgRR {
                         width: Width::W64,
@@ -3197,15 +3454,31 @@ fn emit_insts(
                 }
                 *taken = code.forward[*taken as usize];
                 *not_taken = code.forward[*not_taken as usize];
-                if next_block != Some(*taken) && next_block != Some(*not_taken) {
-                    let taken_back = code.position[*taken as usize] <= cur_pos;
-                    let fall_back = code.position[*not_taken as usize] <= cur_pos;
-                    let taken_cold = code.cold[*taken as usize];
-                    let fall_cold = code.cold[*not_taken as usize];
-                    if (fall_back && !taken_back) || (taken_cold && !fall_cold) {
-                        *cond = cond.invert();
-                        std::mem::swap(taken, not_taken);
+                if !emitter.stencil
+                    && emitter.jcc_remap.is_none()
+                    && !emitter.flags_touched
+                    && let Some((kc, known)) = mirrors.known_cond
+                {
+                    if (kc == *cond && known) || (kc.invert() == *cond && !known) {
+                        let target = *taken;
+                        physical = MInst::Jmp { target };
+                    } else if (kc == *cond && !known) || (kc.invert() == *cond && known) {
+                        let target = *not_taken;
+                        physical = MInst::Jmp { target };
                     }
+                }
+                if let MInst::Jcc { cond, taken, not_taken } = &mut physical {
+                    if next_block != Some(*taken) && next_block != Some(*not_taken) {
+                        let taken_back = code.position[*taken as usize] <= cur_pos;
+                        let fall_back = code.position[*not_taken as usize] <= cur_pos;
+                        let taken_cold = code.cold[*taken as usize];
+                        let fall_cold = code.cold[*not_taken as usize];
+                        if (fall_back && !taken_back) || (taken_cold && !fall_cold) {
+                            *cond = cond.invert();
+                            std::mem::swap(taken, not_taken);
+                        }
+                    }
+                    mirrors.last_jcc = Some((*cond, *taken, *not_taken));
                 }
             }
             _ => {}
@@ -5012,6 +5285,60 @@ fn emit_insts(
                 mirrors.cmp_flags = None;
                 mirrors.setcc_flags = None;
             }
+            MInst::Alu {
+                op: op @ (AluOp::And | AluOp::Or | AluOp::Xor),
+                width: Width::W32,
+                dst: Reg::Physical(d),
+                src: Reg::Physical(s),
+            } if !keeps_defs
+                && !fused_copy_next
+                && !inst_edits.iter().any(|edit| edit.after)
+                && inst + 1 < seg_end
+                && copied == BLOCK_NONE
+                && (edit_cursor == allocation.edits.len() || allocation.edits[edit_cursor].inst != inst + 1)
+                && {
+                    let mut next_phys = code.func.insts[inst as usize + 1];
+                    next_phys.instantiate(allocation.inst_pregs(inst + 1));
+                    matches!(
+                        next_phys,
+                        MInst::Test {
+                            width: Width::W8,
+                            left: Reg::Physical(l),
+                            right: Reg::Physical(r),
+                        } if l == d && r == d
+                    ) || matches!(
+                        next_phys,
+                        MInst::AluImm {
+                            op: AluOp::Cmp,
+                            width: Width::W8,
+                            dst: Reg::Physical(l),
+                            imm: 0,
+                        } if l == d
+                    )
+                }
+                && live.gpr_dead_after(inst + 1, &code.func.insts, allocation, edit_cursor, d) =>
+            {
+                if op == AluOp::And {
+                    emitter.put(Inst::TestRR {
+                        width: Width::W8,
+                        dst: preg_gpr(d),
+                        src: preg_gpr(s),
+                    });
+                } else {
+                    emitter.put(Inst::AluRR {
+                        op,
+                        width: Width::W8,
+                        dst: preg_gpr(d),
+                        src: preg_gpr(s),
+                    });
+                    mirrors.forget(d);
+                }
+                mirrors.flags = None;
+                mirrors.cmp_flags = None;
+                mirrors.setcc_flags = None;
+                inst += 2;
+                continue;
+            }
             MInst::AluImm {
                 op: AluOp::Add | AluOp::Sub | AluOp::Or | AluOp::Xor,
                 width: Width::W64,
@@ -5321,7 +5648,8 @@ fn emit_insts(
                 })
             {
                 mirrors.forget_slot(slot);
-                mirrors.set(from_reg, slot);
+                mirrors.add_slot(from_reg, slot);
+                elided_slot = Some(slot);
                 continue;
             }
             emitter.edit_move(edit.class, edit.from, edit.to, mirrors);
@@ -5338,7 +5666,7 @@ fn emit_insts(
 const BLOCK_NONE: u32 = u32::MAX;
 const LOOP_ALIGN_BYTES: u32 = 16;
 
-fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut EmitScratch) -> bool {
+fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], tables: &[Vec<u32>], s: &mut EmitScratch) -> bool {
     let count = func.blocks.len();
     if count <= 1 {
         return false;
@@ -5353,6 +5681,10 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
             MInst::Jcc { taken, not_taken, .. }
                 if forward[not_taken as usize] as usize <= index || forward[taken as usize] as usize <= index =>
             {
+                has_backward = true;
+                break;
+            }
+            MInst::JumpTable { table, .. } if tables[table as usize].iter().any(|&t| forward[t as usize] as usize <= index) => {
                 has_backward = true;
                 break;
             }
@@ -5377,6 +5709,10 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
                 s.loop_succs[index][1] = forward[taken as usize];
                 s.loop_succ_len[index] = 2;
             }
+            MInst::JumpTable { table, .. } => {
+                s.loop_succs[index][0] = table;
+                s.loop_succ_len[index] = u8::MAX;
+            }
             _ => {}
         }
     }
@@ -5387,9 +5723,24 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
     s.loop_stack.push((0, 0));
     while let Some((b, idx)) = s.loop_stack.last_mut() {
         let bi = *b as usize;
-        if *idx < s.loop_succ_len[bi] {
-            let next = s.loop_succs[bi][*idx as usize];
+        let slen = s.loop_succ_len[bi];
+        let next_opt = if slen == u8::MAX {
+            let tbl = &tables[s.loop_succs[bi][0] as usize];
+            if (*idx as usize) < tbl.len() {
+                let target = forward[tbl[*idx as usize] as usize];
+                *idx += 1;
+                Some(target)
+            } else {
+                None
+            }
+        } else if *idx < u32::from(slen) {
+            let target = s.loop_succs[bi][*idx as usize];
             *idx += 1;
+            Some(target)
+        } else {
+            None
+        };
+        if let Some(next) = next_opt {
             match s.loop_state[next as usize] {
                 0 => {
                     s.loop_state[next as usize] = 1;
@@ -5408,8 +5759,12 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
     }
     refill(&mut s.loop_preds_start, count + 1, 0);
     for index in 0..count {
-        let len = s.loop_succ_len[index] as usize;
-        if len >= 1 {
+        let len = s.loop_succ_len[index];
+        if len == u8::MAX {
+            for &t in &tables[s.loop_succs[index][0] as usize] {
+                s.loop_preds_start[forward[t as usize] as usize + 1] += 1;
+            }
+        } else if len >= 1 {
             let a = s.loop_succs[index][0] as usize;
             s.loop_preds_start[a + 1] += 1;
             if len == 2 {
@@ -5426,8 +5781,15 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
     let edge_count = s.loop_preds_start[count] as usize;
     refill(&mut s.loop_preds, edge_count, 0);
     for index in 0..count {
-        let len = s.loop_succ_len[index] as usize;
-        if len >= 1 {
+        let len = s.loop_succ_len[index];
+        if len == u8::MAX {
+            for &t in &tables[s.loop_succs[index][0] as usize] {
+                let a = forward[t as usize] as usize;
+                let slot = &mut s.loop_preds_start[a];
+                s.loop_preds[*slot as usize] = index as u32;
+                *slot += 1;
+            }
+        } else if len >= 1 {
             let a = s.loop_succs[index][0] as usize;
             let slot = &mut s.loop_preds_start[a];
             s.loop_preds[*slot as usize] = index as u32;
@@ -5489,7 +5851,7 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
     true
 }
 
-fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pads: bool, s: &mut EmitScratch) {
+fn block_order(func: &MachFunction<MInst>, tables: &[Vec<u32>], cold_blocks: &[bool], has_landing_pads: bool, s: &mut EmitScratch) {
     let count = func.blocks.len();
     let forward = std::mem::take(&mut s.forward);
     let mut cold = std::mem::take(&mut s.cold);
@@ -5502,11 +5864,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
         }
     }
     if has_landing_pads {
-        let mut has_jump_table = false;
         for block in &func.blocks {
-            if block.insts_end > block.insts_start && matches!(func.insts[block.insts_end as usize - 1], MInst::JumpTable { .. }) {
-                has_jump_table = true;
-            }
             for inst in block.insts_start..block.insts_end {
                 if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
                     && landing_pad != LANDING_PAD_NONE
@@ -5517,7 +5875,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                 }
             }
         }
-        if !has_jump_table && count > 1 {
+        if count > 1 {
             let mut reach = std::mem::take(&mut s.placed);
             refill(&mut reach, count, false);
             let mut stack = std::mem::take(&mut s.ready_stack);
@@ -5546,6 +5904,16 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                             }
                         }
                     }
+                    MInst::JumpTable { table, .. } => {
+                        for &target in &tables[table as usize] {
+                            for t in [target, forward[target as usize]] {
+                                if !reach[t as usize] {
+                                    reach[t as usize] = true;
+                                    stack.push(t);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -5566,7 +5934,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
         }
     }
     if any_cold {
-        for _ in 0..8 {
+        loop {
             let mut changed = false;
             for index in (1..count).rev() {
                 if cold[index] {
@@ -5577,6 +5945,10 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                     MInst::Jmp { target } => cold[forward[target as usize] as usize],
                     MInst::Jcc { taken, not_taken, .. } => {
                         cold[forward[taken as usize] as usize] && cold[forward[not_taken as usize] as usize]
+                    }
+                    MInst::JumpTable { table, .. } => {
+                        let tbl = &tables[table as usize];
+                        !tbl.is_empty() && tbl.iter().all(|&t| cold[forward[t as usize] as usize])
                     }
                     _ => false,
                 };
@@ -5596,7 +5968,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
         }
     }
     cold[0] = false;
-    let has_loops = compute_machine_loops(func, &forward, s);
+    let has_loops = compute_machine_loops(func, &forward, tables, s);
     let mut loop_heads = std::mem::take(&mut s.loop_heads);
     refill(&mut loop_heads, count, false);
     if has_loops {
@@ -5629,6 +6001,42 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
     s.loop_heads = loop_heads;
     let loop_depth = &s.loop_depth;
     let loop_header = &s.loop_header;
+    let mut has_call = vec![false; count];
+    let mut reaches_loop = vec![false; count];
+    for (index, block) in func.blocks.iter().enumerate() {
+        if cold[index] {
+            continue;
+        }
+        for i in block.insts_start..block.insts_end {
+            if matches!(func.insts[i as usize], MInst::Call { .. } | MInst::TailCall { .. }) {
+                has_call[index] = true;
+                break;
+            }
+        }
+    }
+    if has_loops {
+        let mut queue = Vec::new();
+        for (index, &depth) in loop_depth.iter().enumerate() {
+            if depth > 0 && !cold[index] {
+                reaches_loop[index] = true;
+                queue.push(index as u32);
+            }
+        }
+        let mut qpos = 0usize;
+        while qpos < queue.len() {
+            let cur = queue[qpos];
+            qpos += 1;
+            let p_start = s.loop_preds_start[cur as usize] as usize;
+            let p_end = s.loop_preds_start[cur as usize + 1] as usize;
+            for p in p_start..p_end {
+                let pred = s.loop_preds[p] as usize;
+                if !cold[pred] && !reaches_loop[pred] {
+                    reaches_loop[pred] = true;
+                    queue.push(pred as u32);
+                }
+            }
+        }
+    }
     let mut rem_preds = std::mem::take(&mut s.rem_preds);
     refill(&mut rem_preds, count, 0);
     for (index, block) in func.blocks.iter().enumerate() {
@@ -5651,6 +6059,14 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                 }
                 if b != idx && b != a && (!has_loops || !s.loop_heads[b as usize] || loop_depth[idx as usize] < loop_depth[b as usize]) {
                     rem_preds[b as usize] += 1;
+                }
+            }
+            MInst::JumpTable { table, .. } => {
+                for &target in &tables[table as usize] {
+                    let t = forward[target as usize];
+                    if t != idx && (!has_loops || !s.loop_heads[t as usize] || loop_depth[idx as usize] < loop_depth[t as usize]) {
+                        rem_preds[t as usize] += 1;
+                    }
                 }
             }
             _ => {}
@@ -5701,7 +6117,15 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                     seed = 0;
                     continue;
                 }
-                seed as u32
+                if !cold_pass && rem_preds[seed] > 0 {
+                    if let Some(ready_idx) = (seed + 1..count).find(|&i| !placed[i] && !cold[i] && rem_preds[i] == 0) {
+                        ready_idx as u32
+                    } else {
+                        seed as u32
+                    }
+                } else {
+                    seed as u32
+                }
             }
         };
         loop {
@@ -5711,6 +6135,19 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                 last_header = loop_header[current as usize];
             }
             let block = func.blocks[current as usize];
+            let cur_depth = if has_loops { loop_depth[current as usize] } else { 0 };
+            let cur_hdr = if has_loops { loop_header[current as usize] } else { u32::MAX };
+            let has_unplaced_in_loop = |hdr: u32, placed: &[bool], cold: &[bool], s: &EmitScratch| -> bool {
+                if hdr == u32::MAX {
+                    return false;
+                }
+                let h = hdr as usize;
+                let h_end = s.hdr_blocks_start[h + 1] as usize;
+                (s.hdr_cursor[h] as usize..h_end).any(|i| {
+                    let c = s.hdr_blocks[i] as usize;
+                    !placed[c] && !cold[c]
+                })
+            };
             let next = match func.insts[block.insts_end as usize - 1] {
                 MInst::Jmp { target } => {
                     let t = forward[target as usize];
@@ -5720,11 +6157,57 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                             ready_stack.push(t);
                         }
                     }
-                    if !placed[t as usize]
+                    let leaves_open_loop = !cold_pass
+                        && has_loops
+                        && cur_depth > 0
+                        && loop_depth[t as usize] < cur_depth
+                        && has_unplaced_in_loop(cur_hdr, &placed, &cold, s);
+                    if !leaves_open_loop
+                        && !placed[t as usize]
                         && cold[t as usize] == cold_pass
                         && (cold_pass || rem_preds[t as usize] == 0 || ready_stack.is_empty() || (has_loops && s.loop_heads[t as usize]))
                     {
                         Some(t)
+                    } else if !cold_pass
+                        && placed[t as usize]
+                        && has_loops
+                        && s.loop_heads[t as usize]
+                        && loop_header[current as usize] == t
+                    {
+                        let h = t as usize;
+                        let h_end = s.hdr_blocks_start[h + 1] as usize;
+                        let more_in_loop = (s.hdr_cursor[h] as usize..h_end).any(|i| {
+                            let c = s.hdr_blocks[i] as usize;
+                            !placed[c] && !cold[c]
+                        });
+                        if more_in_loop {
+                            None
+                        } else {
+                            let hblk = func.blocks[h];
+                            match func.insts[hblk.insts_end as usize - 1] {
+                                MInst::Jcc { taken, not_taken, .. } => {
+                                    let ta = forward[not_taken as usize];
+                                    let tb = forward[taken as usize];
+                                    let cur_d = loop_depth[current as usize];
+                                    if !placed[ta as usize]
+                                        && !cold[ta as usize]
+                                        && loop_depth[ta as usize] < cur_d
+                                        && rem_preds[ta as usize] == 0
+                                    {
+                                        Some(ta)
+                                    } else if !placed[tb as usize]
+                                        && !cold[tb as usize]
+                                        && loop_depth[tb as usize] < cur_d
+                                        && rem_preds[tb as usize] == 0
+                                    {
+                                        Some(tb)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
                     } else {
                         None
                     }
@@ -5748,25 +6231,40 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                             loop_depth[a as usize],
                             loop_header[a as usize] == cur_hdr,
                             !cold_pass && rem_preds[a as usize] == 0,
+                            !cold_pass && reaches_loop[a as usize],
+                            !cold_pass && !has_call[a as usize],
                         );
                         let score_b = (
                             loop_depth[b as usize],
                             loop_header[b as usize] == cur_hdr,
                             !cold_pass && rem_preds[b as usize] == 0,
+                            !cold_pass && reaches_loop[b as usize],
+                            !cold_pass && !has_call[b as usize],
                         );
                         if score_b > score_a { (b, a) } else { (a, b) }
-                    } else if !cold_pass && a_ok && b_ok && rem_preds[a as usize] > 0 && rem_preds[b as usize] == 0 {
-                        (b, a)
+                    } else if !cold_pass && a_ok && b_ok {
+                        let score_a = (rem_preds[a as usize] == 0, !has_call[a as usize]);
+                        let score_b = (rem_preds[b as usize] == 0, !has_call[b as usize]);
+                        if score_b > score_a { (b, a) } else { (a, b) }
                     } else {
                         (a, b)
                     };
-                    let chosen_next = if !placed[first as usize] && cold[first as usize] == cold_pass {
+                    let mut chosen_next = if !placed[first as usize] && cold[first as usize] == cold_pass {
                         Some(first)
                     } else if !placed[second as usize] && cold[second as usize] == cold_pass {
                         Some(second)
                     } else {
                         None
                     };
+                    if !cold_pass
+                        && has_loops
+                        && cur_depth > 0
+                        && let Some(cand) = chosen_next
+                        && loop_depth[cand as usize] < cur_depth
+                        && has_unplaced_in_loop(cur_hdr, &placed, &cold, s)
+                    {
+                        chosen_next = None;
+                    }
                     if !cold_pass {
                         for other in [a, b] {
                             if Some(other) != chosen_next
@@ -5779,6 +6277,20 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                         }
                     }
                     chosen_next
+                }
+                MInst::JumpTable { table, .. } => {
+                    if !cold_pass {
+                        for &target in &tables[table as usize] {
+                            let t = forward[target as usize];
+                            if t != current && rem_preds[t as usize] > 0 {
+                                rem_preds[t as usize] -= 1;
+                                if rem_preds[t as usize] == 0 && !placed[t as usize] && !cold[t as usize] {
+                                    ready_stack.push(t);
+                                }
+                            }
+                        }
+                    }
+                    None
                 }
                 _ => None,
             };
@@ -6584,6 +7096,49 @@ fn shift_rsp_mem(mem: Mem, delta: i32) -> Mem {
     }
 }
 
+fn inst_preserves_flags(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::MovRR { .. }
+            | Inst::MovRI { .. }
+            | Inst::Load { .. }
+            | Inst::Store { .. }
+            | Inst::StoreI { .. }
+            | Inst::MovzxRR { .. }
+            | Inst::MovzxRM { .. }
+            | Inst::MovsxRR { .. }
+            | Inst::MovsxRM { .. }
+            | Inst::Lea { .. }
+            | Inst::CmovRR { .. }
+            | Inst::CmovRM { .. }
+            | Inst::Setcc { .. }
+            | Inst::XchgRR { .. }
+            | Inst::XchgMR { .. }
+            | Inst::Push { .. }
+            | Inst::Pop { .. }
+            | Inst::PushM { .. }
+            | Inst::PopM { .. }
+            | Inst::Bswap { .. }
+            | Inst::Nop
+            | Inst::Jmp { .. }
+            | Inst::Jcc { .. }
+            | Inst::MovapsRR { .. }
+            | Inst::MovToXmm { .. }
+            | Inst::MovFromXmm { .. }
+            | Inst::Packed { .. }
+            | Inst::PackedRM { .. }
+            | Inst::PackedImm { .. }
+            | Inst::PackedImmRM { .. }
+            | Inst::PackedShiftImm { .. }
+            | Inst::Pextrw { .. }
+            | Inst::Pinsrw { .. }
+            | Inst::Pextr { .. }
+            | Inst::Pinsr { .. }
+            | Inst::Movmsk { .. }
+            | Inst::Movhlps { .. }
+    )
+}
+
 fn inst_amode_mut(inst: &mut MInst) -> Option<&mut Amode> {
     match inst {
         MInst::Load { src, .. }
@@ -6678,6 +7233,7 @@ pub struct Emitter<'a> {
     pub epilogue_bind_at: u32,
     pub bare_ret: bool,
     pub jcc_remap: Option<(u32, Label)>,
+    pub flags_touched: bool,
 }
 
 impl Emitter<'_> {
@@ -6760,6 +7316,9 @@ impl Emitter<'_> {
     }
 
     fn put(&mut self, inst: Inst) {
+        if !inst_preserves_flags(&inst) {
+            self.flags_touched = true;
+        }
         self.encoder.emit(&inst);
     }
 
@@ -7372,7 +7931,7 @@ impl Emitter<'_> {
         }
         match (from, to) {
             (Location::Slot(slot), Location::Reg(to_reg)) => {
-                if mirrors.slot_of(to_reg) == slot {
+                if mirrors.has_slot(to_reg, slot) {
                     return;
                 }
                 let holder = mirrors.holder(slot, class);
@@ -7394,12 +7953,12 @@ impl Emitter<'_> {
                 }
             }
             (Location::Reg(from_reg), Location::Slot(slot)) => {
-                if mirrors.slot_of(from_reg) == slot {
+                if mirrors.has_slot(from_reg, slot) {
                     return;
                 }
                 self.location_move_mirrored(class, from, to, mirrors);
                 mirrors.forget_slot(slot);
-                mirrors.set(from_reg, slot);
+                mirrors.add_slot(from_reg, slot);
             }
             (Location::Reg(from_reg), Location::Reg(to_reg)) => {
                 if from_reg == to_reg
@@ -8053,6 +8612,18 @@ impl Emitter<'_> {
                 imm,
             }),
             MInst::Pinsrw { dst, src, imm } => self.put(Inst::Pinsrw {
+                dst: xmm(dst),
+                src: gpr(src),
+                imm,
+            }),
+            MInst::Pextr { width, dst, src, imm } => self.put(Inst::Pextr {
+                width,
+                dst: gpr(dst),
+                src: xmm(src),
+                imm,
+            }),
+            MInst::Pinsr { width, dst, src, imm } => self.put(Inst::Pinsr {
+                width,
                 dst: xmm(dst),
                 src: gpr(src),
                 imm,
@@ -9209,6 +9780,7 @@ pub fn emit_function(
         epilogue_bind_at: 0,
         bare_ret: false,
         jcc_remap: None,
+        flags_touched: true,
     };
     if scratch.fast && !scratch.stencil && !armed(Canary::X86LayoutFallthrough) && !armed(Canary::X86MirrorKeepsDefs) {
         scratch.elide_forwarded = false;
@@ -9362,7 +9934,7 @@ pub fn emit_function(
                 scratch,
             );
         }
-        block_order(func, &lowered.cold_blocks, lowered.has_landing_pads, scratch);
+        block_order(func, tables, &lowered.cold_blocks, lowered.has_landing_pads, scratch);
         refill(&mut scratch.position, func.blocks.len(), 0);
         for at in 0..scratch.order.len() {
             let block = scratch.order[at];
@@ -9471,6 +10043,7 @@ pub fn emit_function(
         };
         emitter.encoder.bind(Label(0));
         mirrors.clear();
+        emitter.flags_touched = false;
         emitter.jcc_remap = Some((body, prologue_label));
         let b0 = &func.blocks[0];
         emit_insts(
@@ -9489,7 +10062,21 @@ pub fn emit_function(
         emitter.encoder.bind(Label(early_ret));
         if inherit[early_ret as usize] != 0 {
             mirrors.clear();
+        } else {
+            if emitter.flags_touched {
+                mirrors.known_cond = None;
+            }
+            if let Some((jcond, jtaken, jnot)) = mirrors.last_jcc.take()
+                && jtaken != jnot
+            {
+                if early_ret == jtaken {
+                    mirrors.known_cond = Some((jcond, true));
+                } else if early_ret == jnot {
+                    mirrors.known_cond = Some((jcond, false));
+                }
+            }
         }
+        emitter.flags_touched = false;
         emitter.bare_ret = true;
         let be = &func.blocks[early_ret as usize];
         emit_insts(
@@ -9587,11 +10174,21 @@ pub fn emit_function(
                 .position(|(owner, _)| *owner == pred)
                 .expect("a single predecessor is emitted first");
             mirrors = saved[position].1;
+            if let Some((jcond, jtaken, jnot)) = mirrors.last_jcc.take()
+                && jtaken != jnot
+            {
+                if block_index as u32 == jtaken {
+                    mirrors.known_cond = Some((jcond, true));
+                } else if block_index as u32 == jnot {
+                    mirrors.known_cond = Some((jcond, false));
+                }
+            }
             heirs[pred as usize] -= 1;
             if heirs[pred as usize] == 0 {
                 saved.swap_remove(position);
             }
         }
+        emitter.flags_touched = false;
         let next_block = if layout_fallthrough {
             Some(block_index as u32 + 1).filter(|next| (*next as usize) < func.blocks.len())
         } else if elide_forwarded {
@@ -9628,6 +10225,9 @@ pub fn emit_function(
             &mut block_liveness,
         );
         if heirs[block_index] > 0 {
+            if emitter.flags_touched {
+                mirrors.known_cond = None;
+            }
             saved.push((block_index as u32, mirrors));
         }
     }

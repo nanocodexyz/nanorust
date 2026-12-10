@@ -544,21 +544,28 @@ fn quick_signature(machine: u16, kind_tag: u8, data: &[u8], relas: &[u8], lsda_d
     hasher.write_u64(relas.len() as u64);
     hasher.write_u64(lsda_data.len() as u64);
     hasher.write_u64(lsda_relas_len as u64);
-    let head = data.len().min(16);
-    hasher.write(&data[..head]);
-    if data.len() > 32 {
+    if data.len() <= 64 {
+        hasher.write(data);
+    } else {
+        hasher.write(&data[..16]);
+        let q1 = data.len() / 4;
+        hasher.write(&data[q1..q1 + 8]);
         let mid = data.len() / 2 - 8;
         hasher.write(&data[mid..mid + 16]);
-    }
-    if data.len() > 16 {
-        let tail_start = data.len() - 16;
-        hasher.write(&data[tail_start..]);
+        let q3 = (data.len() * 3) / 4 - 8;
+        hasher.write(&data[q3..q3 + 8]);
+        hasher.write(&data[data.len() - 16..]);
     }
     if relas.len() >= elf::RELA_BYTES {
         let first = elf::rela_at(relas, 0);
         hasher.write_u64(first.offset);
         hasher.write_u32(canonical_reloc_kind(machine, first.kind));
         let count = relas.len() / elf::RELA_BYTES;
+        if count > 2 {
+            let mid_r = elf::rela_at(relas, count / 2);
+            hasher.write_u64(mid_r.offset);
+            hasher.write_u32(canonical_reloc_kind(machine, mid_r.kind));
+        }
         if count > 1 {
             let last = elf::rela_at(relas, count - 1);
             hasher.write_u64(last.offset);
@@ -691,6 +698,7 @@ fn relas_compare_pair(
     rb: &[u8],
     sec_base: &[usize],
     cand_of: &[u32],
+    class_of: &[u32],
 ) -> PairCmp {
     if ra.len() != rb.len() {
         return PairCmp::NotEqual;
@@ -709,8 +717,8 @@ fn relas_compare_pair(
         if xa.offset != xb.offset || canonical_reloc_kind(ma, xa.kind) != canonical_reloc_kind(mb, xb.kind) {
             return PairCmp::NotEqual;
         }
-        let ta = reloc_target(linker, global_defs, merge, hint, obj_a, xa, sec_base, cand_of, &[]);
-        let tb = reloc_target(linker, global_defs, merge, hint, obj_b, xb, sec_base, cand_of, &[]);
+        let ta = reloc_target(linker, global_defs, merge, hint, obj_a, xa, sec_base, cand_of, class_of);
+        let tb = reloc_target(linker, global_defs, merge, hint, obj_b, xb, sec_base, cand_of, class_of);
         if ta != tb {
             return PairCmp::NotEqual;
         }
@@ -731,6 +739,7 @@ fn sections_compare_pair(
     b: Candidate,
     sec_base: &[usize],
     cand_of: &[u32],
+    class_of: &[u32],
 ) -> PairCmp {
     if a.kind_tag != b.kind_tag {
         return PairCmp::NotEqual;
@@ -759,6 +768,7 @@ fn sections_compare_pair(
             ob.relocations(b.lsda),
             sec_base,
             cand_of,
+            class_of,
         ) {
             PairCmp::NotEqual => return PairCmp::NotEqual,
             PairCmp::EqualDynamic => dynamic = true,
@@ -776,6 +786,7 @@ fn sections_compare_pair(
         ob.relocations(b.section),
         sec_base,
         cand_of,
+        class_of,
     ) {
         PairCmp::NotEqual => PairCmp::NotEqual,
         PairCmp::EqualDynamic => PairCmp::EqualDynamic,
@@ -1144,6 +1155,62 @@ struct RefineEdge {
     target: u32,
 }
 
+type ResolvedRela = (u64, u32, RelocTarget, i64);
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_relas_cached(
+    linker: &Linker,
+    global_defs: &[GlobalDef],
+    merge: &MergeTable,
+    hint: &MergeHint,
+    obj: u32,
+    table: &[u8],
+    sec_base: &[usize],
+    cand_of: &[u32],
+    class_of: &[u32],
+) -> Vec<ResolvedRela> {
+    let chunks = table.as_chunks::<{ elf::RELA_BYTES }>().0;
+    let machine = linker.objects[obj as usize].machine;
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let rela = elf::rela_at(chunk, 0);
+        let (target, addend) = reloc_target(linker, global_defs, merge, hint, obj, rela, sec_base, cand_of, class_of);
+        out.push((rela.offset, canonical_reloc_kind(machine, rela.kind), target, addend));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relas_equal_cached(
+    linker: &Linker,
+    global_defs: &[GlobalDef],
+    merge: &MergeTable,
+    hint: &MergeHint,
+    obj: u32,
+    table: &[u8],
+    cached: &[ResolvedRela],
+    sec_base: &[usize],
+    cand_of: &[u32],
+    class_of: &[u32],
+) -> bool {
+    let chunks = table.as_chunks::<{ elf::RELA_BYTES }>().0;
+    if chunks.len() != cached.len() {
+        return false;
+    }
+    let machine = linker.objects[obj as usize].machine;
+    for (chunk, &(off, kind, target, addend)) in chunks.iter().zip(cached.iter()) {
+        let rela = elf::rela_at(chunk, 0);
+        if rela.offset != off || canonical_reloc_kind(machine, rela.kind) != kind {
+            return false;
+        }
+        let (t, a) = reloc_target(linker, global_defs, merge, hint, obj, rela, sec_base, cand_of, class_of);
+        if t != target || a != addend {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_group(
     linker: &Linker,
@@ -1156,27 +1223,123 @@ fn verify_group(
     cand_of: &[u32],
     class_of: &[u32],
 ) -> Vec<Vec<u32>> {
+    if group.len() <= 2 {
+        let mut bins: Vec<Vec<u32>> = Vec::new();
+        for &idx in group {
+            let mut matched = false;
+            for bin in &mut bins {
+                if sections_equal(
+                    linker,
+                    global_defs,
+                    merge,
+                    hint,
+                    candidates[idx as usize],
+                    candidates[bin[0] as usize],
+                    sec_base,
+                    cand_of,
+                    class_of,
+                ) {
+                    bin.push(idx);
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                bins.push(vec![idx]);
+            }
+        }
+        return bins;
+    }
+    struct RepCache<'a> {
+        cand: Candidate,
+        data: &'a [u8],
+        lsda_data: &'a [u8],
+        relas: Vec<ResolvedRela>,
+        lsda_relas: Vec<ResolvedRela>,
+    }
     let mut bins: Vec<Vec<u32>> = Vec::new();
+    let mut reps: Vec<RepCache<'_>> = Vec::new();
     for &idx in group {
+        let cand = candidates[idx as usize];
+        let obj = &linker.objects[cand.object as usize];
+        let data = obj.data(cand.section);
+        let lsda_data = if cand.lsda != NONE { obj.data(cand.lsda) } else { &[] };
         let mut matched = false;
-        for bin in &mut bins {
-            if sections_equal(
+        for (bi, rep) in reps.iter().enumerate() {
+            if cand.kind_tag != rep.cand.kind_tag
+                || data != rep.data
+                || (cand.lsda != NONE) != (rep.cand.lsda != NONE)
+                || (cand.lsda != NONE && lsda_data != rep.lsda_data)
+            {
+                continue;
+            }
+            if cand.lsda != NONE
+                && !relas_equal_cached(
+                    linker,
+                    global_defs,
+                    merge,
+                    hint,
+                    cand.object,
+                    obj.relocations(cand.lsda),
+                    &rep.lsda_relas,
+                    sec_base,
+                    cand_of,
+                    class_of,
+                )
+            {
+                continue;
+            }
+            if relas_equal_cached(
                 linker,
                 global_defs,
                 merge,
                 hint,
-                candidates[idx as usize],
-                candidates[bin[0] as usize],
+                cand.object,
+                obj.relocations(cand.section),
+                &rep.relas,
                 sec_base,
                 cand_of,
                 class_of,
             ) {
-                bin.push(idx);
+                bins[bi].push(idx);
                 matched = true;
                 break;
             }
         }
         if !matched {
+            let relas = resolve_relas_cached(
+                linker,
+                global_defs,
+                merge,
+                hint,
+                cand.object,
+                obj.relocations(cand.section),
+                sec_base,
+                cand_of,
+                class_of,
+            );
+            let lsda_relas = if cand.lsda != NONE {
+                resolve_relas_cached(
+                    linker,
+                    global_defs,
+                    merge,
+                    hint,
+                    cand.object,
+                    obj.relocations(cand.lsda),
+                    sec_base,
+                    cand_of,
+                    class_of,
+                )
+            } else {
+                Vec::new()
+            };
+            reps.push(RepCache {
+                cand,
+                data,
+                lsda_data,
+                relas,
+                lsda_relas,
+            });
             bins.push(vec![idx]);
         }
     }
@@ -1612,6 +1775,12 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             }
             let cand_count = candidates.len();
             let quick_count = quick_groups.len();
+            let mut qgroup_of = vec![0u32; cand_count];
+            for gi in 0..quick_count {
+                for &ci in quick_groups.group(gi) {
+                    qgroup_of[ci as usize] = gi as u32;
+                }
+            }
             let per_quick: Vec<QuickOut> = crate::par::map(quick_count, |gi| {
                 let slice = quick_groups.group(gi);
                 if slice.len() == 2 {
@@ -1626,6 +1795,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                         candidates[b as usize],
                         &sec_base,
                         &cand_of,
+                        &qgroup_of,
                     ) {
                         PairCmp::NotEqual => QuickOut::Empty,
                         PairCmp::EqualStatic => QuickOut::StaticPair(a, b),
@@ -1653,8 +1823,17 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                             let rela = elf::rela_at(chunk, 0);
                             hasher.write_u64(rela.offset);
                             hasher.write_u32(canonical_reloc_kind(object.machine, rela.kind));
-                            let (target, addend) =
-                                reloc_target(linker, &global_defs, merge, &hint, cand.object, rela, &sec_base, &cand_of, &[]);
+                            let (target, addend) = reloc_target(
+                                linker,
+                                &global_defs,
+                                merge,
+                                &hint,
+                                cand.object,
+                                rela,
+                                &sec_base,
+                                &cand_of,
+                                &qgroup_of,
+                            );
                             if matches!(target, RelocTarget::Candidate { .. }) {
                                 has_cand_reloc = true;
                             }
@@ -1670,8 +1849,17 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                         let rela = elf::rela_at(chunk, 0);
                         hasher.write_u64(rela.offset);
                         hasher.write_u32(canonical_reloc_kind(object.machine, rela.kind));
-                        let (target, addend) =
-                            reloc_target(linker, &global_defs, merge, &hint, cand.object, rela, &sec_base, &cand_of, &[]);
+                        let (target, addend) = reloc_target(
+                            linker,
+                            &global_defs,
+                            merge,
+                            &hint,
+                            cand.object,
+                            rela,
+                            &sec_base,
+                            &cand_of,
+                            &qgroup_of,
+                        );
                         if matches!(target, RelocTarget::Candidate { .. }) {
                             has_cand_reloc = true;
                         }
@@ -1701,7 +1889,17 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                         if any_dyn {
                             refine_out.push(members);
                         } else {
-                            for bin in verify_group(linker, &global_defs, merge, &hint, &candidates, &members, &sec_base, &cand_of, &[]) {
+                            for bin in verify_group(
+                                linker,
+                                &global_defs,
+                                merge,
+                                &hint,
+                                &candidates,
+                                &members,
+                                &sec_base,
+                                &cand_of,
+                                &qgroup_of,
+                            ) {
                                 if bin.len() > 1 {
                                     static_out.push(bin);
                                 }
@@ -1784,9 +1982,6 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     let mut push_relas = |is_lsda: u8, table: &[u8]| {
                         for chunk in table.as_chunks::<{ elf::RELA_BYTES }>().0 {
                             let rela = elf::rela_at(chunk, 0);
-                            if merged_reloc(linker, &global_defs, merge, &hint, cand.object, rela).is_some() {
-                                continue;
-                            }
                             if rela.symbol == 0 {
                                 continue;
                             }
@@ -1810,16 +2005,15 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                                 }
                             };
                             if let Some((target_cid, target_offset)) = target {
-                                let mut h = FastHasher::default();
-                                h.write_u8(is_lsda);
-                                h.write_u64(rela.offset);
-                                h.write_u32(canonical_reloc_kind(object.machine, rela.kind));
-                                h.write_u64(target_offset);
-                                h.write_u64(rela.addend as u64);
-                                edges.push(RefineEdge {
-                                    tag: h.finish(),
-                                    target: target_cid,
-                                });
+                                let kind = canonical_reloc_kind(object.machine, rela.kind) as u64;
+                                let mut tag =
+                                    (is_lsda as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ rela.offset.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                                tag = (tag.rotate_left(13) ^ kind.wrapping_mul(0x94d0_49bb_1331_11eb)).wrapping_mul(0x517c_c1b7_2722_0a95);
+                                tag = (tag.rotate_left(17) ^ target_offset).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (rela.addend as u64);
+                                tag ^= tag >> 30;
+                                tag = tag.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                                tag ^= tag >> 27;
+                                edges.push(RefineEdge { tag, target: target_cid });
                             }
                         }
                     };

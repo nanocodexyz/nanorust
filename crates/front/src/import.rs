@@ -275,6 +275,29 @@ pub fn load(world: &mut World, bytes: &'static [u8], deps: Vec<&'static [u8]>) -
     world.load_records(all, Some(local_index))
 }
 
+fn local_rec_kind(code: u8) -> Option<DefKind> {
+    match code {
+        x if x == schema::DefKind::Mod as u8 => Some(DefKind::Mod),
+        x if x == schema::DefKind::Struct as u8 => Some(DefKind::Struct),
+        x if x == schema::DefKind::Union as u8 => Some(DefKind::Union),
+        x if x == schema::DefKind::Enum as u8 => Some(DefKind::Enum),
+        x if x == schema::DefKind::Variant as u8 => Some(DefKind::Variant),
+        x if x == schema::DefKind::Trait as u8 || x == schema::DefKind::TraitAlias as u8 => Some(DefKind::Trait),
+        x if x == schema::DefKind::TyAlias as u8 => Some(DefKind::TyAlias),
+        x if x == schema::DefKind::ForeignTy as u8 => Some(DefKind::Foreign),
+        x if x == schema::DefKind::AssocTy as u8 => Some(DefKind::AssocTy),
+        x if x == schema::DefKind::Fn as u8 => Some(DefKind::Fn),
+        x if x == schema::DefKind::Const as u8 => Some(DefKind::Const),
+        x if x == schema::DefKind::Static as u8 => Some(DefKind::Static),
+        x if x == schema::DefKind::AssocFn as u8 => Some(DefKind::AssocFn),
+        x if x == schema::DefKind::AssocConst as u8 => Some(DefKind::AssocConst),
+        x if x == schema::DefKind::Macro as u8 => Some(DefKind::Macro),
+        x if x == schema::DefKind::OpaqueTy as u8 => Some(DefKind::Opaque),
+        x if x == schema::DefKind::Impl as u8 => Some(DefKind::Impl),
+        _ => None,
+    }
+}
+
 pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
     let local = world.ext.local_rec.ok_or("no local record")?;
     let rec = world.ext.recs[local as usize];
@@ -284,22 +307,17 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
         rec.def_flags(d) & schema::DEF_FOREIGN == 0 && rec.def_parent(d) == NONE && rec.str(rec.u32(S::DefKrate, d as usize)) == krate
     });
     let mut matched: Vec<(u32, u32)> = Vec::new();
-    let mut children_by_parent: FastMap<(u32, String), Vec<(u32, bool)>> = FastMap::default();
+    let mut children_by_parent: FastMap<(u32, String, DefKind), Vec<u32>> = FastMap::default();
     let mut has_children: FastSet<u32> = FastSet::default();
-    let mut seen: FastMap<(u32, String, bool), u32> = FastMap::default();
     for def in 1..world.def_kind.len() as u32 {
         if world.ext.def_src.contains_key(&def) {
             continue;
         }
         let parent = world.def_parent[def as usize];
         let seg = world.name(def).to_string();
-        let value = matches!(
-            world.kind(def),
-            DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static
-        );
-        *seen.entry((parent, seg.clone(), value)).or_default() += 1;
+        let kind = world.kind(def);
         has_children.insert(parent);
-        children_by_parent.entry((parent, seg)).or_default().push((def, value));
+        children_by_parent.entry((parent, seg, kind)).or_default().push(def);
     }
     if let Some(root_rec) = rec_root {
         let mut frontier: FastMap<u32, u32> = FastMap::default();
@@ -309,7 +327,7 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
                 frontier.insert(r_def, w_def);
             }
         }
-        let mut rec_matches: FastMap<(u32, String), u32> = FastMap::default();
+        let mut rec_matches: FastMap<(u32, String, DefKind), Option<u32>> = FastMap::default();
         while !frontier.is_empty() {
             let mut next_frontier: FastMap<u32, u32> = FastMap::default();
             rec_matches.clear();
@@ -317,32 +335,43 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
                 if rec.def_flags(d) & schema::DEF_FOREIGN != 0 {
                     continue;
                 }
-                let rp = rec.def_parent(d);
+                let Some(kind) = local_rec_kind(rec.def_kind(d)) else {
+                    continue;
+                };
+                let mut rp = rec.def_parent(d);
+                if rp != NONE && rec.def_kind(rp) == schema::DefKind::ForeignMod as u8 {
+                    rp = rec.def_parent(rp);
+                }
                 let Some(&wp) = frontier.get(&rp) else {
                     continue;
                 };
                 let seg = rec.def_segment(d);
-                if children_by_parent.contains_key(&(wp, seg.to_string())) {
-                    rec_matches.insert((wp, seg.to_string()), d);
+                let key = (wp, seg.to_string(), kind);
+                if children_by_parent.contains_key(&key) {
+                    rec_matches.entry(key).and_modify(|slot| *slot = None).or_insert(Some(d));
                 }
             }
-            for ((wp, seg), found) in rec_matches.drain() {
-                if let Some(list) = children_by_parent.get(&(wp, seg.clone())) {
-                    for &(def, value) in list {
-                        if seen[&(wp, seg.clone(), value)] > 1 {
-                            stats.ambiguous += 1;
-                            continue;
-                        }
-                        let hash = rec.def_hash(found);
-                        world.ext.def_of_hash.insert(hash, def);
-                        world.ext.def_src.insert(def, (local, found));
-                        world.def_hash.insert(def, hash);
-                        matched.push((found, def));
-                        stats.defs_matched += 1;
-                        if has_children.contains(&def) {
-                            next_frontier.insert(found, def);
-                        }
-                    }
+            for (key, found_opt) in rec_matches.drain() {
+                let Some(list) = children_by_parent.get(&key) else {
+                    continue;
+                };
+                let Some(found) = found_opt else {
+                    stats.ambiguous += list.len() as u32;
+                    continue;
+                };
+                if list.len() > 1 {
+                    stats.ambiguous += list.len() as u32;
+                    continue;
+                }
+                let def = list[0];
+                let hash = rec.def_hash(found);
+                world.ext.def_of_hash.insert(hash, def);
+                world.ext.def_src.insert(def, (local, found));
+                world.def_hash.insert(def, hash);
+                matched.push((found, def));
+                stats.defs_matched += 1;
+                if has_children.contains(&def) {
+                    next_frontier.insert(found, def);
                 }
             }
             frontier = next_frontier;

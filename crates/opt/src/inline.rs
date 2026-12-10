@@ -92,7 +92,7 @@ pub fn cost(body: &Body) -> u32 {
     insts.saturating_add(slot_pen)
 }
 
-fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
+fn site_cost(callee: &Body, caller: &Body, args: &[Value], max_bonus_div: u32) -> u32 {
     let entry = callee.entry();
     let known: Vec<Option<u128>> = args.iter().map(|arg| crate::util::iconst_of(caller, *arg)).collect();
     let const_args = known.iter().filter(|k| k.is_some()).count() as u32;
@@ -202,7 +202,7 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
         .saturating_mul(slot_args)
         .saturating_add(INLINE_CONST_ARG_BONUS.saturating_mul(const_args))
         .saturating_add(INLINE_FUNC_ARG_BONUS.saturating_mul(func_args))
-        .min(total / 2);
+        .min(total / max_bonus_div.max(1));
     total.saturating_sub(bonus)
 }
 
@@ -443,6 +443,10 @@ fn body_is_nounwind(body: &Body, nounwind: &[bool]) -> bool {
 }
 
 pub fn compute_nounwind(module: &Module) -> Vec<bool> {
+    compute_nounwind_with_external(module, &[])
+}
+
+pub fn compute_nounwind_with_external(module: &Module, ext_nounwind: &[bool]) -> Vec<bool> {
     let count = module.funcs.len();
     let mut nounwind = vec![false; count];
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); count];
@@ -469,7 +473,7 @@ pub fn compute_nounwind(module: &Module) -> Vec<bool> {
                 }
             }
         } else {
-            nounwind[index] = is_known_nounwind_extern(&function.name);
+            nounwind[index] = ext_nounwind.get(index).copied().unwrap_or(false) || is_known_nounwind_extern(&function.name);
         }
     }
     for list in &mut callers {
@@ -560,11 +564,11 @@ fn module_has_invoke(module: &Module) -> bool {
     false
 }
 
-pub fn lower_nounwind_invokes(module: &mut Module) -> bool {
+pub(crate) fn lower_nounwind_invokes_with_external(module: &mut Module, ext_nounwind: &[bool]) -> bool {
     if !module_has_invoke(module) {
         return false;
     }
-    let nounwind = compute_nounwind(module);
+    let nounwind = compute_nounwind_with_external(module, ext_nounwind);
     let resume = resume_func(module);
     let mut any = false;
     for function in &mut module.funcs {
@@ -584,8 +588,8 @@ pub fn lower_nounwind_invokes(module: &mut Module) -> bool {
     any
 }
 
-pub(crate) fn lower_nounwind_invokes_keep(module: &mut Module) -> (bool, Vec<bool>) {
-    let nounwind = compute_nounwind(module);
+pub(crate) fn lower_nounwind_invokes_keep(module: &mut Module, ext_nounwind: &[bool]) -> (bool, Vec<bool>) {
+    let nounwind = compute_nounwind_with_external(module, ext_nounwind);
     if !module_has_invoke(module) {
         return (false, nounwind);
     }
@@ -605,7 +609,11 @@ pub(crate) fn lower_nounwind_invokes_keep(module: &mut Module) -> (bool, Vec<boo
             any = true;
         }
     }
-    if any { (true, compute_nounwind(module)) } else { (false, nounwind) }
+    if any {
+        (true, compute_nounwind_with_external(module, ext_nounwind))
+    } else {
+        (false, nounwind)
+    }
 }
 
 fn has_any_call(body: &Body) -> bool {
@@ -1121,9 +1129,13 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
 }
 
 pub fn run_with_profile(module: &mut Module, profile: crate::OptProfile, early: EarlyMut<'_>) {
+    run_with_profile_and_facts(module, profile, &[], early);
+}
+
+pub(crate) fn run_with_profile_and_facts(module: &mut Module, profile: crate::OptProfile, ext_nounwind: &[bool], early: EarlyMut<'_>) {
     let graph = call_graph(module);
     let resume = resume_func(module);
-    let nounwind = compute_nounwind(module);
+    let nounwind = compute_nounwind_with_external(module, ext_nounwind);
     let mut costs: Vec<u32> = module
         .funcs
         .iter()
@@ -1205,12 +1217,18 @@ pub fn run_with_profile(module: &mut Module, profile: crate::OptProfile, early: 
 
 type SccMembers = Vec<(FuncId, Option<Body>)>;
 
-pub fn run_parallel_with_profile(module: &mut Module, threads: usize, profile: crate::OptProfile, early: EarlySync<'_>) {
+pub(crate) fn run_parallel_with_profile_and_facts(
+    module: &mut Module,
+    threads: usize,
+    profile: crate::OptProfile,
+    ext_nounwind: &[bool],
+    early: EarlySync<'_>,
+) {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     assert!(threads >= 1);
     let graph = call_graph(module);
     let resume = resume_func(module);
-    let nounwind = compute_nounwind(module);
+    let nounwind = compute_nounwind_with_external(module, ext_nounwind);
     let scc_count = graph.order.len();
     let pending: Vec<AtomicU32> = (0..scc_count).map(|_| AtomicU32::new(0)).collect();
     let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); scc_count];
@@ -1541,8 +1559,13 @@ fn inline_into(
             let added = crate::util::placed_insts(callee_body);
             let added_hot = hot_insts(callee_body);
             let callee_cost = source.cost(callee);
-            let tiny_callee = added_hot <= 12 && callee_cost <= 14;
-            let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always || tiny_callee {
+            let tiny_callee = added_hot <= 14 && callee_cost <= 16;
+            let single_local =
+                graph.sites[callee.index()] == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
+            let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always
+                || tiny_callee
+                || (profile.is_size() && single_local && added_hot <= 600 && slot_bytes(callee_body) <= 256)
+            {
                 CALLER_ALWAYS_INSTS_MAX
             } else {
                 budget
@@ -1782,16 +1805,28 @@ fn should_inline(
             return false;
         }
     }
+    let has_slot_arg = args.iter().any(|&a| {
+        matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))
+            || matches!(
+                crate::util::def_data(caller_body, a),
+                Some(InstData::Binary { op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub, args: inner })
+                    if matches!(crate::util::def_data(caller_body, inner[0]), Some(InstData::StackAddr { .. }))
+            )
+    });
+    let has_sret_slot_arg = callee_function.sig.params.first().is_some_and(|p| p.kind == ParamKind::Sret)
+        && args
+            .first()
+            .is_some_and(|&a| matches!(crate::alias::root_of(caller_body, a, 0).0, crate::alias::Root::Slot(_)));
     let callee_has_loop = has_loop(callee_body);
     if callee_function.inline != nanorust_ir::InlineHint::Always {
         match profile {
             crate::OptProfile::Size => {
-                if callee_has_loop && (!single || cost > 80) {
+                if callee_has_loop && (!single || cost > 400) {
                     return false;
                 }
             }
             crate::OptProfile::SizeMin => {
-                if callee_has_loop && (!single || cost > 48) {
+                if callee_has_loop && (!single || cost > 240) {
                     return false;
                 }
             }
@@ -1822,18 +1857,6 @@ fn should_inline(
             }
         }
     }
-    let has_slot_arg = args.iter().any(|&a| {
-        matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))
-            || matches!(
-                crate::util::def_data(caller_body, a),
-                Some(InstData::Binary { op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub, args: inner })
-                    if matches!(crate::util::def_data(caller_body, inner[0]), Some(InstData::StackAddr { .. }))
-            )
-    });
-    let has_sret_slot_arg = callee_function.sig.params.first().is_some_and(|p| p.kind == ParamKind::Sret)
-        && args
-            .first()
-            .is_some_and(|&a| matches!(crate::alias::root_of(caller_body, a, 0).0, crate::alias::Root::Slot(_)));
     if profile == crate::OptProfile::Speed {
         if !single && !in_loop {
             let inst_cap = match callee_function.inline {
@@ -1867,18 +1890,43 @@ fn should_inline(
         nanorust_ir::InlineHint::Always => INLINE_ALWAYS_COST_MAX,
         nanorust_ir::InlineHint::Hint => match profile {
             crate::OptProfile::Speed => INLINE_HINT_COST_MAX,
-            crate::OptProfile::Size => 36,
-            crate::OptProfile::SizeMin => 18,
+            crate::OptProfile::Size => 24,
+            crate::OptProfile::SizeMin => 12,
         },
         nanorust_ir::InlineHint::None => match profile {
             crate::OptProfile::Speed => INLINE_COST_MAX,
-            crate::OptProfile::Size => 22,
-            crate::OptProfile::SizeMin => 12,
+            crate::OptProfile::Size => 18,
+            crate::OptProfile::SizeMin => 10,
         },
         nanorust_ir::InlineHint::Never => return false,
     };
     let mut limit = match profile {
-        crate::OptProfile::Size | crate::OptProfile::SizeMin => base_limit,
+        crate::OptProfile::Size => {
+            let arg_bonus = (args.len() as u32).min(6);
+            let small_bonus = if !callee_has_loop && callee_hot_calls <= 1 && callee_hot <= 16 {
+                6
+            } else {
+                0
+            };
+            let loop_bonus = if in_loop && !callee_has_loop && (!callee_has_hot_call || sites <= 4) && callee_hot <= 28 {
+                16
+            } else {
+                0
+            };
+            base_limit
+                .saturating_add(arg_bonus)
+                .saturating_add(small_bonus)
+                .saturating_add(loop_bonus)
+        }
+        crate::OptProfile::SizeMin => {
+            let arg_bonus = (args.len() as u32).min(4);
+            let small_bonus = if !callee_has_loop && callee_hot_calls <= 1 && callee_hot <= 12 {
+                4
+            } else {
+                0
+            };
+            base_limit.saturating_add(arg_bonus).saturating_add(small_bonus)
+        }
         crate::OptProfile::Speed => {
             if in_loop {
                 if !single && sites >= 6 && callee_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
@@ -1896,8 +1944,8 @@ fn should_inline(
         }
     };
     let mut single_limit = match profile {
-        crate::OptProfile::Size => 120,
-        crate::OptProfile::SizeMin => 80,
+        crate::OptProfile::Size => 600,
+        crate::OptProfile::SizeMin => 400,
         crate::OptProfile::Speed => {
             if in_loop && has_slot_arg {
                 INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX
@@ -1911,7 +1959,12 @@ fn should_inline(
         }
     };
     if callee_has_loop {
-        single_limit = single_limit.min(160);
+        let loop_single_cap = match profile {
+            crate::OptProfile::Speed => 160,
+            crate::OptProfile::Size => 400,
+            crate::OptProfile::SizeMin => 240,
+        };
+        single_limit = single_limit.min(loop_single_cap);
     }
     if profile == crate::OptProfile::Speed && callee_function.inline != nanorust_ir::InlineHint::Always {
         if caller_size > 1_100 {
@@ -1928,12 +1981,13 @@ fn should_inline(
     if single && cost <= single_limit {
         return true;
     }
-    if profile != crate::OptProfile::Speed {
-        return false;
-    }
-    let sret_bonus = if has_sret_slot_arg { INLINE_SRET_SLOT_BONUS } else { 0 };
+    let (sret_bonus, max_bonus_div) = match profile {
+        crate::OptProfile::Speed => (if has_sret_slot_arg { INLINE_SRET_SLOT_BONUS } else { 0 }, 2),
+        crate::OptProfile::Size => (if has_sret_slot_arg { 16 } else { 0 }, 5),
+        crate::OptProfile::SizeMin => (if has_sret_slot_arg { 6 } else { 0 }, 8),
+    };
     cost <= limit.saturating_mul(INLINE_SITE_COST_FACTOR).saturating_add(sret_bonus)
-        && site_cost(callee_body, caller_body, args)
+        && site_cost(callee_body, caller_body, args, max_bonus_div)
             .saturating_add(invoke_penalty)
             .saturating_sub(sret_bonus)
             <= limit

@@ -1,0 +1,74 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <neg_i64>:
+; CHECK-NOT: xorl
+; CHECK-NOT: subq
+; CHECK: negq
+; CHECK: retq
+func f0 "neg_i64" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = isub.i64 v1, v0
+    return v2
+}
+
+; CHECK-LABEL: <bool_and_branch>:
+; CHECK-NOT: andl
+; CHECK: testb
+; CHECK: retq
+func f1 "bool_and_branch" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    v4 = icmp eq v1, v2
+    v5 = band.i8 v3, v4
+    brif v5, block1, block2
+block1:
+    v6 = iconst.i64 11
+    return v6
+block2:
+    v7 = iconst.i64 22
+    return v7
+}
+
+; CHECK-LABEL: <bool_or_branch>:
+; CHECK-NOT: testb
+; CHECK: orb
+; CHECK: retq
+func f2 "bool_or_branch" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    v4 = icmp eq v1, v2
+    v5 = bor.i8 v3, v4
+    brif v5, block1, block2
+block1:
+    v6 = iconst.i64 33
+    return v6
+block2:
+    v7 = iconst.i64 44
+    return v7
+}
+
+; CHECK-LABEL: <known_cond_elide>:
+; CHECK: testb
+; CHECK: je
+; CHECK: movq
+; CHECK-NOT: je
+; CHECK: movq
+; CHECK: retq
+func f3 "known_cond_elide" export default c (i8, ptr) -> () {
+block0(v0: i8, v1: ptr):
+    v2 = iconst.i64 7
+    v3 = iconst.i64 9
+    brif v0, block1, block3
+block1:
+    store v2, [v1 + 0] align 8
+    brif v0, block2, block3
+block2:
+    store v3, [v1 + 8] align 8
+    jump block3
+block3:
+    return
+}

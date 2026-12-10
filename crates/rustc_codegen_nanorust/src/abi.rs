@@ -597,6 +597,7 @@ pub fn prelude<'tcx>(
     layouts: &IndexVec<Local, TyAndLayout<'tcx>>,
     needs_addr: &IndexVec<Local, bool>,
     local_used: &[bool],
+    ssa_arg_disq: &[bool],
     slot_plan: &crate::lower::StackSlotPlan,
 ) -> R<()> {
     let entry = fx.b.entry_block();
@@ -647,9 +648,21 @@ pub fn prelude<'tcx>(
                     }
                 }
                 Some(value) => {
-                    let place = fx.make_local(layout, needs_addr[local])?;
-                    place.write_cvalue(fx, value)?;
-                    place
+                    if !needs_addr[local]
+                        && !ssa_arg_disq[local.index()]
+                        && matches!(value.inner, CValueInner::Val(_) | CValueInner::Pair(_, _))
+                        && value.layout.ty == layout.ty
+                    {
+                        fx.ssa_args[local.index()] = Some(value);
+                        CPlace {
+                            inner: CPlaceInner::Vars([None, None]),
+                            layout,
+                        }
+                    } else {
+                        let place = fx.make_local(layout, needs_addr[local])?;
+                        place.write_cvalue(fx, value)?;
+                        place
+                    }
                 }
                 None => fx.make_local(layout, needs_addr[local])?,
             }

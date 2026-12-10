@@ -466,10 +466,21 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    PackedRM {
+        op: crate::packed::PackedOp,
+        dst: Xmm,
+        src: Mem,
+    },
     PackedImm {
         op: crate::packed::PackedImmOp,
         dst: Xmm,
         src: Xmm,
+        imm: u8,
+    },
+    PackedImmRM {
+        op: crate::packed::PackedImmOp,
+        dst: Xmm,
+        src: Mem,
         imm: u8,
     },
     PackedShiftImm {
@@ -483,6 +494,18 @@ pub enum Inst {
         imm: u8,
     },
     Pinsrw {
+        dst: Xmm,
+        src: Gpr,
+        imm: u8,
+    },
+    Pextr {
+        width: Width,
+        dst: Gpr,
+        src: Xmm,
+        imm: u8,
+    },
+    Pinsr {
+        width: Width,
         dst: Xmm,
         src: Gpr,
         imm: u8,

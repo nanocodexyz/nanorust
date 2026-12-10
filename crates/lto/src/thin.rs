@@ -1,7 +1,7 @@
 use crate::codec::{Reader, Writer};
 use crate::image::ShellFunc;
 use crate::{DataTable, FxBuild};
-use nanorust_backend::{OptLevel, optimize_module_unchecked};
+use nanorust_backend::OptLevel;
 use nanorust_ir::{
     BinaryOp, Block, BlockCall, BlockCallData, Body, CallConv, Callee, CastOp, Data, DataId, DataInit, FuncId, Function, InlineHint, Inst,
     InstData, IntCC, JumpTable, JumpTableData, Linkage, Module, OverflowOp, ParamKind, SigId, Signature, StackSlot, StackSlotData,
@@ -20,6 +20,9 @@ pub const THIN_FLAG_IS_PURE: u8 = 1 << 4;
 pub const THIN_FLAG_HAS_BODY: u8 = 1 << 5;
 pub const THIN_FLAG_IS_LEAF: u8 = 1 << 6;
 pub const THIN_FLAG_IS_WRAPPER: u8 = 1 << 7;
+
+pub const THIN_ATTR_READONLY: u8 = 1 << 0;
+pub const THIN_ATTR_NOUNWIND: u8 = 1 << 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub enum ThinProfile {
@@ -100,6 +103,8 @@ pub struct ThinSummary {
     pub func: u32,
     pub cost: u32,
     pub flags: u8,
+    pub attrs: u8,
+    pub nocapture_mask: u64,
     pub const_param_mask: u64,
     pub unused_param_mask: u64,
     pub ret_info: RetInfo,
@@ -1300,7 +1305,14 @@ fn extract_ret_info(
     found.unwrap_or(RetInfo::None)
 }
 
-fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scratch: &mut AnalyzeScratch) -> Option<ThinSummary> {
+fn extract_one_summary(
+    module: &Module,
+    datas: &DataTable<'_>,
+    index: usize,
+    attrs: u8,
+    nocapture_mask: u64,
+    scratch: &mut AnalyzeScratch,
+) -> Option<ThinSummary> {
     let func = &module.funcs[index];
     let body = func.body.as_ref()?;
     if body.layout.is_empty() {
@@ -1325,6 +1337,8 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
             func: index as u32,
             cost,
             flags,
+            attrs,
+            nocapture_mask,
             const_param_mask,
             unused_param_mask,
             ret_info,
@@ -1332,11 +1346,13 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
             body_end: 0,
         });
     }
-    if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 {
+    if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 || attrs != 0 || nocapture_mask != 0 {
         return Some(ThinSummary {
             func: index as u32,
             cost,
             flags,
+            attrs,
+            nocapture_mask,
             const_param_mask: 0,
             unused_param_mask: 0,
             ret_info,
@@ -1352,12 +1368,41 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
     let datas = DataTable::from_slice(&module.datas);
     let datas_ref = &datas;
     let count = module.funcs.len();
+    let (readonly, nounwind, nocapture) = if threads <= 1 || count < THIN_EXTRACT_CHUNK {
+        (
+            nanorust_opt::compute_readonly(module),
+            nanorust_opt::compute_nounwind(module),
+            nanorust_opt::compute_nocapture(module),
+        )
+    } else {
+        std::thread::scope(|scope| {
+            let nw_handle = scope.spawn(|| nanorust_opt::compute_nounwind(module));
+            let nc_handle = scope.spawn(|| nanorust_opt::compute_nocapture(module));
+            let ro = nanorust_opt::compute_readonly(module);
+            let nw = nw_handle.join().expect("thin nounwind worker panicked");
+            let nc = nc_handle.join().expect("thin nocapture worker panicked");
+            (ro, nw, nc)
+        })
+    };
+    let mut attrs_vec = vec![0u8; count];
+    for i in 0..count {
+        let mut a = 0u8;
+        if readonly[i] {
+            a |= THIN_ATTR_READONLY;
+        }
+        if nounwind[i] {
+            a |= THIN_ATTR_NOUNWIND;
+        }
+        attrs_vec[i] = a;
+    }
+    let attrs_ref: &[u8] = &attrs_vec;
+    let nocapture_ref: &[u64] = &nocapture;
     let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
     let summaries = if threads <= 1 || chunks <= 1 {
         let mut scratch = AnalyzeScratch::default();
         let mut out = Vec::new();
         for index in 0..count {
-            if let Some(summary) = extract_one_summary(module, datas_ref, index, &mut scratch) {
+            if let Some(summary) = extract_one_summary(module, datas_ref, index, attrs_ref[index], nocapture_ref[index], &mut scratch) {
                 out.push(summary);
             }
         }
@@ -1380,7 +1425,9 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                             let end = (start + THIN_EXTRACT_CHUNK).min(count);
                             let mut local = Vec::new();
                             for index in start..end {
-                                if let Some(summary) = extract_one_summary(module, datas_ref, index, &mut scratch) {
+                                if let Some(summary) =
+                                    extract_one_summary(module, datas_ref, index, attrs_ref[index], nocapture_ref[index], &mut scratch)
+                                {
                                     local.push(summary);
                                 }
                             }
@@ -1633,6 +1680,8 @@ fn extract_one_own_summary(
                 func: fid as u32,
                 cost,
                 flags,
+                attrs: 0,
+                nocapture_mask: 0,
                 const_param_mask,
                 unused_param_mask,
                 ret_info,
@@ -1648,6 +1697,8 @@ fn extract_one_own_summary(
                 func: fid as u32,
                 cost,
                 flags,
+                attrs: 0,
+                nocapture_mask: 0,
                 const_param_mask: 0,
                 unused_param_mask: 0,
                 ret_info,
@@ -2075,6 +2126,24 @@ fn devirtualize_and_fold_body(
                         }
                     }
                 }
+                InstData::Invoke {
+                    callee: Callee::Direct(target),
+                    args,
+                    normal,
+                    ..
+                } => {
+                    if let Some(summary) = lookup_summary(target, upstream_summaries, upstream_by_func, own_summaries, own_by_func)
+                        && (summary.attrs & THIN_ATTR_NOUNWIND) != 0
+                    {
+                        body.insts[inst.index()] = InstData::Call {
+                            callee: Callee::Direct(target),
+                            args,
+                        };
+                        let jump = body.make_inst(InstData::Jump { dest: normal }, &[]);
+                        body.blocks[block.index()].insts.push(jump);
+                        changed = true;
+                    }
+                }
                 InstData::Call {
                     callee: Callee::Direct(target),
                     ..
@@ -2167,6 +2236,11 @@ fn callee_call_counts_and_refs(
             counts[idx] > 0 || addr_taken[idx] || idx < upstream_count
         })
         .collect();
+    for (idx, &taken) in addr_taken.iter().enumerate() {
+        if taken && counts[idx] == 1 {
+            counts[idx] = 2;
+        }
+    }
     (counts, own_referenced)
 }
 
@@ -2291,8 +2365,8 @@ fn should_inline_site(
                     THIN_OWN_COST_HINT_MAX
                 }
             }
-            ThinProfile::Size => 36,
-            ThinProfile::SizeMin => 18,
+            ThinProfile::Size => 24,
+            ThinProfile::SizeMin => 12,
         },
         InlineHint::None => match profile {
             ThinProfile::Speed => {
@@ -2302,21 +2376,55 @@ fn should_inline_site(
                     THIN_OWN_COST_NORMAL_MAX
                 }
             }
-            ThinProfile::Size => 20,
-            ThinProfile::SizeMin => 12,
+            ThinProfile::Size => 18,
+            ThinProfile::SizeMin => 10,
         },
         InlineHint::Never => return false,
     };
+    let is_wrapper = (summary.flags & THIN_FLAG_IS_WRAPPER) != 0;
     if callee_func.inline != InlineHint::Always && profile.is_size() {
-        if single_caller && callee_func.linkage == Linkage::Local {
-            budget = budget.saturating_add(if profile == ThinProfile::Size { 64 } else { 40 });
+        let arg_bonus = if profile == ThinProfile::Size {
+            (args.len() as u32).min(6)
+        } else {
+            (args.len() as u32).min(4)
+        };
+        budget = budget.saturating_add(arg_bonus);
+        if !from_upstream && single_caller && callee_func.linkage == Linkage::Local {
+            budget = budget.saturating_add(if profile == ThinProfile::Size { 360 } else { 220 });
         }
-        if is_invoke && !single_caller && !is_leaf && summary.cost > budget {
-            return false;
+        if is_wrapper && !callee_cold {
+            budget = budget.saturating_add(if profile == ThinProfile::Size { 8 } else { 4 });
+        }
+        if in_loop && !cold_block && !callee_cold && (is_leaf || call_sites <= 4) && profile == ThinProfile::Size {
+            budget = budget.saturating_add(14);
+        }
+        if callee_func.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret))
+            && args.first().is_some_and(|a| matches!(known[a.index()], KnownVal::Stack(_, _)))
+        {
+            budget = budget.saturating_add(if profile == ThinProfile::Size { 14 } else { 6 });
+        }
+        if summary.const_param_mask != 0 {
+            let has_const_branch = (summary.flags & THIN_FLAG_HAS_CONST_BRANCH) != 0;
+            let mut const_bonus = 0u32;
+            for (i, &arg) in args.iter().take(64).enumerate() {
+                if (summary.const_param_mask & (1u64 << i)) == 0 {
+                    continue;
+                }
+                match known[arg.index()] {
+                    KnownVal::Func(_) => const_bonus = const_bonus.saturating_add(if profile == ThinProfile::Size { 14 } else { 8 }),
+                    KnownVal::Int(_, _) if has_const_branch => {
+                        const_bonus = const_bonus.saturating_add(if profile == ThinProfile::Size { 14 } else { 8 });
+                    }
+                    _ => {}
+                }
+            }
+            budget = budget.saturating_add(const_bonus.min(if profile == ThinProfile::Size { 20 } else { 12 }));
+        }
+        if is_invoke && !single_caller && !is_leaf {
+            budget = budget.saturating_sub(12);
         }
         return summary.cost <= budget;
     }
-    let is_wrapper = (summary.flags & THIN_FLAG_IS_WRAPPER) != 0;
     if callee_func.inline != InlineHint::Always && !single_caller && !in_loop && !is_leaf && !is_wrapper {
         if call_sites >= 8 {
             budget = budget.saturating_mul(2) / 3;
@@ -3009,13 +3117,19 @@ fn inline_into_body(
                 pos += 1;
                 continue;
             };
+            if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
+                pos += 1;
+                continue;
+            }
             let callee_func = &funcs[callee_id.index()];
             let is_leaf = (summary.flags & THIN_FLAG_IS_LEAF) != 0;
             let is_wrapper = (summary.flags & THIN_FLAG_IS_WRAPPER) != 0;
-            let is_tiny = summary.cost <= 14 || ((is_leaf || is_wrapper) && summary.cost <= 20);
+            let is_tiny = summary.cost <= 14 || ((is_leaf || is_wrapper) && summary.cost <= 18);
+            let single_local =
+                !remap_sigs && call_counts.get(callee_id.index()).copied().unwrap_or(0) == 1 && callee_func.linkage == Linkage::Local;
             let caller_cap = if callee_func.inline == InlineHint::Always {
                 THIN_CALLER_ALWAYS_TOTAL_MAX
-            } else if profile == ThinProfile::Speed && is_tiny {
+            } else if is_tiny || (profile.is_size() && single_local && summary.cost <= 400) {
                 THIN_CALLER_TINY_TOTAL_MAX
             } else {
                 growth_limit
@@ -3073,9 +3187,10 @@ fn inline_into_body(
             }
             let callee_slots = body_slot_bytes(callee_body);
             if callee_func.inline != InlineHint::Always {
-                let single_caller = call_sites == 1 && callee_func.linkage == Linkage::Local;
+                let single_caller = !remap_sigs && call_sites == 1 && callee_func.linkage == Linkage::Local;
                 let callee_loops = body_has_loop(callee_body);
-                if profile.is_size() && callee_loops && (!single_caller || summary.cost > 48) {
+                let size_loop_cap = if profile == ThinProfile::Size { 240 } else { 140 };
+                if profile.is_size() && callee_loops && (!single_caller || summary.cost > size_loop_cap) {
                     pos += 1;
                     continue;
                 }
@@ -3456,6 +3571,8 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
 fn optimize_modified_bodies(
     funcs: &mut Vec<Function>,
     upstream_funcs: Option<&[ShellFunc]>,
+    upstream_summaries: &[ThinSummary],
+    upstream_by_func: &[u32],
     datas: &DataTable<'_>,
     sigs: &mut Vec<Signature>,
     targets: &[FuncId],
@@ -3561,9 +3678,44 @@ fn optimize_modified_bodies(
             });
         }
     }
-    let mut saved: Vec<Option<Body>> = Vec::with_capacity(funcs.len());
+    let mut seed_ro = vec![false; funcs.len()];
+    let mut seed_nw = vec![false; funcs.len()];
+    let mut seed_nc = vec![0u64; funcs.len()];
+    for (fid, &slot) in upstream_by_func.iter().enumerate() {
+        if slot != NO_SUMMARY && fid < funcs.len() {
+            let s = &upstream_summaries[slot as usize];
+            seed_ro[fid] = (s.attrs & THIN_ATTR_READONLY) != 0;
+            seed_nw[fid] = (s.attrs & THIN_ATTR_NOUNWIND) != 0;
+            seed_nc[fid] = s.nocapture_mask;
+        }
+    }
+    let mut module = Module {
+        funcs: std::mem::take(funcs),
+        datas: opt_datas,
+        sigs: std::mem::take(sigs),
+    };
+    let facts = if threads <= 1 || module.funcs.len() < THIN_EXTRACT_CHUNK {
+        nanorust_opt::ExternalFacts {
+            readonly: nanorust_opt::compute_readonly_with_external(&module, &seed_ro),
+            nounwind: nanorust_opt::compute_nounwind_with_external(&module, &seed_nw),
+            nocapture: nanorust_opt::compute_nocapture_with_external(&module, &seed_nc),
+        }
+    } else {
+        std::thread::scope(|scope| {
+            let shared: &Module = &module;
+            let nw_h = scope.spawn(|| nanorust_opt::compute_nounwind_with_external(shared, &seed_nw));
+            let nc_h = scope.spawn(|| nanorust_opt::compute_nocapture_with_external(shared, &seed_nc));
+            let ro = nanorust_opt::compute_readonly_with_external(shared, &seed_ro);
+            nanorust_opt::ExternalFacts {
+                readonly: ro,
+                nounwind: nw_h.join().expect("thin facts nounwind panicked"),
+                nocapture: nc_h.join().expect("thin facts nocapture panicked"),
+            }
+        })
+    };
+    let mut saved: Vec<Option<Body>> = Vec::with_capacity(module.funcs.len());
     let mut saved_linkages: Vec<(usize, Linkage)> = Vec::new();
-    for (index, func) in funcs.iter_mut().enumerate() {
+    for (index, func) in module.funcs.iter_mut().enumerate() {
         if is_target[index] {
             saved.push(None);
             if func.linkage == Linkage::Local {
@@ -3574,12 +3726,12 @@ fn optimize_modified_bodies(
             saved.push(func.body.take());
         }
     }
-    let mut module = Module {
-        funcs: std::mem::take(funcs),
-        datas: opt_datas,
-        sigs: std::mem::take(sigs),
+    let opt_profile = match profile {
+        ThinProfile::Speed => nanorust_opt::OptProfile::Speed,
+        ThinProfile::Size => nanorust_opt::OptProfile::Size,
+        ThinProfile::SizeMin => nanorust_opt::OptProfile::SizeMin,
     };
-    optimize_module_unchecked(&mut module, profile.opt_level(), threads, &mut || {});
+    nanorust_opt::optimize_threads_marked_with_profile_and_facts(&mut module, threads, opt_profile, &facts, &mut || {});
     *funcs = module.funcs;
     *sigs = module.sigs;
     for (index, linkage) in saved_linkages {
@@ -3963,6 +4115,8 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
         optimize_modified_bodies(
             input.funcs,
             input.upstream_funcs,
+            input.summaries,
+            &upstream_by_func,
             input.datas,
             input.sigs,
             &to_optimize,

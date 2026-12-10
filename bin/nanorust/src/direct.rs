@@ -3,7 +3,7 @@ use crate::wrapper::{UNIT_FIELD, UNIT_RECORD};
 use nanorust::journal::{self, Stamp, View};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1479,46 +1479,65 @@ fn unit_is_rlib_only(unit: &Unit) -> bool {
     unit.outputs.iter().all(|path| Path::new(path).is_file())
 }
 
-fn read_ar_rmeta_member(rlib_bytes: &[u8]) -> Option<&[u8]> {
-    if rlib_bytes.len() < 8 || &rlib_bytes[..8] != b"!<arch>\n" {
+fn read_ar_rmeta_member_file(path: &str) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 8 {
         return None;
     }
-    let mut pos = 8usize;
-    let mut strtab: &[u8] = &[];
-    while pos + 60 <= rlib_bytes.len() {
-        let hdr = &rlib_bytes[pos..pos + 60];
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != b"!<arch>\n" {
+        return None;
+    }
+    let mut pos = 8u64;
+    let mut strtab: Vec<u8> = Vec::new();
+    let mut hdr = [0u8; 60];
+    while pos + 60 <= file_len {
+        file.read_exact(&mut hdr).ok()?;
         if hdr[58] != b'`' || hdr[59] != b'\n' {
             return None;
         }
         let size_str = std::str::from_utf8(&hdr[48..58]).ok()?.trim();
-        let size: usize = size_str.parse().ok()?;
+        let size: u64 = size_str.parse().ok()?;
         let data_start = pos + 60;
         let data_end = data_start.checked_add(size)?;
-        if data_end > rlib_bytes.len() {
+        if data_end > file_len {
             return None;
         }
         let raw_name = &hdr[0..16];
-        let name_bytes: &[u8] = if raw_name[0] == b'/' && raw_name[1] == b'/' && raw_name[2] == b' ' {
-            strtab = &rlib_bytes[data_start..data_end];
-            b""
+        let is_strtab = raw_name[0] == b'/' && raw_name[1] == b'/' && raw_name[2] == b' ';
+        let is_rmeta = if is_strtab {
+            false
         } else if raw_name.starts_with(b"/") && raw_name[1].is_ascii_digit() {
             let off_str = std::str::from_utf8(&raw_name[1..]).ok()?.trim();
             let off: usize = off_str.parse().ok()?;
             let tail = strtab.get(off..)?;
             let end = tail.iter().position(|&b| b == b'/' || b == b'\n' || b == 0).unwrap_or(tail.len());
-            &tail[..end]
+            &tail[..end] == b"lib.rmeta"
         } else {
             let trimmed = raw_name.iter().position(|&b| b == b'/').unwrap_or(raw_name.len());
             let mut slice = &raw_name[..trimmed];
             while slice.last() == Some(&b' ') {
                 slice = &slice[..slice.len() - 1];
             }
-            slice
+            slice == b"lib.rmeta"
         };
-        if name_bytes == b"lib.rmeta" {
-            return Some(&rlib_bytes[data_start..data_end]);
+        let step = size + (size & 1);
+        if is_strtab {
+            strtab.resize(size as usize, 0);
+            file.read_exact(&mut strtab).ok()?;
+            if (size & 1) != 0 {
+                file.seek(SeekFrom::Current(1)).ok()?;
+            }
+        } else if is_rmeta {
+            let mut out = vec![0u8; size as usize];
+            file.read_exact(&mut out).ok()?;
+            return Some(out);
+        } else {
+            file.seek(SeekFrom::Current(step as i64)).ok()?;
         }
-        pos = data_end + (size & 1);
+        pos = data_start + step;
     }
     None
 }
@@ -1565,11 +1584,10 @@ fn unit_rmeta_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {
         count += 1;
     }
     for path in rlib_paths {
-        let bytes = fs::read(path).ok()?;
-        if let Some(rmeta) = read_ar_rmeta_member(&bytes) {
+        if let Some(rmeta) = read_ar_rmeta_member_file(path) {
             hasher.update(b"rlib_rmeta:");
             hasher.update(&(rmeta.len() as u64).to_le_bytes());
-            hasher.update(rmeta);
+            hasher.update(&rmeta);
             count += 1;
         }
     }
@@ -1578,65 +1596,110 @@ fn unit_rmeta_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {
 
 fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes: &[String], target: Option<&Path>) {
     let bytes = fs::read(&plan.path).unwrap_or_default();
-    let mut paths: BTreeSet<String> = BTreeSet::new();
-    if let Some(view) = View::open(&bytes) {
-        for index in 0..view.len() {
-            paths.insert(String::from_utf8_lossy(view.path(index)).into_owned());
-        }
-    }
+    let mut dep_paths: BTreeSet<String> = BTreeSet::new();
+    let mut refresh_paths: BTreeSet<String> = changes.iter().cloned().collect();
     for index in dirty {
         let unit = &units.units[*index];
-        if let Some(dep_info) = unit.dep_info()
-            && let Ok(text) = fs::read_to_string(dep_info)
-            && let Ok(parsed) = nanorust::depinfo::parse(&text)
-        {
-            paths.extend(parsed.files.iter().map(|file| resolve(file, &unit.cwd)));
+        for out in &unit.outputs {
+            refresh_paths.insert(out.clone());
+        }
+        for (src, dst) in &unit.uplifts {
+            refresh_paths.insert(src.clone());
+            refresh_paths.insert(dst.clone());
+        }
+        if let Some(dep_info) = unit.dep_info() {
+            refresh_paths.insert(dep_info.to_string());
+            if let Ok(text) = fs::read_to_string(dep_info)
+                && let Ok(parsed) = nanorust::depinfo::parse(&text)
+            {
+                for file in &parsed.files {
+                    let resolved = resolve(file, &unit.cwd);
+                    if target.is_some_and(|t| Path::new(&resolved).starts_with(t)) {
+                        refresh_paths.insert(resolved.clone());
+                    }
+                    dep_paths.insert(resolved);
+                }
+            }
         }
     }
-    let path_list: Vec<String> = paths.into_iter().collect();
-    let entries: Vec<(String, Stamp)> = if path_list.len() < 256 {
-        path_list
-            .into_iter()
-            .map(|path| {
-                let mut current = stamp(Path::new(&path));
-                if current != Stamp::ABSENT && target.is_some_and(|target| Path::new(&path).starts_with(target)) {
+    let mut patched_in_place = false;
+    if let Some(view) = View::open(&bytes)
+        && view.len() >= 128
+    {
+        let mut dep_hits = 0usize;
+        let mut updates: Vec<(usize, Stamp)> = Vec::new();
+        for index in 0..view.len() {
+            let Ok(path_str) = std::str::from_utf8(view.path(index)) else {
+                continue;
+            };
+            if dep_paths.contains(path_str) {
+                dep_hits += 1;
+            }
+            if refresh_paths.contains(path_str) {
+                let mut current = stamp(Path::new(path_str));
+                if current != Stamp::ABSENT && target.is_some_and(|t| Path::new(path_str).starts_with(t)) {
                     current.ctime = journal::CTIME_ANY;
                 }
-                (path, current)
-            })
-            .collect()
-    } else {
-        let count = path_list.len();
-        let threads = crate::noop::parallelism().min(8).min(count.div_ceil(128)).max(1);
-        let chunk = count.div_ceil(threads);
-        let stamps: Vec<Stamp> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for part in 0..threads {
-                let start = part * chunk;
-                let end = ((part + 1) * chunk).min(count);
-                let slice = &path_list[start..end];
-                handles.push(scope.spawn(move || {
-                    slice
-                        .iter()
-                        .map(|path| {
-                            let mut current = stamp(Path::new(path));
-                            if current != Stamp::ABSENT && target.is_some_and(|target| Path::new(path).starts_with(target)) {
-                                current.ctime = journal::CTIME_ANY;
-                            }
-                            current
-                        })
-                        .collect::<Vec<Stamp>>()
-                }));
+                updates.push((index, current));
             }
-            let mut merged = Vec::with_capacity(count);
-            for h in handles {
-                merged.extend(h.join().unwrap_or_default());
+        }
+        if dep_hits == dep_paths.len() && crate::noop::patch_stamps_in_place(&plan.path, view.len(), &updates) {
+            patched_in_place = true;
+        }
+    }
+    if !patched_in_place {
+        let mut paths: BTreeSet<String> = BTreeSet::new();
+        if let Some(view) = View::open(&bytes) {
+            for index in 0..view.len() {
+                paths.insert(String::from_utf8_lossy(view.path(index)).into_owned());
             }
-            merged
-        });
-        path_list.into_iter().zip(stamps).collect()
-    };
-    let _ = crate::store::write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+        }
+        paths.extend(dep_paths);
+        let path_list: Vec<String> = paths.into_iter().collect();
+        let entries: Vec<(String, Stamp)> = if path_list.len() < 256 {
+            path_list
+                .into_iter()
+                .map(|path| {
+                    let mut current = stamp(Path::new(&path));
+                    if current != Stamp::ABSENT && target.is_some_and(|target| Path::new(&path).starts_with(target)) {
+                        current.ctime = journal::CTIME_ANY;
+                    }
+                    (path, current)
+                })
+                .collect()
+        } else {
+            let count = path_list.len();
+            let threads = crate::noop::parallelism().min(8).min(count.div_ceil(128)).max(1);
+            let chunk = count.div_ceil(threads);
+            let stamps: Vec<Stamp> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for part in 0..threads {
+                    let start = part * chunk;
+                    let end = ((part + 1) * chunk).min(count);
+                    let slice = &path_list[start..end];
+                    handles.push(scope.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|path| {
+                                let mut current = stamp(Path::new(path));
+                                if current != Stamp::ABSENT && target.is_some_and(|target| Path::new(path).starts_with(target)) {
+                                    current.ctime = journal::CTIME_ANY;
+                                }
+                                current
+                            })
+                            .collect::<Vec<Stamp>>()
+                    }));
+                }
+                let mut merged = Vec::with_capacity(count);
+                for h in handles {
+                    merged.extend(h.join().unwrap_or_default());
+                }
+                merged
+            });
+            path_list.into_iter().zip(stamps).collect()
+        };
+        let _ = crate::store::write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+    }
     let neutral_file = crate::noop::neutral_path(plan);
     if let Ok(existing_bytes) = fs::read(&neutral_file)
         && let Some(mut digests) = crate::neutral::decode_journal(&existing_bytes)

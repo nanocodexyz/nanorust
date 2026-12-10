@@ -154,6 +154,59 @@ impl Lower<'_> {
             if alu == AluOp::Add && self.use_count(left) > 1 {
                 return self.add_three_address(dst, left, right);
             }
+            if ty == Type::I8
+                && matches!(alu, AluOp::And | AluOp::Or | AluOp::Xor)
+                && self.const_of(args[0]).is_none()
+                && self.const_of(args[1]).is_none()
+                && let Some(flag_val) = self.fuses_brif(inst, 0)
+            {
+                let a = self.get_one(args[0])?;
+                let b = self.get_one(args[1])?;
+                match alu {
+                    AluOp::And => {
+                        self.push(MInst::Test {
+                            width: Width::W8,
+                            left: virt(a),
+                            right: virt(b),
+                        });
+                    }
+                    AluOp::Xor => {
+                        self.push(MInst::Alu {
+                            op: AluOp::Cmp,
+                            width: Width::W8,
+                            dst: virt(a),
+                            src: virt(b),
+                        });
+                    }
+                    AluOp::Or => {
+                        let (first, second) = if self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1 {
+                            (b, a)
+                        } else {
+                            (a, b)
+                        };
+                        self.copy(RegClass::Int, dst, first);
+                        self.push(MInst::Alu {
+                            op: AluOp::Or,
+                            width: Width::W8,
+                            dst: virt(dst),
+                            src: virt(second),
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+                self.set_pending_flag(flag_val, Cond::Ne);
+                return Ok(());
+            }
+            if alu == AluOp::Sub && self.const_of(args[0]) == Some(0) {
+                let rhs = self.get_one(args[1])?;
+                self.copy(RegClass::Int, dst, rhs);
+                self.push(MInst::Unary {
+                    op: XUnary::Neg,
+                    width: op_width(ty),
+                    dst: virt(dst),
+                });
+                return Ok(());
+            }
             if alu == AluOp::Sub
                 && self.use_count(left) > 1
                 && let Some(imm) = self.imm32_of(right)

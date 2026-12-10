@@ -1686,8 +1686,89 @@ stderr: {}",
         },
     )?;
 
+    let ws_tls_src = dir.join("ws_tls_par.rs");
+    let ws_tls_dir = dir.join("ws_tls_par_objs");
+    std::fs::create_dir_all(&ws_tls_dir).map_err(|e| format!("mkdir ws_tls_par: {e}"))?;
+    let mut tls_code = String::from(
+        "use std::cell::Cell;
+use std::time::Duration;
+thread_local! {
+    static LOCAL_CELL: Cell<u64> = const { Cell::new(0x1234_5678) };
+}
+",
+    );
+    for idx in 0..24usize {
+        tls_code.push_str(&format!(
+            "#[test]
+fn tls_par_{idx:02}() {{
+    std::thread::sleep(Duration::from_micros(60));
+    LOCAL_CELL.with(|c| {{
+        let prev = c.get();
+        c.set(prev.wrapping_add({idx} + 1));
+        assert_eq!(c.get(), prev.wrapping_add({idx} + 1));
+    }});
+}}
+"
+        ));
+    }
+    std::fs::write(&ws_tls_src, tls_code).map_err(|e| format!("write ws_tls_par.rs: {e}"))?;
+    let ws_tls_compile = Command::new(&toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "ws_tls_par",
+            "--test",
+            "-C",
+            "prefer-dynamic",
+            "--emit=obj",
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=2",
+            "--out-dir",
+        ])
+        .arg(&ws_tls_dir)
+        .arg(&ws_tls_src)
+        .output()
+        .map_err(|e| format!("rustc ws_tls_par: {e}"))?;
+    if !ws_tls_compile.status.success() {
+        return Err(format!(
+            "rustc ws_tls_par failed: {}",
+            String::from_utf8_lossy(&ws_tls_compile.stderr)
+        ));
+    }
+    let ws_tls_run = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&ws_tls_dir)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--test-threads", "8", "--all"])
+        .output()
+        .map_err(|e| format!("run-tests ws_tls_par: {e}"))?;
+    if !ws_tls_run.status.success() {
+        return Err(format!(
+            "run-tests ws_tls_par failed:
+stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&ws_tls_run.stdout),
+            String::from_utf8_lossy(&ws_tls_run.stderr)
+        ));
+    }
+    let ws_tls_out = String::from_utf8_lossy(&ws_tls_run.stdout);
+    expect(
+        ws_tls_out.contains("test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"),
+        || {
+            format!(
+                "unexpected ws_tls_par run-tests output:
+{ws_tls_out}"
+            )
+        },
+    )?;
+
     Ok(format!(
-        "JIT_REAL_CRATE_OK mcgu_tests=7 ws_tests=7 warm_cli_ms={warm_ms:.2} dep_idx_syms={} dep_idx_cold_ms={idx_cold_ms:.2} dep_idx_warm_ms={idx_warm_ms:.3} worker=ok strict_mode=ok",
+        "JIT_REAL_CRATE_OK mcgu_tests=7 ws_tests=7 warm_cli_ms={warm_ms:.2} dep_idx_syms={} dep_idx_cold_ms={idx_cold_ms:.2} dep_idx_warm_ms={idx_warm_ms:.3} worker=ok tls_par=ok strict_mode=ok",
         idx_warm.stats().indexed_symbols
     ))
 }

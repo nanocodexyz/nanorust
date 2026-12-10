@@ -167,14 +167,44 @@ pub fn lower_intrinsic<'tcx>(
             let v = scalars(fx, &values)?;
             let elem = ptr_size(fx, 0);
             let count = fx.convert_int(v[2], Type::Ptr, false)?;
-            let size = fx.b.iconst(Type::Ptr, u128::from(elem));
-            let bytes = fx.b.binary(BinaryOp::Imul, count, size);
-            if name.as_str() == "copy" {
-                fx.b.memmove(v[1], v[0], bytes);
+            let const_count = match fx.b.body.values[fx.b.body.resolve(count).index()].def {
+                nanorust_ir::ValueDef::Result(inst, 0) => match fx.b.body.insts[inst.index()] {
+                    nanorust_ir::InstData::Iconst { imm, .. } => u64::try_from(imm).ok(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if matches!(
+                fx.tcx.sess.target.arch,
+                rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
+            ) && let Some(c) = const_count
+                && let Some(total) = c.checked_mul(elem)
+                && matches!(total, 16 | 32 | 64)
+            {
+                let chunks = (total / 16) as usize;
+                let flags = MemFlags::aligned(1);
+                let mut loaded = [Value::new(0); 4];
+                for chunk in 0..chunks {
+                    loaded[chunk] = fx.b.load(Type::V128, flags, v[0], (chunk * 16) as i32);
+                }
+                for chunk in 0..chunks {
+                    fx.b.store(flags, loaded[chunk], v[1], (chunk * 16) as i32);
+                }
+                None
             } else {
-                fx.b.memcpy(v[1], v[0], bytes);
+                let bytes = if elem == 1 {
+                    count
+                } else {
+                    let size = fx.b.iconst(Type::Ptr, u128::from(elem));
+                    fx.b.binary(BinaryOp::Imul, count, size)
+                };
+                if name.as_str() == "copy" {
+                    fx.b.memmove(v[1], v[0], bytes);
+                } else {
+                    fx.b.memcpy(v[1], v[0], bytes);
+                }
+                None
             }
-            None
         }
         "write_bytes" => {
             let values = operands(fx, args)?;

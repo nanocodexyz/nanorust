@@ -1,0 +1,106 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <shuffle_unpack_ldq>:
+; CHECK: punpckldq
+; CHECK: retq
+func f0 "shuffle_unpack_ldq" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = shuffle v0, v1, [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23]
+    return v2
+}
+
+; CHECK-LABEL: <shuffle_unpack_lqdq>:
+; CHECK: punpcklqdq
+; CHECK: retq
+func f1 "shuffle_unpack_lqdq" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = shuffle v0, v1, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
+    return v2
+}
+
+; CHECK-LABEL: <shuffle_unpack_lbw>:
+; CHECK: punpcklbw
+; CHECK: retq
+func f2 "shuffle_unpack_lbw" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = shuffle v0, v1, [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23]
+    return v2
+}
+
+; CHECK-LABEL: <shuffle_pshuflw>:
+; CHECK: pshuflw
+; CHECK: retq
+func f3 "shuffle_pshuflw" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = shuffle v0, v1, [6, 7, 4, 5, 2, 3, 0, 1, 8, 9, 10, 11, 12, 13, 14, 15]
+    return v2
+}
+
+; CHECK-LABEL: <sse41_insert_extract>:
+; CHECK: pinsrb
+; CHECK: pinsrd
+; CHECK: pinsrq
+; CHECK: pextrb
+; CHECK-NOT: movzbl
+; CHECK: pextrd
+; CHECK: pextrq
+; CHECK: retq
+func f4 "sse41_insert_extract" export default c (v128, i8, i32, i64) -> (i64) features 0x6 {
+block0(v0: v128, v1: i8, v2: i32, v3: i64):
+    v4 = insert_lane.i8x16 v0, v1, 5
+    v5 = insert_lane.i32x4 v4, v2, 2
+    v6 = insert_lane.i64x2 v5, v3, 1
+    v7 = extract_lane.i8x16 v6, 5
+    v8 = zext.i64 v7
+    v9 = extract_lane.i32x4 v6, 2
+    v10 = zext.i64 v9
+    v11 = extract_lane.i64x2 v6, 1
+    v12 = iadd.i64 v8, v10
+    v13 = iadd.i64 v12, v11
+    return v13
+}
+
+; CHECK-LABEL: <v128_spill_fold>:
+; CHECK: paddd{{.*}}(%rsp)
+; CHECK: retq
+func f5 "v128_spill_fold" export default c (ptr) -> (v128) {
+block0(v0: ptr):
+    v1 = load.v128 [v0 + 0] align 16
+    v2 = load.v128 [v0 + 16] align 16
+    v3 = load.v128 [v0 + 32] align 16
+    v4 = load.v128 [v0 + 48] align 16
+    v5 = load.v128 [v0 + 64] align 16
+    v6 = load.v128 [v0 + 80] align 16
+    v7 = load.v128 [v0 + 96] align 16
+    v8 = load.v128 [v0 + 112] align 16
+    v9 = load.v128 [v0 + 128] align 16
+    v10 = load.v128 [v0 + 144] align 16
+    v11 = load.v128 [v0 + 160] align 16
+    v12 = load.v128 [v0 + 176] align 16
+    v13 = load.v128 [v0 + 192] align 16
+    v14 = load.v128 [v0 + 208] align 16
+    v15 = load.v128 [v0 + 224] align 16
+    v16 = load.v128 [v0 + 240] align 16
+    v17 = load.v128 [v0 + 256] align 16
+    v18 = load.v128 [v0 + 272] align 16
+    v19 = vadd.i32x4 v1, v2
+    v20 = vadd.i32x4 v19, v3
+    v21 = vadd.i32x4 v20, v4
+    v22 = vadd.i32x4 v21, v5
+    v23 = vadd.i32x4 v22, v6
+    v24 = vadd.i32x4 v23, v7
+    v25 = vadd.i32x4 v24, v8
+    v26 = vadd.i32x4 v25, v9
+    v27 = vadd.i32x4 v26, v10
+    v28 = vadd.i32x4 v27, v11
+    v29 = vadd.i32x4 v28, v12
+    v30 = vadd.i32x4 v29, v13
+    v31 = vadd.i32x4 v30, v14
+    v32 = vadd.i32x4 v31, v15
+    v33 = vadd.i32x4 v32, v16
+    v34 = vadd.i32x4 v33, v17
+    v35 = vadd.i32x4 v34, v18
+    v36 = vadd.i32x4 v35, v1
+    return v36
+}

@@ -1,6 +1,6 @@
 use nanorust_backend::{OptLevel, Target};
 use nanorust_ir::{
-    Block, BlockCall, Body, Callee, FuncId, InstData, Linkage, Module, ParamKind, SigId, Signature, SymbolRef, Value, ValueDef, ValueList,
+    Block, BlockCall, Body, Callee, FuncId, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Value, ValueDef, ValueList,
     Visibility,
 };
 use nanorust_sim_core::{Canary, armed};
@@ -298,72 +298,24 @@ impl Hasher for StreamDigest {
     }
 }
 
-pub struct Keyer {
+struct RefTable {
     refs: Vec<SymbolRef>,
     addr_taken: Vec<bool>,
     slots: Vec<u32>,
     stamps: Vec<u32>,
     stamp: u32,
     funcs: usize,
-    block_map: Vec<u64>,
-    val_map: Vec<u64>,
-    body_stamp: u32,
-    no_aliases: bool,
-    cached_context: Option<KeyContext>,
-    cached_context_digest: StreamDigest,
 }
 
-impl Default for Keyer {
-    fn default() -> Keyer {
-        Keyer::new()
-    }
-}
-
-impl Keyer {
-    pub fn new() -> Keyer {
-        Keyer {
+impl RefTable {
+    fn new() -> RefTable {
+        RefTable {
             refs: Vec::with_capacity(32),
             addr_taken: Vec::with_capacity(32),
             slots: Vec::new(),
             stamps: Vec::new(),
             stamp: 0,
             funcs: 0,
-            block_map: Vec::with_capacity(64),
-            val_map: Vec::with_capacity(256),
-            body_stamp: 0,
-            no_aliases: false,
-            cached_context: None,
-            cached_context_digest: StreamDigest::new(),
-        }
-    }
-
-    #[inline]
-    fn context_digest(&mut self, context: &KeyContext) -> StreamDigest {
-        if self.cached_context.as_ref() == Some(context) {
-            return self.cached_context_digest;
-        }
-        let mut sink = StreamDigest::new();
-        sink.push_u64(u64::from(KEY_SCHEMA) | ((context.target as u64) << 32) | ((context.opt as u64) << 40));
-        sink.write(&context.salt);
-        self.cached_context = Some(*context);
-        self.cached_context_digest = sink;
-        sink
-    }
-
-    pub fn refs(&self) -> &[SymbolRef] {
-        &self.refs
-    }
-
-    pub fn addr_taken(&self) -> &[bool] {
-        &self.addr_taken
-    }
-
-    pub fn ref_index(&self, target: SymbolRef) -> Option<u32> {
-        let slot = self.slot(target);
-        if slot < self.stamps.len() && self.stamps[slot] == self.stamp {
-            Some(self.slots[slot])
-        } else {
-            None
         }
     }
 
@@ -389,21 +341,177 @@ impl Keyer {
         index
     }
 
+    #[inline(always)]
+    fn reference_addr_taken(&mut self, target: SymbolRef) -> u32 {
+        let index = self.reference(target);
+        self.addr_taken[index as usize] = true;
+        index
+    }
+
+    #[inline]
+    fn hash_callee(&mut self, sigs: &[Signature], callee: Callee, sink: &mut StreamDigest) {
+        match callee {
+            Callee::Direct(target) => {
+                let index = self.reference(SymbolRef::Func(target));
+                sink.push_u64(u64::from(index) << 32);
+            }
+            Callee::Indirect(sig) => {
+                sink.push_u64(1);
+                hash_sig(&sigs[sig.index()], sink);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn canon_val_raw(body: &Body, val_map: &[u64], body_stamp: u32, no_aliases: bool, value: Value) -> u32 {
+    let idx = value.index();
+    let resolved_idx = if no_aliases || !matches!(body.values[idx].def, ValueDef::Alias(_)) {
+        idx
+    } else {
+        body.resolve(value).index()
+    };
+    let entry = val_map[resolved_idx];
+    if (entry >> 32) as u32 == body_stamp {
+        entry as u32
+    } else {
+        u32::MAX
+    }
+}
+
+#[inline(always)]
+fn canon_block_raw(block_map: &[u64], body_stamp: u32, block: Block) -> u32 {
+    let entry = block_map[block.index()];
+    if (entry >> 32) as u32 == body_stamp {
+        entry as u32
+    } else {
+        u32::MAX
+    }
+}
+
+#[inline(always)]
+fn hash_val_list_raw(body: &Body, val_map: &[u64], body_stamp: u32, no_aliases: bool, list: ValueList, sink: &mut StreamDigest) {
+    let vals = body.list(list);
+    let len = vals.len();
+    if len == 0 {
+        sink.push_u64(0);
+        return;
+    }
+    if len == 1 {
+        sink.push_u64(1 | (u64::from(canon_val_raw(body, val_map, body_stamp, no_aliases, vals[0])) << 32));
+        return;
+    }
+    sink.push_u64(len as u64);
+    let mut i = 0usize;
+    while i + 1 < len {
+        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, vals[i]);
+        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, vals[i + 1]);
+        sink.push_u64(u64::from(a) | (u64::from(b) << 32));
+        i += 2;
+    }
+    if i < len {
+        sink.push_u64(u64::from(canon_val_raw(body, val_map, body_stamp, no_aliases, vals[i])));
+    }
+}
+
+#[inline(always)]
+fn hash_block_call_raw(
+    body: &Body,
+    val_map: &[u64],
+    block_map: &[u64],
+    body_stamp: u32,
+    no_aliases: bool,
+    call: BlockCall,
+    sink: &mut StreamDigest,
+) {
+    let data = body.block_call(call);
+    let vals = body.list(data.args);
+    let blk = canon_block_raw(block_map, body_stamp, data.block);
+    sink.push_u64(u64::from(blk) | ((vals.len() as u64) << 32));
+    let mut i = 0usize;
+    while i + 1 < vals.len() {
+        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, vals[i]);
+        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, vals[i + 1]);
+        sink.push_u64(u64::from(a) | (u64::from(b) << 32));
+        i += 2;
+    }
+    if i < vals.len() {
+        sink.push_u64(u64::from(canon_val_raw(body, val_map, body_stamp, no_aliases, vals[i])));
+    }
+}
+
+pub struct Keyer {
+    refs: RefTable,
+    block_map: Vec<u64>,
+    val_map: Vec<u64>,
+    body_stamp: u32,
+    cached_context: Option<KeyContext>,
+    cached_context_digest: StreamDigest,
+}
+
+impl Default for Keyer {
+    fn default() -> Keyer {
+        Keyer::new()
+    }
+}
+
+impl Keyer {
+    pub fn new() -> Keyer {
+        Keyer {
+            refs: RefTable::new(),
+            block_map: Vec::with_capacity(64),
+            val_map: Vec::with_capacity(256),
+            body_stamp: 0,
+            cached_context: None,
+            cached_context_digest: StreamDigest::new(),
+        }
+    }
+
+    #[inline]
+    fn context_digest(&mut self, context: &KeyContext) -> StreamDigest {
+        if self.cached_context.as_ref() == Some(context) {
+            return self.cached_context_digest;
+        }
+        let mut sink = StreamDigest::new();
+        sink.push_u64(u64::from(KEY_SCHEMA) | ((context.target as u64) << 32) | ((context.opt as u64) << 40));
+        sink.write(&context.salt);
+        self.cached_context = Some(*context);
+        self.cached_context_digest = sink;
+        sink
+    }
+
+    pub fn refs(&self) -> &[SymbolRef] {
+        &self.refs.refs
+    }
+
+    pub fn addr_taken(&self) -> &[bool] {
+        &self.refs.addr_taken
+    }
+
+    pub fn ref_index(&self, target: SymbolRef) -> Option<u32> {
+        let slot = self.refs.slot(target);
+        if slot < self.refs.stamps.len() && self.refs.stamps[slot] == self.refs.stamp {
+            Some(self.refs.slots[slot])
+        } else {
+            None
+        }
+    }
+
     fn begin(&mut self, func_count: usize, data_count: usize, body: &Body) {
         let symbols = func_count + data_count;
-        self.funcs = func_count;
-        if self.stamps.len() < symbols {
-            self.stamps.resize(symbols, 0);
-            self.slots.resize(symbols, 0);
+        self.refs.funcs = func_count;
+        if self.refs.stamps.len() < symbols {
+            self.refs.stamps.resize(symbols, 0);
+            self.refs.slots.resize(symbols, 0);
         }
-        if self.stamp == u32::MAX {
-            self.stamps.fill(0);
-            self.stamp = 1;
+        if self.refs.stamp == u32::MAX {
+            self.refs.stamps.fill(0);
+            self.refs.stamp = 1;
         } else {
-            self.stamp += 1;
+            self.refs.stamp += 1;
         }
-        self.refs.clear();
-        self.addr_taken.clear();
+        self.refs.refs.clear();
+        self.refs.addr_taken.clear();
 
         if self.body_stamp == u32::MAX {
             self.block_map.fill(0);
@@ -417,102 +525,6 @@ impl Keyer {
         }
         if self.val_map.len() < body.values.len() {
             self.val_map.resize(body.values.len(), 0);
-        }
-        self.no_aliases = false;
-    }
-
-    #[inline(always)]
-    fn reference_addr_taken(&mut self, target: SymbolRef) -> u32 {
-        let index = self.reference(target);
-        self.addr_taken[index as usize] = true;
-        index
-    }
-
-    #[inline(always)]
-    fn canon_val(&self, body: &Body, value: Value) -> u32 {
-        let idx = value.index();
-        let resolved_idx = if self.no_aliases || !matches!(body.values[idx].def, ValueDef::Alias(_)) {
-            idx
-        } else {
-            body.resolve(value).index()
-        };
-        let entry = self.val_map[resolved_idx];
-        if (entry >> 32) as u32 == self.body_stamp {
-            entry as u32
-        } else {
-            u32::MAX
-        }
-    }
-
-    #[inline(always)]
-    fn canon_block(&self, block: Block) -> u32 {
-        let entry = self.block_map[block.index()];
-        if (entry >> 32) as u32 == self.body_stamp {
-            entry as u32
-        } else {
-            u32::MAX
-        }
-    }
-
-    #[inline(always)]
-    fn hash_val_list(&self, body: &Body, list: ValueList, sink: &mut StreamDigest) {
-        let vals = body.list(list);
-        let len = vals.len();
-        if len == 0 {
-            sink.push_u64(0);
-            return;
-        }
-        if len == 1 {
-            sink.push_u64(1 | (u64::from(self.canon_val(body, vals[0])) << 32));
-            return;
-        }
-        sink.push_u64(len as u64);
-        let mut i = 0usize;
-        while i + 1 < len {
-            let a = self.canon_val(body, vals[i]);
-            let b = self.canon_val(body, vals[i + 1]);
-            sink.push_u64(u64::from(a) | (u64::from(b) << 32));
-            i += 2;
-        }
-        if i < len {
-            sink.push_u64(u64::from(self.canon_val(body, vals[i])));
-        }
-    }
-
-    #[inline(always)]
-    fn hash_block_call(&self, body: &Body, call: BlockCall, sink: &mut StreamDigest) {
-        let data = body.block_call(call);
-        let vals = body.list(data.args);
-        let blk = self.canon_block(data.block);
-        sink.push_u64(u64::from(blk) | ((vals.len() as u64) << 32));
-        let mut i = 0usize;
-        while i + 1 < vals.len() {
-            let a = self.canon_val(body, vals[i]);
-            let b = self.canon_val(body, vals[i + 1]);
-            sink.push_u64(u64::from(a) | (u64::from(b) << 32));
-            i += 2;
-        }
-        if i < vals.len() {
-            sink.push_u64(u64::from(self.canon_val(body, vals[i])));
-        }
-    }
-
-    #[inline]
-    fn hash_sig_id(&mut self, sigs: &[Signature], sig: SigId, sink: &mut StreamDigest) {
-        hash_sig(&sigs[sig.index()], sink);
-    }
-
-    #[inline]
-    fn hash_callee(&mut self, sigs: &[Signature], callee: Callee, sink: &mut StreamDigest) {
-        match callee {
-            Callee::Direct(target) => {
-                let index = self.reference(SymbolRef::Func(target));
-                sink.push_u64(u64::from(index) << 32);
-            }
-            Callee::Indirect(sig) => {
-                sink.push_u64(1);
-                self.hash_sig_id(sigs, sig, sink);
-            }
         }
     }
 
@@ -549,10 +561,14 @@ impl Keyer {
                 }
             }
         }
-        self.no_aliases = next_val as usize == body.values.len();
+        let no_aliases = next_val as usize == body.values.len();
+        let body_stamp = self.body_stamp;
 
         let ignore_imm = armed(Canary::FncacheIgnoresImmediates);
         let mut sink = self.context_digest(context);
+        let val_map = &self.val_map[..];
+        let block_map = &self.block_map[..];
+        let refs = &mut self.refs;
         hash_sig(&function.sig, &mut sink);
         sink.push_u64(function.target_features);
         sink.push_u64(
@@ -609,75 +625,75 @@ impl Keyer {
                         sink.push_u64(bits);
                     }
                     InstData::Unary { op, arg } => {
-                        let a = self.canon_val(body, arg);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, arg);
                         sink.push_u64(res_hdr | (3 << 8) | ((op as u64) << 16) | (u64::from(a) << 32));
                     }
                     InstData::Binary { op, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (4 << 8) | ((op as u64) << 16) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                     }
                     InstData::Overflow { op, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (5 << 8) | ((op as u64) << 16) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                     }
                     InstData::Icmp { cond, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (6 << 8) | ((cond as u64) << 16) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                     }
                     InstData::Fcmp { cond, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (7 << 8) | ((cond as u64) << 16) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                     }
                     InstData::Select { args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
-                        let c = self.canon_val(body, args[2]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
+                        let c = canon_val_raw(body, val_map, body_stamp, no_aliases, args[2]);
                         sink.push_u64(res_hdr | (8 << 8) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b) | (u64::from(c) << 32));
                     }
                     InstData::Cast { op, to, arg } => {
-                        let a = self.canon_val(body, arg);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, arg);
                         sink.push_u64(res_hdr | (9 << 8) | ((op as u64) << 16) | ((to as u64) << 24) | (u64::from(a) << 32));
                     }
                     InstData::Load { ty, flags, offset, addr } => {
-                        let a = self.canon_val(body, addr);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, addr);
                         let fbits = u64::from(flags.align_log2) | (u64::from(flags.volatile) << 7);
                         sink.push_u64(res_hdr | (10 << 8) | ((ty as u64) << 16) | (fbits << 24) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(offset as u32));
                     }
                     InstData::Store { flags, offset, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         let fbits = u64::from(flags.align_log2) | (u64::from(flags.volatile) << 7);
                         sink.push_u64(res_hdr | (11 << 8) | (fbits << 16) | (u64::from(offset as u32) << 32));
                         sink.push_u64(u64::from(a) | (u64::from(b) << 32));
                     }
                     InstData::Memcpy { args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
-                        let c = self.canon_val(body, args[2]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
+                        let c = canon_val_raw(body, val_map, body_stamp, no_aliases, args[2]);
                         sink.push_u64(res_hdr | (12 << 8) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b) | (u64::from(c) << 32));
                     }
                     InstData::Memmove { args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
-                        let c = self.canon_val(body, args[2]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
+                        let c = canon_val_raw(body, val_map, body_stamp, no_aliases, args[2]);
                         sink.push_u64(res_hdr | (13 << 8) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b) | (u64::from(c) << 32));
                     }
                     InstData::Memset { args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
-                        let c = self.canon_val(body, args[2]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
+                        let c = canon_val_raw(body, val_map, body_stamp, no_aliases, args[2]);
                         sink.push_u64(res_hdr | (14 << 8) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b) | (u64::from(c) << 32));
                     }
@@ -686,36 +702,36 @@ impl Keyer {
                         sink.push_u64(u64::from(offset as u32));
                     }
                     InstData::FuncAddr { func: target } => {
-                        let index = self.reference_addr_taken(SymbolRef::Func(target));
+                        let index = refs.reference_addr_taken(SymbolRef::Func(target));
                         sink.push_u64(res_hdr | (16 << 8) | (u64::from(index) << 32));
                     }
                     InstData::DataAddr { data, offset } => {
-                        let index = self.reference(SymbolRef::Data(data));
+                        let index = refs.reference(SymbolRef::Data(data));
                         sink.push_u64(res_hdr | (17 << 8) | (u64::from(index) << 32));
                         sink.push_u64(u64::from(offset as u32));
                     }
                     InstData::TlsAddr { data } => {
-                        let index = self.reference(SymbolRef::Data(data));
+                        let index = refs.reference(SymbolRef::Data(data));
                         sink.push_u64(res_hdr | (18 << 8) | (u64::from(index) << 32));
                     }
                     InstData::Call { callee, args } => {
                         sink.push_u64(res_hdr | (19 << 8));
-                        self.hash_callee(sigs, callee, &mut sink);
-                        self.hash_val_list(body, args, &mut sink);
+                        refs.hash_callee(sigs, callee, &mut sink);
+                        hash_val_list_raw(body, val_map, body_stamp, no_aliases, args, &mut sink);
                     }
                     InstData::AtomicLoad { ty, order, addr } => {
-                        let a = self.canon_val(body, addr);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, addr);
                         sink.push_u64(res_hdr | (20 << 8) | ((ty as u64) << 16) | ((order as u64) << 24) | (u64::from(a) << 32));
                     }
                     InstData::AtomicStore { order, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (21 << 8) | ((order as u64) << 16) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                     }
                     InstData::AtomicRmw { ty, op, order, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (22 << 8) | ((ty as u64) << 16) | ((op as u64) << 21) | ((order as u64) << 27));
                         sink.push_u64(u64::from(a) | (u64::from(b) << 32));
                     }
@@ -725,9 +741,9 @@ impl Keyer {
                         failure,
                         args,
                     } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
-                        let c = self.canon_val(body, args[2]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
+                        let c = canon_val_raw(body, val_map, body_stamp, no_aliases, args[2]);
                         sink.push_u64(
                             res_hdr
                                 | (23 << 8)
@@ -743,32 +759,32 @@ impl Keyer {
                     }
                     InstData::Jump { dest } => {
                         sink.push_u64(res_hdr | (25 << 8));
-                        self.hash_block_call(body, dest, &mut sink);
+                        hash_block_call_raw(body, val_map, block_map, body_stamp, no_aliases, dest, &mut sink);
                     }
                     InstData::Brif {
                         cond,
                         then_dest,
                         else_dest,
                     } => {
-                        let c = self.canon_val(body, cond);
+                        let c = canon_val_raw(body, val_map, body_stamp, no_aliases, cond);
                         sink.push_u64(res_hdr | (26 << 8) | (u64::from(c) << 32));
-                        self.hash_block_call(body, then_dest, &mut sink);
-                        self.hash_block_call(body, else_dest, &mut sink);
+                        hash_block_call_raw(body, val_map, block_map, body_stamp, no_aliases, then_dest, &mut sink);
+                        hash_block_call_raw(body, val_map, block_map, body_stamp, no_aliases, else_dest, &mut sink);
                     }
                     InstData::Switch { arg, table } => {
-                        let a = self.canon_val(body, arg);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, arg);
                         let jt = &body.jump_tables[table.index()];
                         sink.push_u64(res_hdr | (27 << 8) | (u64::from(a) << 32));
-                        self.hash_block_call(body, jt.default, &mut sink);
+                        hash_block_call_raw(body, val_map, block_map, body_stamp, no_aliases, jt.default, &mut sink);
                         sink.push_u64(jt.cases.len() as u64);
                         for &(case_val, call) in &jt.cases {
                             sink.u128(case_val);
-                            self.hash_block_call(body, call, &mut sink);
+                            hash_block_call_raw(body, val_map, block_map, body_stamp, no_aliases, call, &mut sink);
                         }
                     }
                     InstData::Return { args } => {
                         sink.push_u64(res_hdr | (28 << 8));
-                        self.hash_val_list(body, args, &mut sink);
+                        hash_val_list_raw(body, val_map, body_stamp, no_aliases, args, &mut sink);
                     }
                     InstData::Unreachable => {
                         sink.push_u64(res_hdr | (29 << 8));
@@ -783,60 +799,60 @@ impl Keyer {
                         cleanup,
                     } => {
                         sink.push_u64(res_hdr | (31 << 8));
-                        self.hash_callee(sigs, callee, &mut sink);
-                        self.hash_val_list(body, args, &mut sink);
-                        self.hash_block_call(body, normal, &mut sink);
-                        self.hash_block_call(body, cleanup, &mut sink);
+                        refs.hash_callee(sigs, callee, &mut sink);
+                        hash_val_list_raw(body, val_map, body_stamp, no_aliases, args, &mut sink);
+                        hash_block_call_raw(body, val_map, block_map, body_stamp, no_aliases, normal, &mut sink);
+                        hash_block_call_raw(body, val_map, block_map, body_stamp, no_aliases, cleanup, &mut sink);
                     }
                     InstData::Vector { op, lanes, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (32 << 8) | ((op as u64) << 16) | ((lanes as u64) << 24) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                     }
                     InstData::VectorShift { op, lanes, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (33 << 8) | ((op as u64) << 16) | ((lanes as u64) << 24) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                     }
                     InstData::Splat { lanes, arg } => {
-                        let a = self.canon_val(body, arg);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, arg);
                         sink.push_u64(res_hdr | (34 << 8) | ((lanes as u64) << 16) | (u64::from(a) << 32));
                     }
                     InstData::ExtractLane { lanes, lane, arg } => {
-                        let a = self.canon_val(body, arg);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, arg);
                         sink.push_u64(res_hdr | (35 << 8) | ((lanes as u64) << 16) | (u64::from(lane) << 24) | (u64::from(a) << 32));
                     }
                     InstData::InsertLane { lanes, lane, args } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (36 << 8) | ((lanes as u64) << 16) | (u64::from(lane) << 24) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                     }
                     InstData::Shuffle { args, mask } => {
-                        let a = self.canon_val(body, args[0]);
-                        let b = self.canon_val(body, args[1]);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, args[0]);
+                        let b = canon_val_raw(body, val_map, body_stamp, no_aliases, args[1]);
                         sink.push_u64(res_hdr | (37 << 8) | (u64::from(a) << 32));
                         sink.push_u64(u64::from(b));
                         sink.write(&body.shuffles[mask as usize]);
                     }
                     InstData::Movemask { lanes, arg } => {
-                        let a = self.canon_val(body, arg);
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, arg);
                         sink.push_u64(res_hdr | (38 << 8) | ((lanes as u64) << 16) | (u64::from(a) << 32));
                     }
                     InstData::X86 { op, imm, args } => {
                         sink.push_u64(res_hdr | (39 << 8) | ((op as u64) << 16) | (u64::from(imm) << 24));
-                        self.hash_val_list(body, args, &mut sink);
+                        hash_val_list_raw(body, val_map, body_stamp, no_aliases, args, &mut sink);
                     }
                     InstData::Arm { op, args } => {
                         sink.push_u64(res_hdr | (40 << 8) | ((op as u64) << 16));
-                        self.hash_val_list(body, args, &mut sink);
+                        hash_val_list_raw(body, val_map, body_stamp, no_aliases, args, &mut sink);
                     }
                     InstData::TailCall { callee, args } => {
                         sink.push_u64(res_hdr | (41 << 8));
-                        self.hash_callee(sigs, callee, &mut sink);
-                        self.hash_val_list(body, args, &mut sink);
+                        refs.hash_callee(sigs, callee, &mut sink);
+                        hash_val_list_raw(body, val_map, body_stamp, no_aliases, args, &mut sink);
                     }
                 }
             }
@@ -861,19 +877,23 @@ impl Keyer {
         let body = self.body_hash(module, func, context);
         self.finish(
             body,
-            self.refs.iter().zip(self.addr_taken.iter()).map(|(target, taken)| match *target {
-                SymbolRef::Func(func) => {
-                    let function = module.func(func);
-                    Decl::Func {
-                        sig: &function.sig,
-                        linkage: function.linkage,
-                        visibility: function.visibility,
-                        defined: *taken && function.body.is_some(),
-                        cold: function.cold,
+            self.refs
+                .refs
+                .iter()
+                .zip(self.refs.addr_taken.iter())
+                .map(|(target, taken)| match *target {
+                    SymbolRef::Func(func) => {
+                        let function = module.func(func);
+                        Decl::Func {
+                            sig: &function.sig,
+                            linkage: function.linkage,
+                            visibility: function.visibility,
+                            defined: *taken && function.body.is_some(),
+                            cold: function.cold,
+                        }
                     }
-                }
-                SymbolRef::Data(data) => Decl::of(module, SymbolRef::Data(data)),
-            }),
+                    SymbolRef::Data(data) => Decl::of(module, SymbolRef::Data(data)),
+                }),
         )
     }
 }

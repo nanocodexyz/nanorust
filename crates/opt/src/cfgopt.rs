@@ -466,6 +466,10 @@ pub fn thread_pass(body: &mut Body) -> bool {
     run_with(None, body, &[], true, true)
 }
 
+pub fn thread_pass_for_size(body: &mut Body) -> bool {
+    run_with(None, body, &[], true, false)
+}
+
 fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[Option<u32>], repair: bool, allow_thread: bool) -> bool {
     let mut changed = remove_unreachable(body);
     let rounds_max = if repair { THREAD_ROUNDS_MAX } else { ROUNDS_MAX };
@@ -475,9 +479,9 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[O
             round = true;
             remove_unreachable(body);
         }
-        if allow_thread {
+        {
             let mut demoted_round = false;
-            if has_forwarders(body) && thread(body, repair, &mut demoted_round) {
+            if has_forwarders(body) && thread_mode(body, repair, allow_thread, &mut demoted_round) {
                 round = true;
                 remove_unreachable(body);
                 if demoted_round {
@@ -1672,7 +1676,7 @@ struct Decision {
     target: BlockCall,
 }
 
-fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
+fn thread_mode(body: &mut Body, repair: bool, allow_dup: bool, demoted_any: &mut bool) -> bool {
     let cfg = if repair { Some(crate::cfg::borrow_cfg(body)) } else { None };
     let incoming_edges = incoming_edges(body);
     let entry = body.entry();
@@ -1686,10 +1690,13 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
         }
         let insts = &body.blocks[block.index()].insts;
         let Some((term, rest)) = insts.split_last() else { continue };
+        let only_terminator = rest.is_empty();
+        if !allow_dup && !only_terminator {
+            continue;
+        }
         if rest.iter().any(|inst| !crate::util::is_pure(&body.insts[inst.index()])) {
             continue;
         }
-        let only_terminator = rest.is_empty();
         let data = body.insts[term.index()];
         for edge in &incoming_edges[block.index()] {
             if edge.invoke || edge.from == block || decisions.len() >= THREAD_COPIES_MAX {

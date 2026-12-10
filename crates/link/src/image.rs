@@ -521,9 +521,11 @@ impl<'l, 'a> Image<'l, 'a> {
         {
             mark("allocate");
             if incremental && crate::par::threads() > 1 {
+                let builder = self.state_serial(fingerprint);
+                mark("state_prep");
                 let image: &Image = &self;
                 let (written, state) = std::thread::scope(|scope| {
-                    let handle = scope.spawn(|| image.state_serial(fingerprint).finish());
+                    let handle = scope.spawn(move || builder.finish());
                     let written = image.write_stream(sink, mark);
                     (written, handle.join().expect("the state thread finishes"))
                 });
@@ -543,9 +545,11 @@ impl<'l, 'a> Image<'l, 'a> {
             assert_eq!(out.len() as u64, bytes);
             mark("allocate");
             if incremental && crate::par::threads() > 1 {
+                let builder = self.state_serial(fingerprint);
+                mark("state_prep");
                 let image: &Image = &self;
                 let (written, state) = std::thread::scope(|scope| {
-                    let handle = scope.spawn(|| image.state_serial(fingerprint).finish());
+                    let handle = scope.spawn(move || builder.finish());
                     let written = image.write(out, mark);
                     (written, handle.join().expect("the state thread finishes"))
                 });
@@ -2324,7 +2328,7 @@ impl<'l, 'a> Image<'l, 'a> {
             per_unit.push(count);
             listed.push(symbols);
         }
-        let tail_compress = true;
+        let tail_compress = false;
         let (strings_pool, name_offsets, name_bases) = build_strtab_pool(self.linker, &units, &listed, tail_compress);
         (units, per_unit, listed, strings_pool, name_offsets, name_bases)
     }
@@ -2874,10 +2878,14 @@ pub(crate) fn tls_ld_relaxation(data: &[u8], rela: elf::Rela, next: Option<elf::
         return TlsLdRelax::None;
     }
     let at = rela.offset as usize;
-    if at >= 3 && at + 9 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
-        if data[at + 4] == 0xe8 && next.offset == rela.offset + 5 && is_direct_call_rela(next.kind) {
-            return TlsLdRelax::Le12;
-        }
+    if at >= 3
+        && at + 9 <= data.len()
+        && data[at - 3..at] == [0x48, 0x8d, 0x3d]
+        && data[at + 4] == 0xe8
+        && next.offset == rela.offset + 5
+        && is_direct_call_rela(next.kind)
+    {
+        return TlsLdRelax::Le12;
     }
     if at >= 3 && at + 10 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
         let call = &data[at + 4..at + 6];
@@ -2887,15 +2895,23 @@ pub(crate) fn tls_ld_relaxation(data: &[u8], rela: elf::Rela, next: Option<elf::
             return TlsLdRelax::Le13;
         }
     }
-    if at >= 3 && at + 12 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
-        if data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8] && next.offset == rela.offset + 8 && is_direct_call_rela(next.kind) {
-            return TlsLdRelax::Le15;
-        }
+    if at >= 3
+        && at + 12 <= data.len()
+        && data[at - 3..at] == [0x48, 0x8d, 0x3d]
+        && data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8]
+        && next.offset == rela.offset + 8
+        && is_direct_call_rela(next.kind)
+    {
+        return TlsLdRelax::Le15;
     }
-    if at >= 4 && at + 12 <= data.len() && data[at - 4..at] == [0x66, 0x48, 0x8d, 0x3d] {
-        if data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8] && next.offset == rela.offset + 8 && is_direct_call_rela(next.kind) {
-            return TlsLdRelax::Le16;
-        }
+    if at >= 4
+        && at + 12 <= data.len()
+        && data[at - 4..at] == [0x66, 0x48, 0x8d, 0x3d]
+        && data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8]
+        && next.offset == rela.offset + 8
+        && is_direct_call_rela(next.kind)
+    {
+        return TlsLdRelax::Le16;
     }
     TlsLdRelax::None
 }

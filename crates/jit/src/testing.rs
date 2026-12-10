@@ -3042,7 +3042,11 @@ impl<'a> ElfTestSuite<'a> {
         if selected.is_empty() {
             return Vec::new();
         }
-        let worker_count = threads.max(1).min(selected.len());
+        let worker_count = if module.requires_main_thread() {
+            1
+        } else {
+            threads.max(1).min(selected.len())
+        };
         if worker_count <= 1 {
             return selected.iter().map(|&idx| self.run(module, idx)).collect();
         }

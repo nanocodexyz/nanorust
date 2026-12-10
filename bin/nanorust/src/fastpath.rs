@@ -3142,7 +3142,7 @@ fn session_lock_name(session_name: &std::ffi::OsStr) -> Option<String> {
 }
 
 fn is_rustc_incremental_file(name: &str) -> bool {
-    name.ends_with(".o") || name == "dep-graph.bin" || name == "query-cache.bin" || name == "work-products.bin"
+    name.ends_with(".o") || name == "dep-graph.bin" || name == "query-cache.bin" || name == "work-products.bin" || name == "metadata.rmeta"
 }
 
 fn stage_and_snapshot_session_dir(
@@ -3374,11 +3374,16 @@ fn build_rustc_delta_command(
         args.push("-Zbinary-dep-depinfo".to_string());
     }
     if !has_threads {
+        let cap = if links_elf {
+            crate::wrapper::FRONTEND_THREADS_MAX
+        } else {
+            crate::wrapper::LIBRARY_FRONTEND_THREADS_MAX
+        };
         let threads = std::env::var("NANORUST_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| *n >= 1)
-            .unwrap_or_else(|| crate::noop::parallelism().min(8));
+            .unwrap_or_else(|| crate::noop::parallelism().min(cap));
         if threads > 1 {
             args.push(format!("-Zthreads={threads}"));
         }
@@ -3398,6 +3403,19 @@ fn build_rustc_delta_command(
     let target_str = nanorust::roots::plain(&target.to_string_lossy());
     let target_opt = (!target_str.is_empty()).then_some(target_str.as_str());
     append_delta_ws_remaps(&mut args, ws.as_deref(), &root_unit.cwd, target_opt);
+    let is_test = root_unit.argv.iter().any(|a| a == "--test");
+    let ws_alias = (!is_test)
+        .then(|| {
+            store.as_ref().and_then(|store| {
+                ws.as_deref()
+                    .filter(|ws| store.ws_alias_allowed(ws, target_opt))
+                    .and_then(|ws| store.ensure_ws_alias(ws).ok().map(|alias| (ws.to_string(), alias)))
+            })
+        })
+        .flatten();
+    if let Some((_, alias)) = &ws_alias {
+        args.push(format!("--remap-path-prefix={alias}={}", crate::wrapper::REMAPPED_WS));
+    }
     cmd.args(&args);
     cmd.current_dir(&root_unit.cwd);
     cmd.env_remove("RUSTC_WRAPPER");
@@ -3405,6 +3423,13 @@ fn build_rustc_delta_command(
     cmd.env_remove("NANORUST_WRAPPER");
     for (k, v) in driver_env.iter().chain(root_unit.env.iter()) {
         if k == "RUSTC_WRAPPER" || k == "RUSTC_WORKSPACE_WRAPPER" || k == "NANORUST_WRAPPER" {
+            continue;
+        }
+        if (k == "CARGO_MANIFEST_DIR" || k == "CARGO_MANIFEST_PATH")
+            && let Some((ws_dir, alias)) = &ws_alias
+            && path_is_under(v, ws_dir)
+        {
+            cmd.env(k, format!("{alias}{}", &v[ws_dir.len()..]));
             continue;
         }
         cmd.env(k, v);
@@ -3443,8 +3468,8 @@ struct BinTarget {
 }
 
 const RUSTC_DELTA_CANDIDATE_OBJS_MAX: usize = 1024;
-const RUSTC_DELTA_CHANGED_OBJS_MAX: usize = 8;
-const RUSTC_DELTA_SINGLE_BIN_OBJS_MAX: usize = 64;
+const RUSTC_DELTA_CHANGED_OBJS_MAX: usize = 32;
+const RUSTC_DELTA_SINGLE_BIN_OBJS_MAX: usize = 512;
 
 #[allow(clippy::too_many_arguments)]
 fn try_rustc_delta_live_patch(
@@ -3467,6 +3492,7 @@ fn try_rustc_delta_live_patch(
     if strict
         || !rustc_delta_enabled()
         || (bin_targets.is_empty() && archive_targets.is_empty())
+        || (new_syntax.is_none() && (!is_root_bin || all_dirty_len != 1 || !archive_targets.is_empty()))
         || session_dir.join(TIER1_PATCHED_MARKER).exists()
     {
         return None;
@@ -4092,7 +4118,7 @@ fn try_live_patch_root(
     let syntax_path = session_dir.join(SYNTAX_TABLE);
     let Some(old_syntax) = map_file(&syntax_path) else {
         stages.session_us = stage_t0.elapsed().as_micros();
-        if !strict && rustc_delta_enabled() {
+        if !strict && rustc_delta_enabled() && is_root_bin && all_dirty.len() == 1 && root_is_elf && !root_is_staticlib {
             let targets_t0 = Instant::now();
             let mut idx = BinaryStateIndex::new();
             let mut bin_targets: Vec<BinTarget> = Vec::new();
@@ -4862,7 +4888,7 @@ fn try_live_patch_root(
 
     let norm_root_path = crate_table::normalize(&root_file);
     let files_to_preparse: Vec<String> = if full_table.is_none() && old_rec.file_count() <= 1024 {
-        let selective = old_rec.file_count() > 48;
+        let selective = old_rec.file_count() > 4;
         let mut out = Vec::with_capacity(old_rec.file_count().min(64));
         for fi in 0..old_rec.file_count() {
             let (p, _, present) = old_rec.file(fi);
@@ -4871,14 +4897,19 @@ fn try_live_patch_root(
                 if parsed_cache.contains_key(&abs) {
                     continue;
                 }
-                if selective && abs != norm_root_path {
-                    let stem = Path::new(&abs).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    let parent_stem = Path::new(&abs)
-                        .parent()
-                        .and_then(|d| d.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if !file_idents.contains(stem) && !(stem == "mod" && file_idents.contains(parent_stem)) {
+                if abs != norm_root_path {
+                    if selective {
+                        let stem = Path::new(&abs).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        let parent_stem = Path::new(&abs)
+                            .parent()
+                            .and_then(|d| d.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if !file_idents.contains(stem) && !(stem == "mod" && file_idents.contains(parent_stem)) {
+                            continue;
+                        }
+                    }
+                    if fs::metadata(&abs).is_ok_and(|m| m.len() > 64 * 1024) {
                         continue;
                     }
                 }
@@ -5895,16 +5926,23 @@ fn try_live_patch_root(
                 _ => None,
             };
             if let Some(missing_msgs) = retry_missing {
+                let prev_deps_len = deps_static.len();
+                let mut grew = false;
                 if local_shards_pruned {
                     let full_local = map_shards(&session_dir);
                     let rest = all_deps_static.split_off(local_check_end);
                     all_deps_static = full_local;
                     all_deps_static.extend(rest);
                     local_shards_pruned = false;
+                    grew = true;
                 }
                 if !all_deps_loaded {
+                    let before = all_deps_static.len();
                     append_unique_nrx(&mut all_deps_static, &nrx_paths, &mut all_seen_crates);
                     all_deps_loaded = true;
+                    if all_deps_static.len() > before {
+                        grew = true;
+                    }
                 }
                 seen_crates = all_seen_crates.clone();
                 deps_static = all_deps_static.clone();
@@ -5926,24 +5964,26 @@ fn try_live_patch_root(
                 } else {
                     Vec::new()
                 };
-                shared_delta = compile_delta_object(
-                    full_table.as_ref(),
-                    &mut parsed_cache,
-                    &prefix_to_path,
-                    &changed_paths,
-                    &root_file,
-                    edition,
-                    local_static,
-                    deps_static.clone(),
-                    panic_map.clone(),
-                    cfg.clone(),
-                    overflow_checks,
-                    up_dirs,
-                    &only,
-                    true,
-                    trace,
-                    start,
-                );
+                if grew || deps_static.len() > prev_deps_len || up_dirs != fast_upstream_dirs {
+                    shared_delta = compile_delta_object(
+                        full_table.as_ref(),
+                        &mut parsed_cache,
+                        &prefix_to_path,
+                        &changed_paths,
+                        &root_file,
+                        edition,
+                        local_static,
+                        deps_static.clone(),
+                        panic_map.clone(),
+                        cfg.clone(),
+                        overflow_checks,
+                        up_dirs,
+                        &only,
+                        true,
+                        trace,
+                        start,
+                    );
+                }
             }
             stages.compile_us += compile_t0.elapsed().as_micros();
             match &shared_delta {
@@ -9600,7 +9640,32 @@ mod elf_patch {
 
         fn write(&mut self, bytes: &[u8]) {
             let mut hash = self.0;
-            let (chunks, rest) = bytes.as_chunks::<8>();
+            let tail = if bytes.len() >= 32 {
+                let (blocks, rest) = bytes.as_chunks::<32>();
+                let mut h0 = hash;
+                let mut h1 = hash ^ 0x9e37_79b9_7f4a_7c15;
+                let mut h2 = hash ^ 0xc2b2_ae3d_27d4_eb4f;
+                let mut h3 = hash ^ 0x1656_67b1_9e37_79f9;
+                for block in blocks {
+                    let w0 = u64::from_le_bytes([block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7]]);
+                    let w1 = u64::from_le_bytes([block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15]]);
+                    let w2 = u64::from_le_bytes([
+                        block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+                    ]);
+                    let w3 = u64::from_le_bytes([
+                        block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+                    ]);
+                    h0 = (h0.rotate_left(5) ^ w0).wrapping_mul(HASH_MULTIPLIER);
+                    h1 = (h1.rotate_left(5) ^ w1).wrapping_mul(HASH_MULTIPLIER);
+                    h2 = (h2.rotate_left(5) ^ w2).wrapping_mul(HASH_MULTIPLIER);
+                    h3 = (h3.rotate_left(5) ^ w3).wrapping_mul(HASH_MULTIPLIER);
+                }
+                hash = (h0.rotate_left(7) ^ h1.rotate_left(13) ^ h2.rotate_left(19) ^ h3.rotate_left(29)).wrapping_mul(HASH_MULTIPLIER);
+                rest
+            } else {
+                bytes
+            };
+            let (chunks, rest) = tail.as_chunks::<8>();
             for chunk in chunks {
                 hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(HASH_MULTIPLIER);
             }

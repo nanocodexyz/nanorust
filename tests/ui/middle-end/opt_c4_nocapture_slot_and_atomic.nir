@@ -1,0 +1,89 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "unrelated" import default c (i64) -> (i64)
+
+func f1 "read_via_local_slot_nc" local default c (ptr, i64) -> (i64) inline_never {
+    ss0 = slot 16 align 8
+    ss1 = slot 16 align 8
+block0(v0: ptr, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = stack_addr ss1 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v4 = iconst.i64 16
+    memcpy v3, v2, v4
+    v5 = load.ptr [v3 + 0] align 8
+    v6 = load.i64 [v5 + 0] align 8
+    return v6
+}
+
+func f2 "atomic_read_nc" local default c (ptr) -> (i64) inline_never {
+block0(v0: ptr):
+    v1 = atomic_load.i64 acquire v0
+    return v1
+}
+
+func f3 "leak_via_local_slot" local default c (ptr, ptr) -> () inline_never {
+    ss0 = slot 8 align 8
+block0(v0: ptr, v1: ptr):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    v3 = iconst.i64 8
+    memcpy v1, v2, v3
+    return
+}
+
+; CHECK-LABEL: func f4 "forward_after_local_slot_nc"
+; CHECK: call f1(
+; CHECK: call f0(
+; CHECK-NOT: load.i64
+; CHECK: return
+func f4 "forward_after_local_slot_nc" export default c (i64, i64) -> (i64) {
+    ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = call f1(v2, v0)
+    v4 = call f0(v3)
+    v5 = load.i64 [v2 + 0] align 8
+    v6 = iadd.i64 v5, v4
+    return v6
+}
+
+; CHECK-LABEL: func f5 "forward_after_atomic_read_nc"
+; CHECK: call f2(
+; CHECK: call f0(
+; CHECK-NOT: load.i64
+; CHECK: return
+func f5 "forward_after_atomic_read_nc" export default c (i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    store v0, [v1 + 0] align 8
+    v2 = call f2(v1)
+    store v2, [v1 + 0] align 8
+    v3 = call f0(v2)
+    v4 = load.i64 [v1 + 0] align 8
+    v5 = iadd.i64 v4, v3
+    return v5
+}
+
+; CHECK-LABEL: func f6 "keep_load_after_slot_memcpy_leak"
+; CHECK: call f3(
+; CHECK: call f0(
+; CHECK: load.i64
+; CHECK: return
+func f6 "keep_load_after_slot_memcpy_leak" export default c (i64, ptr) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64, v1: ptr):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    call f3(v2, v1)
+    store v0, [v2 + 0] align 8
+    v3 = call f0(v0)
+    v4 = load.i64 [v2 + 0] align 8
+    v5 = iadd.i64 v4, v3
+    return v5
+}

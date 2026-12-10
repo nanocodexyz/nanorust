@@ -1477,7 +1477,7 @@ pub(crate) fn merge_for_lto(
         };
         let opt_start = std::time::Instant::now();
         let own_insts = if components() { instructions(&own) } else { 0 };
-        let (mut preopt_hits, preopt_pending, pinned_locals) = if opt.is_optimized()
+        let (mut preopt_hits, mut preopt_pending, pinned_locals) = if opt.is_optimized()
             && !crate::lower::verify_ir_enabled()
             && let Some((store, salt)) = crate::fncache::open().filter(|_| !crate::gate::active())
         {
@@ -1516,7 +1516,28 @@ pub(crate) fn merge_for_lto(
         crate::fncache::restore_pinned_locals(&mut own, &pinned_locals);
         crate::fncache::restore_pinned_locals(&mut own, &pre_pinned);
         preopt_hits.extend(pre_lowered_hits);
-        if preopt_hits.is_empty() && preopt_pending.is_empty() && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
+        if preopt_hits.is_empty() && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
+            let detached_pending: Vec<(String, nanorust_fncache::Key, Vec<(bool, String)>, bool)> = preopt_pending
+                .drain(..)
+                .filter(|item| item.func < own.funcs.len())
+                .map(|item| {
+                    let fname = own.funcs[item.func].name.clone();
+                    let rnames = item
+                        .refs
+                        .into_iter()
+                        .map(|sym| match sym {
+                            nanorust_ir::SymbolRef::Func(id) => (true, own.funcs[id.index()].name.clone()),
+                            nanorust_ir::SymbolRef::Data(id) => (false, own.datas[id.index()].name.clone()),
+                        })
+                        .collect();
+                    (fname, item.key, rnames, item.mono_eligible)
+                })
+                .collect();
+            let detached_misses: Vec<(String, nanorust_fncache::Key)> = linked_mono_misses
+                .drain(..)
+                .filter(|(id, _)| id.index() < own.funcs.len())
+                .map(|(id, key)| (own.funcs[id.index()].name.clone(), key))
+                .collect();
             let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
             let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
             let mut roots: Vec<String> = precompiled
@@ -1535,6 +1556,52 @@ pub(crate) fn merge_for_lto(
                 }
             }
             nanorust_ir::internalize_and_prune(&mut own, &keep, &roots);
+            if !detached_pending.is_empty() || !detached_misses.is_empty() {
+                let mut func_by_name: rustc_data_structures::fx::FxHashMap<&str, nanorust_ir::FuncId> =
+                    rustc_data_structures::fx::FxHashMap::with_capacity_and_hasher(own.funcs.len(), Default::default());
+                for (idx, func) in own.funcs.iter().enumerate() {
+                    func_by_name.insert(func.name.as_str(), nanorust_ir::FuncId::new(idx));
+                }
+                let mut data_by_name: rustc_data_structures::fx::FxHashMap<&str, nanorust_ir::DataId> =
+                    rustc_data_structures::fx::FxHashMap::with_capacity_and_hasher(own.datas.len(), Default::default());
+                if !detached_pending.is_empty() {
+                    for (idx, data) in own.datas.iter().enumerate() {
+                        data_by_name.insert(data.name.as_str(), nanorust_ir::DataId::new(idx));
+                    }
+                }
+                for (fname, key, rnames, mono_eligible) in detached_pending {
+                    let Some(&new_func) = func_by_name.get(fname.as_str()) else {
+                        continue;
+                    };
+                    let refs = rnames
+                        .into_iter()
+                        .map(|(is_func, rname)| {
+                            if is_func {
+                                func_by_name.get(rname.as_str()).copied().map_or(
+                                    nanorust_ir::SymbolRef::Func(nanorust_ir::FuncId(u32::MAX)),
+                                    nanorust_ir::SymbolRef::Func,
+                                )
+                            } else {
+                                data_by_name.get(rname.as_str()).copied().map_or(
+                                    nanorust_ir::SymbolRef::Data(nanorust_ir::DataId(u32::MAX)),
+                                    nanorust_ir::SymbolRef::Data,
+                                )
+                            }
+                        })
+                        .collect();
+                    preopt_pending.push(crate::fncache::PreoptPending {
+                        func: new_func.index(),
+                        key,
+                        refs,
+                        mono_eligible,
+                    });
+                }
+                for (fname, key) in detached_misses {
+                    if let Some(&new_func) = func_by_name.get(fname.as_str()) {
+                        linked_mono_misses.push((new_func, key));
+                    }
+                }
+            }
         }
         timing(&format!("optimize own modules ({} functions)", own.funcs.len()), opt_start);
         component("optimize", opt_start, own_insts * BOUND_NS_PER_INST_OPTIMIZE / thin_threads as u64);
@@ -1742,16 +1809,15 @@ pub fn prelower_units(tcx: TyCtxt<'_>) {
         return;
     }
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
-    let mut mir_weights = crate::partition::MirWeightCache::default();
-    let mut pending: Vec<(usize, Symbol)> = units
-        .iter()
-        .map(|cgu| (crate::partition::cgu_weight_cached(tcx, cgu, &mut mir_weights), cgu.name()))
-        .collect();
+    let mut pending: Vec<(usize, Symbol)> = units.iter().map(|cgu| (cgu.size_estimate(), cgu.name())).collect();
     if pending.len() < 2 {
         return;
     }
-    pending.sort_by_key(|a| std::cmp::Reverse(a.0));
+    pending.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
     let pending: Vec<Symbol> = pending.into_iter().map(|(_, name)| name).collect();
+    for &name in &pending {
+        tcx.ensure_ok().codegen_unit(name);
+    }
     let start = std::time::Instant::now();
     with_active_pool(tcx, |existing| {
         let local = existing.is_none().then(|| CachePool::new(tcx));

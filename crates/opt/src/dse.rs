@@ -145,9 +145,45 @@ fn data_in_bounds(module: &Module, data: u32, off: i64, size: u64) -> bool {
 }
 
 fn covered_by_locs(locs: &[Loc], root: Root, offset: i64, size: u32) -> bool {
-    let end = i128::from(offset) + i128::from(size);
-    locs.iter()
-        .any(|entry| entry.root == root && entry.offset <= offset && end <= i128::from(entry.offset) + i128::from(entry.size))
+    if size == 0 {
+        return true;
+    }
+    let start = i128::from(offset);
+    let end = start + i128::from(size);
+    let mut intervals = [(0i128, 0i128); DEAD_LOCS_MAX];
+    let mut count = 0usize;
+    for entry in locs {
+        if entry.root != root || entry.size == 0 {
+            continue;
+        }
+        let s = i128::from(entry.offset);
+        let e = s + i128::from(entry.size);
+        if s <= start && end <= e {
+            return true;
+        }
+        if e > start && s < end && count < DEAD_LOCS_MAX {
+            intervals[count] = (s.max(start), e.min(end));
+            count += 1;
+        }
+    }
+    if count < 2 {
+        return false;
+    }
+    let slice = &mut intervals[..count];
+    slice.sort_unstable_by_key(|&(s, _)| s);
+    let mut covered = start;
+    for &(s, e) in slice.iter() {
+        if s > covered {
+            return false;
+        }
+        if e > covered {
+            covered = e;
+            if covered >= end {
+                return true;
+            }
+        }
+    }
+    covered >= end
 }
 
 fn is_redundant_self_store(
@@ -212,10 +248,6 @@ fn is_redundant_self_store(
         }
     }
     false
-}
-
-pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: &[bool]) -> bool {
-    run_with_nocapture(module, body, noalias, nounwind, &[])
 }
 
 pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: &[bool], nocapture: &[u64]) -> bool {

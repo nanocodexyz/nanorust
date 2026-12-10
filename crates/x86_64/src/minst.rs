@@ -482,6 +482,18 @@ pub enum MInst {
         src: Reg,
         imm: u8,
     },
+    Pextr {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    Pinsr {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
     Movmsk {
         op: crate::packed::MovmskOp,
         dst: Reg,
@@ -697,11 +709,11 @@ impl MInst {
                 f(dst, kind);
             }
             MInst::PackedShiftImm { dst, .. } => f(dst, Mod),
-            MInst::Pinsrw { dst, src, .. } | MInst::Crc32 { dst, src, .. } => {
+            MInst::Pinsrw { dst, src, .. } | MInst::Pinsr { dst, src, .. } | MInst::Crc32 { dst, src, .. } => {
                 f(dst, Mod);
                 f(src, Use);
             }
-            MInst::Pextrw { dst, src, .. } | MInst::Movmsk { dst, src, .. } => {
+            MInst::Pextrw { dst, src, .. } | MInst::Pextr { dst, src, .. } | MInst::Movmsk { dst, src, .. } => {
                 f(src, Use);
                 f(dst, Def);
             }
@@ -795,6 +807,7 @@ impl MInst {
             | MInst::Punpcklqdq { dst, src }
             | MInst::Movhlps { dst, src }
             | MInst::Pinsrw { dst, src, .. }
+            | MInst::Pinsr { dst, src, .. }
             | MInst::Crc32 { dst, src, .. } => {
                 *dst = Reg::Physical(pregs[0]);
                 *src = Reg::Physical(pregs[1]);
@@ -820,6 +833,7 @@ impl MInst {
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }
+            | MInst::Pextr { dst, src, .. }
             | MInst::Movmsk { dst, src, .. }
             | MInst::PackedImm { dst, src, .. } => {
                 *src = Reg::Physical(pregs[0]);
@@ -908,6 +922,7 @@ impl MInst {
             | MInst::ImulImm { .. }
             | MInst::BitScan { .. }
             | MInst::Pextrw { .. }
+            | MInst::Pextr { .. }
             | MInst::Movmsk { .. } => (gpr_bit(pregs[0]), gpr_bit(pregs[1])),
             MInst::Load { ref src, .. }
             | MInst::FloatLoad { ref src, .. }
@@ -955,6 +970,7 @@ impl MInst {
             | MInst::Punpcklqdq { .. }
             | MInst::Movhlps { .. }
             | MInst::Pinsrw { .. }
+            | MInst::Pinsr { .. }
             | MInst::Crc32 { .. } => (gpr_bit(pregs[0]) | gpr_bit(pregs[1]), 0),
             _ => {
                 let mut cursor = 0usize;
@@ -1001,6 +1017,7 @@ impl MachInst for MInst {
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }
+            | MInst::Pextr { dst, src, .. }
             | MInst::Movmsk { dst, src, .. } => {
                 operands.push(Operand::use_of(src));
                 operands.push(Operand::def_of(dst));
@@ -1055,6 +1072,7 @@ impl MachInst for MInst {
             | MInst::Punpcklqdq { dst, src }
             | MInst::Movhlps { dst, src }
             | MInst::Pinsrw { dst, src, .. }
+            | MInst::Pinsr { dst, src, .. }
             | MInst::Crc32 { dst, src, .. } => {
                 operands.push(Operand::mod_of(dst));
                 operands.push(Operand::use_of(src));
