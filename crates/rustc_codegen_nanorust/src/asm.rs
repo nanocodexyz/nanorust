@@ -427,20 +427,45 @@ pub fn lower_global_asm<'tcx>(mcx: &mut crate::module::ModuleCx<'tcx>, item_id: 
             },
         })
         .collect();
-    let index = mcx.precompiled.len();
-    let name = format!("__nanorust_global_asm.{}{index}", mcx.local_prefix);
+    let helper = nanorust_backend::Precompiled {
+        code: assembled.code,
+        relocs,
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        symbols,
+    };
+    let name = format!("__nanorust_global_asm.{}{:016x}", mcx.local_prefix, content_hash(&helper));
     mcx.declare_func(&name, Signature::new(&[], &[]), Linkage::Import, Visibility::Default)?;
-    mcx.precompiled.insert(
-        name,
-        nanorust_backend::Precompiled {
-            code: assembled.code,
-            relocs,
-            linkage: Linkage::Local,
-            visibility: Visibility::Default,
-            symbols,
-        },
-    );
+    mcx.precompiled.insert(name, helper);
     Ok(())
+}
+
+fn content_hash(helper: &nanorust_backend::Precompiled) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+    };
+    feed(&(helper.code.len() as u64).to_le_bytes());
+    feed(&helper.code);
+    for reloc in &helper.relocs {
+        feed(&reloc.offset.to_le_bytes());
+        feed(&reloc.addend.to_le_bytes());
+        feed(format!("{:?}", reloc.kind).as_bytes());
+        feed(&(reloc.symbol.len() as u64).to_le_bytes());
+        feed(reloc.symbol.as_bytes());
+    }
+    for symbol in &helper.symbols {
+        feed(&symbol.offset.to_le_bytes());
+        feed(&symbol.size.to_le_bytes());
+        feed(format!("{:?} {:?}", symbol.linkage, symbol.visibility).as_bytes());
+        feed(&(symbol.name.len() as u64).to_le_bytes());
+        feed(symbol.name.as_bytes());
+    }
+    hash
 }
 
 fn anchor(mcx: &mut crate::module::ModuleCx<'_>, func: nanorust_ir::FuncId) -> R<()> {
@@ -650,9 +675,6 @@ fn lower_assembled<'tcx>(
         Err(error) => return unsupported(error.to_string()),
     };
     let sig = Signature::new(&[Type::Ptr, Type::Ptr], &[]);
-    let index = fx.mcx.precompiled.len();
-    let name = format!("{}.nanorust_asm.{index}", fx.mcx.symbol_name(fx.instance));
-    let func = fx.mcx.declare_func(&name, sig, Linkage::Import, Visibility::Default)?;
     let relocs = helper
         .relocs
         .into_iter()
@@ -663,16 +685,16 @@ fn lower_assembled<'tcx>(
             kind: reloc_kind(reloc.kind),
         })
         .collect();
-    fx.mcx.precompiled.insert(
-        name,
-        nanorust_backend::Precompiled {
-            code: helper.code,
-            relocs,
-            linkage: Linkage::Local,
-            visibility: Visibility::Default,
-            symbols: Vec::new(),
-        },
-    );
+    let thunk = nanorust_backend::Precompiled {
+        code: helper.code,
+        relocs,
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        symbols: Vec::new(),
+    };
+    let name = format!("{}.nanorust_asm.{:016x}", fx.mcx.symbol_name(fx.instance), content_hash(&thunk));
+    let func = fx.mcx.declare_func(&name, sig, Linkage::Import, Visibility::Default)?;
+    fx.mcx.precompiled.insert(name, thunk);
     let used = block
         .operands
         .iter()

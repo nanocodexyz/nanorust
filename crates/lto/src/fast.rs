@@ -970,6 +970,34 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             own_func_map.push(id);
             continue;
         }
+        let shadowed_local = match names.get(&function.name) {
+            Some(SymbolRef::Func(id)) => id.index() < upstream_count && funcs[id.index()].linkage == Linkage::Local,
+            Some(SymbolRef::Data(_)) | None => false,
+        };
+        if shadowed_local {
+            let Some(SymbolRef::Func(id)) = names.get(&function.name) else {
+                unreachable!("shadowed local is a function")
+            };
+            let renamed = names.unique_local(&function.name);
+            names.insert_owned(renamed.clone(), SymbolRef::Func(id));
+            funcs[id.index()].name = renamed;
+            let own_id = FuncId::new(funcs.len());
+            names.insert_borrowed(&function.name, SymbolRef::Func(own_id));
+            funcs.push(Function {
+                name: function.name.clone(),
+                sig: function.sig.clone(),
+                linkage: function.linkage,
+                visibility: function.visibility,
+                target_features: function.target_features,
+                inline: function.inline,
+                cold: function.cold,
+                body: None,
+            });
+            srcs.push(if defined { Src::Local(index as u32) } else { Src::None });
+            is_own_source.push(if defined { Some(index) } else { None });
+            own_func_map.push(own_id);
+            continue;
+        }
         match names.get(&function.name) {
             Some(SymbolRef::Func(id)) => {
                 match prefer(funcs[id.index()].linkage, function.linkage) {
