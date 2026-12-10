@@ -146,6 +146,7 @@ pub enum Canary {
     RegallocRematLiveRangeSplit,
     ArchiveIcfLinkerGc,
     MultiCrateRlibLivePatch,
+    BecomePlainCall,
     FlightIgnoresBusy,
     FlightWaitsUnbounded,
     FlightKeepsStaleLease,
@@ -354,6 +355,7 @@ impl Canary {
         Canary::RegallocRematLiveRangeSplit,
         Canary::ArchiveIcfLinkerGc,
         Canary::MultiCrateRlibLivePatch,
+        Canary::BecomePlainCall,
         Canary::FlightIgnoresBusy,
         Canary::FlightWaitsUnbounded,
         Canary::FlightKeepsStaleLease,
@@ -521,6 +523,7 @@ impl Canary {
             Canary::RegallocRematLiveRangeSplit => "regalloc-remat-live-range-split",
             Canary::ArchiveIcfLinkerGc => "archive-icf-linker-gc",
             Canary::MultiCrateRlibLivePatch => "multi-crate-rlib-live-patch",
+            Canary::BecomePlainCall => "become-plain-call",
             Canary::FlightIgnoresBusy => "flight-ignores-busy",
             Canary::FlightWaitsUnbounded => "flight-waits-unbounded",
             Canary::FlightKeepsStaleLease => "flight-keeps-stale-lease",
@@ -686,7 +689,7 @@ impl Canary {
             | Canary::WorktreeKeepsUnits
             | Canary::RunIgnoresShape
             | Canary::IncrMultiCrateDepGraph => Check::Incremental,
-            Canary::AssertIgnoresUnwind => Check::RustPrograms,
+            Canary::AssertIgnoresUnwind | Canary::BecomePlainCall => Check::RustPrograms,
             Canary::FlightIgnoresBusy
             | Canary::FlightWaitsUnbounded
             | Canary::FlightKeepsStaleLease

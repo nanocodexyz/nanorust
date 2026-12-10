@@ -2132,6 +2132,12 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     span: *fn_span,
                     ..source_info
                 };
+                if nanorust_sim_core::armed(nanorust_sim_core::Canary::BecomePlainCall) {
+                    let next = self.b.create_block();
+                    crate::abi::lower_call(self, info, func, args, Place::return_place(), Some(next))?;
+                    self.b.switch_to_block(next);
+                    return crate::abi::lower_return(self);
+                }
                 crate::abi::lower_tail_call(self, info, func, args)
             }
             TerminatorKind::Drop { place, target, .. } => {
