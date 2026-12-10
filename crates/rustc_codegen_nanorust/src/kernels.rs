@@ -1,5 +1,5 @@
-use crate::lower::{FunctionCx, R, unsupported};
-use crate::place::CPlace;
+use crate::lower::{FunctionCx, R};
+use crate::place::{CPlace, CValue};
 use nanorust_ir::{Block, KERNEL_CRATE, Kernel, MemFlags, Type};
 use rustc_abi::ExternAbi;
 use rustc_hir::def::DefKind;
@@ -53,11 +53,11 @@ pub fn kernel_of(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Kernel> {
     if sig.abi() != ExternAbi::Rust || sig.c_variadic() {
         return None;
     }
-    let operands: Option<Vec<usize>> = sig.inputs().iter().map(|ty| limbs(tcx, *ty)).collect();
-    let operands: usize = operands?.iter().sum();
-    let results = limbs(tcx, sig.output())?;
-    let words = |types: &[Type]| types.iter().all(|ty| *ty == Type::I64).then_some(types.len());
-    (words(info.operands)? == operands && words(info.results)? == results).then_some(kernel)
+    let mut operands = Vec::with_capacity(info.operands.len());
+    for input in sig.inputs() {
+        operands.extend(parts(tcx, *input)?);
+    }
+    (operands == info.operands && parts(tcx, sig.output())? == info.results).then_some(kernel)
 }
 
 fn limbs<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<usize> {
@@ -68,6 +68,16 @@ fn limbs<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<usize> {
         return None;
     }
     usize::try_from(len.try_to_target_usize(tcx)?).ok()
+}
+
+fn parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Vec<Type>> {
+    if let Some(count) = limbs(tcx, ty) {
+        return Some(vec![Type::I64; count]);
+    }
+    if ty == tcx.types.u64 || (ty == tcx.types.usize && tcx.data_layout.pointer_size().bits() == 64) {
+        return Some(vec![Type::I64]);
+    }
+    (ty == tcx.types.bool).then(|| vec![Type::I8])
 }
 
 pub fn lower_call<'tcx>(
@@ -83,7 +93,8 @@ pub fn lower_call<'tcx>(
     for arg in args {
         let value = fx.lower_operand(&arg.node)?;
         let Some(count) = limbs(fx.tcx, value.layout.ty) else {
-            return unsupported(format!("kernel {kernel} operand of type {}", value.layout.ty));
+            operands.push(value.load_scalar(fx)?);
+            continue;
         };
         let (base, _) = value.force_stack(fx)?;
         for index in 0..count {
@@ -93,10 +104,16 @@ pub fn lower_call<'tcx>(
     }
     assert_eq!(operands.len(), info.operands.len(), "kernel {kernel} operand limbs");
     let results = fx.b.kernel(kernel, &operands);
-    let (base, _) = dest.addr()?;
-    for (index, result) in results.into_iter().enumerate() {
-        let offset = i32::try_from(index as u64 * LIMB_BYTES).expect("kernel results are small");
-        fx.b.store(flags, result, base, offset);
+    if limbs(fx.tcx, dest.layout.ty).is_none() {
+        assert_eq!(results.len(), 1, "kernel {kernel} returns one scalar");
+        let layout = dest.layout;
+        dest.write_cvalue(fx, CValue::by_val(results[0], layout))?;
+    } else {
+        let (base, _) = dest.addr()?;
+        for (index, result) in results.into_iter().enumerate() {
+            let offset = i32::try_from(index as u64 * LIMB_BYTES).expect("kernel results are small");
+            fx.b.store(flags, result, base, offset);
+        }
     }
     match target {
         Some(block) => fx.b.jump(block, &[]),
