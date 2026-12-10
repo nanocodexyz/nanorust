@@ -990,6 +990,12 @@ impl<'m, H: Host> Interp<'m, H> {
                         let operands: Vec<u128> = body.list(args).iter().map(|value| get(&values, *value)).collect();
                         set1(&mut values, op.eval(&operands, imm));
                     }
+                    InstData::Kernel { kernel, args } => {
+                        let operands: Vec<u128> = body.list(args).iter().map(|value| get(&values, *value)).collect();
+                        for (result, value) in results.iter().zip(kernel.eval(&operands)) {
+                            values[*result] = value;
+                        }
+                    }
                     InstData::Invoke {
                         callee,
                         args,

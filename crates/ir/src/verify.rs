@@ -1293,6 +1293,23 @@ impl<'a, 's> Checker<'a, 's> {
                 }
                 self.expect_results(inst, &[op.result_type()])
             }
+            InstData::Kernel { kernel, args } => {
+                let info = kernel.info();
+                let values = body.list(args);
+                if values.len() != info.operands.len() {
+                    return fail(
+                        location,
+                        VerifyReason::ArgCount {
+                            expected: info.operands.len(),
+                            found: values.len(),
+                        },
+                    );
+                }
+                for (value, ty) in values.iter().zip(info.operands.iter()) {
+                    self.expect_type(inst, *value, *ty)?;
+                }
+                self.expect_results(inst, info.results)
+            }
             InstData::X86 { op, imm, args } => {
                 let values = body.list(args);
                 if values.len() != op.arity() {

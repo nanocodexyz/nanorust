@@ -9,4 +9,5 @@ name = "nanorust_ir"
 
 [dependencies]
 nanorust-index = { path = "../index" }
+nanorust-kernels = { path = "../kernels" }
 nanorust-sim-core = { path = "../sim-core" }

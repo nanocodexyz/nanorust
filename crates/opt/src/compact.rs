@@ -147,6 +147,10 @@ pub fn run(body: &mut Body) -> bool {
                         op,
                         args: list(&mut out, args),
                     },
+                    InstData::Kernel { kernel, args } => InstData::Kernel {
+                        kernel,
+                        args: list(&mut out, args),
+                    },
                     InstData::X86 { op, imm, args } => InstData::X86 {
                         op,
                         imm,

@@ -165,6 +165,7 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
                     | InstData::Memset { .. }
                     | InstData::Arm { .. }
                     | InstData::X86 { .. }
+                    | InstData::Kernel { .. }
             )
         });
         if !body_ok {
@@ -1190,6 +1191,13 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
                 let values: Vec<Value> = body.list(args).iter().map(|value| map(*value)).collect();
                 InstData::Arm {
                     op,
+                    args: body.make_list(&values),
+                }
+            }
+            InstData::Kernel { kernel, args } => {
+                let values: Vec<Value> = body.list(args).iter().map(|value| map(*value)).collect();
+                InstData::Kernel {
+                    kernel,
                     args: body.make_list(&values),
                 }
             }

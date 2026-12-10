@@ -296,7 +296,9 @@ impl Body {
             | InstData::VectorShift { args, .. }
             | InstData::InsertLane { args, .. }
             | InstData::Shuffle { args, .. } => args.iter().for_each(|value| f(*value)),
-            InstData::X86 { args, .. } | InstData::Arm { args, .. } => self.list(*args).iter().for_each(|value| f(*value)),
+            InstData::X86 { args, .. } | InstData::Arm { args, .. } | InstData::Kernel { args, .. } => {
+                self.list(*args).iter().for_each(|value| f(*value))
+            }
             InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => f(*addr),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }

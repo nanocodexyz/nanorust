@@ -837,6 +837,10 @@ impl Keyer {
                         self.hash_callee(sigs, callee, &mut sink);
                         self.hash_val_list(body, args, &mut sink);
                     }
+                    InstData::Kernel { kernel, args } => {
+                        sink.push_u64(res_hdr | (42 << 8) | ((kernel as u64) << 16));
+                        self.hash_val_list(body, args, &mut sink);
+                    }
                 }
             }
         }

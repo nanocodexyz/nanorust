@@ -982,7 +982,7 @@ fn loop_writes(module: &Module, body: &Body, lp: &Loop, memory: &Memory, readonl
                 }
                 InstData::Load { flags, .. } if !flags.volatile => {}
                 InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Return { .. } => {}
-                InstData::Trap | InstData::Unreachable | InstData::X86 { .. } | InstData::Arm { .. } => {}
+                InstData::Trap | InstData::Unreachable | InstData::X86 { .. } | InstData::Arm { .. } | InstData::Kernel { .. } => {}
                 other if is_pure(&other) => {}
                 _ => writes.unknown = true,
             }

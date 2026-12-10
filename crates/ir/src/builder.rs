@@ -568,6 +568,12 @@ impl FunctionBuilder {
         self.ins1(InstData::Arm { op, args }, op.result_type())
     }
 
+    pub fn kernel(&mut self, kernel: crate::kernel::Kernel, args: &[Value]) -> Vec<Value> {
+        let args = self.body.make_list(args);
+        let inst = self.ins(InstData::Kernel { kernel, args }, kernel.info().results);
+        self.body.inst_results(inst).to_vec()
+    }
+
     pub fn cast(&mut self, op: CastOp, to: Type, arg: Value) -> Value {
         self.ins1(InstData::Cast { op, to, arg }, to)
     }

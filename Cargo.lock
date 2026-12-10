@@ -144,6 +144,7 @@ name = "nanorust-ir"
 version = "0.1.0"
 dependencies = [
  "nanorust-index",
+ "nanorust-kernels",
  "nanorust-sim-core",
 ]
 
@@ -181,6 +182,10 @@ dependencies = [
  "nanorust-sim-core",
  "nanorust-template",
 ]
+
+[[package]]
+name = "nanorust-kernels"
+version = "0.1.0"
 
 [[package]]
 name = "nanorust-ld"

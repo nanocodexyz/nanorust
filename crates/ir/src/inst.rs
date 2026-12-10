@@ -1,4 +1,5 @@
 use crate::entity::{BlockCall, DataId, FuncId, JumpTable, SigId, StackSlot, Value};
+use crate::kernel::Kernel;
 use crate::types::{Type, named_enum};
 use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
 
@@ -369,6 +370,10 @@ pub enum InstData {
         op: ArmOp,
         args: ValueList,
     },
+    Kernel {
+        kernel: Kernel,
+        args: ValueList,
+    },
 }
 
 const _: () = assert!(std::mem::size_of::<InstData>() <= 32);
@@ -448,6 +453,7 @@ impl InstData {
             InstData::Movemask { .. } => "movemask",
             InstData::X86 { .. } => "x86",
             InstData::Arm { .. } => "arm",
+            InstData::Kernel { .. } => "kernel",
         }
     }
 }

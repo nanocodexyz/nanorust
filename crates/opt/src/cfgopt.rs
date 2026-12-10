@@ -1869,7 +1869,8 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                     | InstData::Invoke { args, .. }
                     | InstData::Return { args }
                     | InstData::Arm { args, .. }
-                    | InstData::X86 { args, .. } => Some(args.range()),
+                    | InstData::X86 { args, .. }
+                    | InstData::Kernel { args, .. } => Some(args.range()),
                     _ => None,
                 };
                 if let Some(range) = list_range {

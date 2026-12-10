@@ -38,6 +38,7 @@ fn inst_cost(body: &Body, inst: Inst) -> u32 {
         InstData::Call { args, .. } | InstData::TailCall { args, .. } | InstData::Invoke { args, .. } => 3 + args.len() as u32 / 2,
         InstData::Switch { table, .. } => 1 + (body.jump_tables[table].cases.len() as u32) / 2,
         InstData::Memcpy { .. } | InstData::Memmove { .. } => 3,
+        InstData::Kernel { kernel, .. } => kernel.info().cost(),
         InstData::Return { .. } => 0,
         _ => 1,
     }
@@ -1885,6 +1886,10 @@ fn inline_site(
                 op,
                 args: cloner.list(body, args),
             },
+            InstData::Kernel { kernel, args } => InstData::Kernel {
+                kernel,
+                args: cloner.list(body, args),
+            },
             InstData::X86 { op, imm, args } => InstData::X86 {
                 op,
                 imm,
@@ -2602,6 +2607,7 @@ fn funcs_structurally_equal(
                     o1 == o2 && i1 == i2 && eq_list(a1, a2)
                 }
                 (InstData::Arm { op: o1, args: a1 }, InstData::Arm { op: o2, args: a2 }) => o1 == o2 && eq_list(a1, a2),
+                (InstData::Kernel { kernel: k1, args: a1 }, InstData::Kernel { kernel: k2, args: a2 }) => k1 == k2 && eq_list(a1, a2),
                 _ => false,
             };
             if !same {

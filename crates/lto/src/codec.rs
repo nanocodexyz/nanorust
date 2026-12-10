@@ -4,8 +4,8 @@ use nanorust_fncache::Key;
 use nanorust_index::{DenseBitSet, IndexSlice};
 use nanorust_ir::{
     AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, BlockCall, BlockCallData, BlockData, Body, CallConv, Callee, CastOp, Data, DataId,
-    DataInit, FloatCC, FuncId, Inst, InstData, IntCC, JumpTable, JumpTableData, Lanes, Linkage, MemFlags, OverflowOp, ParamKind, Reloc,
-    RmwOp, SigId, Signature, StackSlot, StackSlotData, SymbolRef, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VectorOp,
+    DataInit, FloatCC, FuncId, Inst, InstData, IntCC, JumpTable, JumpTableData, Kernel, Lanes, Linkage, MemFlags, OverflowOp, ParamKind,
+    Reloc, RmwOp, SigId, Signature, StackSlot, StackSlotData, SymbolRef, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VectorOp,
     VectorShiftOp, Visibility, X86Op,
 };
 
@@ -529,6 +529,11 @@ impl Writer {
             InstData::TailCall { callee, args } => {
                 self.u8(40);
                 self.callee_remapped(callee, sig_remap);
+                self.list(args);
+            }
+            InstData::Kernel { kernel, args } => {
+                self.u8(41);
+                self.uv(kernel as u64);
                 self.list(args);
             }
         }
@@ -1109,6 +1114,10 @@ impl<'a> Reader<'a> {
             },
             40 => InstData::TailCall {
                 callee: self.callee()?,
+                args: self.list()?,
+            },
+            41 => InstData::Kernel {
+                kernel: self.named(Kernel::ALL, "kernel")?,
                 args: self.list()?,
             },
             other => return Err(format!("LTO image bad inst tag {other}")),

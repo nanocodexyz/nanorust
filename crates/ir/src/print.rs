@@ -293,6 +293,7 @@ pub(crate) fn print_inst(out: &mut String, body: &Body, inst: Inst) {
             write!(out, "{name} {}, {}, [{}]", args[0], args[1], bytes.join(", "))
         }
         InstData::Arm { op, args } => write!(out, "{name}.{op} {}", values_text(body, args)),
+        InstData::Kernel { kernel, args } => write!(out, "{name}.{kernel} {}", values_text(body, args)),
         InstData::X86 { op, imm, args } => {
             if op.takes_imm() {
                 write!(out, "{name}.{op} {}, {imm}", values_text(body, args))

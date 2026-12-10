@@ -1,6 +1,7 @@
 use crate::entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, StackSlot, Value};
 use crate::function::{BlockCallData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
 use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
+use crate::kernel::Kernel;
 use crate::module::{AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility};
 use crate::types::Type;
 use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
@@ -1301,6 +1302,21 @@ impl Parser<'_> {
             }
             let args = state.body.make_list(&values);
             return Ok(Some((InstData::Arm { op, args }, vec![op.result_type()])));
+        }
+        if name == "kernel" {
+            let Some(kernel) = Kernel::from_name(suffix) else {
+                return self.error(ParseReason::UnknownOpcode { name: opcode.to_string() });
+            };
+            let info = kernel.info();
+            let mut values = Vec::with_capacity(info.operands.len());
+            for index in 0..info.operands.len() {
+                if index > 0 {
+                    self.punct(',')?;
+                }
+                values.push(self.value(state)?);
+            }
+            let args = state.body.make_list(&values);
+            return Ok(Some((InstData::Kernel { kernel, args }, info.results.to_vec())));
         }
         if name == "x86" {
             let Some(op) = X86Op::from_name(suffix) else {

@@ -597,7 +597,8 @@ fn for_each_inst_val(body: &Body, inst: &InstData, mut f: impl FnMut(Value)) {
         | InstData::Invoke { args, .. }
         | InstData::Return { args }
         | InstData::X86 { args, .. }
-        | InstData::Arm { args, .. } => {
+        | InstData::Arm { args, .. }
+        | InstData::Kernel { args, .. } => {
             for &v in body.list(args) {
                 f(v);
             }
@@ -741,6 +742,7 @@ fn analyze_body_properties(
                 | InstData::Fence { .. }
                 | InstData::X86 { .. }
                 | InstData::Arm { .. }
+                | InstData::Kernel { .. }
                 | InstData::Trap
                 | InstData::Unreachable => {
                     is_pure = false;
@@ -2775,6 +2777,10 @@ fn splice_callee(
             },
             InstData::Arm { op, args } => InstData::Arm {
                 op,
+                args: map_list(args, callee, caller, &scratch.val_map),
+            },
+            InstData::Kernel { kernel, args } => InstData::Kernel {
+                kernel,
                 args: map_list(args, callee, caller, &scratch.val_map),
             },
         };

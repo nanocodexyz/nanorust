@@ -2183,6 +2183,7 @@ impl<'a> Lower<'a> {
                             | InstData::Shuffle { .. }
                             | InstData::Arm { .. }
                             | InstData::X86 { .. }
+                            | InstData::Kernel { .. }
                             | InstData::Binary {
                                 op: nanorust_ir::BinaryOp::Iadd
                                     | nanorust_ir::BinaryOp::Isub

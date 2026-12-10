@@ -1,6 +1,7 @@
 use crate::entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, StackSlot, Value};
 use crate::function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
 use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
+use crate::kernel::Kernel;
 use crate::module::{
     AbiParam, CallConv, Data, DataInit, Function, InlineHint, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility,
 };
@@ -464,6 +465,11 @@ impl Writer {
             InstData::TailCall { callee, args } => {
                 self.u8(40);
                 self.callee(callee);
+                self.list(args);
+            }
+            InstData::Kernel { kernel, args } => {
+                self.u8(41);
+                self.uv(kernel as u64);
                 self.list(args);
             }
         }
@@ -1242,6 +1248,10 @@ impl<'a> Reader<'a> {
             },
             40 => InstData::TailCall {
                 callee: self.callee()?,
+                args: self.list()?,
+            },
+            41 => InstData::Kernel {
+                kernel: self.named(Kernel::ALL)?,
                 args: self.list()?,
             },
             _ => return self.fail("bad instruction tag"),

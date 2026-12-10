@@ -418,7 +418,8 @@ fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut In
         | InstData::TailCall { args, .. }
         | InstData::Return { args }
         | InstData::X86 { args, .. }
-        | InstData::Arm { args, .. } => {
+        | InstData::Arm { args, .. }
+        | InstData::Kernel { args, .. } => {
             for &v in body.list(args) {
                 mark(v);
             }
@@ -987,6 +988,10 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: FuncId, scratch: &m
                     mix(&mut h, 40 | ((op as u64) << 8));
                     hash_val_list(&mut h, body, args, scratch, no_aliases);
                 }
+                InstData::Kernel { kernel, args } => {
+                    mix(&mut h, 41 | ((kernel as u64) << 8));
+                    hash_val_list(&mut h, body, args, scratch, no_aliases);
+                }
             }
         }
     }
@@ -1446,6 +1451,9 @@ fn bodies_canon_eq(
                 ) => o1 == o2 && im1 == im2 && match_val_lists(b1, a1, s1, na1, b2, a2, s2, na2),
                 (InstData::Arm { op: o1, args: a1 }, InstData::Arm { op: o2, args: a2 }) => {
                     o1 == o2 && match_val_lists(b1, a1, s1, na1, b2, a2, s2, na2)
+                }
+                (InstData::Kernel { kernel: k1, args: a1 }, InstData::Kernel { kernel: k2, args: a2 }) => {
+                    k1 == k2 && match_val_lists(b1, a1, s1, na1, b2, a2, s2, na2)
                 }
                 _ => false,
             };

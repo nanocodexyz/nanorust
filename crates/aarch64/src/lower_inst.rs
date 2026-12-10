@@ -1228,6 +1228,7 @@ impl Lower<'_> {
                 let args = body.list(args);
                 self.lower_x86(inst, op, args)
             }
+            InstData::Kernel { kernel, .. } => unsupported(format!("kernel {kernel} on aarch64")),
             InstData::Invoke {
                 callee,
                 args,
