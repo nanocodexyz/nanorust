@@ -109,9 +109,9 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
         sc.cold.resize(n, false);
         let mut any_cold = false;
         for &block in &body.layout {
-            let bdata = &body.blocks[block.index()];
+            let bdata = &body.blocks[block];
             if let Some(&term) = bdata.insts.last()
-                && let InstData::Invoke { cleanup, .. } = body.insts[term.index()]
+                && let InstData::Invoke { cleanup, .. } = body.insts[term]
             {
                 let cb = body.block_call(cleanup).block;
                 if cb != entry {
@@ -128,7 +128,7 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
                 continue;
             }
             for &inst in &bdata.insts {
-                match body.insts[inst.index()] {
+                match body.insts[inst] {
                     InstData::Trap | InstData::Unreachable => {
                         sc.cold[block.index()] = true;
                         any_cold = true;
@@ -169,7 +169,7 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
                 let Some(term) = body.terminator(block) else {
                     continue;
                 };
-                if matches!(body.insts[term.index()], InstData::Return { .. } | InstData::TailCall { .. }) {
+                if matches!(body.insts[term], InstData::Return { .. } | InstData::TailCall { .. }) {
                     continue;
                 }
                 let mut has_succ = false;
@@ -209,8 +209,8 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
         }
         let mut changed = false;
         for &block in &body.layout {
-            if block != entry && (sc.cold[block.index()] || !sc.hot_reach[block.index()]) && !body.blocks[block.index()].cold {
-                body.blocks[block.index()].cold = true;
+            if block != entry && (sc.cold[block.index()] || !sc.hot_reach[block.index()]) && !body.blocks[block].cold {
+                body.blocks[block].cold = true;
                 changed = true;
             }
         }
@@ -222,7 +222,7 @@ pub fn sink_to_cold(body: &mut Body) -> bool {
     if body.layout.len() <= 1 {
         return false;
     }
-    let has_cold = body.layout.iter().skip(1).any(|b| body.blocks[b.index()].cold);
+    let has_cold = body.layout.iter().skip(1).any(|b| body.blocks[*b].cold);
     if !has_cold {
         return false;
     }
@@ -235,27 +235,27 @@ pub fn sink_to_cold(body: &mut Body) -> bool {
         for &block in &body.layout {
             if let Some(term) = body.terminator(block) {
                 crate::cfg::for_each_successor(body, term, |call| {
-                    sc.pred_count[body.block_calls[call.index()].block.index()] += 1;
+                    sc.pred_count[body.block_calls[call].block.index()] += 1;
                 });
             }
         }
         let mut has_pair = false;
         for &block in &body.layout {
-            if body.blocks[block.index()].cold || body.blocks[block.index()].insts.len() < 2 {
+            if body.blocks[block].cold || body.blocks[block].insts.len() < 2 {
                 continue;
             }
             let Some(term) = body.terminator(block) else {
                 continue;
             };
-            if !matches!(body.insts[term.index()], InstData::Brif { .. } | InstData::Switch { .. }) {
+            if !matches!(body.insts[term], InstData::Brif { .. } | InstData::Switch { .. }) {
                 continue;
             }
             crate::cfg::for_each_successor(body, term, |call| {
-                let target = body.block_calls[call.index()].block;
+                let target = body.block_calls[call].block;
                 if target != block
                     && target != entry
-                    && body.blocks[target.index()].cold
-                    && !body.blocks[target.index()].catch
+                    && body.blocks[target].cold
+                    && !body.blocks[target].catch
                     && sc.pred_count[target.index()] == 1
                 {
                     has_pair = true;
@@ -272,7 +272,7 @@ pub fn sink_to_cold(body: &mut Body) -> bool {
         sc.total_uses.clear();
         sc.total_uses.resize(nv, 0);
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
+            for &inst in &body.blocks[block].insts {
                 body.for_each_arg(inst, |v| {
                     sc.total_uses[v.index()] = sc.total_uses[v.index()].saturating_add(1);
                 });
@@ -286,23 +286,23 @@ pub fn sink_to_cold(body: &mut Body) -> bool {
         let layout_len = body.layout.len();
         for li in 0..layout_len {
             let block = body.layout[li];
-            if body.blocks[block.index()].cold || body.blocks[block.index()].insts.len() < 2 {
+            if body.blocks[block].cold || body.blocks[block].insts.len() < 2 {
                 continue;
             }
             let Some(term) = body.terminator(block) else {
                 continue;
             };
-            if !matches!(body.insts[term.index()], InstData::Brif { .. } | InstData::Switch { .. }) {
+            if !matches!(body.insts[term], InstData::Brif { .. } | InstData::Switch { .. }) {
                 continue;
             }
             let mut targets = [Block(u32::MAX); 4];
             let mut tlen = 0usize;
             crate::cfg::for_each_successor(body, term, |call| {
-                let target = body.block_calls[call.index()].block;
+                let target = body.block_calls[call].block;
                 if target != block
                     && target != entry
-                    && body.blocks[target.index()].cold
-                    && !body.blocks[target.index()].catch
+                    && body.blocks[target].cold
+                    && !body.blocks[target].catch
                     && sc.pred_count[target.index()] == 1
                     && tlen < targets.len()
                     && !targets[..tlen].contains(&target)
@@ -312,7 +312,7 @@ pub fn sink_to_cold(body: &mut Body) -> bool {
                 }
             });
             for &target in &targets[..tlen] {
-                if body.blocks[block.index()].insts.len() < 2 {
+                if body.blocks[block].insts.len() < 2 {
                     break;
                 }
                 sc.epoch = sc.epoch.wrapping_add(1);
@@ -321,7 +321,7 @@ pub fn sink_to_cold(body: &mut Body) -> bool {
                     sc.epoch = 1;
                 }
                 let epoch = sc.epoch;
-                for &inst in &body.blocks[target.index()].insts {
+                for &inst in &body.blocks[target].insts {
                     body.for_each_arg(inst, |v| {
                         let vi = v.index();
                         if sc.c_stamp[vi] != epoch {
@@ -334,11 +334,11 @@ pub fn sink_to_cold(body: &mut Body) -> bool {
                 }
                 sc.sunk.clear();
                 sc.keep.clear();
-                let insts_len = body.blocks[block.index()].insts.len();
-                let term_inst = body.blocks[block.index()].insts[insts_len - 1];
+                let insts_len = body.blocks[block].insts.len();
+                let term_inst = body.blocks[block].insts[insts_len - 1];
                 for pos in (0..insts_len - 1).rev() {
-                    let inst = body.blocks[block.index()].insts[pos];
-                    let data = body.insts[inst.index()];
+                    let inst = body.blocks[block].insts[pos];
+                    let data = body.insts[inst];
                     let results = body.inst_results(inst);
                     let sinkable = !results.is_empty()
                         && crate::util::is_pure(&data)
@@ -366,11 +366,11 @@ pub fn sink_to_cold(body: &mut Body) -> bool {
                     changed = true;
                     sc.keep.reverse();
                     sc.keep.push(term_inst);
-                    let b_insts = &mut body.blocks[block.index()].insts;
+                    let b_insts = &mut body.blocks[block].insts;
                     b_insts.clear();
                     b_insts.extend_from_slice(&sc.keep);
                     sc.sunk.reverse();
-                    let t_insts = &mut body.blocks[target.index()].insts;
+                    let t_insts = &mut body.blocks[target].insts;
                     let old_len = t_insts.len();
                     let add_len = sc.sunk.len();
                     t_insts.reserve(add_len);
@@ -395,7 +395,7 @@ pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut B
     let entry_block = body.entry();
     for &block in &body.layout {
         if let Some(term) = body.terminator(block)
-            && let InstData::Invoke { normal, .. } = body.insts[term.index()]
+            && let InstData::Invoke { normal, .. } = body.insts[term]
             && body.block_call(normal).block == entry_block
         {
             return false;
@@ -403,19 +403,19 @@ pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut B
     }
     let mut sites: Vec<Block> = Vec::new();
     for &block in &body.layout {
-        let insts = &body.blocks[block.index()].insts;
+        let insts = &body.blocks[block].insts;
         if insts.len() < 2 {
             continue;
         }
         let ret = insts[insts.len() - 1];
         let call = insts[insts.len() - 2];
-        let InstData::Return { args: ret_args } = body.insts[ret.index()] else {
+        let InstData::Return { args: ret_args } = body.insts[ret] else {
             continue;
         };
         let InstData::Call {
             callee: nanorust_ir::Callee::Direct(callee),
             ..
-        } = body.insts[call.index()]
+        } = body.insts[call]
         else {
             continue;
         };
@@ -440,9 +440,9 @@ pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut B
     body.append_inst(pre_entry, InstData::Jump { dest: to_loop }, &[]);
     body.layout.insert(0, pre_entry);
     for block in sites {
-        let _ret = body.blocks[block.index()].insts.pop().expect("return");
-        let call = body.blocks[block.index()].insts.pop().expect("call");
-        let InstData::Call { args, .. } = body.insts[call.index()] else {
+        let _ret = body.blocks[block].insts.pop().expect("return");
+        let call = body.blocks[block].insts.pop().expect("call");
+        let InstData::Call { args, .. } = body.insts[call] else {
             unreachable!("verified self call");
         };
         let call_args: Vec<Value> = body.list(args).to_vec();
@@ -488,12 +488,7 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[O
         }
         changed = true;
     }
-    if body
-        .layout
-        .iter()
-        .skip(1)
-        .any(|block| !body.blocks[block.index()].params.is_empty())
-    {
+    if body.layout.iter().skip(1).any(|block| !body.blocks[*block].params.is_empty()) {
         changed |= forward_params(body);
     }
     if dedup_cold_traps(body) {
@@ -508,7 +503,7 @@ pub fn repair_invoke_normal_edges(body: &mut Body) -> bool {
     let mut has_invoke = false;
     for &block in &body.layout {
         if let Some(term) = body.terminator(block)
-            && matches!(body.insts[term.index()], InstData::Invoke { .. })
+            && matches!(body.insts[term], InstData::Invoke { .. })
         {
             has_invoke = true;
             break;
@@ -533,7 +528,7 @@ pub fn repair_invoke_normal_edges(body: &mut Body) -> bool {
         let Some(term) = body.terminator(block) else {
             continue;
         };
-        if let InstData::Invoke { normal, cleanup, .. } = body.insts[term.index()] {
+        if let InstData::Invoke { normal, cleanup, .. } = body.insts[term] {
             let nb = body.block_call(normal).block;
             let cb = body.block_call(cleanup).block;
             if edges_in[nb.index()] != 1 || nb == cb || nb == entry {
@@ -550,7 +545,7 @@ pub fn repair_invoke_normal_edges(body: &mut Body) -> bool {
     let mut orig_args: Vec<Value> = Vec::new();
     for (block, normal, nb) in repairs {
         let tramp = body.make_block();
-        body.blocks[tramp.index()].cold = body.blocks[nb.index()].cold;
+        body.blocks[tramp].cold = body.blocks[nb].cold;
         param_types.clear();
         for &p in body.block_params(nb) {
             param_types.push(body.value_type(p));
@@ -588,7 +583,7 @@ fn dedup_cold_traps(body: &mut Body) -> bool {
         let Some(term) = body.terminator(block) else {
             continue;
         };
-        match body.insts[term.index()] {
+        match body.insts[term] {
             InstData::Invoke { normal, cleanup, .. } => {
                 is_invoke_normal[body.block_call(normal).block.index()] = true;
                 is_cleanup[body.block_call(cleanup).block.index()] = true;
@@ -625,20 +620,20 @@ fn dedup_cold_traps(body: &mut Body) -> bool {
         if block == entry || is_invoke_normal[block.index()] {
             continue;
         }
-        let data = &body.blocks[block.index()];
+        let data = &body.blocks[block];
         let insts = &data.insts;
         let params = body.block_params(block);
         if params.len() > 4 {
             continue;
         }
         let kind = if insts.len() == 1 {
-            match body.insts[insts[0].index()] {
+            match body.insts[insts[0]] {
                 InstData::Trap => TrapKind::Trap,
                 InstData::Unreachable => TrapKind::Unreachable,
                 _ => continue,
             }
         } else if insts.len() == 2 {
-            let is_trap = match body.insts[insts[1].index()] {
+            let is_trap = match body.insts[insts[1]] {
                 InstData::Trap => true,
                 InstData::Unreachable => false,
                 _ => continue,
@@ -646,7 +641,7 @@ fn dedup_cold_traps(body: &mut Body) -> bool {
             let InstData::Call {
                 callee: nanorust_ir::Callee::Direct(func),
                 args,
-            } = body.insts[insts[0].index()]
+            } = body.insts[insts[0]]
             else {
                 continue;
             };
@@ -745,10 +740,7 @@ fn safe_speculate_load(
             let Some(start) = i64::from(base_off).checked_add(total_off) else {
                 return false;
             };
-            start >= 0
-                && start
-                    .checked_add(size)
-                    .is_some_and(|end| end <= i64::from(body.slots[slot.index()].size))
+            start >= 0 && start.checked_add(size).is_some_and(|end| end <= i64::from(body.slots[slot].size))
         }
         Some(InstData::DataAddr { data, offset: base_off }) => {
             let Some(module) = module else { return false };
@@ -808,21 +800,21 @@ fn simple_jump_arm(
 ) -> Option<(Block, Vec<Value>, usize, usize)> {
     if block == body.entry()
         || edges_in[block.index()] != 1
-        || body.blocks[block.index()].cold
-        || body.blocks[block.index()].catch
-        || !body.blocks[block.index()].params.is_empty()
+        || body.blocks[block].cold
+        || body.blocks[block].catch
+        || !body.blocks[block].params.is_empty()
         || used_elsewhere[block.index()]
     {
         return None;
     }
-    let insts = &body.blocks[block.index()].insts;
+    let insts = &body.blocks[block].insts;
     let (term, rest) = insts.split_last()?;
     if rest.len() > 3 {
         return None;
     }
     let mut loads = 0usize;
     for &inst in rest {
-        let is_load = safe_speculate_inst(module, body, body.insts[inst.index()])?;
+        let is_load = safe_speculate_inst(module, body, body.insts[inst])?;
         if is_load {
             loads += 1;
             if loads > 1 {
@@ -830,7 +822,7 @@ fn simple_jump_arm(
             }
         }
     }
-    let InstData::Jump { dest } = body.insts[term.index()] else {
+    let InstData::Jump { dest } = body.insts[*term] else {
         return None;
     };
     let call = body.block_call(dest);
@@ -877,12 +869,12 @@ fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_sing
 }
 
 fn hoist_arm_insts(body: &mut Body, dst: Block, arm: Block) {
-    let len = body.blocks[arm.index()].insts.len();
+    let len = body.blocks[arm].insts.len();
     if len <= 1 {
         return;
     }
-    let moved: Vec<_> = body.blocks[arm.index()].insts.drain(..len - 1).collect();
-    body.blocks[dst.index()].insts.extend(moved);
+    let moved: Vec<_> = body.blocks[arm].insts.drain(..len - 1).collect();
+    body.blocks[dst].insts.extend(moved);
 }
 
 fn safe_short_circuit_inst(data: InstData) -> bool {
@@ -906,9 +898,9 @@ fn safe_short_circuit_inst(data: InstData) -> bool {
 
 fn is_cold_dest(body: &Body, call: BlockCall) -> bool {
     let b = body.block_call(call).block;
-    body.blocks[b.index()].cold
+    body.blocks[b].cold
         || matches!(
-            body.terminator(b).map(|i| body.insts[i.index()]),
+            body.terminator(b).map(|i| body.insts[i]),
             Some(InstData::Trap | InstData::Unreachable)
         )
 }
@@ -916,20 +908,20 @@ fn is_cold_dest(body: &Body, call: BlockCall) -> bool {
 fn simple_brif_arm(body: &Body, edges_in: &[usize], used_elsewhere: &[bool], block: Block) -> Option<(Value, BlockCall, BlockCall, bool)> {
     if block == body.entry()
         || edges_in[block.index()] != 1
-        || body.blocks[block.index()].cold
-        || body.blocks[block.index()].catch
-        || !body.blocks[block.index()].params.is_empty()
+        || body.blocks[block].cold
+        || body.blocks[block].catch
+        || !body.blocks[block].params.is_empty()
         || used_elsewhere[block.index()]
     {
         return None;
     }
-    let insts = &body.blocks[block.index()].insts;
+    let insts = &body.blocks[block].insts;
     let (term, rest) = insts.split_last()?;
     if rest.len() > 2 {
         return None;
     }
     for &inst in rest {
-        if !safe_short_circuit_inst(body.insts[inst.index()]) {
+        if !safe_short_circuit_inst(body.insts[inst]) {
             return None;
         }
     }
@@ -937,7 +929,7 @@ fn simple_brif_arm(body: &Body, edges_in: &[usize], used_elsewhere: &[bool], blo
         cond,
         then_dest,
         else_dest,
-    } = body.insts[term.index()]
+    } = body.insts[*term]
     else {
         return None;
     };
@@ -1001,7 +993,7 @@ fn emit_short_circuit_brif(
     then_dest: BlockCall,
     else_dest: BlockCall,
 ) {
-    let _term = body.blocks[block.index()].insts.pop().expect("brif terminator");
+    let _term = body.blocks[block].insts.pop().expect("brif terminator");
     hoist_arm_insts(body, block, mid);
     let b1 = cond_to_bool(body, block, c1, inv1);
     let b2 = cond_to_bool(body, block, c2, inv2);
@@ -1028,7 +1020,7 @@ fn emit_select_jump(
     then_args: &[Value],
     else_args: &[Value],
 ) {
-    let _term = body.blocks[block.index()].insts.pop().expect("brif terminator");
+    let _term = body.blocks[block].insts.pop().expect("brif terminator");
     for arm in hoist.into_iter().flatten() {
         hoist_arm_insts(body, block, arm);
     }
@@ -1059,7 +1051,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
     let mut is_cand = vec![false; body.blocks.len()];
     for &block in &body.layout {
         let Some(term) = body.terminator(block) else { continue };
-        if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
+        if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] {
             let tb = body.block_call(then_dest).block;
             let eb = body.block_call(else_dest).block;
             if tb != block && edges_in[tb.index()] == 1 && !is_cand[tb.index()] {
@@ -1088,7 +1080,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             cond,
             then_dest,
             else_dest,
-        } = body.insts[term.index()]
+        } = body.insts[term]
         else {
             continue;
         };
@@ -1116,7 +1108,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             .flatten();
         if let Some((t_target, t_args, t_len, t_loads)) = &t_arm
             && *t_target == eb
-            && !body.blocks[eb.index()].cold
+            && !body.blocks[eb].cold
         {
             let e_args = body.list(ec.args).to_vec();
             let allow_any = (*t_loads == 0 && *t_len <= 1) || (*t_len > 0 && is_bool_diff(body, t_args, &e_args));
@@ -1130,7 +1122,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
         }
         if let Some((e_target, e_args, e_len, e_loads)) = &e_arm
             && *e_target == tb
-            && !body.blocks[tb.index()].cold
+            && !body.blocks[tb].cold
         {
             let t_args = body.list(tc.args).to_vec();
             let allow_any = (*e_loads == 0 && *e_len <= 1) || (*e_len > 0 && is_bool_diff(body, &t_args, e_args));
@@ -1145,7 +1137,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
         if let (Some((t_target, t_args, t_len, t_loads)), Some((e_target, e_args, e_len, e_loads))) = (t_arm, e_arm)
             && t_target == e_target
             && t_target != block
-            && !body.blocks[t_target.index()].cold
+            && !body.blocks[t_target].cold
             && t_len + e_len <= 6
         {
             let allow_any =
@@ -1204,9 +1196,9 @@ fn depends_on_param(body: &Body, block: Block, value: Value, depth: u32) -> bool
     if depth > FACT_DEPTH_MAX {
         return false;
     }
-    match body.values[value.index()].def {
+    match body.values[value].def {
         ValueDef::Param(owner, _) => owner == block,
-        ValueDef::Result(inst, _) if body.blocks[block.index()].insts.contains(&inst) => match body.insts[inst.index()] {
+        ValueDef::Result(inst, _) if body.blocks[block].insts.contains(&inst) => match body.insts[inst] {
             InstData::Icmp { args, .. } | InstData::Binary { args, .. } => {
                 depends_on_param(body, block, args[0], depth + 1) || depends_on_param(body, block, args[1], depth + 1)
             }
@@ -1223,18 +1215,18 @@ fn depends_on_param(body: &Body, block: Block, value: Value, depth: u32) -> bool
 }
 
 fn candidate(body: &Body, block: Block) -> bool {
-    let insts = &body.blocks[block.index()].insts;
+    let insts = &body.blocks[block].insts;
     let Some((term, rest)) = insts.split_last() else { return false };
     if rest.len() > THREAD_INSTS_MAX {
         return false;
     }
-    match body.insts[term.index()] {
+    match body.insts[*term] {
         InstData::Jump { .. } => rest.is_empty(),
         InstData::Brif { cond, .. } => {
-            depends_on_param(body, block, cond, 0) || rest.iter().all(|inst| crate::util::is_pure(&body.insts[inst.index()]))
+            depends_on_param(body, block, cond, 0) || rest.iter().all(|inst| crate::util::is_pure(&body.insts[*inst]))
         }
         InstData::Switch { arg, .. } => {
-            depends_on_param(body, block, arg, 0) || rest.iter().all(|inst| crate::util::is_pure(&body.insts[inst.index()]))
+            depends_on_param(body, block, arg, 0) || rest.iter().all(|inst| crate::util::is_pure(&body.insts[*inst]))
         }
         _ => false,
     }
@@ -1248,14 +1240,14 @@ fn edge_counts(body: &Body) -> Vec<usize> {
     let mut counts = vec![0usize; body.blocks.len()];
     for block in &body.layout {
         if let Some(term) = body.terminator(*block) {
-            crate::cfg::for_each_successor(body, term, |call| counts[body.block_calls[call.index()].block.index()] += 1);
+            crate::cfg::for_each_successor(body, term, |call| counts[body.block_calls[call].block.index()] += 1);
         }
     }
     counts
 }
 
 fn param_index(body: &Body, block: Block, value: Value) -> Option<usize> {
-    match body.values[value.index()].def {
+    match body.values[value].def {
         ValueDef::Param(owner, index) if owner == block => Some(index as usize),
         _ => None,
     }
@@ -1307,12 +1299,12 @@ fn values_used_elsewhere(body: &Body, blocks: &[Block]) -> Vec<bool> {
         let epoch = sc.epoch;
         let mut has_any = false;
         for block in blocks {
-            for param in &body.blocks[block.index()].params {
+            for param in &body.blocks[*block].params {
                 sc.owner[param.index()] = block.0;
                 sc.stamp[param.index()] = epoch;
                 has_any = true;
             }
-            for inst in &body.blocks[block.index()].insts {
+            for inst in &body.blocks[*block].insts {
                 for result in body.inst_results(*inst) {
                     sc.owner[result.index()] = block.0;
                     sc.stamp[result.index()] = epoch;
@@ -1324,7 +1316,7 @@ fn values_used_elsewhere(body: &Body, blocks: &[Block]) -> Vec<bool> {
             return;
         }
         for block in &body.layout {
-            for inst in &body.blocks[block.index()].insts {
+            for inst in &body.blocks[*block].insts {
                 body.for_each_arg(*inst, |value| {
                     let idx = value.index();
                     if sc.stamp[idx] == epoch {
@@ -1341,8 +1333,8 @@ fn values_used_elsewhere(body: &Body, blocks: &[Block]) -> Vec<bool> {
 }
 
 fn local_result(body: &Body, block: Block, value: Value) -> bool {
-    match body.values[value.index()].def {
-        ValueDef::Result(inst, _) => body.blocks[block.index()].insts.contains(&inst),
+    match body.values[value].def {
+        ValueDef::Result(inst, _) => body.blocks[block].insts.contains(&inst),
         _ => false,
     }
 }
@@ -1434,10 +1426,10 @@ fn known_nonzero(body: &Body, cfg: Option<&Cfg>, value: Value, from: Block) -> b
     let mut block = from;
     for _ in 0..FACT_DEPTH_MAX {
         if is_ptr {
-            let insts = &body.blocks[block.index()].insts;
+            let insts = &body.blocks[block].insts;
             if insts.len() <= 128 {
                 for inst in insts {
-                    match body.insts[inst.index()] {
+                    match body.insts[*inst] {
                         InstData::Load { addr, .. } if addr == value => return true,
                         InstData::Store { args, .. } if args[1] == value => return true,
                         _ => {}
@@ -1452,7 +1444,7 @@ fn known_nonzero(body: &Body, cfg: Option<&Cfg>, value: Value, from: Block) -> b
                 cond,
                 then_dest,
                 else_dest,
-            } = body.insts[term.index()]
+            } = body.insts[term]
             && cond == value
             && body.block_call(then_dest).block == block
             && body.block_call(else_dest).block != block
@@ -1491,7 +1483,7 @@ fn cond_implies(known: IntCC, query: IntCC) -> Option<bool> {
 
 fn edge_known(body: &Body, from: Block, edge_call: BlockCall, block: Block, value: Value) -> Option<Known> {
     let term = body.terminator(from)?;
-    match body.insts[term.index()] {
+    match body.insts[term] {
         InstData::Brif {
             cond,
             then_dest,
@@ -1546,7 +1538,7 @@ fn edge_known(body: &Body, from: Block, edge_call: BlockCall, block: Block, valu
             if value != arg {
                 return None;
             }
-            let jt = &body.jump_tables[table.index()];
+            let jt = &body.jump_tables[table];
             if body.block_call(jt.default).block == block {
                 return None;
             }
@@ -1674,19 +1666,19 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
     let entry = body.entry();
     let mut decisions: Vec<Decision> = Vec::new();
     for block in body.layout.clone() {
-        if block == entry || body.blocks[block.index()].catch {
+        if block == entry || body.blocks[block].catch {
             continue;
         }
         if !candidate(body, block) {
             continue;
         }
-        let insts = &body.blocks[block.index()].insts;
+        let insts = &body.blocks[block].insts;
         let Some((term, rest)) = insts.split_last() else { continue };
-        if rest.iter().any(|inst| !crate::util::is_pure(&body.insts[inst.index()])) {
+        if rest.iter().any(|inst| !crate::util::is_pure(&body.insts[*inst])) {
             continue;
         }
         let only_terminator = rest.is_empty();
-        let data = body.insts[term.index()];
+        let data = body.insts[*term];
         for edge in &incoming_edges[block.index()] {
             if edge.invoke || edge.from == block || decisions.len() >= THREAD_COPIES_MAX {
                 continue;
@@ -1709,7 +1701,7 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
                 },
                 InstData::Switch { arg, table } => match incoming(body, cfg.as_deref(), block, arg, &edge_args, edge, 0) {
                     Some(Known::Const(key)) => {
-                        let jt = &body.jump_tables[table.index()];
+                        let jt = &body.jump_tables[table];
                         Some(match jt.cases.binary_search_by_key(&key, |case| case.0) {
                             Ok(index) => jt.cases[index].1,
                             Err(_) => jt.default,
@@ -1739,8 +1731,8 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
     let escaping = values_used_elsewhere(body, &threaded);
     decisions.retain(|decision| {
         let block = decision.block;
-        let insts = &body.blocks[block.index()].insts;
-        let jump_only = insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Jump { .. });
+        let insts = &body.blocks[block].insts;
+        let jump_only = insts.len() == 1 && matches!(body.insts[insts[0]], InstData::Jump { .. });
         !escaping[block.index()] || (repair && !jump_only)
     });
     if let Some(first) = decisions
@@ -1773,7 +1765,7 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
     let original: Vec<(Block, Vec<nanorust_ir::Inst>)> = decisions
         .iter()
         .map(|decision| decision.block)
-        .map(|block| (block, body.blocks[block.index()].insts.clone()))
+        .map(|block| (block, body.blocks[block].insts.clone()))
         .collect();
     for (decision, (_, insts)) in decisions.iter().zip(&original) {
         let slots = demoted
@@ -1789,10 +1781,10 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
 
 fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
     let mut is_local = vec![false; body.values.len()];
-    for &p in &body.blocks[block.index()].params {
+    for &p in &body.blocks[block].params {
         is_local[p.index()] = true;
     }
-    for inst in &body.blocks[block.index()].insts {
+    for inst in &body.blocks[block].insts {
         for &r in body.inst_results(*inst) {
             is_local[r.index()] = true;
         }
@@ -1803,7 +1795,7 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
         if *other == block {
             continue;
         }
-        for inst in &body.blocks[other.index()].insts {
+        for inst in &body.blocks[*other].insts {
             body.for_each_arg(*inst, |value| {
                 if is_local[value.index()] && !is_escaping[value.index()] {
                     is_escaping[value.index()] = true;
@@ -1814,7 +1806,7 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
     }
     let mut slots: Vec<(Value, StackSlot)> = Vec::with_capacity(escaping.len());
     let mut slot_of_val: Vec<u32> = vec![u32::MAX; is_local.len()];
-    let term = body.blocks[block.index()].insts.pop().expect("block has a terminator");
+    let term = body.blocks[block].insts.pop().expect("block has a terminator");
     for value in &escaping {
         let ty = body.value_type(*value);
         let slot = body.make_slot(ty.bytes(), ty.bytes());
@@ -1832,12 +1824,12 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
         slot_of_val[value.index()] = slot.0;
         slots.push((*value, slot));
     }
-    body.blocks[block.index()].insts.push(term);
+    body.blocks[block].insts.push(term);
     for other in body.layout.clone() {
         if other == block {
             continue;
         }
-        let insts = body.blocks[other.index()].insts.clone();
+        let insts = body.blocks[other].insts.clone();
         let mut out: Vec<nanorust_ir::Inst> = Vec::with_capacity(insts.len());
         for inst in insts {
             let mut used: Vec<Value> = Vec::new();
@@ -1880,9 +1872,9 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                     }
                     v
                 };
-                let mut data = body.insts[inst.index()];
+                let mut data = body.insts[inst];
                 Body::map_direct_args(&mut data, lookup);
-                body.insts[inst.index()] = data;
+                body.insts[inst] = data;
                 let list_range = match data {
                     InstData::Call { args, .. }
                     | InstData::TailCall { args, .. }
@@ -1901,7 +1893,7 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                     let mut calls: Vec<BlockCall> = Vec::new();
                     crate::cfg::for_each_successor(body, inst, |c| calls.push(c));
                     for call in calls {
-                        let range = body.block_calls[call.index()].args.range();
+                        let range = body.block_calls[call].args.range();
                         for slot in &mut body.pool[range] {
                             *slot = lookup(*slot);
                         }
@@ -1910,7 +1902,7 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
             }
             out.push(inst);
         }
-        body.blocks[other.index()].insts = out;
+        body.blocks[other].insts = out;
     }
     slots
 }
@@ -1929,13 +1921,13 @@ fn apply(body: &mut Body, decision: &Decision, insts: &[nanorust_ir::Inst], slot
         return;
     }
     let copy = body.make_block();
-    body.blocks[copy.index()].cold = body.blocks[block.index()].cold;
+    body.blocks[copy].cold = body.blocks[block].cold;
     let mut map: Vec<(Value, Value)> = Vec::new();
-    for (param, arg) in body.blocks[block.index()].params.clone().iter().zip(&edge_args) {
+    for (param, arg) in body.blocks[block].params.clone().iter().zip(&edge_args) {
         map.push((*param, *arg));
     }
     for inst in rest {
-        let mut data = body.insts[inst.index()];
+        let mut data = body.insts[*inst];
         Body::map_direct_args(&mut data, |value| {
             map.iter().find(|(from, _)| *from == value).map_or(value, |(_, to)| *to)
         });
@@ -1968,28 +1960,28 @@ fn merge(body: &mut Body) -> bool {
     let mut repl = Repl::new(body);
     let mut changed = false;
     for block in body.layout.clone() {
-        if body.blocks[block.index()].insts.is_empty() {
+        if body.blocks[block].insts.is_empty() {
             continue;
         }
         while let Some(term) = body.terminator(block) {
-            let InstData::Jump { dest } = body.insts[term.index()] else { break };
+            let InstData::Jump { dest } = body.insts[term] else { break };
             let call = body.block_call(dest);
             let next = call.block;
-            if next == block || next == entry || edges_in[next.index()] != 1 || body.blocks[next.index()].catch {
+            if next == block || next == entry || edges_in[next.index()] != 1 || body.blocks[next].catch {
                 break;
             }
             let mut args = body.list(call.args).to_vec();
-            let params = std::mem::take(&mut body.blocks[next.index()].params);
+            let params = std::mem::take(&mut body.blocks[next].params);
             if armed(Canary::OptCfg) && args.len() >= 2 && body.value_type(args[0]) == body.value_type(args[args.len() - 1]) {
                 let last = args[args.len() - 1];
                 args[0] = last;
             }
             for (param, arg) in params.iter().zip(&args) {
                 repl.set(*param, *arg);
-                body.values[param.index()].def = ValueDef::Unused;
+                body.values[*param].def = ValueDef::Unused;
             }
-            let moved = std::mem::take(&mut body.blocks[next.index()].insts);
-            let insts = &mut body.blocks[block.index()].insts;
+            let moved = std::mem::take(&mut body.blocks[next].insts);
+            let insts = &mut body.blocks[block].insts;
             insts.pop();
             insts.extend(moved);
             edges_in[next.index()] = 0;
@@ -2008,10 +2000,10 @@ fn forward_params(body: &mut Body) -> bool {
     let mut changed = false;
     for block in body.layout.clone() {
         let edges = &incoming[block.index()];
-        if block == entry || edges.is_empty() || edges.iter().any(|edge| edge.cleanup) || body.blocks[block.index()].params.is_empty() {
+        if block == entry || edges.is_empty() || edges.iter().any(|edge| edge.cleanup) || body.blocks[block].params.is_empty() {
             continue;
         }
-        let params = body.blocks[block.index()].params.clone();
+        let params = body.blocks[block].params.clone();
         let mut keep = vec![true; params.len()];
         for (index, param) in params.iter().enumerate() {
             let mut unique: Option<Value> = None;
@@ -2048,7 +2040,7 @@ fn forward_params(body: &mut Body) -> bool {
                 .map(|(value, _)| *value)
                 .collect();
             let list = body.make_list(&args);
-            body.block_calls[edge.call.index()].args = list;
+            body.block_calls[edge.call].args = list;
         }
         crate::util::remove_params(body, block, &keep);
     }
@@ -2096,10 +2088,10 @@ pub fn sink_constants(body: &mut Body) -> bool {
         return false;
     }
     let entry = body.entry();
-    let has_entry_const = body.blocks[entry.index()]
+    let has_entry_const = body.blocks[entry]
         .insts
         .iter()
-        .any(|inst| matches!(body.insts[inst.index()], InstData::Iconst { .. } | InstData::Fconst { .. }));
+        .any(|inst| matches!(body.insts[*inst], InstData::Iconst { .. } | InstData::Fconst { .. }));
     if !has_entry_const {
         return false;
     }
@@ -2117,7 +2109,7 @@ pub fn sink_constants(body: &mut Body) -> bool {
             let bo = cfg.order[b.index()];
             if let Some(term) = body.terminator(b) {
                 crate::cfg::for_each_successor(body, term, |call| {
-                    let target = body.block_calls[call.index()].block;
+                    let target = body.block_calls[call].block;
                     let ti = target.index();
                     if cfg.reachable(target) && cfg.order[ti] <= bo {
                         sc.in_loop[ti] = true;
@@ -2142,7 +2134,7 @@ pub fn sink_constants(body: &mut Body) -> bool {
             }
         }
         for &b in &cfg.rpo {
-            for &inst in &body.blocks[b.index()].insts {
+            for &inst in &body.blocks[b].insts {
                 body.for_each_arg(inst, |v| {
                     let vi = v.index();
                     let cur = sc.val_lca[vi];
@@ -2158,14 +2150,14 @@ pub fn sink_constants(body: &mut Body) -> bool {
         }
         sc.moves.clear();
         sc.keep.clear();
-        let entry_insts = std::mem::take(&mut body.blocks[entry.index()].insts);
+        let entry_insts = std::mem::take(&mut body.blocks[entry].insts);
         for inst in entry_insts {
-            if matches!(body.insts[inst.index()], InstData::Iconst { .. } | InstData::Fconst { .. }) {
+            if matches!(body.insts[inst], InstData::Iconst { .. } | InstData::Fconst { .. }) {
                 let res = body.inst_results(inst)[0];
                 let target_raw = sc.val_lca[res.index()];
                 if target_raw != u32::MAX && target_raw != entry.0 {
                     let mut target = Block(target_raw);
-                    while target != entry && (sc.in_loop[target.index()] || body.blocks[target.index()].catch) {
+                    while target != entry && (sc.in_loop[target.index()] || body.blocks[target].catch) {
                         target = cfg.idom_of(target).unwrap_or(entry);
                     }
                     if target != entry {
@@ -2176,7 +2168,7 @@ pub fn sink_constants(body: &mut Body) -> bool {
             }
             sc.keep.push(inst);
         }
-        body.blocks[entry.index()].insts = std::mem::take(&mut sc.keep);
+        body.blocks[entry].insts = std::mem::take(&mut sc.keep);
         if sc.moves.is_empty() {
             return false;
         }
@@ -2184,7 +2176,7 @@ pub fn sink_constants(body: &mut Body) -> bool {
         while i > 0 {
             i -= 1;
             let (target, inst) = sc.moves[i];
-            body.blocks[target.index()].insts.insert(0, inst);
+            body.blocks[target].insts.insert(0, inst);
         }
         true
     })

@@ -6,8 +6,8 @@ use nanorust_fncache::{
     generate_functions_threads,
 };
 use nanorust_ir::{
-    BinaryOp, Data, DataId, DataInit, FuncId, Function, FunctionBuilder, InlineHint, InstData, Linkage, MemFlags, Module, Reloc, Signature,
-    SymbolRef, Type, Visibility, internalize_and_prune, print_module, verify_module,
+    BinaryOp, Data, DataId, DataInit, FuncId, Function, FunctionBuilder, InlineHint, Inst, InstData, Linkage, MemFlags, Module, Reloc,
+    Signature, SymbolRef, Type, Visibility, internalize_and_prune, print_module, verify_module,
 };
 use nanorust_link::{Files, MemoryOutput};
 use nanorust_sim_core::{Check, Prng};
@@ -125,15 +125,14 @@ fn mutate(module: &Module, prng: &mut Prng) -> Option<(Module, Mutation)> {
             }
         }
         Mutation::EditConstant => {
-            let candidates: Vec<(usize, usize)> = mutated
+            let candidates: Vec<(usize, Inst)> = mutated
                 .funcs
                 .iter()
                 .enumerate()
                 .filter_map(|(index, function)| function.body.as_ref().map(|body| (index, body)))
                 .flat_map(|(index, body)| {
                     body.insts
-                        .iter()
-                        .enumerate()
+                        .iter_enumerated()
                         .filter(|(_, inst)| matches!(inst, InstData::Iconst { .. }))
                         .map(move |(inst, _)| (index, inst))
                 })

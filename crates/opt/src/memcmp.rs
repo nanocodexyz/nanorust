@@ -34,7 +34,7 @@ fn is_memcmp_call(module: &Module, body: &Body, inst: Inst) -> Option<(Value, Va
     let InstData::Call {
         callee: Callee::Direct(fid),
         args,
-    } = body.insts[inst.index()]
+    } = body.insts[inst]
     else {
         return None;
     };
@@ -63,14 +63,14 @@ fn is_memcmp_call(module: &Module, body: &Body, inst: Inst) -> Option<(Value, Va
 fn collect_zero_cmps(body: &Body, val: Value) -> Option<Vec<Inst>> {
     let mut cmps = Vec::new();
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             let mut uses = 0u32;
             body.for_each_arg(inst, |arg| {
                 if arg == val {
                     uses += 1;
                 }
             });
-            if body.insts[inst.index()].is_terminator() {
+            if body.insts[inst].is_terminator() {
                 crate::cfg::for_each_successor(body, inst, |call| {
                     for &arg in body.block_call_args(call) {
                         if arg == val {
@@ -85,7 +85,7 @@ fn collect_zero_cmps(body: &Body, val: Value) -> Option<Vec<Inst>> {
             if uses != 1 {
                 return None;
             }
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::Icmp {
                     cond: IntCC::Eq | IntCC::Ne,
                     args: [x, y],
@@ -214,14 +214,14 @@ fn expand_site(body: &mut Body, site: &MemcmpSite) {
     };
     let (zero_i, zero) = make_inst_unplaced(body, InstData::Iconst { ty: acc_ty, imm: 0 }, &[acc_ty]);
     inserted.push(zero_i);
-    let block_insts = &mut body.blocks[site.block.index()].insts;
+    let block_insts = &mut body.blocks[site.block].insts;
     let pos = block_insts.iter().position(|&i| i == site.inst).expect("memcmp call in block");
     block_insts.splice(pos..=pos, inserted);
     for &cmp_inst in site.cmps.as_deref().unwrap_or(&[]) {
-        match body.insts[cmp_inst.index()] {
-            InstData::Icmp { cond, .. } => body.insts[cmp_inst.index()] = InstData::Icmp { cond, args: [acc, zero] },
+        match body.insts[cmp_inst] {
+            InstData::Icmp { cond, .. } => body.insts[cmp_inst] = InstData::Icmp { cond, args: [acc, zero] },
             InstData::Brif { then_dest, else_dest, .. } => {
-                body.insts[cmp_inst.index()] = InstData::Brif {
+                body.insts[cmp_inst] = InstData::Brif {
                     cond: acc,
                     then_dest,
                     else_dest,
@@ -439,9 +439,9 @@ fn expand_order_site(body: &mut Body, site: &MemcmpSite) {
         }
         _ => unreachable!(),
     };
-    body.insts[site.inst.index()] = final_data;
+    body.insts[site.inst] = final_data;
     if !inserted.is_empty() {
-        let block_insts = &mut body.blocks[site.block.index()].insts;
+        let block_insts = &mut body.blocks[site.block].insts;
         let pos = block_insts.iter().position(|&i| i == site.inst).expect("memcmp call in block");
         block_insts.splice(pos..pos, inserted);
     }
@@ -450,7 +450,7 @@ fn expand_order_site(body: &mut Body, site: &MemcmpSite) {
 pub fn run(module: &Module, body: &mut Body) -> bool {
     let mut sites = Vec::new();
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             let Some((dst, a, b, len)) = is_memcmp_call(module, body, inst) else {
                 continue;
             };

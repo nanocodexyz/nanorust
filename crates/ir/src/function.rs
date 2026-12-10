@@ -1,6 +1,7 @@
 use crate::entity::{Block, BlockCall, Inst, JumpTable, StackSlot, Value};
 use crate::inst::{Callee, InstData, ValueList};
 use crate::types::Type;
+use nanorust_index::IndexVec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ValueDef {
@@ -44,15 +45,15 @@ pub struct StackSlotData {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Body {
-    pub values: Vec<ValueData>,
-    pub insts: Vec<InstData>,
-    pub results: Vec<ValueList>,
-    pub blocks: Vec<BlockData>,
+    pub values: IndexVec<Value, ValueData>,
+    pub insts: IndexVec<Inst, InstData>,
+    pub results: IndexVec<Inst, ValueList>,
+    pub blocks: IndexVec<Block, BlockData>,
     pub layout: Vec<Block>,
     pub pool: Vec<Value>,
-    pub block_calls: Vec<BlockCallData>,
-    pub jump_tables: Vec<JumpTableData>,
-    pub slots: Vec<StackSlotData>,
+    pub block_calls: IndexVec<BlockCall, BlockCallData>,
+    pub jump_tables: IndexVec<JumpTable, JumpTableData>,
+    pub slots: IndexVec<StackSlot, StackSlotData>,
     pub shuffles: Vec<[u8; 16]>,
 }
 
@@ -63,7 +64,7 @@ impl Body {
     }
 
     pub fn value_type(&self, value: Value) -> Type {
-        self.values[value.index()].ty
+        self.values[value].ty
     }
 
     pub fn list(&self, list: ValueList) -> &[Value] {
@@ -71,19 +72,19 @@ impl Body {
     }
 
     pub fn inst_results(&self, inst: Inst) -> &[Value] {
-        self.list(self.results[inst.index()])
+        self.list(self.results[inst])
     }
 
     pub fn block_params(&self, block: Block) -> &[Value] {
-        &self.blocks[block.index()].params
+        &self.blocks[block].params
     }
 
     pub fn block_call(&self, call: BlockCall) -> BlockCallData {
-        self.block_calls[call.index()]
+        self.block_calls[call]
     }
 
     pub fn block_call_args(&self, call: BlockCall) -> &[Value] {
-        self.list(self.block_calls[call.index()].args)
+        self.list(self.block_calls[call].args)
     }
 
     pub fn make_list(&mut self, values: &[Value]) -> ValueList {
@@ -139,9 +140,9 @@ impl Body {
     }
 
     pub fn append_block_param(&mut self, block: Block, ty: Type) -> Value {
-        let index = self.blocks[block.index()].params.len();
+        let index = self.blocks[block].params.len();
         let value = self.make_value(ty, ValueDef::Param(block, index as u32));
-        self.blocks[block.index()].params.push(value);
+        self.blocks[block].params.push(value);
         value
     }
 
@@ -168,23 +169,19 @@ impl Body {
 
     pub fn append_inst(&mut self, block: Block, data: InstData, result_types: &[Type]) -> Inst {
         let inst = self.make_inst(data, result_types);
-        self.blocks[block.index()].insts.push(inst);
+        self.blocks[block].insts.push(inst);
         inst
     }
 
     pub fn terminator(&self, block: Block) -> Option<Inst> {
-        let last = *self.blocks[block.index()].insts.last()?;
-        if self.insts[last.index()].is_terminator() {
-            Some(last)
-        } else {
-            None
-        }
+        let last = *self.blocks[block].insts.last()?;
+        if self.insts[last].is_terminator() { Some(last) } else { None }
     }
 
     #[inline]
     pub fn resolve(&self, mut value: Value) -> Value {
         let mut steps: usize = 0;
-        while let ValueDef::Alias(target) = self.values[value.index()].def {
+        while let ValueDef::Alias(target) = self.values[value].def {
             value = target;
             steps += 1;
             assert!(steps <= self.values.len(), "alias cycle");
@@ -193,14 +190,14 @@ impl Body {
     }
 
     pub fn for_each_successor(&self, inst: Inst, mut f: impl FnMut(BlockCall)) {
-        match &self.insts[inst.index()] {
+        match &self.insts[inst] {
             InstData::Jump { dest } => f(*dest),
             InstData::Brif { then_dest, else_dest, .. } => {
                 f(*then_dest);
                 f(*else_dest);
             }
             InstData::Switch { table, .. } => {
-                let data = &self.jump_tables[table.index()];
+                let data = &self.jump_tables[*table];
                 for case in &data.cases {
                     f(case.1);
                 }
@@ -215,11 +212,11 @@ impl Body {
     }
 
     pub fn successors(&self, inst: Inst) -> Vec<BlockCall> {
-        match &self.insts[inst.index()] {
+        match &self.insts[inst] {
             InstData::Jump { dest } => vec![*dest],
             InstData::Brif { then_dest, else_dest, .. } => vec![*then_dest, *else_dest],
             InstData::Switch { table, .. } => {
-                let data = &self.jump_tables[table.index()];
+                let data = &self.jump_tables[*table];
                 let mut out: Vec<BlockCall> = data.cases.iter().map(|case| case.1).collect();
                 out.push(data.default);
                 out
@@ -232,14 +229,14 @@ impl Body {
     #[inline]
     pub fn for_each_successor_block(&self, block: Block, mut f: impl FnMut(Block)) {
         if let Some(inst) = self.terminator(block) {
-            self.for_each_successor(inst, |call| f(self.block_calls[call.index()].block));
+            self.for_each_successor(inst, |call| f(self.block_calls[call].block));
         }
     }
 
     #[inline]
     pub fn nth_successor_block(&self, block: Block, index: usize) -> Option<Block> {
         let inst = self.terminator(block)?;
-        let call = match &self.insts[inst.index()] {
+        let call = match &self.insts[inst] {
             InstData::Jump { dest } => (index == 0).then_some(*dest),
             InstData::Brif { then_dest, else_dest, .. } => match index {
                 0 => Some(*then_dest),
@@ -247,7 +244,7 @@ impl Body {
                 _ => None,
             },
             InstData::Switch { table, .. } => {
-                let data = &self.jump_tables[table.index()];
+                let data = &self.jump_tables[*table];
                 if index < data.cases.len() {
                     Some(data.cases[index].1)
                 } else if index == data.cases.len() {
@@ -263,16 +260,12 @@ impl Body {
             },
             _ => None,
         }?;
-        Some(self.block_calls[call.index()].block)
+        Some(self.block_calls[call].block)
     }
 
     pub fn successor_blocks(&self, block: Block) -> Vec<Block> {
         match self.terminator(block) {
-            Some(inst) => self
-                .successors(inst)
-                .into_iter()
-                .map(|call| self.block_calls[call.index()].block)
-                .collect(),
+            Some(inst) => self.successors(inst).into_iter().map(|call| self.block_calls[call].block).collect(),
             None => Vec::new(),
         }
     }
@@ -284,7 +277,7 @@ impl Body {
     }
 
     pub fn for_each_arg(&self, inst: Inst, mut f: impl FnMut(Value)) {
-        match &self.insts[inst.index()] {
+        match &self.insts[inst] {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
             | InstData::StackAddr { .. }
@@ -337,7 +330,7 @@ impl Body {
             }
             InstData::Switch { arg, table } => {
                 f(*arg);
-                let data = &self.jump_tables[table.index()];
+                let data = &self.jump_tables[*table];
                 for (_, call) in &data.cases {
                     self.block_call_args(*call).iter().for_each(|value| f(*value));
                 }
@@ -413,7 +406,7 @@ impl Body {
     }
 
     pub fn callee_of(&self, inst: Inst) -> Option<Callee> {
-        match self.insts[inst.index()] {
+        match self.insts[inst] {
             InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => Some(callee),
             _ => None,
         }

@@ -755,10 +755,10 @@ pub fn lower_return(fx: &mut FunctionCx<'_, '_>) -> R<()> {
 fn value_is_local_stack(body: &nanorust_ir::Body, value: Value) -> bool {
     let mut cur = body.resolve(value);
     for _ in 0..16 {
-        let nanorust_ir::ValueDef::Result(inst, _) = body.values[cur.index()].def else {
+        let nanorust_ir::ValueDef::Result(inst, _) = body.values[cur].def else {
             return false;
         };
-        match body.insts[inst.index()] {
+        match body.insts[inst] {
             nanorust_ir::InstData::StackAddr { .. } => return true,
             nanorust_ir::InstData::Binary {
                 op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub,

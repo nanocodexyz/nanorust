@@ -132,7 +132,7 @@ fn sret_param_of(module: &Module, func: FuncId, body: &Body) -> Option<nanorust_
         .params
         .iter()
         .position(|p| matches!(p.kind, ParamKind::Sret))?;
-    body.blocks.get(body.entry().index()).and_then(|b| b.params.get(idx).copied())
+    body.blocks.get(body.entry()).and_then(|b| b.params.get(idx).copied())
 }
 
 pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: &[Option<u32>]) -> bool {

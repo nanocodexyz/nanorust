@@ -101,8 +101,8 @@ impl SlotState {
 
 fn has_v128_mem(body: &Body) -> bool {
     for block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[*block].insts {
+            match body.insts[inst] {
                 InstData::Load { ty: Type::V128, .. } => return true,
                 InstData::Store { args, .. } if body.value_type(args[0]) == Type::V128 => return true,
                 _ => {}
@@ -345,10 +345,10 @@ pub fn run(body: &mut Body) -> bool {
         for state in &mut states {
             state.clear();
         }
-        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
+        let insts = std::mem::take(&mut body.blocks[block].insts);
         let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
         for inst in insts {
-            let data = body.insts[inst.index()];
+            let data = body.insts[inst];
             match data {
                 InstData::Store { flags, offset, args } if !flags.volatile => {
                     let val = body.resolve(args[0]);
@@ -418,7 +418,7 @@ pub fn run(body: &mut Body) -> bool {
                     {
                         if ty == Type::V128 {
                             if let Some(bits) = states[slot].read_const_v128(off) {
-                                body.insts[inst.index()] = InstData::Iconst { ty: Type::V128, imm: bits };
+                                body.insts[inst] = InstData::Iconst { ty: Type::V128, imm: bits };
                                 changed = true;
                                 rewritten = true;
                             } else if let Some((op, lanes, vec, amt)) = match_vector_shift(body, &states[slot], off, &sources) {
@@ -458,7 +458,7 @@ pub fn run(body: &mut Body) -> bool {
                                         )
                                     }
                                 };
-                                body.insts[inst.index()] = InstData::VectorShift {
+                                body.insts[inst] = InstData::VectorShift {
                                     op,
                                     lanes,
                                     args: [vec, amt_val],
@@ -466,7 +466,7 @@ pub fn run(body: &mut Body) -> bool {
                                 changed = true;
                                 rewritten = true;
                             } else if let Some((op, lanes, va, vb)) = match_vector_binop(body, &states[slot], off, &sources) {
-                                body.insts[inst.index()] = InstData::Vector { op, lanes, args: [va, vb] };
+                                body.insts[inst] = InstData::Vector { op, lanes, args: [va, vb] };
                                 changed = true;
                                 rewritten = true;
                             }
@@ -507,7 +507,7 @@ pub fn run(body: &mut Body) -> bool {
                 _ => out.push(inst),
             }
         }
-        body.blocks[block.index()].insts = out;
+        body.blocks[block].insts = out;
     }
     changed
 }
@@ -848,7 +848,7 @@ fn emit_vec_addr(body: &mut Body, blk: Block, addr: &VecAddr, iv: Value, iv_ty: 
 
 fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
     use nanorust_ir::{BinaryOp, IntCC, MemFlags, UnaryOp};
-    let hdr_params = body.blocks[plan.header.index()].params.clone();
+    let hdr_params = body.blocks[plan.header].params.clone();
     let param_types: Vec<Type> = hdr_params.iter().map(|&p| body.value_type(p)).collect();
     let init_args = body.block_call_args(plan.entry_call).to_vec();
     let exit_block = body.block_call(plan.exit_call).block;
@@ -1292,10 +1292,10 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
     let cfg = crate::cfg::borrow_cfg(body);
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
     for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
+        for &param in &body.blocks[block].params {
             defined_in[param.index()] = block.0;
         }
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             for &v in body.inst_results(inst) {
                 defined_in[v.index()] = block.0;
             }
@@ -1307,10 +1307,10 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         if plans.len() >= VEC_LOOPS_MAX || touched[header.index()] {
             break;
         }
-        if body.blocks[header.index()].catch || body.blocks[header.index()].cold {
+        if body.blocks[header].catch || body.blocks[header].cold {
             continue;
         }
-        let hdr_params = &body.blocks[header.index()].params;
+        let hdr_params = &body.blocks[header].params;
         if hdr_params.len() != 2 {
             continue;
         }
@@ -1335,7 +1335,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         let Some(pre_term) = body.terminator(pre) else {
             continue;
         };
-        if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
+        if matches!(body.insts[pre_term], InstData::Invoke { .. }) {
             continue;
         }
         let mut entry_call = None;
@@ -1356,7 +1356,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             cond,
             then_dest,
             else_dest,
-        } = body.insts[hdr_term.index()]
+        } = body.insts[hdr_term]
         else {
             continue;
         };
@@ -1372,7 +1372,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             let Some(latch_term) = body.terminator(latch) else {
                 continue;
             };
-            let InstData::Jump { dest: back } = body.insts[latch_term.index()] else {
+            let InstData::Jump { dest: back } = body.insts[latch_term] else {
                 continue;
             };
             if body.block_call(back).block != header {
@@ -1395,10 +1395,10 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             continue;
         }
         if !post_test {
-            let hdr_insts = &body.blocks[header.index()].insts;
+            let hdr_insts = &body.blocks[header].insts;
             if !hdr_insts[..hdr_insts.len() - 1]
                 .iter()
-                .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
+                .all(|&i| crate::util::is_pure(&body.insts[i]))
             {
                 continue;
             }
@@ -1480,14 +1480,14 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         let Some(step) = step else {
             continue;
         };
-        let latch_insts = &body.blocks[latch.index()].insts;
+        let latch_insts = &body.blocks[latch].insts;
         if latch_insts.len() < 2 || latch_insts.len() > 16 {
             continue;
         }
         let mut load_info: Option<(Inst, Type, i32, Value)> = None;
         let mut body_ok = true;
         for &inst in &latch_insts[..latch_insts.len() - 1] {
-            let data = body.insts[inst.index()];
+            let data = body.insts[inst];
             match data {
                 InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                     if load_info.is_some() {
@@ -1542,7 +1542,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             if other == header || other == latch {
                 continue;
             }
-            for &inst in &body.blocks[other.index()].insts {
+            for &inst in &body.blocks[other].insts {
                 body.for_each_arg(inst, |v| {
                     let d = defined_in.get(v.index()).copied().unwrap_or(u32::MAX);
                     if d == header.0 || d == latch.0 {

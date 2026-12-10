@@ -654,7 +654,7 @@ impl Lower<'_> {
 
     fn deferred_condition(&mut self, cond: Value) -> Lowered<Option<Cond>> {
         let resolved = self.resolve(cond);
-        if let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[resolved.index()].def
+        if let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[resolved].def
             && let Some(Fused::CondCmp { is_or, cc1, a1, cc2, a2 }) = self.fused_of(def_inst)
         {
             return Ok(Some(self.emit_cond_cmp(is_or, cc1, a1, cc2, a2)?));
@@ -691,14 +691,14 @@ impl Lower<'_> {
         if self.use_count(result) != 1 {
             return false;
         }
-        if let InstData::Fcmp { cond, .. } = self.body.insts[inst.index()]
+        if let InstData::Fcmp { cond, .. } = self.body.insts[inst]
             && matches!(float_cond(cond), FloatTest::Either(..))
         {
             return false;
         }
         let later = self.block_insts;
         for next in &later[self.inst_index + 1..] {
-            let consumer = match self.body.insts[next.index()] {
+            let consumer = match self.body.insts[*next] {
                 InstData::Brif { cond, .. } => Some(cond),
                 InstData::Select { args } => Some(args[0]),
                 _ => None,
@@ -721,7 +721,7 @@ impl Lower<'_> {
         let Some(next) = self.next_inst() else {
             return false;
         };
-        let consumer = match self.body.insts[next.index()] {
+        let consumer = match self.body.insts[next] {
             InstData::Brif { cond, .. } => cond,
             InstData::Select { args } => args[0],
             _ => return false,
@@ -733,7 +733,7 @@ impl Lower<'_> {
         if self.absorbed[inst.index()] {
             return Ok(());
         }
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         match data {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
@@ -3549,7 +3549,7 @@ impl Lower<'_> {
 
     fn lower_switch(&mut self, arg: Value, table: nanorust_ir::JumpTable) -> Lowered<()> {
         let body = self.body;
-        let data = &body.jump_tables[table.index()];
+        let data = &body.jump_tables[table];
         let ty = self.value_type(arg);
         if ty == Type::I128 {
             return self.lower_wide_switch(arg, data);

@@ -24,7 +24,7 @@ pub fn run(body: &mut Body) -> bool {
     let cfg = crate::cfg::borrow_cfg(body);
     let mut inst_block = vec![u32::MAX; body.insts.len()];
     for &block in &cfg.rpo {
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             inst_block[inst.index()] = block.0;
         }
     }
@@ -44,7 +44,7 @@ pub fn run(body: &mut Body) -> bool {
 }
 
 fn outside(cfg_blocks: &[Block], body: &Body, inst_block: &[u32], value: Value) -> bool {
-    let block = match body.values[value.index()].def {
+    let block = match body.values[value].def {
         ValueDef::Param(block, _) => block,
         ValueDef::Result(inst, _) => {
             let b = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
@@ -60,7 +60,7 @@ fn outside(cfg_blocks: &[Block], body: &Body, inst_block: &[u32], value: Value) 
 
 fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fill> {
     let preds = cfg.preds(header);
-    if preds.len() != 2 || body.blocks[header.index()].params.len() != 1 || body.blocks[header.index()].catch {
+    if preds.len() != 2 || body.blocks[header].params.len() != 1 || body.blocks[header].catch {
         return None;
     }
     let latch = *preds.iter().find(|pred| cfg.dominates(header, **pred))?;
@@ -68,19 +68,19 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fil
     if latch == header || cfg.preds(latch) != [header] || cfg.edges_in[header.index()] != 2 {
         return None;
     }
-    let iv = body.blocks[header.index()].params[0];
-    let header_insts = &body.blocks[header.index()].insts;
+    let iv = body.blocks[header].params[0];
+    let header_insts = &body.blocks[header].insts;
     if header_insts.len() != 2 {
         return None;
     }
-    let InstData::Icmp { cond, args } = body.insts[header_insts[0].index()] else {
+    let InstData::Icmp { cond, args } = body.insts[header_insts[0]] else {
         return None;
     };
     let InstData::Brif {
         cond: test,
         then_dest,
         else_dest,
-    } = body.insts[header_insts[1].index()]
+    } = body.insts[header_insts[1]]
     else {
         return None;
     };
@@ -110,16 +110,16 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fil
     let mut store: Option<(Value, Value)> = None;
     let mut store_offset: i32 = 0;
     let mut next: Option<Value> = None;
-    let latch_insts = &body.blocks[latch.index()].insts;
+    let latch_insts = &body.blocks[latch].insts;
     let (term, rest) = latch_insts.split_last()?;
-    let InstData::Jump { dest } = body.insts[term.index()] else {
+    let InstData::Jump { dest } = body.insts[*term] else {
         return None;
     };
     if body.block_call(dest).block != header {
         return None;
     }
     for inst in rest {
-        match body.insts[inst.index()] {
+        match body.insts[*inst] {
             InstData::Store { offset, args, flags } if !flags.volatile && store.is_none() => {
                 store = Some((args[0], args[1]));
                 store_offset = offset;
@@ -212,24 +212,24 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fil
 
 fn find_single(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fill> {
     let preds = cfg.preds(header);
-    if preds.len() != 2 || body.blocks[header.index()].params.len() != 1 || body.blocks[header.index()].catch {
+    if preds.len() != 2 || body.blocks[header].params.len() != 1 || body.blocks[header].catch {
         return None;
     }
     if !preds.contains(&header) || cfg.edges_in[header.index()] != 2 {
         return None;
     }
     let pre = *preds.iter().find(|&&pred| pred != header)?;
-    let iv = body.blocks[header.index()].params[0];
+    let iv = body.blocks[header].params[0];
     if body.value_type(iv) != Type::I64 {
         return None;
     }
-    let header_insts = &body.blocks[header.index()].insts;
+    let header_insts = &body.blocks[header].insts;
     let (term, rest) = header_insts.split_last()?;
     let InstData::Brif {
         cond: test,
         then_dest,
         else_dest,
-    } = body.insts[term.index()]
+    } = body.insts[*term]
     else {
         return None;
     };
@@ -250,7 +250,7 @@ fn find_single(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Opt
     let mut next: Option<Value> = None;
     let mut cmp_inst: Option<(IntCC, [Value; 2])> = None;
     for &inst in rest {
-        match body.insts[inst.index()] {
+        match body.insts[inst] {
             InstData::Store { offset, args, flags } if !flags.volatile && store.is_none() => {
                 store = Some((args[0], args[1], offset));
             }
@@ -363,10 +363,10 @@ fn used_outside(body: &Body, blocks: &[Block], value: Value) -> bool {
         if blocks.contains(block) {
             continue;
         }
-        for inst in &body.blocks[block.index()].insts {
+        for inst in &body.blocks[*block].insts {
             let mut used = false;
             body.for_each_arg(*inst, |arg| used |= arg == value);
-            if body.insts[inst.index()].is_terminator() {
+            if body.insts[*inst].is_terminator() {
                 crate::cfg::for_each_successor(body, *inst, |call| used |= body.block_call_args(call).contains(&value));
             }
             if used {
@@ -382,12 +382,12 @@ fn entry_call(body: &Body, pre: Block, header: Block) -> Option<nanorust_ir::Blo
     let mut found: Option<nanorust_ir::BlockCall> = None;
     let mut count = 0;
     crate::cfg::for_each_successor(body, term, |call| {
-        if body.block_calls[call.index()].block == header {
+        if body.block_calls[call].block == header {
             found = Some(call);
             count += 1;
         }
     });
-    if count != 1 || matches!(body.insts[term.index()], InstData::Invoke { .. }) {
+    if count != 1 || matches!(body.insts[term], InstData::Invoke { .. }) {
         return None;
     }
     found
@@ -411,13 +411,13 @@ fn uniform_fill_byte(body: &Body, value: Value, stride: u32) -> Option<u8> {
 
 fn apply_memset(body: &mut Body, fill: &Fill, fill_byte: Option<u8>) {
     let shift = fill.stride.trailing_zeros();
-    let term = body.blocks[fill.pre.index()].insts.pop().expect("preheader terminator");
+    let term = body.blocks[fill.pre].insts.pop().expect("preheader terminator");
     let bound = if let Some(imm) = fill.bound_const {
         value_of(body, fill.pre, InstData::Iconst { ty: Type::I64, imm }, Type::I64)
     } else {
         fill.bound
     };
-    body.blocks[fill.pre.index()].insts.push(term);
+    body.blocks[fill.pre].insts.push(term);
     let exit_block = body.block_call(fill.exit_call).block;
     let exit_args = body.block_call_args(fill.exit_call).to_vec();
     let guard = body.make_block();
@@ -625,14 +625,14 @@ fn apply(body: &mut Body, fill: &Fill) {
     };
     let per_vector = u128::from(VECTOR_BYTES / fill.stride);
     let step = if armed(Canary::OptFill) { per_vector + 1 } else { per_vector };
-    let term = body.blocks[fill.pre.index()].insts.pop().expect("preheader terminator");
+    let term = body.blocks[fill.pre].insts.pop().expect("preheader terminator");
     let splat = value_of(body, fill.pre, InstData::Splat { lanes, arg: fill.value }, Type::V128);
     let bound = if let Some(imm) = fill.bound_const {
         value_of(body, fill.pre, InstData::Iconst { ty: Type::I64, imm }, Type::I64)
     } else {
         fill.bound
     };
-    body.blocks[fill.pre.index()].insts.push(term);
+    body.blocks[fill.pre].insts.push(term);
     let test = body.make_block();
     let room = body.make_block();
     let store = body.make_block();

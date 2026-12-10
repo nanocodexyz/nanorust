@@ -25,6 +25,7 @@ pub use link::{LinkError, link_modules, link_modules_owned, link_modules_owned_t
 pub use module::{
     AbiParam, CallConv, Data, DataInit, Function, InlineHint, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility, features,
 };
+pub use nanorust_index::IndexVec;
 pub use parse::{ParseError, ParseReason, parse_module, parse_module_threads};
 pub use print::{print_function, print_module};
 pub use prune::{PruneScratch, PruneStats, internalize_and_prune, internalize_and_prune_with};

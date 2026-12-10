@@ -140,8 +140,8 @@ fn is_already_impure_and_may_unwind(module: &Module, body: &Body) -> bool {
     let mut has_write = false;
     let mut may_unwind = false;
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match body.insts[inst] {
                 InstData::Store { .. }
                 | InstData::Memcpy { .. }
                 | InstData::Memmove { .. }
@@ -248,7 +248,7 @@ impl CanonScratch {
         for (ord, &block) in body.layout.iter().enumerate() {
             let bidx = block.index();
             self.block_map[bidx] = hi | (ord as u64);
-            let data = &body.blocks[bidx];
+            let data = &body.blocks[Block::new(bidx)];
             for &p in &data.params {
                 self.val_map[p.index()] = hi | u64::from(next_val);
                 next_val += 1;
@@ -278,8 +278,8 @@ impl CanonScratch {
         self.data_addr_safe.clear();
         self.data_addr_safe.resize(body.values.len(), 1);
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                match body.insts[inst] {
                     InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } | InstData::Return { .. } => {}
                     InstData::Store { args, .. } => {
                         let addr = resolve_val(body, args[1], no_aliases);
@@ -334,7 +334,7 @@ impl CanonScratch {
 
 #[inline(always)]
 fn resolve_val(body: &Body, value: Value, no_aliases: bool) -> Value {
-    if no_aliases || !matches!(body.values[value.index()].def, ValueDef::Alias(_)) {
+    if no_aliases || !matches!(body.values[value].def, ValueDef::Alias(_)) {
         value
     } else {
         body.resolve(value)
@@ -406,7 +406,7 @@ fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut [u
         }
         InstData::Switch { arg, table } => {
             mark(arg);
-            let jt = &body.jump_tables[table.index()];
+            let jt = &body.jump_tables[table];
             for &(_, dest) in &jt.cases {
                 for &v in body.list(body.block_call(dest).args) {
                     mark(v);
@@ -473,8 +473,8 @@ fn scan_module(module: &Module) -> ModuleScan {
         };
         let stamp = (fidx + 1) as u32;
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                match body.insts[inst] {
                     InstData::Call {
                         callee: Callee::Direct(target),
                         ..
@@ -682,21 +682,21 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
         mix(&mut h, u64::from(slot.size) | (u64::from(slot.align) << 32));
     }
     for &block in &body.layout {
-        let bd = &body.blocks[block.index()];
+        let bd = &body.blocks[block];
         mix(
             &mut h,
             u64::from(bd.cold) | (u64::from(bd.catch) << 1) | ((bd.params.len() as u64) << 8) | ((bd.insts.len() as u64) << 32),
         );
         for &p in &bd.params {
-            mix(&mut h, body.values[p.index()].ty as u64);
+            mix(&mut h, body.values[p].ty as u64);
         }
         for &inst in &bd.insts {
             let results = body.inst_results(inst);
             mix(&mut h, results.len() as u64);
             for &r in results {
-                mix(&mut h, body.values[r.index()].ty as u64);
+                mix(&mut h, body.values[r].ty as u64);
             }
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::Iconst { ty, imm } => {
                     mix(&mut h, 1 | ((ty as u64) << 8));
                     mix(&mut h, imm as u64);
@@ -897,7 +897,7 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
                 }
                 InstData::Switch { arg, table } => {
                     mix(&mut h, 27 | (u64::from(scratch.canon_val(body, arg, no_aliases)) << 32));
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     mix(&mut h, jt.cases.len() as u64);
                     for &(val, dest) in &jt.cases {
                         mix(&mut h, val as u64);
@@ -1065,13 +1065,13 @@ fn bodies_canon_eq(
     let mut self_used = false;
 
     for (&blk1, &blk2) in b1.layout.iter().zip(b2.layout.iter()) {
-        let bd1 = &b1.blocks[blk1.index()];
-        let bd2 = &b2.blocks[blk2.index()];
+        let bd1 = &b1.blocks[blk1];
+        let bd2 = &b2.blocks[blk2];
         if bd1.cold != bd2.cold || bd1.catch != bd2.catch || bd1.params.len() != bd2.params.len() || bd1.insts.len() != bd2.insts.len() {
             return false;
         }
         for (&p1, &p2) in bd1.params.iter().zip(bd2.params.iter()) {
-            if b1.values[p1.index()].ty != b2.values[p2.index()].ty {
+            if b1.values[p1].ty != b2.values[p2].ty {
                 return false;
             }
         }
@@ -1082,11 +1082,11 @@ fn bodies_canon_eq(
                 return false;
             }
             for (&rv1, &rv2) in r1.iter().zip(r2.iter()) {
-                if b1.values[rv1.index()].ty != b2.values[rv2.index()].ty {
+                if b1.values[rv1].ty != b2.values[rv2].ty {
                     return false;
                 }
             }
-            let eq = match (b1.insts[i1.index()], b2.insts[i2.index()]) {
+            let eq = match (b1.insts[i1], b2.insts[i2]) {
                 (InstData::Iconst { ty: t1, imm: v1 }, InstData::Iconst { ty: t2, imm: v2 }) => t1 == t2 && v1 == v2,
                 (InstData::Fconst { ty: t1, bits: v1 }, InstData::Fconst { ty: t2, bits: v2 }) => t1 == t2 && v1 == v2,
                 (InstData::Unary { op: o1, arg: a1 }, InstData::Unary { op: o2, arg: a2 }) => {
@@ -1315,8 +1315,8 @@ fn bodies_canon_eq(
                     if s1.canon_val(b1, a1, na1) != s2.canon_val(b2, a2, na2) {
                         false
                     } else {
-                        let jt1 = &b1.jump_tables[t1.index()];
-                        let jt2 = &b2.jump_tables[t2.index()];
+                        let jt1 = &b1.jump_tables[t1];
+                        let jt2 = &b2.jump_tables[t2];
                         jt1.cases.len() == jt2.cases.len()
                             && match_block_calls(b1, jt1.default, s1, na1, b2, jt2.default, s2, na2)
                             && jt1

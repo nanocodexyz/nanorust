@@ -163,7 +163,7 @@ impl Compiler {
         for block in &body.layout {
             self.encoder.bind(self.labels[block.index()]);
             self.cached_a = None;
-            for inst in &body.blocks[block.index()].insts {
+            for inst in &body.blocks[*block].insts {
                 self.inst(module, body, &function.sig, *inst)?;
             }
         }
@@ -457,8 +457,8 @@ impl Compiler {
             }
             self.cached_a = None;
         }
-        let defined = match body.values[value.index()].def {
-            ValueDef::Result(inst, 0) => Some(body.insts[inst.index()]),
+        let defined = match body.values[value].def {
+            ValueDef::Result(inst, 0) => Some(body.insts[inst]),
             _ => None,
         };
         match defined {
@@ -658,7 +658,7 @@ impl Compiler {
     }
 
     fn inst(&mut self, module: &Module, body: &Body, sig: &Signature, inst: IrInst) -> Result<()> {
-        let data = body.insts[inst.index()];
+        let data = body.insts[inst];
         let result = body.inst_results(inst).first().copied();
         match data {
             InstData::Iconst { .. } | InstData::StackAddr { .. } | InstData::FuncAddr { .. } | InstData::DataAddr { .. } => Ok(()),
@@ -865,7 +865,7 @@ impl Compiler {
             }
             InstData::Switch { arg, table } => {
                 let ty = body.value_type(arg);
-                let data = &body.jump_tables[table.index()];
+                let data = &body.jump_tables[table];
                 for (value, dest) in &data.cases {
                     self.load(module, body, x(A), arg)?;
                     self.cached_a = None;

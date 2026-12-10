@@ -2702,13 +2702,13 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
     }
     let mut out_ret: Option<Vec<u128>> = None;
     'blocks: loop {
-        let bdata = &body.blocks[block.index()];
+        let bdata = &body.blocks[block];
         for &inst_id in &bdata.insts {
             mem.steps += 1;
             if mem.steps > 4_000_000 {
                 break 'blocks;
             }
-            let inst_data = body.insts[inst_id.index()];
+            let inst_data = body.insts[inst_id];
             let res_list = body.inst_results(inst_id);
             match inst_data {
                 InstData::Iconst { ty, imm } => {
@@ -2989,7 +2989,7 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                     continue 'blocks;
                 }
                 InstData::Switch { arg, table } => {
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     let key = vals[arg.index()];
                     let chosen = jt.cases.iter().find(|(k, _)| *k == key).map(|(_, bc)| *bc).unwrap_or(jt.default);
                     let target = body.block_call(chosen).block;

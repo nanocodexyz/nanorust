@@ -431,7 +431,7 @@ impl Keyer {
     #[inline(always)]
     fn canon_val(&self, body: &Body, value: Value) -> u32 {
         let idx = value.index();
-        let resolved_idx = if self.no_aliases || !matches!(body.values[idx].def, ValueDef::Alias(_)) {
+        let resolved_idx = if self.no_aliases || !matches!(body.values[Value::new(idx)].def, ValueDef::Alias(_)) {
             idx
         } else {
             body.resolve(value).index()
@@ -537,7 +537,7 @@ impl Keyer {
         for (block_ord, &block) in body.layout.iter().enumerate() {
             let bidx = block.index();
             self.block_map[bidx] = bstamp_hi | (block_ord as u64);
-            let data = &body.blocks[bidx];
+            let data = &body.blocks[Block::new(bidx)];
             for &param in &data.params {
                 self.val_map[param.index()] = bstamp_hi | u64::from(next_val);
                 next_val += 1;
@@ -566,7 +566,7 @@ impl Keyer {
         }
 
         for &block in &body.layout {
-            let data = &body.blocks[block.index()];
+            let data = &body.blocks[block];
             sink.push_u64(
                 u64::from(data.cold) | (u64::from(data.catch) << 1) | ((data.params.len() as u64) << 8) | ((data.insts.len() as u64) << 32),
             );
@@ -575,7 +575,7 @@ impl Keyer {
                 let mut packed = 0u64;
                 let end = (pi + 8).min(data.params.len());
                 for j in pi..end {
-                    packed |= u64::from(body.values[data.params[j].index()].ty as u8) << ((j - pi) * 8);
+                    packed |= u64::from(body.values[data.params[j]].ty as u8) << ((j - pi) * 8);
                 }
                 sink.push_u64(packed);
                 pi = end;
@@ -584,16 +584,16 @@ impl Keyer {
                 let results = body.inst_results(inst);
                 let res_hdr: u64 = match results.len() {
                     0 => 0,
-                    1 => 1 | (u64::from(body.values[results[0].index()].ty as u8) << 2),
+                    1 => 1 | (u64::from(body.values[results[0]].ty as u8) << 2),
                     n => {
                         sink.push_u64(2 | ((n as u64) << 2));
                         for &res in results {
-                            sink.push_u64(u64::from(body.values[res.index()].ty as u8));
+                            sink.push_u64(u64::from(body.values[res].ty as u8));
                         }
                         3
                     }
                 };
-                match body.insts[inst.index()] {
+                match body.insts[inst] {
                     InstData::Iconst { ty, imm } => {
                         let hi = if ignore_imm { 0 } else { (imm >> 64) as u64 };
                         let lo = if ignore_imm { 0 } else { imm as u64 };
@@ -757,7 +757,7 @@ impl Keyer {
                     }
                     InstData::Switch { arg, table } => {
                         let a = self.canon_val(body, arg);
-                        let jt = &body.jump_tables[table.index()];
+                        let jt = &body.jump_tables[table];
                         sink.push_u64(res_hdr | (27 << 8) | (u64::from(a) << 32));
                         self.hash_block_call(body, jt.default, &mut sink);
                         sink.push_u64(jt.cases.len() as u64);

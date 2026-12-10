@@ -122,6 +122,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-index"
+version = "0.1.0"
+
+[[package]]
 name = "nanorust-interp"
 version = "0.1.0"
 dependencies = [
@@ -132,6 +136,7 @@ dependencies = [
 name = "nanorust-ir"
 version = "0.1.0"
 dependencies = [
+ "nanorust-index",
  "nanorust-sim-core",
 ]
 

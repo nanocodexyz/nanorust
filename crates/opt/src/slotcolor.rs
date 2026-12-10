@@ -2,7 +2,7 @@ type BlockSlotEvents = Vec<Vec<(usize, u16)>>;
 
 use crate::alias::{NO_OWNER, escapes_with_owners_nc};
 use crate::cfg::{Cfg, for_each_successor, for_each_successor_block};
-use nanorust_ir::{BinaryOp, Body, CastOp, InstData, StackSlot, Type};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, InstData, StackSlot, Type};
 
 const SLOT_COLOR_MAX: usize = 512;
 
@@ -98,9 +98,9 @@ fn collect_uses(
                 }
             }
         }
-        let insts = &body.blocks[bi].insts;
+        let insts = &body.blocks[Block::new(bi)].insts;
         for (ii, &inst) in insts.iter().enumerate() {
-            let data = body.insts[inst.index()];
+            let data = body.insts[inst];
             if matches!(data, InstData::StackAddr { .. }) {
                 continue;
             }
@@ -143,7 +143,7 @@ fn collect_uses(
             if data.is_terminator() {
                 for_each_successor(body, inst, |call| {
                     let target = body.block_call(call).block;
-                    let params = &body.blocks[target.index()].params;
+                    let params = &body.blocks[target].params;
                     for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
                         let s = owner[arg.index()];
                         if s != NO_OWNER && owner[param.index()] != s {
@@ -194,10 +194,10 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
     let mut cands: Vec<usize> = (0..slot_count).collect();
     if cands.len() > SLOT_COLOR_MAX {
         cands.sort_by(|&a, &b| {
-            body.slots[b]
+            body.slots[StackSlot::new(b)]
                 .size
-                .cmp(&body.slots[a].size)
-                .then_with(|| body.slots[b].align.cmp(&body.slots[a].align))
+                .cmp(&body.slots[StackSlot::new(a)].size)
+                .then_with(|| body.slots[StackSlot::new(b)].align.cmp(&body.slots[StackSlot::new(a)].align))
                 .then_with(|| a.cmp(&b))
         });
         cands.truncate(SLOT_COLOR_MAX);
@@ -328,10 +328,10 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
     order.sort_by(|&a, &b| {
         let sa = cands[a];
         let sb = cands[b];
-        body.slots[sb]
+        body.slots[StackSlot::new(sb)]
             .size
-            .cmp(&body.slots[sa].size)
-            .then_with(|| body.slots[sb].align.cmp(&body.slots[sa].align))
+            .cmp(&body.slots[StackSlot::new(sa)].size)
+            .then_with(|| body.slots[StackSlot::new(sb)].align.cmp(&body.slots[StackSlot::new(sa)].align))
             .then_with(|| sa.cmp(&sb))
     });
     let mut groups_rep: Vec<usize> = Vec::new();
@@ -342,8 +342,8 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
     let mut merged_any = false;
     for &ci in &order {
         let slot = cands[ci];
-        let size = body.slots[slot].size;
-        let align = body.slots[slot].align;
+        let size = body.slots[StackSlot::new(slot)].size;
+        let align = body.slots[StackSlot::new(slot)].align;
         let mut chosen: Option<usize> = None;
         for g in 0..groups_rep.len() {
             if !get_bit(&groups_interfere[g * words..(g + 1) * words], ci) {
@@ -377,15 +377,15 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
         return false;
     }
     for (g, &rep) in groups_rep.iter().enumerate() {
-        body.slots[rep].size = groups_size[g];
-        body.slots[rep].align = groups_align[g];
+        body.slots[StackSlot::new(rep)].size = groups_size[g];
+        body.slots[StackSlot::new(rep)].align = groups_align[g];
     }
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            if let InstData::StackAddr { slot, offset } = body.insts[inst.index()]
+        for &inst in &body.blocks[block].insts {
+            if let InstData::StackAddr { slot, offset } = body.insts[inst]
                 && let Some(rep) = remap[slot.index()]
             {
-                body.insts[inst.index()] = InstData::StackAddr {
+                body.insts[inst] = InstData::StackAddr {
                     slot: StackSlot(rep as u32),
                     offset,
                 };

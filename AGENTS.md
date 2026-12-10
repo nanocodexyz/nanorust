@@ -14,6 +14,8 @@ Compile every Rust repository of github.com/nanocodexyz, and the crates they dep
 - Every crate except the plugin, the driver and the binaries under `bin/` reads no clock, randomness, environment, network or disk.
 - A construct the backend cannot compile yet is a typed `Unsupported` naming it, never a miscompile. The driver then builds that crate with LLVM and says so in one line.
 - No code comments, doc comments or unit tests. Use the simulator and lit UI tests.
+- Use `IndexVec<I, T>` from `crates/index` for every collection indexed by an entity `I` (`Value`, `Inst`, `Block`, ...); a repeated `x.index()` signals the wrong collection. Audit an `IndexVec` for sentinel entries, and use a `FastMap<I, T>` only when measured occupancy shows sentinels dominate. A `FastMap` keyed by a dense entity is an `IndexVec`.
+- Use map entry APIs instead of a lookup followed by an insert.
 
 ## Simulator
 

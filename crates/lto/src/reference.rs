@@ -42,8 +42,8 @@ fn prefer_ref(existing: Linkage, incoming: Linkage) -> bool {
 
 fn body_refs(body: &Body, mut on_ref: impl FnMut(SymbolRef)) {
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match body.insts[inst] {
                 InstData::FuncAddr { func } => on_ref(SymbolRef::Func(func)),
                 InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => on_ref(SymbolRef::Data(data)),
                 InstData::Call {
@@ -66,8 +66,8 @@ fn body_refs(body: &Body, mut on_ref: impl FnMut(SymbolRef)) {
 
 fn remap_body_to_final(body: &mut Body, func_of_m: &[u32], data_of_m: &[u32]) {
     for &block in &body.layout {
-        for &inst_id in &body.blocks[block.index()].insts {
-            match &mut body.insts[inst_id.index()] {
+        for &inst_id in &body.blocks[block].insts {
+            match &mut body.insts[inst_id] {
                 InstData::FuncAddr { func } => {
                     let id = func_of_m[func.index()];
                     assert!(id != DEAD, "live body refers only to live functions");

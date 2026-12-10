@@ -268,11 +268,7 @@ fn measure(corpus: &Corpus, rounds: u64, target: Target) -> (Round, Round, u64, 
                     continue;
                 };
                 functions += 1;
-                ir_insts += body
-                    .layout
-                    .iter()
-                    .map(|block| body.blocks[block.index()].insts.len() as u64)
-                    .sum::<u64>();
+                ir_insts += body.layout.iter().map(|block| body.blocks[*block].insts.len() as u64).sum::<u64>();
                 let allocations_start = ALLOCATIONS.load(Ordering::Relaxed);
                 let mut allocations_lowered = allocations_start;
                 let mut allocations_allocated = allocations_start;
@@ -361,11 +357,7 @@ fn report_template_coverage(corpus: &Corpus, name: &str, opt: Opt, target: Targe
             let Some(body) = &function.body else {
                 continue;
             };
-            let insts = body
-                .layout
-                .iter()
-                .map(|block| body.blocks[block.index()].insts.len() as u64)
-                .sum::<u64>();
+            let insts = body.layout.iter().map(|block| body.blocks[*block].insts.len() as u64).sum::<u64>();
             total += 1;
             total_insts += insts;
             let func = FuncId::new(index);

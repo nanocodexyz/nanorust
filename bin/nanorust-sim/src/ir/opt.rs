@@ -22,19 +22,19 @@ fn plant_invoke_normal_shared(module: &mut Module) {
         let mut target_normal: Option<Block> = None;
         for &block in &body.layout {
             if let Some(term) = body.terminator(block)
-                && let InstData::Invoke { normal, .. } = body.insts[term.index()]
+                && let InstData::Invoke { normal, .. } = body.insts[term]
             {
-                target_normal = Some(body.block_calls[normal.index()].block);
+                target_normal = Some(body.block_calls[normal].block);
                 break;
             }
         }
         let Some(normal_block) = target_normal else {
             continue;
         };
-        let param_types: Vec<Type> = body.blocks[normal_block.index()]
+        let param_types: Vec<Type> = body.blocks[normal_block]
             .params
             .iter()
-            .map(|value| body.values[value.index()].ty)
+            .map(|value| body.values[*value].ty)
             .collect();
         let extra = body.make_block();
         let mut args: Vec<Value> = Vec::with_capacity(param_types.len());
@@ -320,11 +320,11 @@ fn plant_sroa_alias_drop(module: &mut Module) {
     };
     for &block in &body.layout {
         let mut drop_pos = None;
-        for (pos, &inst) in body.blocks[block.index()].insts.iter().enumerate() {
-            if let InstData::Store { args: [_, addr], .. } = body.insts[inst.index()] {
+        for (pos, &inst) in body.blocks[block].insts.iter().enumerate() {
+            if let InstData::Store { args: [_, addr], .. } = body.insts[inst] {
                 let resolved = body.resolve(addr);
-                if let nanorust_ir::ValueDef::Result(def, _) = body.values[resolved.index()].def
-                    && matches!(body.insts[def.index()], InstData::Select { .. })
+                if let nanorust_ir::ValueDef::Result(def, _) = body.values[resolved].def
+                    && matches!(body.insts[def], InstData::Select { .. })
                 {
                     drop_pos = Some(pos);
                     break;
@@ -332,7 +332,7 @@ fn plant_sroa_alias_drop(module: &mut Module) {
             }
         }
         if let Some(pos) = drop_pos {
-            body.blocks[block.index()].insts.remove(pos);
+            body.blocks[block].insts.remove(pos);
             return;
         }
     }
@@ -605,8 +605,8 @@ block8(v28: i64):
     let mut saw_vadd = false;
     let mut saw_call = false;
     for &block in &entry.layout {
-        for &inst in &entry.blocks[block.index()].insts {
-            match entry.insts[inst.index()] {
+        for &inst in &entry.blocks[block].insts {
+            match entry.insts[inst] {
                 InstData::Memset { .. } => saw_memset = true,
                 InstData::Vector {
                     op: nanorust_ir::VectorOp::Add,
@@ -736,10 +736,10 @@ fn check_table_dispatch_inline(seed: u64, stats: &mut Stats) -> Result<(), Viola
         let calls_left = entry
             .layout
             .iter()
-            .flat_map(|&block| entry.blocks[block.index()].insts.iter())
-            .filter(|&&inst| matches!(entry.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+            .flat_map(|&block| entry.blocks[block].insts.iter())
+            .filter(|&&inst| matches!(entry.insts[inst], InstData::Call { .. } | InstData::Invoke { .. }))
             .count();
-        let cold_blocks = entry.layout.iter().filter(|&&block| entry.blocks[block.index()].cold).count();
+        let cold_blocks = entry.layout.iter().filter(|&&block| entry.blocks[block].cold).count();
         if calls_left != 0 || cold_blocks != 0 {
             return Err(violation(
                 "TableDispatchNotInlined",
@@ -795,8 +795,8 @@ fn check_pruned_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violatio
                 .expect("pruned site caller keeps its body");
             body.layout
                 .iter()
-                .flat_map(|&block| body.blocks[block.index()].insts.iter())
-                .any(|&inst| matches!(body.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+                .flat_map(|&block| body.blocks[block].insts.iter())
+                .any(|&inst| matches!(body.insts[inst], InstData::Call { .. } | InstData::Invoke { .. }))
         })
         .collect();
     if !kept.is_empty() {
@@ -865,8 +865,8 @@ fn check_memcmp_branch(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let calls_left = entry
         .layout
         .iter()
-        .flat_map(|&block| entry.blocks[block.index()].insts.iter())
-        .filter(|&&inst| matches!(entry.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+        .flat_map(|&block| entry.blocks[block].insts.iter())
+        .filter(|&&inst| matches!(entry.insts[inst], InstData::Call { .. } | InstData::Invoke { .. }))
         .count();
     if calls_left != 0 {
         return Err(violation(
@@ -949,8 +949,8 @@ fn check_edge_decided_select(seed: u64, stats: &mut Stats) -> Result<(), Violati
         let compares = entry
             .layout
             .iter()
-            .flat_map(|&block| entry.blocks[block.index()].insts.iter())
-            .filter(|&&inst| matches!(entry.insts[inst.index()], InstData::Icmp { .. }))
+            .flat_map(|&block| entry.blocks[block].insts.iter())
+            .filter(|&&inst| matches!(entry.insts[inst], InstData::Icmp { .. }))
             .count();
         if compares != 1 {
             return Err(violation(
@@ -1058,8 +1058,8 @@ fn check_packed_cursor(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         let insts: Vec<&InstData> = entry
             .layout
             .iter()
-            .flat_map(|&block| entry.blocks[block.index()].insts.iter())
-            .map(|&inst| &entry.insts[inst.index()])
+            .flat_map(|&block| entry.blocks[block].insts.iter())
+            .map(|&inst| &entry.insts[inst])
             .collect();
         if insts.iter().any(|data| match data {
             InstData::Select { .. } => select_form,
@@ -1352,8 +1352,8 @@ fn check_hash_loop_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation>
                 .expect("hash loop caller keeps its body");
             body.layout
                 .iter()
-                .flat_map(|&block| body.blocks[block.index()].insts.iter())
-                .any(|&inst| matches!(body.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+                .flat_map(|&block| body.blocks[block].insts.iter())
+                .any(|&inst| matches!(body.insts[inst], InstData::Call { .. } | InstData::Invoke { .. }))
         })
         .collect();
     if !kept.is_empty() {

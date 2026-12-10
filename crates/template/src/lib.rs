@@ -7,7 +7,8 @@ pub use stencil::{Shape, Table};
 
 use nanorust_ir::{
     AbiParam, AtomicOrdering, BinaryOp, Block, BlockCall, Body, Callee, CastOp, FloatCC, FuncId, Inst, InstData, IntCC, Lanes, Linkage,
-    Module, OverflowOp, ParamKind, RmwOp, Signature, SymbolRef, Type, UnaryOp, Value, ValueDef, VectorOp, VectorShiftOp, Visibility, X86Op,
+    Module, OverflowOp, ParamKind, RmwOp, Signature, StackSlot, SymbolRef, Type, UnaryOp, Value, ValueDef, VectorOp, VectorShiftOp,
+    Visibility, X86Op,
 };
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 use nanorust_x86_64::compile::PERSONALITY;
@@ -431,7 +432,7 @@ fn layout(body: &Body, values: u64, mut slots: Vec<(i32, u32)>) -> Result<Frame>
         .layout
         .iter()
         .map(|block| {
-            body.blocks[block.index()]
+            body.blocks[*block]
                 .params
                 .iter()
                 .map(|param| if is_wide(body.value_type(*param)) { 2u64 } else { 1u64 })
@@ -1558,7 +1559,7 @@ impl Function<'_> {
 
     fn edge(&self, e: &mut Emitter, call: BlockCall, skip: usize, fall: bool) {
         let data = self.body.block_call(call);
-        let params = &self.body.blocks[data.block.index()].params[skip..];
+        let params = &self.body.blocks[data.block].params[skip..];
         let args = self.body.list(data.args);
         let cyclic = args.iter().any(|arg| params.contains(&self.resolve(*arg)));
         if cyclic {
@@ -1710,7 +1711,7 @@ impl Function<'_> {
 
     #[inline]
     fn try_fuse_load_bin(&self, e: &mut Emitter, load_inst: Inst, bin_inst: Inst, serial: u32) -> bool {
-        let InstData::Load { ty, offset, addr, .. } = self.body.insts[load_inst.index()] else {
+        let InstData::Load { ty, offset, addr, .. } = self.body.insts[load_inst] else {
             return false;
         };
         if !matches!(ty, Type::I64 | Type::Ptr) {
@@ -1727,7 +1728,7 @@ impl Function<'_> {
         {
             return false;
         }
-        let InstData::Binary { op, args } = self.body.insts[bin_inst.index()] else {
+        let InstData::Binary { op, args } = self.body.insts[bin_inst] else {
             return false;
         };
         let Some(op_idx) = (match op {
@@ -1976,7 +1977,7 @@ impl Function<'_> {
         if !e.debug_mode && e.elided_store_stamps.get(inst.index()).copied() == Some(e.serial) {
             return Ok(());
         }
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         let immediate = match data {
             InstData::Binary {
                 op: BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr,
@@ -2336,7 +2337,7 @@ impl Function<'_> {
     }
 
     fn inst(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         let results = self.body.inst_results(inst);
         let result = results.first().map_or(0, |value| self.slot(*value));
         match data {
@@ -3523,7 +3524,7 @@ impl Function<'_> {
                 } else {
                     e.put(Shape::LoadRax, 0, w, [slot, 0, 0, 0], 0, None);
                 }
-                let data = &self.body.jump_tables[table.index()];
+                let data = &self.body.jump_tables[table];
                 let mut pending = std::mem::take(&mut e.switch_pending);
                 pending.clear();
                 for (key, call) in &data.cases {
@@ -3998,7 +3999,7 @@ fn finish_metadata(e: &Emitter, module: &Module, func: FuncId) -> (Vec<(u32, Cfi
                     (None, Action::Cleanup)
                 } else {
                     let (offset, call) = e.pads[pad as usize];
-                    let catch = body.blocks[body.block_call(call).block.index()].catch;
+                    let catch = body.blocks[body.block_call(call).block].catch;
                     (Some(offset), if catch { Action::CatchAll } else { Action::Cleanup })
                 };
                 CallSite {
@@ -4129,7 +4130,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         let bi_u32 = bi as u32;
         let b_start = pos;
         e.block_start[bi] = b_start;
-        for &param in &body.blocks[bi].params {
+        for &param in &body.blocks[Block::new(bi)].params {
             let pi = param.index();
             e.def_block[pi] = bi_u32;
             e.def_pos[pi] = b_start;
@@ -4138,8 +4139,8 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             e.order.push(param);
         }
         pos += 1;
-        for &inst in &body.blocks[bi].insts {
-            let inst_data = body.insts[inst.index()];
+        for &inst in &body.blocks[Block::new(bi)].insts {
+            let inst_data = body.insts[inst];
             if let InstData::Call { callee, .. } | InstData::Invoke { callee, .. } = inst_data {
                 let sig = match callee {
                     Callee::Direct(target) => &module.func(target).sig,
@@ -4159,7 +4160,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             let def = match inst_data {
                 InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
                     let idx = e.stacks.len() as i32;
                     e.stacks.push((results[0], stack.index(), offset));
                     Def::Stack(idx)
@@ -4357,7 +4358,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                     }
                     InstData::Switch { arg, table } => {
                         mark_mat(arg);
-                        let sw = &body.jump_tables[table.index()];
+                        let sw = &body.jump_tables[table];
                         for &a in body.block_call_args(sw.default) {
                             if is_wide(body.value_type(a)) {
                                 mark_mat(a);
@@ -4400,7 +4401,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     }
     let max_pos = pos;
     let entry_block = body.entry();
-    let entry_params = &body.blocks[entry_block.index()].params;
+    let entry_params = &body.blocks[entry_block].params;
     if function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret) {
         let si = entry_params[0].index();
         e.born[si] = 0;
@@ -4413,7 +4414,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     }
     for block in &body.layout {
         let bi = block.index();
-        let Some(&term_inst) = body.blocks[bi].insts.last() else {
+        let Some(&term_inst) = body.blocks[Block::new(bi)].insts.last() else {
             continue;
         };
         let term_pos = e.block_end[bi];
@@ -4426,21 +4427,21 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                     e.back_edges.push((term_pos, dst_start));
                 }
                 e.pred_off[ti + 1] += 1;
-                for &param in &body.blocks[ti].params {
+                for &param in &body.blocks[target].params {
                     let pi = param.index();
                     e.born[pi] = e.born[pi].min(term_pos);
                     e.last[pi] = e.last[pi].max(term_pos);
                 }
             }
         };
-        match body.insts[term_inst.index()] {
+        match body.insts[term_inst] {
             InstData::Jump { dest } => handle_edge(dest),
             InstData::Brif { then_dest, else_dest, .. } => {
                 handle_edge(then_dest);
                 handle_edge(else_dest);
             }
             InstData::Switch { table, .. } => {
-                let sw = &body.jump_tables[table.index()];
+                let sw = &body.jump_tables[table];
                 handle_edge(sw.default);
                 for &(_, call) in &sw.cases {
                     handle_edge(call);
@@ -4464,7 +4465,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         e.pred_cursor.extend_from_slice(&e.pred_off[..block_count]);
         for block in &body.layout {
             let bi = block.index();
-            let Some(&term_inst) = body.blocks[bi].insts.last() else {
+            let Some(&term_inst) = body.blocks[*block].insts.last() else {
                 continue;
             };
             let bi_u32 = bi as u32;
@@ -4476,14 +4477,14 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                     e.preds[idx] = bi_u32;
                 }
             };
-            match body.insts[term_inst.index()] {
+            match body.insts[term_inst] {
                 InstData::Jump { dest } => add_pred(dest),
                 InstData::Brif { then_dest, else_dest, .. } => {
                     add_pred(then_dest);
                     add_pred(else_dest);
                 }
                 InstData::Switch { table, .. } => {
-                    let sw = &body.jump_tables[table.index()];
+                    let sw = &body.jump_tables[table];
                     add_pred(sw.default);
                     for &(_, call) in &sw.cases {
                         add_pred(call);
@@ -4509,7 +4510,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             while end < e.cross_uses.len() && e.cross_uses[end].0 as usize == vi {
                 end += 1;
             }
-            if e.def_stamps[vi] != serial && !is_wide(body.values[vi].ty) && !(e.born[vi] == 0 && e.last[vi] == max_pos) {
+            if e.def_stamps[vi] != serial && !is_wide(body.values[Value::new(vi)].ty) && !(e.born[vi] == 0 && e.last[vi] == max_pos) {
                 let def_b = e.def_block[vi];
                 if def_b == u32::MAX || steps >= step_budget {
                     e.born[vi] = 0;
@@ -4665,7 +4666,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     }
 
     let entry = body.entry();
-    let params = &body.blocks[entry.index()].params;
+    let params = &body.blocks[entry].params;
     let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
         .then(|| params[0]);
     let mut f = Function {
@@ -4750,9 +4751,9 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         e.epoch += 1;
         e.block_offsets[block.index()] = e.code.len() as u32;
         f.next = body.layout.get(position + 1).copied();
-        let insts = &body.blocks[block.index()].insts;
+        let insts = &body.blocks[*block].insts;
         for (idx, &inst) in insts.iter().enumerate() {
-            let inst_data = body.insts[inst.index()];
+            let inst_data = body.insts[inst];
             match inst_data {
                 InstData::Iconst { ty, .. } if !is_wide(ty) => continue,
                 InstData::Fconst { .. } => continue,
@@ -4791,7 +4792,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             e.keep = None;
             e.fuse = if matches!(inst_data, InstData::Icmp { .. })
                 && let Some(&next) = insts.get(idx + 1)
-                && let InstData::Brif { cond, .. } = body.insts[next.index()]
+                && let InstData::Brif { cond, .. } = body.insts[next]
                 && f.resolve(cond) == body.inst_results(inst)[0]
             {
                 Some(f.slot(body.inst_results(inst)[0]))
@@ -4810,7 +4811,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         let offset = e.code.len() as u32;
         e.pads[index].0 = offset;
         let target = body.block_call(call).block;
-        let exception = body.blocks[target.index()].params[0];
+        let exception = body.blocks[target].params[0];
         e.rax = None;
         e.epoch += 1;
         e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, f.slot(exception), 0], 0, None);
@@ -5017,14 +5018,14 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.starts.push((e.order.len() as u32, pos + 1));
         let here = e.block_serial;
         let block_idx = block.index();
-        for param in &body.blocks[block_idx].params {
+        for param in &body.blocks[Block::new(block_idx)].params {
             e.shared[param.index()] = serial;
             e.order.push(*param);
         }
-        let block_insts = &body.blocks[block_idx].insts;
+        let block_insts = &body.blocks[Block::new(block_idx)].insts;
         for (inst_pos_in_block, inst) in block_insts.iter().enumerate() {
             pos += 1;
-            let inst_data = body.insts[inst.index()];
+            let inst_data = body.insts[*inst];
             if let InstData::Iconst { ty, imm } = inst_data
                 && !is_wide(ty)
             {
@@ -5057,7 +5058,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     e.block_has_pred_stamps[dst] = serial;
                     e.block_succ[block_idx] = dst as u32;
                     let args = body.block_call_args(dest);
-                    let params = &body.blocks[dst].params;
+                    let params = &body.blocks[Block::new(dst)].params;
                     for (arg, param) in args.iter().zip(params.iter()) {
                         let r_arg = if has_alias { body.resolve(*arg) } else { *arg };
                         e.edge_arg_stamps[r_arg.index()] = serial;
@@ -5069,7 +5070,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                         let dst = body.block_call(call).block.index();
                         e.block_has_pred_stamps[dst] = serial;
                         let args = body.block_call_args(call);
-                        let params = &body.blocks[dst].params;
+                        let params = &body.blocks[Block::new(dst)].params;
                         for (arg, param) in args.iter().zip(params.iter()) {
                             let r_arg = if has_alias { body.resolve(*arg) } else { *arg };
                             e.edge_arg_stamps[r_arg.index()] = serial;
@@ -5078,7 +5079,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let sw = &body.jump_tables[table.index()];
+                    let sw = &body.jump_tables[table];
                     e.block_has_pred_stamps[body.block_call(sw.default).block.index()] = serial;
                     for &(_, call) in &sw.cases {
                         e.block_has_pred_stamps[body.block_call(call).block.index()] = serial;
@@ -5218,7 +5219,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                                 let ty_ok = matches!(body.value_type(args[0]), Type::I64 | Type::Ptr);
                                 let fused_next = block_insts
                                     .get(inst_pos_in_block + 1)
-                                    .is_some_and(|next| matches!(body.insts[next.index()], InstData::Brif { .. }));
+                                    .is_some_and(|next| matches!(body.insts[*next], InstData::Brif { .. }));
                                 ty_ok && fused_next
                             }
                             InstData::Load { ty, addr, .. } => {
@@ -5311,8 +5312,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             if matches!(body.value_type(r_val), Type::I64 | Type::Ptr | Type::F64)
                                 && let Some(total_off) = total_off_opt
                                 && total_off >= 0
-                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
-                                && body.slots[slot_idx].align <= 16
+                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots[StackSlot::new(slot_idx)].size)
+                                && body.slots[StackSlot::new(slot_idx)].align <= 16
                             {
                                 e.store_candidates.push((*inst, r_val, slot_idx, total_off, pos, here));
                             }
@@ -5335,8 +5336,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             if matches!(ty, Type::I64 | Type::Ptr | Type::F64)
                                 && let Some(total_off) = total_off_opt
                                 && total_off >= 0
-                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
-                                && body.slots[slot_idx].align <= 16
+                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots[StackSlot::new(slot_idx)].size)
+                                && body.slots[StackSlot::new(slot_idx)].align <= 16
                             {
                                 e.load_candidates
                                     .push((results[0], slot_idx, total_off, pos, block_idx as u32, inst_pos_in_block == 0));
@@ -5349,7 +5350,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             let def = match inst_data {
                 InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
                     e.stacks.push((results[0], stack.index(), offset));
                     e.stack_addr_stamps[results[0].index()] = serial;
                     e.stack_addr_vals[results[0].index()] = (stack.index(), offset);
@@ -5535,8 +5536,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         let mut all_safe = true;
         for (bpos, block) in body.layout.iter().enumerate() {
             e.block_pos[block.index()] = bpos as u32;
-            for &inst in &body.blocks[block.index()].insts {
-                let safe = match body.insts[inst.index()] {
+            for &inst in &body.blocks[*block].insts {
+                let safe = match body.insts[inst] {
                     InstData::Iconst { .. }
                     | InstData::StackAddr { .. }
                     | InstData::Jump { .. }
@@ -5575,7 +5576,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         if all_safe {
             let mut has_loop = false;
             for (bpos, block) in body.layout.iter().enumerate() {
-                if let Some(&last_inst) = body.blocks[block.index()].insts.last() {
+                if let Some(&last_inst) = body.blocks[*block].insts.last() {
                     let mut mark_target = |dest: BlockCall| {
                         let target = body.block_call(dest).block;
                         let tpos = e.block_pos[target.index()] as usize;
@@ -5584,7 +5585,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             e.in_loop_stamps[tpos..=bpos].fill(serial);
                         }
                     };
-                    match body.insts[last_inst.index()] {
+                    match body.insts[last_inst] {
                         InstData::Jump { dest } => mark_target(dest),
                         InstData::Brif { then_dest, else_dest, .. } => {
                             mark_target(then_dest);
@@ -5596,7 +5597,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
             if has_loop {
                 let inv_limit = if function.sig.returns.len() > 1 { 3 } else { 4 };
-                for &p in &body.blocks[entry_block.index()].params {
+                for &p in &body.blocks[entry_block].params {
                     if matches!(body.value_type(p), Type::I64 | Type::Ptr) {
                         e.inv_ready_stamps[p.index()] = serial;
                     }
@@ -5605,7 +5606,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     if e.in_loop_stamps[bpos] != serial || hoisted_count >= inv_limit {
                         continue;
                     }
-                    for &inst in &body.blocks[block.index()].insts {
+                    for &inst in &body.blocks[*block].insts {
                         if hoisted_count >= inv_limit {
                             break;
                         }
@@ -5621,7 +5622,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             let rv = if has_alias { body.resolve(v) } else { v };
                             matches!(e.def_of(rv), Def::Const(_)) || e.inv_ready_stamps[rv.index()] == serial
                         };
-                        let hoistable = match body.insts[inst.index()] {
+                        let hoistable = match body.insts[inst] {
                             InstData::Binary {
                                 op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul,
                                 args: [a, b],
@@ -5915,8 +5916,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 e.no_keep_stamps[val.index()] = serial;
                 e.elided_store_stamps[store_inst.index()] = serial;
                 let mut chain_start = def_pos;
-                if let ValueDef::Result(val_inst, _) = body.values[val.index()].def
-                    && let InstData::Binary { op, args: [x, y] } = body.insts[val_inst.index()]
+                if let ValueDef::Result(val_inst, _) = body.values[val].def
+                    && let InstData::Binary { op, args: [x, y] } = body.insts[val_inst]
                 {
                     let rx = if has_alias { body.resolve(x) } else { x };
                     let ry = if has_alias { body.resolve(y) } else { y };
@@ -5933,8 +5934,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             && e.forwarded_stamps[cand.index()] != serial
                             && e.value_home_write_ok_stamps[cand.index()] == serial
                             && e.born[cand.index()] < def_pos
-                            && let ValueDef::Result(c_inst, _) = body.values[cand.index()].def
-                            && let InstData::Binary { op: c_op, args: [ca, cb] } = body.insts[c_inst.index()]
+                            && let ValueDef::Result(c_inst, _) = body.values[cand].def
+                            && let InstData::Binary { op: c_op, args: [ca, cb] } = body.insts[c_inst]
                         {
                             let rca = if has_alias { body.resolve(ca) } else { ca };
                             let rcb = if has_alias { body.resolve(cb) } else { cb };
@@ -6014,7 +6015,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         }
     }
     let entry = body.entry();
-    let params = &body.blocks[entry.index()].params;
+    let params = &body.blocks[entry].params;
     let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
         .then(|| params[0]);
     let mut f = Function {
@@ -6144,11 +6145,11 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.epoch += 1;
         e.block_offsets[block.index()] = e.code.len() as u32;
         f.next = body.layout.get(position + 1).copied();
-        let insts = &body.blocks[block.index()].insts;
+        let insts = &body.blocks[*block].insts;
         let mut index = 0usize;
         while index < insts.len() {
             let inst = &insts[index];
-            let inst_data = body.insts[inst.index()];
+            let inst_data = body.insts[*inst];
             if matches!(inst_data, InstData::Iconst { ty, .. } if !is_wide(ty)) || matches!(inst_data, InstData::Fconst { .. }) {
                 index += 1;
                 continue;
@@ -6187,7 +6188,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             && e.forwarded_stamps[result.index()] != serial
                             && !is_home_disp(f.slot(*result))
                             && matches!(
-                                body.insts[inst.index()],
+                                body.insts[*inst],
                                 InstData::Binary {
                                     op: BinaryOp::Iadd
                                         | BinaryOp::Isub
@@ -6208,7 +6209,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 };
             e.keep = (single || cache_dirty).then(|| f.slot(results[0]));
             let mut lone = single;
-            e.fuse = match (body.insts[inst.index()], insts.get(index + 1).map(|next| body.insts[next.index()])) {
+            e.fuse = match (body.insts[*inst], insts.get(index + 1).map(|next| body.insts[*next])) {
                 (InstData::Icmp { args, .. }, Some(InstData::Brif { cond, .. })) if body.value_type(args[0]) != Type::I128 => {
                     let result = results[0];
                     (f.resolve(cond) == result).then_some(f.slot(result))
@@ -6253,7 +6254,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         let offset = e.code.len() as u32;
         e.pads[index].0 = offset;
         let target = body.block_call(call).block;
-        let exception = body.blocks[target.index()].params[0];
+        let exception = body.blocks[target].params[0];
         e.rax = None;
         e.epoch += 1;
         e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, f.slot(exception), 0], 0, None);

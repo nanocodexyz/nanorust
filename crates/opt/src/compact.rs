@@ -1,4 +1,4 @@
-use nanorust_ir::{Block, BlockCallData, Body, Inst, InstData, StackSlot, StackSlotData, Value, ValueData, ValueDef, ValueList};
+use nanorust_ir::{Block, BlockCallData, Body, IndexVec, Inst, InstData, StackSlot, StackSlotData, Value, ValueData, ValueDef, ValueList};
 use std::cell::RefCell;
 
 struct CompactScratch {
@@ -32,11 +32,11 @@ pub fn run(body: &mut Body) -> bool {
             sc.slot_used.resize(body.slots.len(), false);
             let mut used_slots = 0usize;
             for block in &body.layout {
-                let insts = &body.blocks[block.index()].insts;
+                let insts = &body.blocks[*block].insts;
                 placed += insts.len();
                 if used_slots < body.slots.len() {
                     for &inst in insts {
-                        if let InstData::StackAddr { slot, .. } = body.insts[inst.index()]
+                        if let InstData::StackAddr { slot, .. } = body.insts[inst]
                             && !sc.slot_used[slot.index()]
                         {
                             sc.slot_used[slot.index()] = true;
@@ -57,18 +57,18 @@ pub fn run(body: &mut Body) -> bool {
         sc.slots.clear();
         sc.slots.resize(old.slots.len(), StackSlot(u32::MAX));
         let mut out = Body {
-            values: Vec::with_capacity(old.values.len()),
-            insts: Vec::with_capacity(old.insts.len()),
-            results: Vec::with_capacity(old.results.len()),
-            blocks: Vec::with_capacity(old.layout.len()),
+            values: IndexVec::with_capacity(old.values.len()),
+            insts: IndexVec::with_capacity(old.insts.len()),
+            results: IndexVec::with_capacity(old.results.len()),
+            blocks: IndexVec::with_capacity(old.layout.len()),
             layout: Vec::with_capacity(old.layout.len()),
             pool: Vec::with_capacity(old.pool.len()),
-            block_calls: Vec::with_capacity(old.block_calls.len()),
+            block_calls: IndexVec::with_capacity(old.block_calls.len()),
             ..Body::default()
         };
         for (index, block) in old.layout.iter().enumerate() {
             sc.blocks[block.index()] = Block::new(index);
-            let bdata = &old.blocks[block.index()];
+            let bdata = &old.blocks[*block];
             out.blocks.push(nanorust_ir::BlockData {
                 params: Vec::with_capacity(bdata.params.len()),
                 insts: Vec::with_capacity(bdata.insts.len()),
@@ -80,31 +80,31 @@ pub fn run(body: &mut Body) -> bool {
         let mut inst_count: usize = 0;
         for block in &old.layout {
             let new_block = sc.blocks[block.index()];
-            for (index, param) in old.blocks[block.index()].params.iter().enumerate() {
+            for (index, param) in old.blocks[*block].params.iter().enumerate() {
                 let value = Value::new(out.values.len());
                 out.values.push(ValueData {
-                    ty: old.values[param.index()].ty,
+                    ty: old.values[*param].ty,
                     def: ValueDef::Param(new_block, index as u32),
                 });
                 sc.values[param.index()] = value;
-                out.blocks[new_block.index()].params.push(value);
+                out.blocks[new_block].params.push(value);
             }
-            for inst in &old.blocks[block.index()].insts {
+            for inst in &old.blocks[*block].insts {
                 let new_inst = Inst::new(inst_count);
                 inst_count += 1;
                 for (index, result) in old.inst_results(*inst).iter().enumerate() {
                     let value = Value::new(out.values.len());
                     out.values.push(ValueData {
-                        ty: old.values[result.index()].ty,
+                        ty: old.values[*result].ty,
                         def: ValueDef::Result(new_inst, index as u32),
                     });
                     sc.values[result.index()] = value;
                 }
-                if let InstData::StackAddr { slot, .. } = old.insts[inst.index()]
+                if let InstData::StackAddr { slot, .. } = old.insts[*inst]
                     && sc.slots[slot.index()].0 == u32::MAX
                 {
                     sc.slots[slot.index()] = StackSlot::new(out.slots.len());
-                    let data = old.slots[slot.index()];
+                    let data = old.slots[slot];
                     out.slots.push(StackSlotData {
                         size: data.size,
                         align: data.align,
@@ -122,8 +122,8 @@ pub fn run(body: &mut Body) -> bool {
         };
         for block in &old.layout {
             let new_block = blocks[block.index()];
-            for inst in &old.blocks[block.index()].insts {
-                let mut data = old.insts[inst.index()];
+            for inst in &old.blocks[*block].insts {
+                let mut data = old.insts[*inst];
                 Body::map_direct_args(&mut data, map);
                 let list = |out: &mut Body, list: ValueList| -> ValueList { mapped_list(out, old.list(list), map) };
                 let call = |out: &mut Body, call: nanorust_ir::BlockCall| -> nanorust_ir::BlockCall {
@@ -194,7 +194,7 @@ pub fn run(body: &mut Body) -> bool {
                         }
                     }
                     InstData::Switch { arg, table } => {
-                        let table_data = &old.jump_tables[table.index()];
+                        let table_data = &old.jump_tables[table];
                         let cases = table_data
                             .cases
                             .iter()
@@ -212,7 +212,7 @@ pub fn run(body: &mut Body) -> bool {
                 let new_inst = Inst::new(out.insts.len());
                 out.insts.push(data);
                 out.results.push(results);
-                out.blocks[new_block.index()].insts.push(new_inst);
+                out.blocks[new_block].insts.push(new_inst);
             }
         }
         out.shuffles = old.shuffles;

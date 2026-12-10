@@ -197,7 +197,7 @@ impl Lower<'_> {
     }
 
     pub fn lower_sunk_add(&mut self, inst: Inst) -> Lowered<()> {
-        let InstData::Binary { op: BinaryOp::Iadd, args } = self.body.insts[inst.index()] else {
+        let InstData::Binary { op: BinaryOp::Iadd, args } = self.body.insts[inst] else {
             unreachable!("only adds sink to the terminator");
         };
         let dst = self.result(inst, 0).one();
@@ -1132,12 +1132,12 @@ impl Lower<'_> {
             };
             if let Some(val) = nonzero {
                 let resolved = self.body.resolve(val);
-                if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
+                if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved].def
                     && self.is_absorbed(band_inst)
                     && let InstData::Binary {
                         op: BinaryOp::Band,
                         args: band_args,
-                    } = self.body.insts[band_inst.index()]
+                    } = self.body.insts[band_inst]
                 {
                     let (src_val, mask) = if let Some(c) = self.const_of(band_args[1]) {
                         (band_args[0], c)

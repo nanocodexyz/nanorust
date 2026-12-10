@@ -136,7 +136,7 @@ pub fn print_function(module: &Module, func: FuncId) -> String {
         let _ = writeln!(out, "    ss{index} = slot {} align {}", slot.size, slot.align);
     }
     for block in &body.layout {
-        let data = &body.blocks[block.index()];
+        let data = &body.blocks[*block];
         out.push_str(&block.to_string());
         if !data.params.is_empty() {
             out.push('(');
@@ -205,7 +205,7 @@ pub(crate) fn print_inst(out: &mut String, body: &Body, inst: Inst) {
     if !results.is_empty() {
         let _ = write!(out, "{} = ", join(results));
     }
-    let data = body.insts[inst.index()];
+    let data = body.insts[inst];
     let name = data.opcode_name();
     let result_ty = results.first().map(|value| body.value_type(*value));
     let _ = match data {
@@ -266,7 +266,7 @@ pub(crate) fn print_inst(out: &mut String, body: &Body, inst: Inst) {
             )
         }
         InstData::Switch { arg, table } => {
-            let data = &body.jump_tables[table.index()];
+            let data = &body.jump_tables[table];
             let cases: Vec<String> = data
                 .cases
                 .iter()

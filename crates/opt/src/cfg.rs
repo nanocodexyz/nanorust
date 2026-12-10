@@ -5,14 +5,14 @@ use std::ops::Deref;
 pub const NONE: u32 = u32::MAX;
 
 pub fn for_each_successor(body: &Body, inst: Inst, mut f: impl FnMut(BlockCall)) {
-    match &body.insts[inst.index()] {
+    match &body.insts[inst] {
         InstData::Jump { dest } => f(*dest),
         InstData::Brif { then_dest, else_dest, .. } => {
             f(*then_dest);
             f(*else_dest);
         }
         InstData::Switch { table, .. } => {
-            let data = &body.jump_tables[table.index()];
+            let data = &body.jump_tables[*table];
             for case in &data.cases {
                 f(case.1);
             }
@@ -28,7 +28,7 @@ pub fn for_each_successor(body: &Body, inst: Inst, mut f: impl FnMut(BlockCall))
 
 pub fn for_each_successor_block(body: &Body, block: Block, mut f: impl FnMut(Block)) {
     if let Some(term) = body.terminator(block) {
-        for_each_successor(body, term, |call| f(body.block_calls[call.index()].block));
+        for_each_successor(body, term, |call| f(body.block_calls[call].block));
     }
 }
 
@@ -238,7 +238,7 @@ impl Cfg {
                 }
                 if let Some(term) = body.terminator(block) {
                     for_each_successor(body, term, |call| {
-                        self.edges_in[body.block_calls[call.index()].block.index()] += 1;
+                        self.edges_in[body.block_calls[call].block.index()] += 1;
                     });
                 }
             }

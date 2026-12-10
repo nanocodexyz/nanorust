@@ -1401,8 +1401,8 @@ pub fn preopt_prepare(
             continue;
         };
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                match body.insts[inst] {
                     InstData::Call {
                         callee: Callee::Direct(callee),
                         ..

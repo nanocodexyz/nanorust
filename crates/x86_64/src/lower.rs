@@ -494,12 +494,12 @@ impl<'a> Lower<'a> {
             if multi_block {
                 lower.s.hc_state[block.index()] = 1;
             }
-            for inst in &body.blocks[block.index()].insts {
+            for inst in &body.blocks[*block].insts {
                 body.for_each_arg(*inst, |value| {
                     let value = body.resolve(value);
                     lower.s.use_counts[value.index()] += 1;
                 });
-                match body.insts[inst.index()] {
+                match body.insts[*inst] {
                     InstData::Load { offset, addr, .. } => push_addr(addr, offset, &mut lower.s.address_uses),
                     InstData::Store { offset, args, .. } => push_addr(args[1], offset, &mut lower.s.address_uses),
                     InstData::AtomicLoad { addr, .. } => push_addr(addr, 0, &mut lower.s.address_uses),
@@ -548,7 +548,7 @@ impl<'a> Lower<'a> {
                     lower.s.incoming[target.index()] += 1;
                     lower.s.incoming_call[target.index()] = Some(call);
                 });
-                if let InstData::Invoke { cleanup, .. } = body.insts[terminator.index()] {
+                if let InstData::Invoke { cleanup, .. } = body.insts[terminator] {
                     if !lower.has_invoke {
                         lower.has_invoke = true;
                         refill(&mut lower.s.cleanup_targets, body.blocks.len(), false);
@@ -617,15 +617,15 @@ impl<'a> Lower<'a> {
                 lanes: nanorust_ir::Lanes::I64x2,
                 lane: 1,
                 args,
-            } = body.insts[inst.index()]
+            } = body.insts[inst]
             {
                 let vec = body.resolve(args[0]);
                 if lower.use_count(vec) == 1
-                    && let ValueDef::Result(splat_inst, 0) = body.values[vec.index()].def
+                    && let ValueDef::Result(splat_inst, 0) = body.values[vec].def
                     && let InstData::Splat {
                         lanes: nanorust_ir::Lanes::I64x2,
                         arg,
-                    } = body.insts[splat_inst.index()]
+                    } = body.insts[splat_inst]
                     && (lower.s.inst_flags[splat_inst.index()] & INST_ABSORBED) == 0
                     && !matches!(lower.defining(arg), Some(InstData::Iconst { .. }))
                 {
@@ -645,7 +645,7 @@ impl<'a> Lower<'a> {
                 }
                 continue;
             }
-            let (other, cmp_const) = match body.insts[inst.index()] {
+            let (other, cmp_const) = match body.insts[inst] {
                 InstData::Icmp {
                     cond: nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne,
                     args,
@@ -662,13 +662,13 @@ impl<'a> Lower<'a> {
                 _ => continue,
             };
             let other = body.resolve(other);
-            let ValueDef::Result(band_inst, 0) = body.values[other.index()].def else {
+            let ValueDef::Result(band_inst, 0) = body.values[other].def else {
                 continue;
             };
             let InstData::Binary {
                 op: nanorust_ir::BinaryOp::Band,
                 args: band_args,
-            } = body.insts[band_inst.index()]
+            } = body.insts[band_inst]
             else {
                 continue;
             };
@@ -704,7 +704,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if ty == Type::I128 {
-                if matches!(body.insts[inst.index()], InstData::Brif { .. }) {
+                if matches!(body.insts[inst], InstData::Brif { .. }) {
                     continue;
                 }
                 let mask = lower.const_of(band_args[1]).or_else(|| lower.const_of(band_args[0]));
@@ -733,7 +733,7 @@ impl<'a> Lower<'a> {
             let InstData::Binary {
                 op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub,
                 args,
-            } = body.insts[idx]
+            } = body.insts[Inst::new(idx)]
             else {
                 continue;
             };
@@ -742,13 +742,13 @@ impl<'a> Lower<'a> {
                 if lower.s.use_counts[v.index()] <= 1 || (lower.s.val_flags[v.index()] & (VAL_PLAN_OPERAND | VAL_ADDR_OVERFLOW)) != 0 {
                     continue;
                 }
-                let ValueDef::Result(def_inst, 0) = body.values[v.index()].def else {
+                let ValueDef::Result(def_inst, 0) = body.values[v].def else {
                     continue;
                 };
                 if (lower.s.inst_flags[def_inst.index()] & INST_ABSORBED) != 0 {
                     continue;
                 }
-                let is_scale_op = match body.insts[def_inst.index()] {
+                let is_scale_op = match body.insts[def_inst] {
                     InstData::Binary {
                         op: nanorust_ir::BinaryOp::Ishl,
                         args: sargs,
@@ -774,7 +774,7 @@ impl<'a> Lower<'a> {
         for (v_raw, absorbed_count) in dead_shift_uses {
             let v = Value(v_raw);
             if absorbed_count == lower.s.use_counts[v.index()]
-                && let ValueDef::Result(def_inst, 0) = body.values[v.index()].def
+                && let ValueDef::Result(def_inst, 0) = body.values[v].def
             {
                 lower.s.inst_flags[def_inst.index()] |= INST_ABSORBED;
             }
@@ -875,9 +875,9 @@ impl<'a> Lower<'a> {
                 preds[*slot as usize] = b as u32;
                 *slot += 1;
             }
-            for &inst in &body.blocks[b].insts {
+            for &inst in &body.blocks[Block::new(b)].insts {
                 if matches!(
-                    body.insts[inst.index()],
+                    body.insts[inst],
                     InstData::Call { .. }
                         | InstData::TailCall { .. }
                         | InstData::Invoke { .. }
@@ -942,7 +942,7 @@ impl<'a> Lower<'a> {
         refill(&mut def_block, body.values.len(), u32::MAX);
         for &block in &body.layout {
             let b = block.index() as u32;
-            for &inst in &body.blocks[block.index()].insts {
+            for &inst in &body.blocks[block].insts {
                 for &res in body.inst_results(inst) {
                     def_block[res.index()] = b;
                 }
@@ -950,11 +950,11 @@ impl<'a> Lower<'a> {
         }
         for &block in &body.layout {
             let ub = block.index();
-            if loop_depth[ub] == 0 || body.blocks[ub].cold {
+            if loop_depth[ub] == 0 || body.blocks[Block::new(ub)].cold {
                 continue;
             }
             let is_leaf = leaf_loop[ub];
-            for &inst in &body.blocks[ub].insts {
+            for &inst in &body.blocks[Block::new(ub)].insts {
                 if (self.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
                     continue;
                 }
@@ -997,7 +997,7 @@ impl<'a> Lower<'a> {
     }
 
     fn forwards_to(&self, block: Block) -> Option<Block> {
-        let data = &self.body.blocks[block.index()];
+        let data = &self.body.blocks[block];
         if block == self.body.entry()
             || !data.params.is_empty()
             || data.catch
@@ -1006,7 +1006,7 @@ impl<'a> Lower<'a> {
         {
             return None;
         }
-        let InstData::Jump { dest } = self.body.insts[data.insts[0].index()] else {
+        let InstData::Jump { dest } = self.body.insts[data.insts[0]] else {
             return None;
         };
         let call = self.body.block_call(dest);
@@ -1147,8 +1147,8 @@ impl<'a> Lower<'a> {
 
     pub fn defining(&self, value: Value) -> Option<&'a InstData> {
         let value = self.body.resolve(value);
-        match self.body.values[value.index()].def {
-            ValueDef::Result(inst, _) => Some(&self.body.insts[inst.index()]),
+        match self.body.values[value].def {
+            ValueDef::Result(inst, _) => Some(&self.body.insts[inst]),
             _ => None,
         }
     }
@@ -1194,9 +1194,9 @@ impl<'a> Lower<'a> {
     pub fn get(&mut self, value: Value) -> Lowered<Vals> {
         let value = self.body.resolve(value);
         if (self.s.val_flags[value.index()] & VAL_HOISTED) == 0
-            && let ValueDef::Result(inst, _) = self.body.values[value.index()].def
+            && let ValueDef::Result(inst, _) = self.body.values[value].def
         {
-            let data = self.body.insts[inst.index()];
+            let data = self.body.insts[inst];
             if matches!(
                 data,
                 InstData::Iconst { .. }
@@ -1346,12 +1346,12 @@ impl<'a> Lower<'a> {
 
     fn def_of(&self, value: Value) -> Option<(Inst, InstData, bool)> {
         let value = self.body.resolve(value);
-        match self.body.values[value.index()].def {
+        match self.body.values[value].def {
             ValueDef::Result(inst, 0) => {
                 let uses = self.s.use_counts[value.index()];
                 let only_addresses =
                     uses == self.s.address_uses[value.index()] && (self.s.val_flags[value.index()] & VAL_ADDR_OVERFLOW) == 0;
-                Some((inst, self.body.insts[inst.index()], uses == 1 || only_addresses))
+                Some((inst, self.body.insts[inst], uses == 1 || only_addresses))
             }
             _ => None,
         }
@@ -1701,7 +1701,7 @@ impl<'a> Lower<'a> {
     }
 
     pub(crate) fn uses_machine_params(&self, block: Block) -> bool {
-        self.s.incoming[block.index()] > 1 && !self.body.blocks[block.index()].params.is_empty()
+        self.s.incoming[block.index()] > 1 && !self.body.blocks[block].params.is_empty()
     }
 
     fn lower_block(&mut self, id: u32, block: Block) -> Lowered<()> {
@@ -1729,7 +1729,7 @@ impl<'a> Lower<'a> {
         {
             self.copy_params_in(call)?;
         }
-        let insts = &body.blocks[block.index()].insts;
+        let insts = &body.blocks[block].insts;
         self.s.block_insts.clone_from(insts);
         let mut sunk = std::mem::take(&mut self.s.sunk);
         sunk.clear();
@@ -1744,7 +1744,7 @@ impl<'a> Lower<'a> {
             let mut load_count = 0u32;
             let mut last_store_pos = 0usize;
             for (idx, &i) in insts.iter().enumerate() {
-                match self.body.insts[i.index()] {
+                match self.body.insts[i] {
                     InstData::Store { .. } => {
                         store_count += 1;
                         last_store_pos = idx;
@@ -1775,7 +1775,7 @@ impl<'a> Lower<'a> {
             self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
             if index + 1 == insts.len() {
                 self.sunk_order(&mut sunk);
-                if matches!(body.insts[inst.index()], InstData::Brif { .. }) {
+                if matches!(body.insts[*inst], InstData::Brif { .. }) {
                     for &deferred in &sunk {
                         if self.sunk_add_preserves_flags(deferred) {
                             self.s.deferred_sunk.push(deferred);
@@ -1795,9 +1795,9 @@ impl<'a> Lower<'a> {
             }
             if index + 2 == insts.len()
                 && self.s.allow_tail_calls
-                && let InstData::Call { callee, args } = body.insts[inst.index()]
+                && let InstData::Call { callee, args } = body.insts[*inst]
             {
-                match body.insts[insts[index + 1].index()] {
+                match body.insts[insts[index + 1]] {
                     InstData::Return { args: ret_args } => {
                         if !sunk.is_empty() {
                             self.sunk_order(&mut sunk);
@@ -1812,9 +1812,9 @@ impl<'a> Lower<'a> {
                     }
                     InstData::Jump { dest } => {
                         let target_call = body.block_call(dest);
-                        let target_block = &body.blocks[target_call.block.index()];
+                        let target_block = &body.blocks[target_call.block];
                         if target_block.insts.len() == 1
-                            && let InstData::Return { args: ret_args } = body.insts[target_block.insts[0].index()]
+                            && let InstData::Return { args: ret_args } = body.insts[target_block.insts[0]]
                         {
                             let target_params = &target_block.params;
                             let jump_args = body.list(target_call.args);
@@ -1863,13 +1863,13 @@ impl<'a> Lower<'a> {
 
     pub fn folded_load_of(&self, value: Value) -> Option<(i32, Value)> {
         let value = self.body.resolve(value);
-        let ValueDef::Result(inst, 0) = self.body.values[value.index()].def else {
+        let ValueDef::Result(inst, 0) = self.body.values[value].def else {
             return None;
         };
         if (self.s.inst_flags[inst.index()] & INST_FOLDED_LOAD) == 0 {
             return None;
         }
-        let InstData::Load { offset, addr, .. } = self.body.insts[inst.index()] else {
+        let InstData::Load { offset, addr, .. } = self.body.insts[inst] else {
             unreachable!("only loads fold");
         };
         Some((offset, addr))
@@ -1910,7 +1910,7 @@ impl<'a> Lower<'a> {
                 offset: off1,
                 args: [val1, addr1],
                 flags: flags1,
-            } = self.body.insts[first_inst.index()]
+            } = self.body.insts[first_inst]
             else {
                 i += 1;
                 continue;
@@ -1945,7 +1945,7 @@ impl<'a> Lower<'a> {
                 if (self.s.inst_flags[second_inst.index()] & INST_ABSORBED) != 0 {
                     continue;
                 }
-                match self.body.insts[second_inst.index()] {
+                match self.body.insts[second_inst] {
                     InstData::Store {
                         offset: off2,
                         args: [val2, addr2],
@@ -2034,7 +2034,7 @@ impl<'a> Lower<'a> {
                 offset: store_off,
                 args: [val, store_addr],
                 flags: store_flags,
-            } = self.body.insts[store_inst.index()]
+            } = self.body.insts[store_inst]
             else {
                 continue;
             };
@@ -2045,13 +2045,13 @@ impl<'a> Lower<'a> {
             if self.use_count(val_res) != 1 || (self.s.val_flags[val_res.index()] & VAL_PLAN_OPERAND) != 0 {
                 continue;
             }
-            let ValueDef::Result(alu_inst, 0) = self.body.values[val_res.index()].def else {
+            let ValueDef::Result(alu_inst, 0) = self.body.values[val_res].def else {
                 continue;
             };
             if (self.s.inst_flags[alu_inst.index()] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 {
                 continue;
             }
-            let InstData::Binary { op, args: alu_args } = self.body.insts[alu_inst.index()] else {
+            let InstData::Binary { op, args: alu_args } = self.body.insts[alu_inst] else {
                 continue;
             };
             let (alu_op, commutative) = match op {
@@ -2085,7 +2085,7 @@ impl<'a> Lower<'a> {
                 if self.use_count(load_res) != 1 || (self.s.val_flags[load_res.index()] & VAL_PLAN_OPERAND) != 0 {
                     continue;
                 }
-                let ValueDef::Result(load_inst, 0) = self.body.values[load_res.index()].def else {
+                let ValueDef::Result(load_inst, 0) = self.body.values[load_res].def else {
                     continue;
                 };
                 if (self.s.inst_flags[load_inst.index()] & INST_ABSORBED) != 0 {
@@ -2096,7 +2096,7 @@ impl<'a> Lower<'a> {
                     offset: load_off,
                     addr: load_addr,
                     flags: load_flags,
-                } = self.body.insts[load_inst.index()]
+                } = self.body.insts[load_inst]
                 else {
                     continue;
                 };
@@ -2111,7 +2111,7 @@ impl<'a> Lower<'a> {
                     if between == alu_inst {
                         continue;
                     }
-                    let pure = match self.body.insts[between.index()] {
+                    let pure = match self.body.insts[between] {
                         InstData::Binary { op, .. } => !matches!(
                             op,
                             nanorust_ir::BinaryOp::Udiv
@@ -2180,7 +2180,7 @@ impl<'a> Lower<'a> {
                 offset: off0,
                 args: [val0, addr0],
                 flags: flags0,
-            } = self.body.insts[first_inst.index()]
+            } = self.body.insts[first_inst]
             else {
                 pos += 1;
                 continue;
@@ -2204,7 +2204,7 @@ impl<'a> Lower<'a> {
                     cursor += 1;
                     continue;
                 }
-                match self.body.insts[ci.index()] {
+                match self.body.insts[ci] {
                     InstData::Store {
                         offset: off,
                         args: [val, addr],
@@ -2292,10 +2292,10 @@ impl<'a> Lower<'a> {
         let mut cur = self.body.resolve(addr);
         let mut total = i64::from(offset);
         for _ in 0..2 {
-            let ValueDef::Result(def_inst, 0) = self.body.values[cur.index()].def else {
+            let ValueDef::Result(def_inst, 0) = self.body.values[cur].def else {
                 break;
             };
-            match self.body.insts[def_inst.index()] {
+            match self.body.insts[def_inst] {
                 InstData::StackAddr { slot, offset } => return (1, slot.0, total + i64::from(offset)),
                 InstData::Binary {
                     op: nanorust_ir::BinaryOp::Iadd,
@@ -2346,7 +2346,7 @@ impl<'a> Lower<'a> {
                 offset: first_src_raw,
                 addr: first_src_addr,
                 flags: first_flags,
-            } = self.body.insts[first_inst.index()]
+            } = self.body.insts[first_inst]
             else {
                 pos += 1;
                 continue;
@@ -2387,7 +2387,7 @@ impl<'a> Lower<'a> {
                     cursor += 1;
                     continue;
                 }
-                match self.body.insts[cur_inst.index()] {
+                match self.body.insts[cur_inst] {
                     InstData::Load {
                         ty: lty,
                         offset: loff,
@@ -2507,7 +2507,7 @@ impl<'a> Lower<'a> {
             }
             if pairs.len() < 2 {
                 if pairs.is_empty() && skipped_loads == 0 && blocked_dst_len == 0 && cursor > pos {
-                    let is_other_load = cursor < insts.len() && matches!(self.body.insts[insts[cursor].index()], InstData::Load { .. });
+                    let is_other_load = cursor < insts.len() && matches!(self.body.insts[insts[cursor]], InstData::Load { .. });
                     pos = if is_other_load { cursor } else { cursor + 1 };
                 } else {
                     pos += 1;
@@ -2617,7 +2617,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn load_folds(&self, inst: Inst) -> bool {
-        let InstData::Load { ty, flags, .. } = self.body.insts[inst.index()] else {
+        let InstData::Load { ty, flags, .. } = self.body.insts[inst] else {
             return false;
         };
         if flags.volatile || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64) {
@@ -2635,7 +2635,7 @@ impl<'a> Lower<'a> {
             if uses {
                 return self.folds_into(other, result, ty);
             }
-            let pure = match self.body.insts[other.index()] {
+            let pure = match self.body.insts[other] {
                 InstData::Binary { op, .. } => !matches!(
                     op,
                     nanorust_ir::BinaryOp::Udiv | nanorust_ir::BinaryOp::Sdiv | nanorust_ir::BinaryOp::Urem | nanorust_ir::BinaryOp::Srem
@@ -2666,14 +2666,14 @@ impl<'a> Lower<'a> {
             op: nanorust_ir::CastOp::Sext,
             to,
             arg,
-        } = self.body.insts[user.index()]
+        } = self.body.insts[user]
         {
             return matches!(ty, Type::I8 | Type::I16 | Type::I32) && to != Type::I128 && self.body.resolve(arg) == loaded;
         }
-        if let InstData::Brif { cond, .. } = self.body.insts[user.index()] {
+        if let InstData::Brif { cond, .. } = self.body.insts[user] {
             return self.body.resolve(cond) == loaded;
         }
-        if let InstData::Icmp { args, .. } = self.body.insts[user.index()] {
+        if let InstData::Icmp { args, .. } = self.body.insts[user] {
             let left = self.body.resolve(args[0]);
             let right = self.body.resolve(args[1]);
             if self.value_type(left) != ty || left == right {
@@ -2691,7 +2691,7 @@ impl<'a> Lower<'a> {
         if let InstData::Binary {
             op: nanorust_ir::BinaryOp::Band,
             args,
-        } = self.body.insts[user.index()]
+        } = self.body.insts[user]
             && self.is_absorbed(user)
         {
             let left = self.body.resolve(args[0]);
@@ -2717,9 +2717,9 @@ impl<'a> Lower<'a> {
                 let mut uses = false;
                 self.body.for_each_arg(later, |arg| uses |= self.body.resolve(arg) == band_val);
                 if uses {
-                    return matches!(self.body.insts[later.index()], InstData::Icmp { .. } | InstData::Brif { .. });
+                    return matches!(self.body.insts[later], InstData::Icmp { .. } | InstData::Brif { .. });
                 }
-                let pure = match self.body.insts[later.index()] {
+                let pure = match self.body.insts[later] {
                     InstData::Binary { op, .. } => !matches!(
                         op,
                         nanorust_ir::BinaryOp::Udiv
@@ -2747,7 +2747,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         if matches!(ty, Type::F32 | Type::F64) {
-            match self.body.insts[user.index()] {
+            match self.body.insts[user] {
                 InstData::Binary { op, args }
                     if matches!(
                         op,
@@ -2807,7 +2807,7 @@ impl<'a> Lower<'a> {
         if !matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
             return false;
         }
-        if let InstData::Select { args } = self.body.insts[user.index()] {
+        if let InstData::Select { args } = self.body.insts[user] {
             let cond = self.body.resolve(args[0]);
             let when_true = self.body.resolve(args[1]);
             let when_false = self.body.resolve(args[2]);
@@ -2823,7 +2823,7 @@ impl<'a> Lower<'a> {
             };
             return self.folded_load_of(other).is_none();
         }
-        let InstData::Binary { op, args } = self.body.insts[user.index()] else {
+        let InstData::Binary { op, args } = self.body.insts[user] else {
             return false;
         };
         if (self.s.inst_flags[user.index()] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 {
@@ -2860,7 +2860,7 @@ impl<'a> Lower<'a> {
     }
 
     fn scaled_add_of(&self, inst: Inst) -> Option<ScaledAddMatch> {
-        let InstData::Binary { op: outer_op, args } = self.body.insts[inst.index()] else {
+        let InstData::Binary { op: outer_op, args } = self.body.insts[inst] else {
             return None;
         };
         if !matches!(outer_op, nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub) {
@@ -2974,7 +2974,7 @@ impl<'a> Lower<'a> {
                 {
                     continue;
                 }
-                let ValueDef::Result(inner_inst, 0) = self.body.values[inner.index()].def else {
+                let ValueDef::Result(inner_inst, 0) = self.body.values[inner].def else {
                     continue;
                 };
                 if (self.s.inst_flags[inner_inst.index()] & INST_ABSORBED) != 0 {
@@ -2997,7 +2997,7 @@ impl<'a> Lower<'a> {
                 if let InstData::Binary {
                     op: nanorust_ir::BinaryOp::Iadd,
                     args: iargs,
-                } = self.body.insts[inner_inst.index()]
+                } = self.body.insts[inner_inst]
                 {
                     let b = self.body.resolve(iargs[0]);
                     let idx = self.body.resolve(iargs[1]);
@@ -3031,7 +3031,7 @@ impl<'a> Lower<'a> {
     }
 
     fn operand_vregs(&self, inst: Inst) -> [Option<VReg>; 2] {
-        let InstData::Binary { args, .. } = self.body.insts[inst.index()] else {
+        let InstData::Binary { args, .. } = self.body.insts[inst] else {
             unreachable!("only adds sink to the terminator");
         };
         args.map(|arg| {
@@ -3053,7 +3053,7 @@ impl<'a> Lower<'a> {
                 })
             };
             let increment = |position: usize| {
-                let InstData::Binary { args, .. } = self.body.insts[rest[position].index()] else {
+                let InstData::Binary { args, .. } = self.body.insts[rest[position]] else {
                     unreachable!("only adds sink to the terminator");
                 };
                 self.imm32_of(args[0]).is_some() || self.imm32_of(args[1]).is_some()
@@ -3072,7 +3072,7 @@ impl<'a> Lower<'a> {
         let InstData::Binary {
             op: nanorust_ir::BinaryOp::Iadd,
             args,
-        } = self.body.insts[inst.index()]
+        } = self.body.insts[inst]
         else {
             return false;
         };
@@ -3089,7 +3089,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         let result = self.body.inst_results(inst)[0];
-        let calls: [nanorust_ir::BlockCall; 2] = match self.body.insts[terminator.index()] {
+        let calls: [nanorust_ir::BlockCall; 2] = match self.body.insts[terminator] {
             InstData::Jump { dest } => [dest, dest],
             InstData::Brif {
                 cond,
@@ -3114,7 +3114,7 @@ impl<'a> Lower<'a> {
         if self.is_absorbed(inst) {
             return false;
         }
-        if matches!(self.body.insts[terminator.index()], InstData::Brif { .. }) && !self.sunk_add_preserves_flags(inst) {
+        if matches!(self.body.insts[terminator], InstData::Brif { .. }) && !self.sunk_add_preserves_flags(inst) {
             return false;
         }
         let base = if self.imm32_of(args[1]).is_some() {
@@ -3142,7 +3142,7 @@ impl<'a> Lower<'a> {
         let mut uses_base = false;
         for &other in rest {
             if matches!(
-                self.body.insts[other.index()],
+                self.body.insts[other],
                 InstData::Call { .. }
                     | InstData::TailCall { .. }
                     | InstData::Invoke { .. }
@@ -3173,7 +3173,7 @@ impl<'a> Lower<'a> {
         if let Some((base, index, _, _, _)) = self.scaled_add(inst) {
             return !self.is_remat(base) && !self.is_remat(index);
         }
-        let InstData::Binary { args, .. } = self.body.insts[inst.index()] else {
+        let InstData::Binary { args, .. } = self.body.insts[inst] else {
             return false;
         };
         let (left, right) = if self.imm32_of(args[0]).is_some() {
@@ -3369,17 +3369,17 @@ impl<'a> Lower<'a> {
     }
 
     fn block_is_cold(&self, block: Block) -> bool {
-        let data = &self.body.blocks[block.index()];
+        let data = &self.body.blocks[block];
         if data.cold || data.catch {
             return true;
         }
         if matches!(
-            self.body.terminator(block).map(|inst| self.body.insts[inst.index()]),
+            self.body.terminator(block).map(|inst| self.body.insts[inst]),
             Some(InstData::Trap | InstData::Unreachable)
         ) {
             return true;
         }
-        data.insts.iter().any(|&inst| match self.body.insts[inst.index()] {
+        data.insts.iter().any(|&inst| match self.body.insts[inst] {
             InstData::Call {
                 callee: Callee::Direct(func),
                 ..
@@ -3400,7 +3400,7 @@ impl<'a> Lower<'a> {
         self.begin(pad, &[]);
         *self.s.cold_blocks.last_mut().expect("started block") = true;
         *self.s.func.cold.last_mut().expect("started block") = true;
-        if self.body.blocks[self.body.block_call(cleanup).block.index()].catch {
+        if self.body.blocks[self.body.block_call(cleanup).block].catch {
             self.s.catch_pads.push(pad);
         }
         let exception = self.int();
@@ -3456,7 +3456,7 @@ impl<'a> Lower<'a> {
         let value = self.body.inst_results(inst)[index];
         let fuses = self.use_count(value) == 1
             && self.next_inst.is_some_and(
-                |next| matches!(self.body.insts[next.index()], InstData::Brif { cond: tested, .. } if self.body.resolve(tested) == value),
+                |next| matches!(self.body.insts[next], InstData::Brif { cond: tested, .. } if self.body.resolve(tested) == value),
             )
             && self.sunk_adds_keep_flags();
         if fuses {

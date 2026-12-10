@@ -662,14 +662,14 @@ fn lcssa_single_exit_loops(body: &mut Body) {
             pred_count[dst] = pred_count[dst].saturating_add(1);
             single_pred[dst] = b.0;
         };
-        match body.insts[term.index()] {
+        match body.insts[term] {
             InstData::Jump { dest } => add(dest),
             InstData::Brif { then_dest, else_dest, .. } => {
                 add(then_dest);
                 add(else_dest);
             }
             InstData::Switch { table, .. } => {
-                let jt = &body.jump_tables[table.index()];
+                let jt = &body.jump_tables[table];
                 let default = jt.default;
                 let cases = jt.cases.clone();
                 add(default);
@@ -686,10 +686,10 @@ fn lcssa_single_exit_loops(body: &mut Body) {
     }
     let mut defined_in = vec![u32::MAX; body.values.len()];
     for &b in &body.layout {
-        for &p in &body.blocks[b.index()].params {
+        for &p in &body.blocks[b].params {
             defined_in[p.index()] = b.0;
         }
-        for &inst in &body.blocks[b.index()].insts {
+        for &inst in &body.blocks[b].insts {
             for &r in body.inst_results(inst) {
                 defined_in[r.index()] = b.0;
             }
@@ -703,7 +703,7 @@ fn lcssa_single_exit_loops(body: &mut Body) {
         let Some(term) = body.terminator(header) else {
             continue;
         };
-        let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] else {
+        let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] else {
             continue;
         };
         let b_then = body.block_call(then_dest).block;
@@ -712,13 +712,13 @@ fn lcssa_single_exit_loops(body: &mut Body) {
             if exit_blk == header || pred_count[exit_blk.index()] != 1 || single_pred[exit_blk.index()] != header.0 {
                 continue;
             }
-            if body.blocks[exit_blk.index()].catch || latch_blk == exit_blk {
+            if body.blocks[exit_blk].catch || latch_blk == exit_blk {
                 continue;
             }
             let Some(lt) = body.terminator(latch_blk) else {
                 continue;
             };
-            let InstData::Jump { dest: back } = body.insts[lt.index()] else {
+            let InstData::Jump { dest: back } = body.insts[lt] else {
                 continue;
             };
             if body.block_call(back).block != header {
@@ -729,7 +729,7 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                 if b == header || b == latch_blk {
                     continue;
                 }
-                for &inst in &body.blocks[b.index()].insts {
+                for &inst in &body.blocks[b].insts {
                     body.for_each_arg(inst, |v| {
                         if defined_in.get(v.index()).copied() == Some(header.0) && !escaped.contains(&v) {
                             escaped.push(v);
@@ -749,7 +749,7 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                 map.push((v, param));
             }
             let new_call = body.make_block_call(exit_blk, &new_args);
-            let mut new_term = body.insts[term.index()];
+            let mut new_term = body.insts[term];
             if let InstData::Brif {
                 then_dest: ref mut td,
                 else_dest: ref mut ed,
@@ -763,16 +763,16 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                     *ed = new_call;
                 }
             }
-            body.insts[term.index()] = new_term;
+            body.insts[term] = new_term;
             for &b in &layout {
                 if b == header || b == latch_blk {
                     continue;
                 }
-                let insts = body.blocks[b.index()].insts.clone();
+                let insts = body.blocks[b].insts.clone();
                 for inst in insts {
-                    let mut data = body.insts[inst.index()];
+                    let mut data = body.insts[inst];
                     Body::map_direct_args(&mut data, |v| map.iter().find(|&&(from, _)| from == v).map_or(v, |&(_, to)| to));
-                    body.insts[inst.index()] = data;
+                    body.insts[inst] = data;
                     let rewrite_call = |body: &mut Body, call: BlockCall| -> BlockCall {
                         let args = body.block_call_args(call);
                         if !args.iter().any(|v| map.iter().any(|&(from, _)| from == *v)) {
@@ -789,7 +789,7 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                         InstData::Jump { dest } => {
                             let nd = rewrite_call(body, dest);
                             if nd != dest {
-                                body.insts[inst.index()] = InstData::Jump { dest: nd };
+                                body.insts[inst] = InstData::Jump { dest: nd };
                             }
                         }
                         InstData::Brif {
@@ -800,7 +800,7 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                             let nt = rewrite_call(body, then_dest);
                             let ne = rewrite_call(body, else_dest);
                             if nt != then_dest || ne != else_dest {
-                                body.insts[inst.index()] = InstData::Brif {
+                                body.insts[inst] = InstData::Brif {
                                     cond,
                                     then_dest: nt,
                                     else_dest: ne,
@@ -808,8 +808,8 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                             }
                         }
                         InstData::Switch { table, .. } => {
-                            let default = body.jump_tables[table.index()].default;
-                            let cases = body.jump_tables[table.index()].cases.clone();
+                            let default = body.jump_tables[table].default;
+                            let cases = body.jump_tables[table].cases.clone();
                             let nd = rewrite_call(body, default);
                             let mut changed_jt = nd != default;
                             let mut new_cases = Vec::with_capacity(cases.len());
@@ -821,8 +821,8 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                                 new_cases.push((k, nc));
                             }
                             if changed_jt {
-                                body.jump_tables[table.index()].default = nd;
-                                body.jump_tables[table.index()].cases = new_cases;
+                                body.jump_tables[table].default = nd;
+                                body.jump_tables[table].cases = new_cases;
                             }
                         }
                         InstData::Invoke {
@@ -834,7 +834,7 @@ fn lcssa_single_exit_loops(body: &mut Body) {
                             let nn = rewrite_call(body, normal);
                             let nc = rewrite_call(body, cleanup);
                             if nn != normal || nc != cleanup {
-                                body.insts[inst.index()] = InstData::Invoke {
+                                body.insts[inst] = InstData::Invoke {
                                     callee,
                                     args,
                                     normal: nn,
@@ -905,17 +905,17 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
     let entry_blk = body.layout.first().copied();
     for &b in &body.layout {
         let is_non_entry = Some(b) != entry_blk;
-        for &p in &body.blocks[b.index()].params {
+        for &p in &body.blocks[b].params {
             def_block[p.index()] = b.0;
             if is_non_entry {
                 is_header_param[p.index()] = true;
             }
         }
-        for &inst in &body.blocks[b.index()].insts {
+        for &inst in &body.blocks[b].insts {
             for &r in body.inst_results(inst) {
                 def_block[r.index()] = b.0;
             }
-            if let InstData::Iconst { ty: Type::I64, imm } = body.insts[inst.index()]
+            if let InstData::Iconst { ty: Type::I64, imm } = body.insts[inst]
                 && let Some(&r) = body.inst_results(inst).first()
             {
                 const_i64[r.index()] = Some(imm as i64);
@@ -930,7 +930,7 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
     let mut changed = false;
     let layout = body.layout.clone();
     for &b in &layout {
-        let insts = body.blocks[b.index()].insts.clone();
+        let insts = body.blocks[b].insts.clone();
         if insts.len() < 4 {
             continue;
         }
@@ -940,7 +940,7 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
             if let InstData::Binary {
                 op: BinaryOp::Iadd | BinaryOp::Isub,
                 args: [lhs, rhs],
-            } = body.insts[inst.index()]
+            } = body.insts[inst]
             {
                 let res = match body.inst_results(inst).first().copied() {
                     Some(v) if body.value_type(v) == Type::I64 => v,
@@ -952,7 +952,7 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
                 if use_count[rhs.index()] == 1 && exprs[rhs.index()].is_some() {
                     consumed_by_linear[rhs.index()] = true;
                 }
-                let sign = if matches!(body.insts[inst.index()], InstData::Binary { op: BinaryOp::Iadd, .. }) {
+                let sign = if matches!(body.insts[inst], InstData::Binary { op: BinaryOp::Iadd, .. }) {
                     1
                 } else {
                     -1
@@ -1126,7 +1126,7 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
                     }
                     let (last_v, last_neg) = ops[ops.len() - 1];
                     let op = if last_neg { BinaryOp::Isub } else { BinaryOp::Iadd };
-                    body.insts[inst.index()] = InstData::Binary { op, args: [cur, last_v] };
+                    body.insts[inst] = InstData::Binary { op, args: [cur, last_v] };
                     new_insts.push(inst);
                     blk_changed = true;
                     continue;
@@ -1135,7 +1135,7 @@ fn reassociate_linear_chains(body: &mut Body) -> bool {
             new_insts.push(inst);
         }
         if blk_changed {
-            body.blocks[b.index()].insts = new_insts;
+            body.blocks[b].insts = new_insts;
             changed = true;
         }
     }
@@ -1147,10 +1147,10 @@ fn orient_commutative_two_addr(body: &mut Body) {
     let mut use_count = vec![0u32; n_vals];
     let mut def_block = vec![u32::MAX; n_vals];
     for &b in &body.layout {
-        for &p in &body.blocks[b.index()].params {
+        for &p in &body.blocks[b].params {
             def_block[p.index()] = b.0;
         }
-        for &inst in &body.blocks[b.index()].insts {
+        for &inst in &body.blocks[b].insts {
             for &r in body.inst_results(inst) {
                 def_block[r.index()] = b.0;
             }
@@ -1162,9 +1162,9 @@ fn orient_commutative_two_addr(body: &mut Body) {
         }
     }
     for &b in &body.layout {
-        let insts = body.blocks[b.index()].insts.clone();
+        let insts = body.blocks[b].insts.clone();
         for inst in insts {
-            if let InstData::Binary { op, args: [lhs, rhs] } = body.insts[inst.index()] {
+            if let InstData::Binary { op, args: [lhs, rhs] } = body.insts[inst] {
                 let comm = matches!(
                     op,
                     BinaryOp::Iadd | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Fadd | BinaryOp::Fmul
@@ -1177,7 +1177,7 @@ fn orient_commutative_two_addr(body: &mut Body) {
                 let lb = def_block[lhs.index()] == b.0;
                 let rb = def_block[rhs.index()] == b.0;
                 if (lu > 1 && ru == 1) || (!lb && rb && ru <= lu) {
-                    body.insts[inst.index()] = InstData::Binary { op, args: [rhs, lhs] };
+                    body.insts[inst] = InstData::Binary { op, args: [rhs, lhs] };
                 }
             }
         }

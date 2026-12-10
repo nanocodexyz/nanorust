@@ -769,7 +769,7 @@ impl<'m, H: Host> Interp<'m, H> {
                 values[param.index()] = *value;
             }
             let mut flow: Option<Flow> = None;
-            for inst in &body.blocks[block.index()].insts {
+            for inst in &body.blocks[block].insts {
                 if self.fuel == 0 {
                     return Err(Trap::OutOfFuel);
                 }
@@ -777,7 +777,7 @@ impl<'m, H: Host> Interp<'m, H> {
                 let get = |values: &Vec<u128>, value: Value| values[value.index()];
                 let ty_of = |value: Value| body.value_type(value);
                 let results = body.inst_results(*inst);
-                let data = body.insts[inst.index()];
+                let data = body.insts[*inst];
                 let set1 = |values: &mut Vec<u128>, value: u128| values[results[0].index()] = value;
                 match data {
                     InstData::Iconst { imm, .. } => set1(&mut values, imm),
@@ -928,7 +928,7 @@ impl<'m, H: Host> Interp<'m, H> {
                     }
                     InstData::Switch { arg, table } => {
                         let key = get(&values, arg);
-                        let data = &body.jump_tables[table.index()];
+                        let data = &body.jump_tables[table];
                         let dest = match data.cases.binary_search_by_key(&key, |case| case.0) {
                             Ok(index) => data.cases[index].1,
                             Err(_) => data.default,

@@ -3,7 +3,7 @@ use crate::{Stats, Violation};
 use nanorust_backend::{BackendError, ObjectRelocKind, OptLevel, Precompiled, PrecompiledReloc, Target};
 use nanorust_fncache::{Key, KeyContext, RecordStore, SALT_BYTES};
 use nanorust_ir::{
-    Body, Data, DataInit, FuncId, InstData, Linkage, Module, Reloc, SymbolRef, Visibility, link_modules_owned, print_module,
+    Body, Data, DataInit, FuncId, Inst, InstData, Linkage, Module, Reloc, SymbolRef, Visibility, link_modules_owned, print_module,
 };
 use nanorust_lto::{
     LtoError, LtoInput, Pack, ReferenceInput, build_pack, decode_image, encode_image, link_and_generate, reference_link_and_generate,
@@ -203,15 +203,14 @@ fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
 }
 
 fn edit_constant(module: &mut Module, prng: &mut Prng) {
-    let candidates: Vec<(usize, usize)> = module
+    let candidates: Vec<(usize, Inst)> = module
         .funcs
         .iter()
         .enumerate()
         .filter_map(|(index, function)| function.body.as_ref().map(|body| (index, body)))
         .flat_map(|(index, body)| {
             body.insts
-                .iter()
-                .enumerate()
+                .iter_enumerated()
                 .filter(|(_, inst)| matches!(inst, InstData::Iconst { .. }))
                 .map(move |(inst, _)| (index, inst))
         })

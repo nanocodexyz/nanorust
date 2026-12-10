@@ -79,10 +79,10 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
     let mut plans: Vec<RuntimePlan> = Vec::new();
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
     for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
+        for &param in &body.blocks[block].params {
             defined_in[param.index()] = block.0;
         }
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             for &res in body.inst_results(inst) {
                 defined_in[res.index()] = block.0;
             }
@@ -93,11 +93,7 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
         if plans.len() >= RUNTIME_LOOPS_MAX {
             break;
         }
-        if header == body.entry()
-            || body.blocks[header.index()].catch
-            || body.blocks[header.index()].cold
-            || cfg.edges_in[header.index()] != 2
-        {
+        if header == body.entry() || body.blocks[header].catch || body.blocks[header].cold || cfg.edges_in[header.index()] != 2 {
             continue;
         }
         let preds = cfg.preds(header);
@@ -110,17 +106,17 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
             _ => continue,
         };
         if latch == header
-            || body.blocks[latch.index()].catch
-            || body.blocks[latch.index()].cold
+            || body.blocks[latch].catch
+            || body.blocks[latch].cold
             || cfg.edges_in[latch.index()] != 1
-            || !body.blocks[latch.index()].params.is_empty()
+            || !body.blocks[latch].params.is_empty()
         {
             continue;
         }
         let Some(pre_term) = body.terminator(pre) else {
             continue;
         };
-        if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
+        if matches!(body.insts[pre_term], InstData::Invoke { .. }) {
             continue;
         }
         let mut entry_call = None;
@@ -140,19 +136,19 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
         let Some(latch_term) = body.terminator(latch) else {
             continue;
         };
-        let InstData::Jump { dest: latch_dest } = body.insts[latch_term.index()] else {
+        let InstData::Jump { dest: latch_dest } = body.insts[latch_term] else {
             continue;
         };
         if body.block_call(latch_dest).block != header {
             continue;
         }
-        let latch_insts = &body.blocks[latch.index()].insts;
+        let latch_insts = &body.blocks[latch].insts;
         if latch_insts.len() < 2 || latch_insts.len() - 1 > RUNTIME_BODY_INSTS_MAX {
             continue;
         }
         let body_ok = latch_insts[..latch_insts.len() - 1].iter().all(|&inst| {
             !matches!(
-                body.insts[inst.index()],
+                body.insts[inst],
                 InstData::Call { .. }
                     | InstData::TailCall { .. }
                     | InstData::Invoke { .. }
@@ -180,7 +176,7 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
             cond,
             then_dest,
             else_dest,
-        } = body.insts[hdr_term.index()]
+        } = body.insts[hdr_term]
         else {
             continue;
         };
@@ -199,7 +195,7 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
             continue;
         };
         let enter_cc = if enter_on_true { cc } else { invert_cc(cc) };
-        let hdr_params = &body.blocks[header.index()].params;
+        let hdr_params = &body.blocks[header].params;
         let latch_args = body.block_call_args(latch_dest).to_vec();
         if hdr_params.len() != latch_args.len() {
             continue;
@@ -261,10 +257,10 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
         {
             continue;
         }
-        let hdr_insts = &body.blocks[header.index()].insts;
+        let hdr_insts = &body.blocks[header].insts;
         if !hdr_insts[..hdr_insts.len() - 1]
             .iter()
-            .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
+            .all(|&i| crate::util::is_pure(&body.insts[i]))
         {
             continue;
         }
@@ -289,7 +285,7 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
             if other == header || other == latch {
                 continue;
             }
-            for &inst in &body.blocks[other.index()].insts {
+            for &inst in &body.blocks[other].insts {
                 body.for_each_arg(inst, |v| {
                     let d = defined_in.get(v.index()).copied().unwrap_or(u32::MAX);
                     if d == header.0 || d == latch.0 {
@@ -326,13 +322,13 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
 }
 
 fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
-    let hdr_params = body.blocks[plan.header.index()].params.clone();
+    let hdr_params = body.blocks[plan.header].params.clone();
     let param_types: Vec<Type> = hdr_params.iter().map(|&p| body.value_type(p)).collect();
     let init_args = body.block_call_args(plan.entry_call).to_vec();
     let exit_block = body.block_call(plan.exit_call).block;
     let exit_args = body.block_call_args(plan.exit_call).to_vec();
     let body_insts: Vec<Inst> = {
-        let list = &body.blocks[plan.body_blk.index()].insts;
+        let list = &body.blocks[plan.body_blk].insts;
         list[..list.len() - 1].to_vec()
     };
     let guard = body.make_block();
@@ -423,7 +419,7 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
             map.push((p, v));
         }
         for &inst in &body_insts {
-            let mut data = body.insts[inst.index()];
+            let mut data = body.insts[inst];
             Body::map_direct_args(&mut data, |v| {
                 map.iter().rev().find(|(from, _)| *from == v).map_or(v, |(_, to)| *to)
             });
@@ -477,7 +473,7 @@ fn find(body: &Body, cfg: &Cfg, unrolled_max: usize) -> Option<Plan> {
             .copied()
             .filter(|pred| cfg.dominates(*header, *pred))
             .collect();
-        if latches.is_empty() || body.blocks[header.index()].catch {
+        if latches.is_empty() || body.blocks[*header].catch {
             continue;
         }
         let mut in_loop = vec![false; body.blocks.len()];
@@ -492,7 +488,7 @@ fn find(body: &Body, cfg: &Cfg, unrolled_max: usize) -> Option<Plan> {
             blocks.push(block);
             work.extend(cfg.preds(block).iter().copied().filter(|pred| !in_loop[pred.index()]));
         }
-        let size: usize = blocks.iter().map(|block| body.blocks[block.index()].insts.len()).sum();
+        let size: usize = blocks.iter().map(|block| body.blocks[*block].insts.len()).sum();
         if size > unrolled_max {
             continue;
         }
@@ -513,11 +509,11 @@ fn find(body: &Body, cfg: &Cfg, unrolled_max: usize) -> Option<Plan> {
 }
 
 fn dead_end(body: &Body, block: Block) -> bool {
-    !body.blocks[block.index()].catch
-        && body.blocks[block.index()].params.is_empty()
+    !body.blocks[block].catch
+        && body.blocks[block].params.is_empty()
         && body
             .terminator(block)
-            .is_some_and(|term| matches!(body.insts[term.index()], InstData::Trap | InstData::Unreachable))
+            .is_some_and(|term| matches!(body.insts[term], InstData::Trap | InstData::Unreachable))
 }
 
 fn latch_test(body: &Body, header: Block, latches: &[Block], in_loop: &[bool]) -> Option<(Block, BlockCall)> {
@@ -526,7 +522,7 @@ fn latch_test(body: &Body, header: Block, latches: &[Block], in_loop: &[bool]) -
         return None;
     }
     let term = body.terminator(*latch)?;
-    let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] else {
+    let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] else {
         return None;
     };
     let (then_block, else_block) = (body.block_call(then_dest).block, body.block_call(else_dest).block);
@@ -545,10 +541,10 @@ fn has_iv_branch(body: &Body, plan: &Plan) -> bool {
         let Some(term) = body.terminator(block) else {
             continue;
         };
-        if let InstData::Brif { cond, .. } = body.insts[term.index()]
+        if let InstData::Brif { cond, .. } = body.insts[term]
             && let Some(InstData::Icmp { args, .. }) = def_data(body, cond)
         {
-            let is_header_param = |v: Value| matches!(body.values[v.index()].def, ValueDef::Param(b, _) if b == plan.header);
+            let is_header_param = |v: Value| matches!(body.values[v].def, ValueDef::Param(b, _) if b == plan.header);
             if (is_header_param(args[0]) && iconst_of(body, args[1]).is_some())
                 || (is_header_param(args[1]) && iconst_of(body, args[0]).is_some())
             {
@@ -578,7 +574,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
     let mut candidate: Option<SplitPlan> = None;
     'outer: for &h1 in &body.layout {
         let preds = cfg.preds(h1);
-        if preds.len() != 2 || body.blocks[h1.index()].catch {
+        if preds.len() != 2 || body.blocks[h1].catch {
             continue;
         }
         let (p_outer, p_inner) = if cfg.dominates(h1, preds[1]) && !cfg.dominates(h1, preds[0]) {
@@ -589,7 +585,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
             continue;
         };
         let Some(pin_term) = body.terminator(p_inner) else { continue };
-        let InstData::Jump { dest: pin_dest } = body.insts[pin_term.index()] else {
+        let InstData::Jump { dest: pin_dest } = body.insts[pin_term] else {
             continue;
         };
         if body.block_call(pin_dest).block != h1 {
@@ -600,7 +596,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
             cond: h1_cond,
             then_dest: h1_then,
             else_dest: h1_else,
-        } = body.insts[h1_term.index()]
+        } = body.insts[h1_term]
         else {
             continue;
         };
@@ -634,7 +630,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
             },
             _ => continue,
         };
-        let ValueDef::Param(iv_blk, iv_idx) = body.values[iv_h1.index()].def else {
+        let ValueDef::Param(iv_blk, iv_idx) = body.values[iv_h1].def else {
             continue;
         };
         if iv_blk != h1 {
@@ -649,7 +645,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
             cond: h2_cond,
             then_dest: h2_then,
             else_dest: h2_else,
-        } = body.insts[h2_term.index()]
+        } = body.insts[h2_term]
         else {
             continue;
         };
@@ -696,7 +692,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
         let Some(&next_iv) = pin_args.get(iv_idx as usize) else {
             continue;
         };
-        let step_val = if let Some(pos) = body.blocks[inner_entry.index()].params.iter().position(|&p| p == next_iv) {
+        let step_val = if let Some(pos) = body.blocks[inner_entry].params.iter().position(|&p| p == next_iv) {
             inner_args.get(pos).copied()
         } else {
             Some(next_iv)
@@ -721,7 +717,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
             continue;
         }
         let chain = vec![h1, h2];
-        let total_insts: usize = chain.iter().map(|b| body.blocks[b.index()].insts.len()).sum();
+        let total_insts: usize = chain.iter().map(|b| body.blocks[*b].insts.len()).sum();
         if total_insts > 48 {
             continue;
         }
@@ -730,18 +726,18 @@ fn split_shared_tail(body: &mut Body) -> bool {
         let can_forward_exit = exit_blk != h1
             && exit_blk != h2
             && !cfg.dominates(inner_entry, exit_blk)
-            && !body.blocks[exit_blk.index()].catch
+            && !body.blocks[exit_blk].catch
             && cfg.preds(exit_blk) == [h1];
         let mut defined_in_h1 = vec![false; body.values.len()];
         let mut defined_in_chain = vec![false; body.values.len()];
         for &b in &chain {
-            for &p in &body.blocks[b.index()].params {
+            for &p in &body.blocks[b].params {
                 defined_in_chain[p.index()] = true;
                 if b == h1 {
                     defined_in_h1[p.index()] = true;
                 }
             }
-            for &i in &body.blocks[b.index()].insts {
+            for &i in &body.blocks[b].insts {
                 for &r in body.inst_results(i) {
                     defined_in_chain[r.index()] = true;
                     if b == h1 {
@@ -765,7 +761,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
             } else if in_exit {
                 exit_blocks.push(b);
             }
-            for &i in &body.blocks[b.index()].insts {
+            for &i in &body.blocks[b].insts {
                 let mut bad_leak = false;
                 body.for_each_arg(i, |v| {
                     if defined_in_chain.get(v.index()).copied().unwrap_or(false) {
@@ -826,7 +822,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
     }
     if !plan.forwarded.is_empty() {
         for &b in &plan.inner_blocks {
-            for inst in body.blocks[b.index()].insts.clone() {
+            for inst in body.blocks[b].insts.clone() {
                 repl.rewrite_inst(body, inst);
             }
         }
@@ -847,12 +843,12 @@ fn split_shared_tail(body: &mut Body) -> bool {
             exit_repl.set(old, fresh);
         }
         for &b in &plan.exit_blocks {
-            for inst in body.blocks[b.index()].insts.clone() {
+            for inst in body.blocks[b].insts.clone() {
                 exit_repl.rewrite_inst(body, inst);
             }
         }
         if let Some(h1_term) = body.terminator(plan.h1)
-            && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h1_term.index()]
+            && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h1_term]
         {
             let call = if plan.h1_stay_true { else_dest } else { then_dest };
             let mut args = body.block_call_args(call).to_vec();
@@ -860,7 +856,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
             set_call(body, call, plan.exit_blk, &args);
         }
         if let Some(h1c_term) = body.terminator(h1_clone)
-            && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h1c_term.index()]
+            && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h1c_term]
         {
             let call = if plan.h1_stay_true { else_dest } else { then_dest };
             let mut args = body.block_call_args(call).to_vec();
@@ -869,7 +865,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
         }
     }
     if let Some(h2_term) = body.terminator(plan.h2)
-        && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h2_term.index()]
+        && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h2_term]
     {
         let call = if plan.inner_on_then { then_dest } else { else_dest };
         let mut args = body.block_call_args(call).to_vec();
@@ -877,16 +873,16 @@ fn split_shared_tail(body: &mut Body) -> bool {
         set_call(body, call, plan.inner_entry, &args);
     }
     if let Some(h2c_term) = body.terminator(h2_clone)
-        && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h2c_term.index()]
+        && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h2c_term]
     {
         let keep = if plan.inner_on_then { then_dest } else { else_dest };
         let mut args = body.block_call_args(keep).to_vec();
         args.extend_from_slice(&clone_extra);
         set_call(body, keep, plan.inner_entry, &args);
-        body.insts[h2c_term.index()] = InstData::Jump { dest: keep };
+        body.insts[h2c_term] = InstData::Jump { dest: keep };
     }
     if let Some(pin_term) = body.terminator(plan.p_inner)
-        && let InstData::Jump { dest } = body.insts[pin_term.index()]
+        && let InstData::Jump { dest } = body.insts[pin_term]
     {
         let args = body.block_call_args(dest).to_vec();
         set_call(body, dest, h1_clone, &args);
@@ -898,7 +894,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
 
 fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: Vec<Block>, in_loop: &[bool]) -> Option<Plan> {
     let mut exits: Vec<Block> = Vec::new();
-    let header_tests = body.terminator(header).is_some_and(|term| match body.insts[term.index()] {
+    let header_tests = body.terminator(header).is_some_and(|term| match body.insts[term] {
         InstData::Brif { then_dest, else_dest, .. } => {
             in_loop[body.block_call(then_dest).block.index()] != in_loop[body.block_call(else_dest).block.index()]
         }
@@ -910,8 +906,8 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         latch_test(body, header, latches, in_loop)
     };
     for block in &blocks {
-        for inst in &body.blocks[block.index()].insts {
-            if matches!(body.insts[inst.index()], InstData::Invoke { .. }) {
+        for inst in &body.blocks[*block].insts {
+            if matches!(body.insts[*inst], InstData::Invoke { .. }) {
                 return None;
             }
         }
@@ -921,7 +917,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         let term = body.terminator(*block)?;
         let mut leaves = false;
         crate::cfg::for_each_successor(body, term, |call| {
-            let target = body.block_calls[call.index()].block;
+            let target = body.block_calls[call].block;
             if in_loop[target.index()] || latch_exit.is_some_and(|(latch, exit)| latch == *block && exit == call) {
                 return;
             }
@@ -933,7 +929,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
             }
             leaves = true;
         });
-        if leaves || body.blocks[block.index()].catch {
+        if leaves || body.blocks[*block].catch {
             return None;
         }
     }
@@ -943,7 +939,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         cond,
         then_dest,
         else_dest,
-    } = body.insts[term.index()]
+    } = body.insts[term]
     else {
         return None;
     };
@@ -961,7 +957,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         (Some(limit), None) => (args[1], limit, crate::fold::swap_cond(cc)),
         _ => return None,
     };
-    let (iv, bias) = match body.values[tested.index()].def {
+    let (iv, bias) = match body.values[tested].def {
         ValueDef::Param(..) => (tested, 0),
         _ => match def_data(body, tested) {
             Some(InstData::Binary {
@@ -971,7 +967,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
             _ => return None,
         },
     };
-    let ValueDef::Param(owner, index) = body.values[iv.index()].def else {
+    let ValueDef::Param(owner, index) = body.values[iv].def else {
         return None;
     };
     if owner != header {
@@ -988,7 +984,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     for &pred in &outside {
         let pred_term = body.terminator(pred)?;
         crate::cfg::for_each_successor(body, pred_term, |call| {
-            if body.block_calls[call.index()].block != header {
+            if body.block_calls[call].block != header {
                 return;
             }
             seen_edges += 1;
@@ -1000,7 +996,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     for &pred in latches {
         let pred_term = body.terminator(pred)?;
         crate::cfg::for_each_successor(body, pred_term, |call| {
-            if body.block_calls[call.index()].block != header {
+            if body.block_calls[call].block != header {
                 return;
             }
             seen_edges += 1;
@@ -1080,11 +1076,11 @@ fn apply(body: &mut Body, plan: &Plan) {
         }
         if let Some(latch) = copy_latch {
             let term = body.terminator(latch).expect("latch terminator");
-            if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
+            if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] {
                 let stays = body.block_call(then_dest).block == copy_header;
                 let (stay, leave) = if stays { (then_dest, else_dest) } else { (else_dest, then_dest) };
                 let dest = if trip + 1 == plan.trips { leave } else { stay };
-                body.insts[term.index()] = InstData::Jump { dest };
+                body.insts[term] = InstData::Jump { dest };
             }
         }
         if trip == 0 {
@@ -1108,7 +1104,7 @@ fn apply(body: &mut Body, plan: &Plan) {
     }
     if plan.latch.is_none() {
         let term = body.terminator(plan.header).expect("header terminator");
-        body.insts[term.index()] = InstData::Jump { dest: plan.exit_call };
+        body.insts[term] = InstData::Jump { dest: plan.exit_call };
     } else {
         let mut repl = crate::util::Repl::new(body);
         for (from, to) in last_values.iter().enumerate() {
@@ -1122,8 +1118,8 @@ fn apply(body: &mut Body, plan: &Plan) {
             if in_loop[block.index()] {
                 continue;
             }
-            for index in 0..body.blocks[block.index()].insts.len() {
-                let inst = body.blocks[block.index()].insts[index];
+            for index in 0..body.blocks[block].insts.len() {
+                let inst = body.blocks[block].insts[index];
                 repl.rewrite_inst(body, inst);
             }
         }
@@ -1139,10 +1135,10 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
     let mut value_map: Vec<Option<Value>> = vec![None; body.values.len()];
     for block in blocks {
         let copy = body.make_block();
-        body.blocks[copy.index()].cold = body.blocks[block.index()].cold;
+        body.blocks[copy].cold = body.blocks[*block].cold;
         block_map[block.index()] = Some(copy);
         inserted.push(copy);
-        for param in body.blocks[block.index()].params.clone() {
+        for param in body.blocks[*block].params.clone() {
             let ty = body.value_type(param);
             value_map[param.index()] = Some(body.append_block_param(copy, ty));
         }
@@ -1150,7 +1146,7 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
     let mut pending: Vec<(nanorust_ir::Inst, nanorust_ir::Inst)> = Vec::new();
     for block in blocks {
         let copy = block_map[block.index()].expect("mapped");
-        for inst in body.blocks[block.index()].insts.clone() {
+        for inst in body.blocks[*block].insts.clone() {
             let types: Vec<nanorust_ir::Type> = body.inst_results(inst).iter().map(|value| body.value_type(*value)).collect();
             let new = body.append_inst(copy, InstData::Unreachable, &types);
             let olds = body.inst_results(inst).to_vec();
@@ -1167,7 +1163,7 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
     let map = |value: Value| -> Value { value_map.get(value.index()).copied().flatten().unwrap_or(value) };
     let mut back: Vec<BlockCall> = Vec::new();
     for (old, new) in pending {
-        let mut data = body.insts[old.index()];
+        let mut data = body.insts[old];
         Body::map_direct_args(&mut data, map);
         let mut remap_call = |body: &mut Body, call: BlockCall| -> BlockCall {
             let data = body.block_call(call);
@@ -1232,7 +1228,7 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
                 }
             }
             InstData::Switch { arg, table } => {
-                let table_data = body.jump_tables[table.index()].clone();
+                let table_data = body.jump_tables[table].clone();
                 let cases = table_data.cases.iter().map(|(key, call)| (*key, remap_call(body, *call))).collect();
                 let default = remap_call(body, table_data.default);
                 InstData::Switch {
@@ -1242,17 +1238,17 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
             }
             other => other,
         };
-        body.insts[new.index()] = data;
+        body.insts[new] = data;
     }
     let copy_header = block_map[header.index()].expect("header mapped");
     if let Some(latch) = latch {
         return (copy_header, back, block_map[latch.index()], value_map);
     }
     let term = body.terminator(copy_header).expect("copied header terminator");
-    if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
+    if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] {
         let inside = |call: BlockCall| inserted.contains(&body.block_call(call).block);
         let stay = if inside(then_dest) { then_dest } else { else_dest };
-        body.insts[term.index()] = InstData::Jump { dest: stay };
+        body.insts[term] = InstData::Jump { dest: stay };
     }
     (copy_header, back, None, Vec::new())
 }

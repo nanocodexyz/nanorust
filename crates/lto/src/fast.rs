@@ -633,8 +633,8 @@ impl Worker {
         self.mini.seed_refs(fin, index, &self.refs);
         let mut body = fin.local_bodies[slot].clone();
         for &block in &body.layout {
-            for &inst_id in &body.blocks[block.index()].insts {
-                match &mut body.insts[inst_id.index()] {
+            for &inst_id in &body.blocks[block].insts {
+                match &mut body.insts[inst_id] {
                     InstData::FuncAddr { func } => *func = self.mini.lookup_func(*func),
                     InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = self.mini.lookup_data(*data),
                     InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
@@ -669,8 +669,8 @@ impl Worker {
         self.mini.seed_refs(fin, index, &self.refs);
         let mut body = upstream.funcs[source].body.clone().expect("upstream source has a body");
         for &block in &body.layout {
-            for &inst_id in &body.blocks[block.index()].insts {
-                match &mut body.insts[inst_id.index()] {
+            for &inst_id in &body.blocks[block].insts {
+                match &mut body.insts[inst_id] {
                     InstData::FuncAddr { func } => {
                         let SymbolRef::Func(target) = fin.to_final(SymbolRef::Func(*func)) else {
                             unreachable!();
@@ -762,8 +762,8 @@ fn prefer(existing: Linkage, incoming: Linkage) -> Option<bool> {
 
 fn body_refs(body: &Body, mut on_ref: impl FnMut(SymbolRef)) {
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match body.insts[inst] {
                 InstData::FuncAddr { func } => on_ref(SymbolRef::Func(func)),
                 InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => on_ref(SymbolRef::Data(data)),
                 InstData::Call {
@@ -808,8 +808,8 @@ fn remap_body(body: &mut Body, func_map: &[FuncId], data_map: &[DataId]) {
 
 fn remap_body_to_final(body: &mut Body, func_of_m: &[u32], data_of_m: &[u32]) {
     for &block in &body.layout {
-        for &inst_id in &body.blocks[block.index()].insts {
-            match &mut body.insts[inst_id.index()] {
+        for &inst_id in &body.blocks[block].insts {
+            match &mut body.insts[inst_id] {
                 InstData::FuncAddr { func } => {
                     let id = func_of_m[func.index()];
                     assert!(id != DEAD, "live body refers only to live functions");

@@ -518,7 +518,7 @@ fn compute_unused_param_mask(body: &Body) -> u64 {
         return 0;
     }
     let entry = body.layout[0];
-    let params = &body.blocks[entry.index()].params;
+    let params = &body.blocks[entry].params;
     if params.is_empty() {
         return 0;
     }
@@ -526,7 +526,7 @@ fn compute_unused_param_mask(body: &Body) -> u64 {
     let mut used = 0u64;
     let mark = |v: Value, used: &mut u64| {
         let rv = body.resolve(v);
-        if let ValueDef::Param(b, idx) = body.values[rv.index()].def
+        if let ValueDef::Param(b, idx) = body.values[rv].def
             && b == entry
             && (idx as usize) < count
         {
@@ -612,7 +612,7 @@ fn analyze_body_properties(
         return (u32::MAX, THIN_FLAG_IS_PANIC, 0, 0, RetInfo::None);
     }
     let entry = body.layout[0];
-    let entry_params = &body.blocks[entry.index()].params;
+    let entry_params = &body.blocks[entry].params;
     let param_count = entry_params.len().min(64);
     let param_of_val = &mut scratch.param_of_val;
     param_of_val.clear();
@@ -637,15 +637,15 @@ fn analyze_body_properties(
     let mut call_count = 0u32;
 
     for (ord, &block) in body.layout.iter().enumerate() {
-        let bdata = &body.blocks[block.index()];
+        let bdata = &body.blocks[block];
         let is_diverging_cold = bdata
             .insts
             .last()
-            .is_some_and(|&t| matches!(body.insts[t.index()], InstData::Trap | InstData::Unreachable));
+            .is_some_and(|&t| matches!(body.insts[t], InstData::Trap | InstData::Unreachable));
         let mut block_cost = 0u32;
         for &inst in &bdata.insts {
             placed_insts = placed_insts.saturating_add(1);
-            let data = &body.insts[inst.index()];
+            let data = &body.insts[inst];
             block_cost = block_cost.saturating_add(inst_cost(data));
             let res = body.inst_results(inst);
             let mut dep = 0u64;
@@ -698,7 +698,7 @@ fn analyze_body_properties(
                         const_param_mask |= c;
                         flags |= THIN_FLAG_HAS_CONST_BRANCH;
                     }
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     if block_ord[body.block_call(jt.default).block.index()] <= ord as u32 {
                         is_pure = false;
                     }
@@ -881,7 +881,7 @@ fn analyze_known_values(
         if pass > 0 {
             let mut changed = false;
             for &b in body.layout.iter().skip(1) {
-                for &p in &body.blocks[b.index()].params {
+                for &p in &body.blocks[b].params {
                     if let PhiLat::Known(kv) = phi_lat[p.index()]
                         && known[p.index()] != kv
                     {
@@ -898,10 +898,10 @@ fn analyze_known_values(
 
         for &block in &body.layout {
             slot_stores.clear();
-            let bdata = &body.blocks[block.index()];
+            let bdata = &body.blocks[block];
             for &inst in &bdata.insts {
                 let results = body.inst_results(inst);
-                let data = &body.insts[inst.index()];
+                let data = &body.insts[inst];
                 match *data {
                     InstData::Iconst { ty, imm } => {
                         if let Some(&r) = results.first() {
@@ -926,7 +926,7 @@ fn analyze_known_values(
                     InstData::Unary { op, arg } => {
                         if let Some(&r) = results.first() {
                             let av = body.resolve(arg);
-                            let rty = body.values[r.index()].ty;
+                            let rty = body.values[r].ty;
                             if let KnownVal::Int(_, a) = known[av.index()]
                                 && let Some(v) = fold_unary_int(op, rty, a)
                             {
@@ -938,8 +938,8 @@ fn analyze_known_values(
                         if results.len() >= 2 {
                             let av = body.resolve(args[0]);
                             let bv = body.resolve(args[1]);
-                            let rty = body.values[results[0].index()].ty;
-                            let oty = body.values[results[1].index()].ty;
+                            let rty = body.values[results[0]].ty;
+                            let oty = body.values[results[1]].ty;
                             if let (KnownVal::Int(_, a), KnownVal::Int(_, b)) = (known[av.index()], known[bv.index()])
                                 && let Some((v, ovf)) = fold_overflow_int(op, rty, a, b)
                             {
@@ -952,7 +952,7 @@ fn analyze_known_values(
                         if let Some(&r) = results.first() {
                             let ka = known[body.resolve(args[0]).index()];
                             let kb = known[body.resolve(args[1]).index()];
-                            let rty = body.values[r.index()].ty;
+                            let rty = body.values[r].ty;
                             let out = match (op, ka, kb) {
                                 (BinaryOp::Iadd, KnownVal::Data(d, off), KnownVal::Int(_, k))
                                 | (BinaryOp::Iadd, KnownVal::Int(_, k), KnownVal::Data(d, off)) => {
@@ -980,18 +980,18 @@ fn analyze_known_values(
                         if let Some(&r) = results.first() {
                             let a_val = body.resolve(args[0]);
                             let b_val = body.resolve(args[1]);
-                            let aty = body.values[a_val.index()].ty;
+                            let aty = body.values[a_val].ty;
                             if let (KnownVal::Int(_, a), KnownVal::Int(_, b)) = (known[a_val.index()], known[b_val.index()])
                                 && let Some(v) = fold_icmp(cond, aty, a, b)
                             {
-                                known[r.index()] = KnownVal::Int(body.values[r.index()].ty, v);
+                                known[r.index()] = KnownVal::Int(body.values[r].ty, v);
                             }
                         }
                     }
                     InstData::Cast { op, to, arg } => {
                         if let Some(&r) = results.first() {
                             let av = body.resolve(arg);
-                            let from_ty = body.values[av.index()].ty;
+                            let from_ty = body.values[av].ty;
                             let ka = known[av.index()];
                             let out = match op {
                                 CastOp::Bitcast => match ka {
@@ -1079,7 +1079,7 @@ fn analyze_known_values(
                             && let KnownVal::Stack(slot, base) = known[addr_res.index()]
                             && let Some(total) = base.checked_add(i64::from(offset))
                         {
-                            let sz = body.values[val_res.index()].ty.bytes() as i64;
+                            let sz = body.values[val_res].ty.bytes() as i64;
                             let end = total.saturating_add(sz);
                             slot_stores
                                 .retain(|&(s, off, ssz, _)| s != slot.0 || off.saturating_add(i64::from(ssz)) <= total || off >= end);
@@ -1142,7 +1142,7 @@ fn analyze_known_values(
                         }
                     },
                     InstData::Switch { table, .. } => {
-                        let jt = &body.jump_tables[table.index()];
+                        let jt = &body.jump_tables[table];
                         record_block_call_phi(body, jt.default, known, phi_lat);
                         for &(_, call) in &jt.cases {
                             record_block_call_phi(body, call, known, phi_lat);
@@ -1158,7 +1158,7 @@ fn analyze_known_values(
 #[inline(always)]
 fn record_block_call_phi(body: &Body, call: BlockCall, known: &[KnownVal], phi_lat: &mut [PhiLat]) {
     let bc = body.block_call(call);
-    let dest_params = &body.blocks[bc.block.index()].params;
+    let dest_params = &body.blocks[bc.block].params;
     let args = body.list(bc.args);
     for (&param, &arg) in dest_params.iter().zip(args.iter()) {
         let kv = known[body.resolve(arg).index()];
@@ -1221,17 +1221,17 @@ fn extract_ret_info(
     let entry = body.layout[0];
     let mut found: Option<RetInfo> = None;
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            if matches!(body.insts[inst.index()], InstData::TailCall { .. }) {
+        for &inst in &body.blocks[block].insts {
+            if matches!(body.insts[inst], InstData::TailCall { .. }) {
                 return RetInfo::None;
             }
-            if let InstData::Return { args } = body.insts[inst.index()] {
+            if let InstData::Return { args } = body.insts[inst] {
                 let slice = body.list(args);
                 if slice.len() != 1 {
                     return RetInfo::None;
                 }
                 let rv = body.resolve(slice[0]);
-                let cand = if let ValueDef::Param(b, idx) = body.values[rv.index()].def
+                let cand = if let ValueDef::Param(b, idx) = body.values[rv].def
                     && b == entry
                     && idx < 255
                 {
@@ -1413,8 +1413,8 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
             && let Some(body) = module.funcs[fid].body.as_ref()
         {
             for &b in &body.layout {
-                for &inst in &body.blocks[b.index()].insts {
-                    match body.insts[inst.index()] {
+                for &inst in &body.blocks[b].insts {
+                    match body.insts[inst] {
                         InstData::FuncAddr { func }
                         | InstData::Call {
                             callee: Callee::Direct(func),
@@ -1764,8 +1764,8 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
 
     for &b in &body.layout {
         let bi = b.0;
-        if let Some(&term) = body.blocks[b.index()].insts.last() {
-            match body.insts[term.index()] {
+        if let Some(&term) = body.blocks[b].insts.last() {
+            match body.insts[term] {
                 InstData::Jump { dest } => {
                     let to = body.block_call(dest).block.0;
                     add_edge(bi, to, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
@@ -1779,7 +1779,7 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     let d = body.block_call(jt.default).block.0;
                     add_edge(bi, d, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
                     for &(_, call) in &jt.cases {
@@ -1811,8 +1811,8 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
     while let Some((u, step)) = scratch.dfs_stack.pop() {
         let mut next_succ: Option<u32> = None;
         let next_step = step + 1;
-        if let Some(&term) = body.blocks[u as usize].insts.last() {
-            match body.insts[term.index()] {
+        if let Some(&term) = body.blocks[Block(u)].insts.last() {
+            match body.insts[term] {
                 InstData::Jump { dest } => {
                     if step == 0 {
                         next_succ = Some(body.block_call(dest).block.0);
@@ -1833,7 +1833,7 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     if step == 0 {
                         next_succ = Some(body.block_call(jt.default).block.0);
                     } else if ((step - 1) as usize) < jt.cases.len() {
@@ -1903,11 +1903,11 @@ fn devirtualize_and_fold_body(
 
     while layout_idx < body.layout.len() {
         let block = body.layout[layout_idx];
-        let cold_block = body.blocks[block.index()].cold;
+        let cold_block = body.blocks[block].cold;
         let mut pos = 0usize;
-        while pos < body.blocks[block.index()].insts.len() {
-            let inst = body.blocks[block.index()].insts[pos];
-            match body.insts[inst.index()] {
+        while pos < body.blocks[block].insts.len() {
+            let inst = body.blocks[block].insts[pos];
+            match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Indirect(sig_id),
                     args,
@@ -1921,7 +1921,7 @@ fn devirtualize_and_fold_body(
                         {
                             let tail: Vec<Value> = body.list(args)[1..].to_vec();
                             let new_args = body.make_list(&tail);
-                            body.insts[inst.index()] = InstData::Call {
+                            body.insts[inst] = InstData::Call {
                                 callee: Callee::Direct(target),
                                 args: new_args,
                             };
@@ -1932,8 +1932,8 @@ fn devirtualize_and_fold_body(
                         }
                         if !cold_block
                             && splits < THIN_DEVIRT_SPLITS_MAX
-                            && let ValueDef::Result(sel_inst, 0) = body.values[resolved.index()].def
-                            && let InstData::Select { args: sel_args } = body.insts[sel_inst.index()]
+                            && let ValueDef::Result(sel_inst, 0) = body.values[resolved].def
+                            && let InstData::Select { args: sel_args } = body.insts[sel_inst]
                             && let KnownVal::Func(f1) = scratch.known[body.resolve(sel_args[1]).index()]
                             && let KnownVal::Func(f2) = scratch.known[body.resolve(sel_args[2]).index()]
                             && f1 != f2
@@ -1949,8 +1949,8 @@ fn devirtualize_and_fold_body(
                             let cond = body.resolve(sel_args[0]);
                             let call_args_tail: Vec<Value> = body.list(args)[1..].to_vec();
                             let old_results: Vec<Value> = body.inst_results(inst).to_vec();
-                            let res_tys: Vec<Type> = old_results.iter().map(|v| body.values[v.index()].ty).collect();
-                            let tail_insts: Vec<Inst> = body.blocks[block.index()].insts.split_off(pos + 1);
+                            let res_tys: Vec<Type> = old_results.iter().map(|v| body.values[*v].ty).collect();
+                            let tail_insts: Vec<Inst> = body.blocks[block].insts.split_off(pos + 1);
 
                             let b_then = body.make_block();
                             let b_else = body.make_block();
@@ -1959,7 +1959,7 @@ fn devirtualize_and_fold_body(
                             for (i, &ty) in res_tys.iter().enumerate() {
                                 let p = body.append_block_param(b_cont, ty);
                                 cont_params.push(p);
-                                body.values[old_results[i].index()].def = ValueDef::Alias(p);
+                                body.values[old_results[i]].def = ValueDef::Alias(p);
                             }
 
                             let args1 = body.make_list(&call_args_tail);
@@ -1988,15 +1988,15 @@ fn devirtualize_and_fold_body(
                             let j2 = body.make_block_call(b_cont, &c2_res);
                             body.append_inst(b_else, InstData::Jump { dest: j2 }, &[]);
 
-                            body.blocks[b_cont.index()].insts = tail_insts;
+                            body.blocks[b_cont].insts = tail_insts;
                             let then_bc = body.make_block_call(b_then, &[]);
                             let else_bc = body.make_block_call(b_else, &[]);
-                            body.insts[inst.index()] = InstData::Brif {
+                            body.insts[inst] = InstData::Brif {
                                 cond,
                                 then_dest: then_bc,
                                 else_dest: else_bc,
                             };
-                            body.results[inst.index()] = ValueList { start: 0, len: 0 };
+                            body.results[inst] = ValueList { start: 0, len: 0 };
 
                             body.layout.splice(layout_idx + 1..layout_idx + 1, [b_then, b_else, b_cont]);
                             scratch.known.resize(body.values.len(), KnownVal::Unknown);
@@ -2022,7 +2022,7 @@ fn devirtualize_and_fold_body(
                         {
                             let tail: Vec<Value> = body.list(args)[1..].to_vec();
                             let new_args = body.make_list(&tail);
-                            body.insts[inst.index()] = InstData::Invoke {
+                            body.insts[inst] = InstData::Invoke {
                                 callee: Callee::Direct(target),
                                 args: new_args,
                                 normal,
@@ -2042,7 +2042,7 @@ fn devirtualize_and_fold_body(
                         && body.inst_results(inst).len() == 1
                     {
                         let r = body.inst_results(inst)[0];
-                        let rty = body.values[r.index()].ty;
+                        let rty = body.values[r].ty;
                         let replacement = match summary.ret_info {
                             RetInfo::ConstInt(ty, imm) if ty == rty => Some(InstData::Iconst { ty, imm }),
                             RetInfo::ConstFunc(f) if rty == Type::Ptr => Some(InstData::FuncAddr { func: f }),
@@ -2050,7 +2050,7 @@ fn devirtualize_and_fold_body(
                             _ => None,
                         };
                         if let Some(new_inst) = replacement {
-                            body.insts[inst.index()] = new_inst;
+                            body.insts[inst] = new_inst;
                             changed = true;
                         }
                     }
@@ -2079,8 +2079,8 @@ fn callee_call_counts_and_refs(
             continue;
         };
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                match body.insts[inst] {
                     InstData::Call {
                         callee: Callee::Direct(target),
                         ..
@@ -2256,8 +2256,8 @@ fn can_inline_callee(caller_func: &Function, callee_func: &Function, caller_body
     }
     if is_invoke {
         for &b in &callee_body.layout {
-            for &inst in &callee_body.blocks[b.index()].insts {
-                if matches!(callee_body.insts[inst.index()], InstData::Invoke { .. }) {
+            for &inst in &callee_body.blocks[b].insts {
+                if matches!(callee_body.insts[inst], InstData::Invoke { .. }) {
                     return false;
                 }
             }
@@ -2282,7 +2282,7 @@ fn splice_callee(
     scratch: &mut InlineScratch,
 ) -> bool {
     let entry_block = callee.layout[0];
-    let entry_params = &callee.blocks[entry_block.index()].params;
+    let entry_params = &callee.blocks[entry_block].params;
     if entry_params.len() != scratch.args_vec.len() {
         return false;
     }
@@ -2291,8 +2291,8 @@ fn splice_callee(
     scratch.old_results.extend_from_slice(caller.inst_results(call_inst));
     let mut has_return = false;
     for &b in &callee.layout {
-        for &ci in &callee.blocks[b.index()].insts {
-            match callee.insts[ci.index()] {
+        for &ci in &callee.blocks[b].insts {
+            match callee.insts[ci] {
                 InstData::TailCall { .. } => return false,
                 InstData::Return { args } => {
                     if callee.list(args).len() != scratch.old_results.len() {
@@ -2310,7 +2310,7 @@ fn splice_callee(
 
     scratch.res_tys.clear();
     for &v in &scratch.old_results {
-        scratch.res_tys.push(caller.values[v.index()].ty);
+        scratch.res_tys.push(caller.values[v].ty);
     }
 
     scratch.slot_map.clear();
@@ -2332,13 +2332,13 @@ fn splice_callee(
         scratch.shuffle_map.push(id);
     }
 
-    let caller_cold = caller.blocks[caller_block.index()].cold;
+    let caller_cold = caller.blocks[caller_block].cold;
     scratch.block_map.clear();
     scratch.block_map.resize(callee.blocks.len(), Block(u32::MAX));
     for &b in &callee.layout {
         let nb = caller.make_block();
-        caller.blocks[nb.index()].cold = caller_cold || callee.blocks[b.index()].cold;
-        caller.blocks[nb.index()].catch = callee.blocks[b.index()].catch;
+        caller.blocks[nb].cold = caller_cold || callee.blocks[b].cold;
+        caller.blocks[nb].catch = callee.blocks[b].catch;
         scratch.block_map[b.index()] = nb;
     }
 
@@ -2357,11 +2357,11 @@ fn splice_callee(
             .extend_from_slice(caller.list(caller.block_call(cleanup).args));
         if !scratch.res_tys.is_empty() {
             let rb = caller.make_block();
-            caller.blocks[rb.index()].cold = caller.blocks[caller_block.index()].cold;
+            caller.blocks[rb].cold = caller.blocks[caller_block].cold;
             for i in 0..scratch.res_tys.len() {
                 let ty = scratch.res_tys[i];
                 let p = caller.append_block_param(rb, ty);
-                caller.values[scratch.old_results[i].index()].def = ValueDef::Alias(p);
+                caller.values[scratch.old_results[i]].def = ValueDef::Alias(p);
             }
             scratch.dest_args.clear();
             for &a in &scratch.invoke_normal_args {
@@ -2369,7 +2369,7 @@ fn splice_callee(
             }
             let dest = caller.make_block_call(norm_block, &scratch.dest_args);
             let jump_inst = caller.make_inst(InstData::Jump { dest }, &[]);
-            caller.blocks[rb.index()].insts.push(jump_inst);
+            caller.blocks[rb].insts.push(jump_inst);
             invoke_ret_block = Some(rb);
             rb
         } else {
@@ -2377,13 +2377,13 @@ fn splice_callee(
         }
     } else {
         let nb = caller.make_block();
-        caller.blocks[nb.index()].cold = caller.blocks[caller_block.index()].cold;
-        let tail_insts = caller.blocks[caller_block.index()].insts.split_off(call_pos + 1);
-        caller.blocks[nb.index()].insts = tail_insts;
+        caller.blocks[nb].cold = caller.blocks[caller_block].cold;
+        let tail_insts = caller.blocks[caller_block].insts.split_off(call_pos + 1);
+        caller.blocks[nb].insts = tail_insts;
         for i in 0..scratch.res_tys.len() {
             let ty = scratch.res_tys[i];
             let p = caller.append_block_param(nb, ty);
-            caller.values[scratch.old_results[i].index()].def = ValueDef::Alias(p);
+            caller.values[scratch.old_results[i]].def = ValueDef::Alias(p);
         }
         nb
     };
@@ -2395,8 +2395,8 @@ fn splice_callee(
     }
     for &b in callee.layout.iter().skip(1) {
         let nb = scratch.block_map[b.index()];
-        for &p in &callee.blocks[b.index()].params {
-            let ty = callee.values[p.index()].ty;
+        for &p in &callee.blocks[b].params {
+            let ty = callee.values[p].ty;
             let np = caller.append_block_param(nb, ty);
             scratch.val_map[p.index()] = np;
         }
@@ -2405,13 +2405,13 @@ fn splice_callee(
     scratch.cloned_inst_ids.clear();
     for &b in &callee.layout {
         let nb = scratch.block_map[b.index()];
-        for &ci in &callee.blocks[b.index()].insts {
+        for &ci in &callee.blocks[b].insts {
             let c_res = callee.inst_results(ci);
             let new_inst = Inst::new(caller.insts.len());
             caller.insts.push(InstData::Trap);
             let res_start = caller.pool.len() as u32;
             for (r_idx, &rv) in c_res.iter().enumerate() {
-                let ty = callee.values[rv.index()].ty;
+                let ty = callee.values[rv].ty;
                 let nv = caller.make_value(ty, ValueDef::Result(new_inst, r_idx as u32));
                 caller.pool.push(nv);
                 scratch.val_map[rv.index()] = nv;
@@ -2420,7 +2420,7 @@ fn splice_callee(
                 start: res_start,
                 len: c_res.len() as u32,
             });
-            caller.blocks[nb.index()].insts.push(new_inst);
+            caller.blocks[nb].insts.push(new_inst);
             scratch.cloned_inst_ids.push((nb, ci, new_inst));
         }
     }
@@ -2481,7 +2481,7 @@ fn splice_callee(
             cur_block = nb;
             scratch.new_blocks.push(nb);
         }
-        let orig = callee.insts[ci.index()];
+        let orig = callee.insts[ci];
         let mapped_inst = match orig {
             InstData::Iconst { ty, imm } => InstData::Iconst { ty, imm },
             InstData::Fconst { ty, bits } => InstData::Fconst { ty, bits },
@@ -2559,16 +2559,16 @@ fn splice_callee(
                 let mapped_args = map_list(args, callee, caller, &scratch.val_map);
                 if invoke_targets.is_some() {
                     let b_after = caller.make_block();
-                    caller.blocks[b_after.index()].cold = caller.blocks[cur_block.index()].cold;
+                    caller.blocks[b_after].cold = caller.blocks[cur_block].cold;
                     let after_bc = caller.make_block_call(b_after, &[]);
                     let fresh_cleanup = caller.make_block_call(invoke_cleanup_block, &scratch.invoke_cleanup_args);
-                    let pos_in_cur = caller.blocks[cur_block.index()]
+                    let pos_in_cur = caller.blocks[cur_block]
                         .insts
                         .iter()
                         .position(|&x| x == new_inst)
                         .expect("inst in block");
-                    let tail = caller.blocks[cur_block.index()].insts.split_off(pos_in_cur + 1);
-                    caller.blocks[b_after.index()].insts = tail;
+                    let tail = caller.blocks[cur_block].insts.split_off(pos_in_cur + 1);
+                    caller.blocks[b_after].insts = tail;
                     scratch.new_blocks.push(b_after);
                     cur_block = b_after;
                     InstData::Invoke {
@@ -2672,7 +2672,7 @@ fn splice_callee(
                 let mapped_table = if scratch.table_map[table.index()].0 != u32::MAX {
                     scratch.table_map[table.index()]
                 } else {
-                    let src = &callee.jump_tables[table.index()];
+                    let src = &callee.jump_tables[table];
                     let default = map_bc(
                         src.default,
                         callee,
@@ -2785,13 +2785,13 @@ fn splice_callee(
                 args: map_list(args, callee, caller, &scratch.val_map),
             },
         };
-        caller.insts[new_inst.index()] = mapped_inst;
+        caller.insts[new_inst] = mapped_inst;
     }
 
     let mapped_entry = scratch.block_map[entry_block.index()];
     let jump_to_entry = caller.make_block_call(mapped_entry, &[]);
-    caller.insts[call_inst.index()] = InstData::Jump { dest: jump_to_entry };
-    caller.results[call_inst.index()] = ValueList { start: 0, len: 0 };
+    caller.insts[call_inst] = InstData::Jump { dest: jump_to_entry };
+    caller.results[call_inst] = ValueList { start: 0, len: 0 };
 
     if invoke_targets.is_none() {
         scratch.new_blocks.push(cont_block);
@@ -2822,7 +2822,7 @@ fn inline_into_body(
     scratch: &mut InlineScratch,
 ) -> usize {
     let mut total_inlined = 0usize;
-    let initial_insts: u32 = body.layout.iter().map(|b| body.blocks[b.index()].insts.len() as u32).sum();
+    let initial_insts: u32 = body.layout.iter().map(|b| body.blocks[*b].insts.len() as u32).sum();
     let mut current_insts = initial_insts;
     let growth_limit = initial_insts.saturating_add(THIN_CALLER_GROWTH_MAX).min(THIN_CALLER_TOTAL_MAX);
 
@@ -2830,11 +2830,11 @@ fn inline_into_body(
     let mut layout_idx = 0usize;
     while layout_idx < body.layout.len() {
         let block = body.layout[layout_idx];
-        let cold_block = body.blocks[block.index()].cold;
+        let cold_block = body.blocks[block].cold;
         let mut pos = 0usize;
-        while pos < body.blocks[block.index()].insts.len() {
-            let inst = body.blocks[block.index()].insts[pos];
-            let (callee_id, args_list, invoke_targets) = match body.insts[inst.index()] {
+        while pos < body.blocks[block].insts.len() {
+            let inst = body.blocks[block].insts[pos];
+            let (callee_id, args_list, invoke_targets) = match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(f),
                     args,
@@ -2904,7 +2904,7 @@ fn inline_into_body(
                 continue;
             }
             if callee_func.cold || is_cold_symbol_name(callee_name) {
-                body.blocks[block.index()].cold = true;
+                body.blocks[block].cold = true;
             }
             let callee_body: &Body = if remap_sigs {
                 upstream_cache.get(summary_slot)
@@ -2972,8 +2972,8 @@ fn mark_used_values(body: &Body, used: &mut Vec<bool>) {
     used.clear();
     used.resize(body.values.len(), false);
     for &b in &body.layout {
-        for &inst in &body.blocks[b.index()].insts {
-            let data = body.insts[inst.index()];
+        for &inst in &body.blocks[b].insts {
+            let data = body.insts[inst];
             for_each_inst_val(body, &data, |v| {
                 used[body.resolve(v).index()] = true;
             });
@@ -2992,7 +2992,7 @@ fn mark_used_values(body: &Body, used: &mut Vec<bool>) {
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     for &v in body.list(body.block_call(jt.default).args) {
                         used[body.resolve(v).index()] = true;
                     }
@@ -3031,11 +3031,11 @@ fn collect_specialization_sites(
 ) {
     let mut used_marked = false;
     for &b in &body.layout {
-        if body.blocks[b.index()].cold {
+        if body.blocks[b].cold {
             continue;
         }
-        for &inst in &body.blocks[b.index()].insts {
-            let (callee, args_list) = match body.insts[inst.index()] {
+        for &inst in &body.blocks[b].insts {
+            let (callee, args_list) = match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(f),
                     args,
@@ -3170,7 +3170,7 @@ fn build_specialized_function(
         fixed_by_idx[idx as usize] = Some(arg);
     }
 
-    let old_params = std::mem::take(&mut body.blocks[entry.index()].params);
+    let old_params = std::mem::take(&mut body.blocks[entry].params);
     let mut new_sig_params = Vec::with_capacity(callee_func.sig.params.len());
     let mut new_entry_params = Vec::with_capacity(old_params.len());
     let mut prefix_insts: Vec<Inst> = Vec::with_capacity(key.fixed.len());
@@ -3185,35 +3185,35 @@ fn build_specialized_function(
             let new_inst = Inst::new(body.insts.len());
             body.insts.push(inst_data);
             let res_start = body.pool.len() as u32;
-            let ty = body.values[val.index()].ty;
+            let ty = body.values[val].ty;
             let nv = body.make_value(ty, ValueDef::Result(new_inst, 0));
             body.pool.push(nv);
             body.results.push(ValueList { start: res_start, len: 1 });
-            body.values[val.index()].def = ValueDef::Alias(nv);
+            body.values[val].def = ValueDef::Alias(nv);
             prefix_insts.push(new_inst);
         } else if (key.drop_params & (1u64 << i)) != 0 {
-            body.values[val.index()].def = ValueDef::Unused;
+            body.values[val].def = ValueDef::Unused;
         } else {
             let new_idx = new_entry_params.len() as u32;
-            body.values[val.index()].def = ValueDef::Param(entry, new_idx);
+            body.values[val].def = ValueDef::Param(entry, new_idx);
             new_entry_params.push(val);
             new_sig_params.push(*param);
         }
     }
 
-    body.blocks[entry.index()].params = new_entry_params;
+    body.blocks[entry].params = new_entry_params;
     if !prefix_insts.is_empty() {
-        let old_insts = std::mem::take(&mut body.blocks[entry.index()].insts);
+        let old_insts = std::mem::take(&mut body.blocks[entry].insts);
         prefix_insts.extend(old_insts);
-        body.blocks[entry.index()].insts = prefix_insts;
+        body.blocks[entry].insts = prefix_insts;
     }
 
     let mut new_returns = callee_func.sig.returns.clone();
     if key.drop_return {
         new_returns.clear();
         for &b in &body.layout {
-            for &inst in &body.blocks[b.index()].insts {
-                if let InstData::Return { args } = &mut body.insts[inst.index()] {
+            for &inst in &body.blocks[b].insts {
+                if let InstData::Return { args } = &mut body.insts[inst] {
                     *args = ValueList { start: 0, len: 0 };
                 }
             }
@@ -3242,7 +3242,7 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
     for &(idx, _) in &key.fixed {
         fixed_mask |= 1u64 << idx;
     }
-    let old_args = match body.insts[inst.index()] {
+    let old_args = match body.insts[inst] {
         InstData::Call { args, .. } | InstData::Invoke { args, .. } => args,
         _ => return,
     };
@@ -3254,7 +3254,7 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
         .map(|(_, &v)| v)
         .collect();
     let new_args = body.make_list(&kept);
-    match &mut body.insts[inst.index()] {
+    match &mut body.insts[inst] {
         InstData::Call { callee, args } => {
             *callee = Callee::Direct(spec_fid);
             *args = new_args;
@@ -3267,9 +3267,9 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
     }
     if key.drop_return {
         for &r in body.inst_results(inst).to_vec().iter() {
-            body.values[r.index()].def = ValueDef::Unused;
+            body.values[r].def = ValueDef::Unused;
         }
-        body.results[inst.index()] = ValueList { start: 0, len: 0 };
+        body.results[inst] = ValueList { start: 0, len: 0 };
     }
 }
 
@@ -3292,8 +3292,8 @@ fn optimize_modified_bodies(
         is_target[func.index()] = true;
         if let Some(body) = funcs[func.index()].body.as_ref() {
             for &b in &body.layout {
-                for &inst in &body.blocks[b.index()].insts {
-                    match body.insts[inst.index()] {
+                for &inst in &body.blocks[b].insts {
+                    match body.insts[inst] {
                         InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
                             let d = data.index();
                             if d < need_data.len() && !need_data[d] {
@@ -3496,9 +3496,9 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
 
     let process_one = |pos: usize, body: &mut Body, scratch: &mut InlineScratch| -> (usize, usize, bool, Vec<SpecSite>) {
         let has_call = body.layout.iter().any(|&b| {
-            body.blocks[b.index()].insts.iter().any(|&i| {
+            body.blocks[b].insts.iter().any(|&i| {
                 matches!(
-                    body.insts[i.index()],
+                    body.insts[i],
                     InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
                 )
             })

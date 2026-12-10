@@ -1,7 +1,7 @@
 use crate::alias::{Loc, LoopMemoryBase, Memory, Root, escapes_with_owners_nc, root_of};
 use crate::cfg::Cfg;
 use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
-use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, Type, Value};
+use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, StackSlot, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 
 pub const LOOP_BLOCKS_MAX: usize = 4096;
@@ -55,14 +55,14 @@ fn existing_preheader(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool]) -> Op
     }
     let pred = outside[0];
     let term = body.terminator(pred)?;
-    if matches!(body.insts[term.index()], InstData::Jump { .. }) {
+    if matches!(body.insts[term], InstData::Jump { .. }) {
         return Some(pred);
     }
     None
 }
 
 fn make_preheader(body: &mut Body, lp: &Loop, in_loop: &[bool]) -> bool {
-    if body.blocks[lp.header.index()].catch {
+    if body.blocks[lp.header].catch {
         return false;
     }
     let incoming = incoming_edges(body);
@@ -83,7 +83,7 @@ fn make_preheader(body: &mut Body, lp: &Loop, in_loop: &[bool]) -> bool {
     }
     let dest = body.make_block_call(header, &params);
     let jump = body.make_inst(InstData::Jump { dest }, &[]);
-    body.blocks[fresh.index()].insts.push(jump);
+    body.blocks[fresh].insts.push(jump);
     let at = body.layout.iter().position(|block| *block == header).expect("header placed");
     body.layout.insert(at, fresh);
     true
@@ -188,8 +188,8 @@ fn select_candidates(
         }
     }
     for block in &lp.blocks {
-        let cold = body.blocks[block.index()].cold;
-        for inst in &body.blocks[block.index()].insts {
+        let cold = body.blocks[*block].cold;
+        for inst in &body.blocks[*block].insts {
             let non_cand = !is_cand_inst[inst.index()];
             body.for_each_arg(*inst, |value| {
                 if non_cand {
@@ -226,7 +226,7 @@ fn select_candidates(
     };
     let mut roots: Vec<(u8, usize)> = (0..count)
         .filter(|&idx| is_root[idx])
-        .map(|idx| (hoist_rank(&body.insts[candidates[idx].1.index()]), idx))
+        .map(|idx| (hoist_rank(&body.insts[candidates[idx].1]), idx))
         .collect();
     roots.sort_unstable();
     let mut kept = vec![false; count];
@@ -248,7 +248,7 @@ fn select_candidates(
         if kept[root_idx] {
             continue;
         }
-        let root_data = body.insts[candidates[root_idx].1.index()];
+        let root_data = body.insts[candidates[root_idx].1];
         if is_trivial_materializable(&root_data) {
             continue;
         }
@@ -396,9 +396,9 @@ fn is_rotatable_inst(data: &InstData) -> bool {
 }
 
 fn is_cold_exit(body: &Body, block: Block) -> bool {
-    body.blocks[block.index()].cold
+    body.blocks[block].cold
         || matches!(
-            body.terminator(block).map(|i| body.insts[i.index()]),
+            body.terminator(block).map(|i| body.insts[i]),
             Some(InstData::Trap | InstData::Unreachable)
         )
 }
@@ -415,10 +415,10 @@ fn rotate_one_loop(body: &mut Body) -> bool {
     let incoming = incoming_edges(body);
     for lp in &loops {
         let header = lp.header;
-        if header == body.entry() || body.blocks[header.index()].catch {
+        if header == body.entry() || body.blocks[header].catch {
             continue;
         }
-        let h_insts = &body.blocks[header.index()].insts;
+        let h_insts = &body.blocks[header].insts;
         if h_insts.is_empty() || h_insts.len() > 6 {
             continue;
         }
@@ -429,11 +429,11 @@ fn rotate_one_loop(body: &mut Body) -> bool {
             cond,
             then_dest,
             else_dest,
-        } = body.insts[term.index()]
+        } = body.insts[term]
         else {
             continue;
         };
-        if !prefix.iter().all(|&inst| is_rotatable_inst(&body.insts[inst.index()])) {
+        if !prefix.iter().all(|&inst| is_rotatable_inst(&body.insts[inst])) {
             continue;
         }
         let mut in_loop = vec![false; body.blocks.len()];
@@ -452,8 +452,8 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         };
         if body_block == header
             || body_block == exit_block
-            || body.blocks[body_block.index()].catch
-            || !body.blocks[body_block.index()].params.is_empty()
+            || body.blocks[body_block].catch
+            || !body.blocks[body_block].params.is_empty()
             || cfg.edges_in[body_block.index()] != 1
             || is_cold_exit(body, exit_block)
         {
@@ -480,7 +480,7 @@ fn rotate_one_loop(body: &mut Body) -> bool {
                     bad_edge = true;
                     break;
                 };
-                match body.insts[lterm.index()] {
+                match body.insts[lterm] {
                     InstData::Jump { .. } => {}
                     InstData::Brif {
                         then_dest: lt,
@@ -507,7 +507,7 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         if bad_edge || outside_count == 0 || latch_edges.is_empty() || latch_edges.len() > 4 {
             continue;
         }
-        let header_params: Vec<Value> = body.blocks[header.index()].params.clone();
+        let header_params: Vec<Value> = body.blocks[header].params.clone();
         let prefix_insts: Vec<Inst> = prefix.to_vec();
         let mut header_defs: Vec<Value> = Vec::with_capacity(header_params.len() + prefix_insts.len());
         header_defs.extend_from_slice(&header_params);
@@ -527,7 +527,7 @@ fn rotate_one_loop(body: &mut Body) -> bool {
             }
             let dom_body = cfg.dominates(body_block, b);
             let dom_exit = cfg.dominates(exit_block, b);
-            for &inst in &body.blocks[b.index()].insts {
+            for &inst in &body.blocks[b].insts {
                 body.for_each_arg(inst, |v| {
                     let di = def_idx[v.index()];
                     if di != u32::MAX {
@@ -553,10 +553,10 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         }
         let exit_used_count = used_in_exit.iter().filter(|&&u| u).count();
         let body_used_count = used_in_body.iter().filter(|&&u| u).count();
-        if exit_used_count > 0 && (cfg.edges_in[exit_block.index()] != 1 || body.blocks[exit_block.index()].catch) {
+        if exit_used_count > 0 && (cfg.edges_in[exit_block.index()] != 1 || body.blocks[exit_block].catch) {
             continue;
         }
-        if body_used_count > 16 || body.blocks[exit_block.index()].params.len() + exit_used_count > 16 {
+        if body_used_count > 16 || body.blocks[exit_block].params.len() + exit_used_count > 16 {
             continue;
         }
         let mut body_dom_blocks: Vec<Block> = Vec::new();
@@ -600,17 +600,17 @@ fn rotate_one_loop(body: &mut Body) -> bool {
             exit_repl.set(v, np);
         }
         for &b in &body_dom_blocks {
-            let n = body.blocks[b.index()].insts.len();
+            let n = body.blocks[b].insts.len();
             for i in 0..n {
-                let inst = body.blocks[b.index()].insts[i];
+                let inst = body.blocks[b].insts[i];
                 body_repl.rewrite_inst(body, inst);
             }
         }
         if exit_used_count > 0 {
             for &b in &exit_dom_blocks {
-                let n = body.blocks[b.index()].insts.len();
+                let n = body.blocks[b].insts.len();
                 for i in 0..n {
-                    let inst = body.blocks[b.index()].insts[i];
+                    let inst = body.blocks[b].insts[i];
                     exit_repl.rewrite_inst(body, inst);
                 }
             }
@@ -625,8 +625,8 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         for (from, call) in latch_edges {
             let back_args: Vec<Value> = body.block_call_args(call).to_vec();
             let lterm = body.terminator(from).expect("latch terminator");
-            let dst = if matches!(body.insts[lterm.index()], InstData::Jump { .. }) {
-                body.blocks[from.index()].insts.pop();
+            let dst = if matches!(body.insts[lterm], InstData::Jump { .. }) {
+                body.blocks[from].insts.pop();
                 from
             } else {
                 let tramp = body.make_block();
@@ -640,7 +640,7 @@ fn rotate_one_loop(body: &mut Body) -> bool {
                 vmap[hp.index()] = back_args[i];
             }
             for &inst in &prefix_insts {
-                let mut data = body.insts[inst.index()];
+                let mut data = body.insts[inst];
                 Body::map_direct_args(&mut data, |v| vmap[v.index()]);
                 let rtypes: Vec<Type> = body.inst_results(inst).iter().map(|v| body.value_type(*v)).collect();
                 let old_res: Vec<Value> = body.inst_results(inst).to_vec();
@@ -787,7 +787,7 @@ fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>
     nonnull.clear();
     nonnull.resize(body.values.len(), false);
     if !body.blocks.is_empty() {
-        for (idx, &param) in body.blocks[body.entry().index()].params.iter().enumerate() {
+        for (idx, &param) in body.blocks[body.entry()].params.iter().enumerate() {
             if noalias.get(idx).copied().flatten().is_some_and(|b| b > 0) {
                 nonnull[param.index()] = true;
             }
@@ -806,7 +806,7 @@ fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>
                 cond,
                 then_dest,
                 else_dest,
-            } = body.insts[term.index()]
+            } = body.insts[term]
         {
             let tb = body.block_call(then_dest).block;
             let eb = body.block_call(else_dest).block;
@@ -839,8 +839,8 @@ fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>
                 }
             }
         }
-        for &inst in &body.blocks[parent.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[parent].insts {
+            match body.insts[inst] {
                 InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. } => {
                     for &r in body.inst_results(inst) {
                         nonnull[r.index()] = true;
@@ -889,8 +889,8 @@ fn collect_dom_derefs(
             break;
         }
         let mut block_barrier = false;
-        for &inst in body.blocks[parent.index()].insts.iter().rev() {
-            match body.insts[inst.index()] {
+        for &inst in body.blocks[parent].insts.iter().rev() {
+            match body.insts[inst] {
                 InstData::Call { .. }
                 | InstData::TailCall { .. }
                 | InstData::Invoke { .. }
@@ -957,9 +957,9 @@ fn loop_writes(module: &Module, body: &Body, lp: &Loop, memory: &Memory, readonl
         unknown: false,
     };
     for block in &lp.blocks {
-        let cold = body.blocks[block.index()].cold;
-        for inst in &body.blocks[block.index()].insts {
-            let data = body.insts[inst.index()];
+        let cold = body.blocks[*block].cold;
+        for inst in &body.blocks[*block].insts {
+            let data = body.insts[*inst];
             match data {
                 InstData::Store { flags, offset, args } if !flags.volatile => {
                     let (root, base) = root_of(body, args[1], i64::from(offset));
@@ -1027,7 +1027,7 @@ impl Hoist<'_> {
             }
         }
         let mut dereferenceable = match root {
-            Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
+            Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[StackSlot(slot)].size),
             Root::Data(data) if readonly_data => {
                 let resolved = self.module.resolve_data_alias(nanorust_ir::DataId(data));
                 let data_len = match &self.module.datas[resolved.index()].init {
@@ -1159,10 +1159,10 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
         defined_in.clear();
         defined_in.resize(body.values.len(), u32::MAX);
         for block in &body.layout {
-            for param in &body.blocks[block.index()].params {
+            for param in &body.blocks[*block].params {
                 defined_in[param.index()] = block.0;
             }
-            for inst in &body.blocks[block.index()].insts {
+            for inst in &body.blocks[*block].insts {
                 for result in body.inst_results(*inst) {
                     defined_in[result.index()] = block.0;
                 }
@@ -1203,8 +1203,8 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             let mut header_prefix_ok = true;
             let mut last_header_trap: Option<usize> = None;
             for block in ordered_blocks.iter() {
-                for inst in &body.blocks[block.index()].insts {
-                    let data = body.insts[inst.index()];
+                for inst in &body.blocks[*block].insts {
+                    let data = body.insts[*inst];
                     let pure_ok = hoistable(body, &data);
                     let (load_ok, needs_header_order) = if pure_ok {
                         (false, false)
@@ -1314,9 +1314,9 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                 }
             }
             for block in touched {
-                body.blocks[block.index()].insts.retain(|candidate| !moved_flag[candidate.index()]);
+                body.blocks[block].insts.retain(|candidate| !moved_flag[candidate.index()]);
             }
-            let insts = &mut body.blocks[pre.index()].insts;
+            let insts = &mut body.blocks[pre].insts;
             let term = insts.pop().expect("preheader has a terminator");
             insts.extend(moved);
             insts.push(term);
@@ -1373,8 +1373,8 @@ fn promote(
     let mut memops: Vec<(Loc, Option<Loc>)> = Vec::new();
     let mut has_calls = false;
     for block in &lp.blocks {
-        for inst in &body.blocks[block.index()].insts {
-            let (addr, offset, ty, flags, store) = match body.insts[inst.index()] {
+        for inst in &body.blocks[*block].insts {
+            let (addr, offset, ty, flags, store) = match body.insts[*inst] {
                 InstData::Load { ty, flags, offset, addr } => (addr, offset, ty, flags, false),
                 InstData::Store { flags, offset, args } => (args[1], offset, body.value_type(args[0]), flags, true),
                 InstData::Memcpy { args } | InstData::Memmove { args } => {
@@ -1450,7 +1450,7 @@ fn promote(
         let mut aliased = false;
         match candidate.loc.root {
             Root::Slot(slot) => {
-                let size = i64::from(body.slots[slot as usize].size);
+                let size = i64::from(body.slots[StackSlot(slot)].size);
                 if candidate.loc.offset < 0 || candidate.loc.offset + i64::from(candidate.ty.bytes()) > size {
                     continue;
                 }
@@ -1533,10 +1533,10 @@ fn promote(
                         && ((candidate.loc.offset - dloc.offset) as u64).is_multiple_of(u64::from(candidate.flags.align().max(1)))
                 });
             let header_deref = deref_before
-                || body.blocks[lp.header.index()]
+                || body.blocks[lp.header]
                     .insts
                     .iter()
-                    .take_while(|&&inst| !can_trap(body, &body.insts[inst.index()]) || group.iter().any(|a| a.inst == inst))
+                    .take_while(|&&inst| !can_trap(body, &body.insts[inst]) || group.iter().any(|a| a.inst == inst))
                     .any(|&inst| group.iter().any(|a| a.inst == inst));
             if !header_deref {
                 continue;
@@ -1551,12 +1551,12 @@ fn promote(
         }
         if needs_dirty {
             let mut uncond_header_store = false;
-            for &inst in &body.blocks[lp.header.index()].insts {
+            for &inst in &body.blocks[lp.header].insts {
                 if group.iter().any(|a| a.store && a.inst == inst) {
                     uncond_header_store = true;
                     break;
                 }
-                if can_trap(body, &body.insts[inst.index()]) {
+                if can_trap(body, &body.insts[inst]) {
                     break;
                 }
             }
@@ -1573,7 +1573,7 @@ fn promote(
         let inner = MemFlags::aligned(ty.bytes());
         let shadow = body.make_slot(ty.bytes(), ty.bytes());
         let dirty_slot = needs_dirty.then(|| body.make_slot(1, 1));
-        let term = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
+        let term = body.blocks[pre].insts.pop().expect("preheader terminator");
         let shadow_addr = body.append_inst(pre, InstData::StackAddr { slot: shadow, offset: 0 }, &[Type::Ptr]);
         let shadow_addr = body.inst_results(shadow_addr)[0];
         let first = body.append_inst(
@@ -1612,9 +1612,9 @@ fn promote(
             );
             addr
         });
-        body.blocks[pre.index()].insts.push(term);
+        body.blocks[pre].insts.push(term);
         for access in &group {
-            body.insts[access.inst.index()] = match body.insts[access.inst.index()] {
+            body.insts[access.inst] = match body.insts[access.inst] {
                 InstData::Load { ty, .. } => InstData::Load {
                     ty,
                     flags: inner,
@@ -1632,14 +1632,14 @@ fn promote(
         if let Some(d_addr) = dirty_addr {
             let one_flags = MemFlags::aligned(1);
             for &block in &lp.blocks {
-                if !body.blocks[block.index()]
+                if !body.blocks[block]
                     .insts
                     .iter()
                     .any(|i| group.iter().any(|a| a.store && a.inst == *i))
                 {
                     continue;
                 }
-                let old = std::mem::take(&mut body.blocks[block.index()].insts);
+                let old = std::mem::take(&mut body.blocks[block].insts);
                 let mut next = Vec::with_capacity(old.len() + 4);
                 for inst in old {
                     next.push(inst);
@@ -1658,14 +1658,14 @@ fn promote(
                         next.push(st);
                     }
                 }
-                body.blocks[block.index()].insts = next;
+                body.blocks[block].insts = next;
             }
         }
         let mut exits: Vec<nanorust_ir::BlockCall> = Vec::new();
         for block in &lp.blocks {
             let Some(term) = body.terminator(*block) else { continue };
             crate::cfg::for_each_successor(body, term, |call| {
-                if !in_loop[body.block_calls[call.index()].block.index()] {
+                if !in_loop[body.block_calls[call].block.index()] {
                     exits.push(call);
                 }
             });
@@ -1675,12 +1675,12 @@ fn promote(
             let target = data.block;
             let args = body.list(data.args).to_vec();
             let exit = body.make_block();
-            body.blocks[exit.index()].cold = body.blocks[target.index()].cold;
+            body.blocks[exit].cold = body.blocks[target].cold;
             let types: Vec<Type> = body.block_params(target).iter().map(|param| body.value_type(*param)).collect();
             let params: Vec<Value> = types.iter().map(|ty| body.append_block_param(exit, *ty)).collect();
             if let Some(d_addr) = dirty_addr {
                 let wb = body.make_block();
-                body.blocks[wb.index()].cold = body.blocks[target.index()].cold;
+                body.blocks[wb].cold = body.blocks[target].cold;
                 let flag = body.append_inst(
                     exit,
                     InstData::Load {
@@ -1777,7 +1777,7 @@ fn forward_loop_loads(
     dom_nonnull: &[bool],
     dom_derefs: &[(Loc, u32)],
 ) -> bool {
-    if body.blocks[lp.header.index()].catch || cfg.edges_in[lp.header.index()] != 2 {
+    if body.blocks[lp.header].catch || cfg.edges_in[lp.header.index()] != 2 {
         return false;
     }
     let preds = cfg.preds(lp.header);
@@ -1795,25 +1795,25 @@ fn forward_loop_loads(
         return false;
     }
     let pre_term = match body.terminator(pre) {
-        Some(t) if matches!(body.insts[t.index()], InstData::Jump { .. }) => t,
+        Some(t) if matches!(body.insts[t], InstData::Jump { .. }) => t,
         _ => return false,
     };
     let Some(latch_term) = body.terminator(latch) else {
         return false;
     };
-    if matches!(body.insts[latch_term.index()], InstData::Invoke { .. }) {
+    if matches!(body.insts[latch_term], InstData::Invoke { .. }) {
         return false;
     }
     let mut pre_call = None;
     crate::cfg::for_each_successor(body, pre_term, |call| {
-        if body.block_calls[call.index()].block == lp.header {
+        if body.block_calls[call].block == lp.header {
             pre_call = Some(call);
         }
     });
     let mut latch_call = None;
     let mut latch_count = 0;
     crate::cfg::for_each_successor(body, latch_term, |call| {
-        if body.block_calls[call.index()].block == lp.header {
+        if body.block_calls[call].block == lp.header {
             latch_call = Some(call);
             latch_count += 1;
         }
@@ -1827,8 +1827,8 @@ fn forward_loop_loads(
     let mut stores: Vec<(Block, Inst, Loc, Type, Value)> = Vec::new();
     let mut has_calls = false;
     for &block in &lp.blocks {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match body.insts[inst] {
                 InstData::Store { flags, offset, args } => {
                     if flags.volatile {
                         return false;
@@ -1848,7 +1848,7 @@ fn forward_loop_loads(
                     ));
                 }
                 InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
-                    if !is_readonly_call(module, readonly, body.insts[inst.index()]) {
+                    if !is_readonly_call(module, readonly, body.insts[inst]) {
                         has_calls = true;
                     }
                 }
@@ -1872,10 +1872,10 @@ fn forward_loop_loads(
         let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
         block_of == u32::MAX || !in_loop[block_of as usize]
     };
-    let header_insts = body.blocks[lp.header.index()].insts.clone();
+    let header_insts = body.blocks[lp.header].insts.clone();
     let header_has_mem_write = header_insts.iter().any(|i| {
         matches!(
-            body.insts[i.index()],
+            body.insts[*i],
             InstData::Store { .. } | InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
         )
     });
@@ -1883,7 +1883,7 @@ fn forward_loop_loads(
     scan_blocks.push(lp.header);
     if !header_has_mem_write {
         for &b in &lp.blocks {
-            if b != lp.header && !body.blocks[b.index()].cold && cfg.edges_in[b.index()] == 1 && cfg.preds(b)[0] == lp.header {
+            if b != lp.header && !body.blocks[b].cold && cfg.edges_in[b.index()] == 1 && cfg.preds(b)[0] == lp.header {
                 scan_blocks.push(b);
             }
         }
@@ -1895,18 +1895,18 @@ fn forward_loop_loads(
         let block_insts = if scan_block == lp.header {
             header_insts.clone()
         } else {
-            body.blocks[scan_block.index()].insts.clone()
+            body.blocks[scan_block].insts.clone()
         };
         let mut saw_trap = scan_block != lp.header;
         for (load_pos, &inst) in block_insts.iter().enumerate() {
-            let data = body.insts[inst.index()];
+            let data = body.insts[inst];
             if let InstData::Load { ty, flags, offset, addr } = data
                 && !flags.volatile
                 && invariant(addr)
             {
                 let (root, base) = root_of(body, addr, i64::from(offset));
                 let mut dereferenceable = match root {
-                    Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
+                    Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[StackSlot(slot)].size),
                     Root::Value(v) => {
                         dom_nonnull.get(v.index()).copied().unwrap_or(false)
                             && memory.noalias_param_bytes(v, noalias).is_some_and(|bytes| {
@@ -1976,10 +1976,10 @@ fn forward_loop_loads(
                 } else if scan_block != lp.header && sblock == lp.header {
                     continue;
                 }
-                let term = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
+                let term = body.blocks[pre].insts.pop().expect("preheader terminator");
                 let init = body.append_inst(pre, InstData::Load { ty, flags, offset, addr }, &[ty]);
                 let init_val = body.inst_results(init)[0];
-                body.blocks[pre.index()].insts.push(term);
+                body.blocks[pre].insts.push(term);
                 let phi = body.append_block_param(lp.header, ty);
                 let mut pre_args = body.block_call_args(pre_call).to_vec();
                 pre_args.push(init_val);
@@ -2007,7 +2007,7 @@ fn forward_loop_loads(
         return false;
     }
     for &scan_block in &scan_blocks {
-        body.blocks[scan_block.index()]
+        body.blocks[scan_block]
             .insts
             .retain(|i| !removed.iter().any(|&(b, ri)| b == scan_block && ri == *i));
     }
@@ -2020,7 +2020,7 @@ fn forward_loop_loads(
 }
 
 fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block) -> bool {
-    if body.blocks[lp.header.index()].catch || cfg.edges_in[lp.header.index()] != 2 || body.blocks[lp.header.index()].params.len() >= 12 {
+    if body.blocks[lp.header].catch || cfg.edges_in[lp.header.index()] != 2 || body.blocks[lp.header].params.len() >= 12 {
         return false;
     }
     let preds = cfg.preds(lp.header);
@@ -2040,25 +2040,25 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], 
     let Some(pre_term) = body.terminator(pre) else {
         return false;
     };
-    if !matches!(body.insts[pre_term.index()], InstData::Jump { .. }) {
+    if !matches!(body.insts[pre_term], InstData::Jump { .. }) {
         return false;
     }
     let Some(latch_term) = body.terminator(latch) else {
         return false;
     };
-    if matches!(body.insts[latch_term.index()], InstData::Invoke { .. }) {
+    if matches!(body.insts[latch_term], InstData::Invoke { .. }) {
         return false;
     }
     let mut pre_call = None;
     crate::cfg::for_each_successor(body, pre_term, |call| {
-        if body.block_calls[call.index()].block == lp.header {
+        if body.block_calls[call].block == lp.header {
             pre_call = Some(call);
         }
     });
     let mut latch_call = None;
     let mut latch_count = 0u32;
     crate::cfg::for_each_successor(body, latch_term, |call| {
-        if body.block_calls[call.index()].block == lp.header {
+        if body.block_calls[call].block == lp.header {
             latch_call = Some(call);
             latch_count += 1;
         }
@@ -2069,7 +2069,7 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], 
     if latch_count != 1 {
         return false;
     }
-    let header_params = body.blocks[lp.header.index()].params.clone();
+    let header_params = body.blocks[lp.header].params.clone();
     let mut pre_args = body.block_call_args(pre_call).to_vec();
     let mut latch_args = body.block_call_args(latch_call).to_vec();
     if header_params.len() != pre_args.len() || header_params.len() != latch_args.len() {
@@ -2124,14 +2124,14 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], 
     let mut targets: Vec<(usize, u128)> = Vec::new();
     let mut matched_insts: Vec<(Block, Inst, usize)> = Vec::new();
     for &block in &lp.blocks {
-        if body.blocks[block.index()].cold {
+        if body.blocks[block].cold {
             continue;
         }
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             let InstData::Binary {
                 op: nanorust_ir::BinaryOp::Imul,
                 args,
-            } = body.insts[inst.index()]
+            } = body.insts[inst]
             else {
                 continue;
             };
@@ -2177,7 +2177,7 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], 
         let biv = &ivs[iv_idx];
         let ty = biv.ty;
         let mask = ty.mask();
-        let pre_t = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
+        let pre_t = body.blocks[pre].insts.pop().expect("preheader terminator");
         let sr_init = if let Some(c) = iconst_of(body, biv.init) {
             let ic = body.append_inst(
                 pre,
@@ -2201,13 +2201,13 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], 
             );
             body.inst_results(mul)[0]
         };
-        body.blocks[pre.index()].insts.push(pre_t);
+        body.blocks[pre].insts.push(pre_t);
         let sr = body.append_block_param(lp.header, ty);
         let delta = biv.step.wrapping_mul(stride) & mask;
         let sr_next = if delta == 0 {
             sr
         } else {
-            let latch_t = body.blocks[latch.index()].insts.pop().expect("latch terminator");
+            let latch_t = body.blocks[latch].insts.pop().expect("latch terminator");
             let dc = body.append_inst(latch, InstData::Iconst { ty, imm: delta }, &[ty]);
             let dval = body.inst_results(dc)[0];
             let add = body.append_inst(
@@ -2218,7 +2218,7 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], 
                 },
                 &[ty],
             );
-            body.blocks[latch.index()].insts.push(latch_t);
+            body.blocks[latch].insts.push(latch_t);
             body.inst_results(add)[0]
         };
         pre_args.push(sr_init);
@@ -2236,7 +2236,7 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], 
         let _ = block;
     }
     for &block in &lp.blocks {
-        body.blocks[block.index()].insts.retain(|i| !removed.contains(i));
+        body.blocks[block].insts.retain(|i| !removed.contains(i));
     }
     repl.apply(body);
     true

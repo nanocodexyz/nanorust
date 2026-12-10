@@ -69,8 +69,8 @@ fn collect_address_taken(module: &Module) -> Vec<bool> {
     for function in &module.funcs {
         let Some(body) = &function.body else { continue };
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                if let InstData::FuncAddr { func } = body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                if let InstData::FuncAddr { func } = body.insts[inst] {
                     taken[func.index()] = true;
                 }
             }
@@ -97,7 +97,7 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
             param_states.push(Vec::new());
             continue;
         }
-        let params = &body.blocks[body.entry().index()].params;
+        let params = &body.blocks[body.entry()].params;
         if params.is_empty() || params.len() != function.sig.params.len() {
             param_states.push(Vec::new());
             continue;
@@ -108,8 +108,8 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
     for function in &module.funcs {
         let Some(body) = &function.body else { continue };
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                let (callee, args_list) = match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                let (callee, args_list) = match body.insts[inst] {
                     InstData::Call { callee, args } | InstData::TailCall { callee, args } | InstData::Invoke { callee, args, .. } => {
                         (callee, args)
                     }
@@ -147,7 +147,7 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
         }
         let Some(body) = &mut function.body else { continue };
         let entry = body.entry();
-        let params = body.blocks[entry.index()].params.clone();
+        let params = body.blocks[entry].params.clone();
         let mut repl = crate::util::Repl::new(body);
         let mut prepend: Vec<nanorust_ir::Inst> = Vec::new();
         for (&param, &state) in params.iter().zip(states) {
@@ -166,7 +166,7 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
         }
         let mut used_any = false;
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
+            for &inst in &body.blocks[block].insts {
                 body.for_each_arg(inst, |v| {
                     if repl.get(v) != v {
                         used_any = true;
@@ -178,9 +178,9 @@ fn propagate_args(module: &mut Module, address_taken: &[bool], dirty: &mut [bool
             continue;
         }
         repl.apply(body);
-        let old = std::mem::take(&mut body.blocks[entry.index()].insts);
+        let old = std::mem::take(&mut body.blocks[entry].insts);
         prepend.extend(old);
-        body.blocks[entry.index()].insts = prepend;
+        body.blocks[entry].insts = prepend;
         dirty[idx] = true;
         any = true;
     }
@@ -205,7 +205,7 @@ fn propagate_returns(module: &mut Module, dirty: &mut [bool]) -> bool {
         let mut has_ret = false;
         for &block in &body.layout {
             let Some(term) = body.terminator(block) else { continue };
-            match body.insts[term.index()] {
+            match body.insts[term] {
                 InstData::Return { args } => {
                     has_ret = true;
                     let vals = body.list(args);
@@ -252,9 +252,9 @@ fn propagate_returns(module: &mut Module, dirty: &mut [bool]) -> bool {
         }
         let mut pending: Vec<(nanorust_ir::Block, usize, Value, ConstVal, Type)> = Vec::new();
         for &block in &body.layout {
-            let insts = &body.blocks[block.index()].insts;
+            let insts = &body.blocks[block].insts;
             for (pos, &inst) in insts.iter().enumerate() {
-                let (callee, is_invoke, normal_block) = match body.insts[inst.index()] {
+                let (callee, is_invoke, normal_block) = match body.insts[inst] {
                     InstData::Call { callee, .. } => (callee, false, block),
                     InstData::Invoke { callee, normal, .. } => (callee, true, body.block_call(normal).block),
                     _ => continue,
@@ -295,7 +295,7 @@ fn propagate_returns(module: &mut Module, dirty: &mut [bool]) -> bool {
         }
         let mut used_any = false;
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
+            for &inst in &body.blocks[block].insts {
                 body.for_each_arg(inst, |v| {
                     if repl.get(v) != v {
                         used_any = true;
@@ -309,7 +309,7 @@ fn propagate_returns(module: &mut Module, dirty: &mut [bool]) -> bool {
         repl.apply(body);
         inserts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         for (block, pos, cinst) in inserts {
-            let insts = &mut body.blocks[block.index()].insts;
+            let insts = &mut body.blocks[block].insts;
             let at = pos.min(insts.len());
             insts.insert(at, cinst);
         }

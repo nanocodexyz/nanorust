@@ -895,26 +895,26 @@ impl Parser<'_> {
                 if self.is_punct('(') {
                     self.at += 1;
                     while !self.is_punct(')') {
-                        if !state.body.blocks[block.index()].params.is_empty() {
+                        if !state.body.blocks[block].params.is_empty() {
                             self.punct(',')?;
                         }
                         let index = self.entity("v")?;
                         self.punct(':')?;
                         let ty = self.parse_type()?;
                         let value = Value(index);
-                        let position = state.body.blocks[block.index()].params.len() as u32;
+                        let position = state.body.blocks[block].params.len() as u32;
                         self.define_value(&mut state, value, ty, ValueDef::Param(block, position))?;
-                        state.body.blocks[block.index()].params.push(value);
+                        state.body.blocks[block].params.push(value);
                     }
                     self.punct(')')?;
                 }
                 if self.is_keyword("cold") {
                     self.at += 1;
-                    state.body.blocks[block.index()].cold = true;
+                    state.body.blocks[block].cold = true;
                 }
                 if self.is_keyword("catch") {
                     self.at += 1;
-                    state.body.blocks[block.index()].catch = true;
+                    state.body.blocks[block].catch = true;
                 }
                 self.punct(':')?;
                 current = Some(block);
@@ -927,7 +927,7 @@ impl Parser<'_> {
                 });
             };
             let inst = self.parse_inst(&mut state, module)?;
-            state.body.blocks[block.index()].insts.push(inst);
+            state.body.blocks[block].insts.push(inst);
         }
         for (value, line) in &state.used_values {
             if !state.defined_values[value.index()] {
@@ -954,7 +954,7 @@ impl Parser<'_> {
             return self.error(ParseReason::Redefined { name: value.to_string() });
         }
         state.defined_values[value.index()] = true;
-        state.body.values[value.index()] = ValueData { ty, def };
+        state.body.values[value] = ValueData { ty, def };
         Ok(())
     }
 

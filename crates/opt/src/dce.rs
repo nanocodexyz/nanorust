@@ -73,7 +73,7 @@ impl DceScratch {
             let Some(term) = body.terminator(block) else {
                 continue;
             };
-            let cleanup_call = match body.insts[term.index()] {
+            let cleanup_call = match body.insts[term] {
                 InstData::Invoke { cleanup, .. } => Some(cleanup),
                 _ => None,
             };
@@ -120,8 +120,8 @@ pub fn run(body: &mut Body) -> bool {
             }
         };
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                let data = body.insts[inst.index()];
+            for &inst in &body.blocks[block].insts {
+                let data = body.insts[inst];
                 if !data.has_side_effects() {
                     continue;
                 }
@@ -148,13 +148,13 @@ pub fn run(body: &mut Body) -> bool {
             let s = sc.in_start[block.index()] as usize;
             let e = sc.in_start[block.index() + 1] as usize;
             if sc.in_edges[s..e].iter().any(|edge| edge.cleanup)
-                && let Some(&param) = body.blocks[block.index()].params.first()
+                && let Some(&param) = body.blocks[block].params.first()
             {
                 mark(param, &mut sc.live_value, &mut sc.work);
             }
         }
         while let Some(value) = sc.work.pop() {
-            match body.values[value.index()].def {
+            match body.values[value].def {
                 ValueDef::Result(inst, _) => {
                     if sc.live_inst[inst.index()] == stamp {
                         continue;
@@ -179,13 +179,13 @@ pub fn run(body: &mut Body) -> bool {
         sc.layout.extend_from_slice(&body.layout);
         for i in 0..sc.layout.len() {
             let block = sc.layout[i];
-            let inst_len = body.blocks[block.index()].insts.len();
+            let inst_len = body.blocks[block].insts.len();
             for index in 0..inst_len {
-                let inst = body.blocks[block.index()].insts[index];
-                let InstData::Overflow { op, args } = body.insts[inst.index()] else {
+                let inst = body.blocks[block].insts[index];
+                let InstData::Overflow { op, args } = body.insts[inst] else {
                     continue;
                 };
-                let results = body.results[inst.index()];
+                let results = body.results[inst];
                 if sc.live_inst[inst.index()] != stamp
                     || results.len() != 2
                     || sc.live_value[body.pool[results.range()][1].index()] == stamp
@@ -198,29 +198,29 @@ pub fn run(body: &mut Body) -> bool {
                     OverflowOp::Umul | OverflowOp::Smul => BinaryOp::Imul,
                 };
                 let flag = body.pool[results.range()][1];
-                body.values[flag.index()].def = ValueDef::Unused;
-                body.results[inst.index()] = ValueList {
+                body.values[flag].def = ValueDef::Unused;
+                body.results[inst] = ValueList {
                     start: results.start,
                     len: 1,
                 };
-                body.insts[inst.index()] = InstData::Binary { op, args };
+                body.insts[inst] = InstData::Binary { op, args };
                 changed = true;
             }
-            let before = body.blocks[block.index()].insts.len();
-            body.blocks[block.index()].insts.retain(|inst| sc.live_inst[inst.index()] == stamp);
-            changed |= body.blocks[block.index()].insts.len() != before;
+            let before = body.blocks[block].insts.len();
+            body.blocks[block].insts.retain(|inst| sc.live_inst[inst.index()] == stamp);
+            changed |= body.blocks[block].insts.len() != before;
         }
         let entry = body.entry();
         for i in 0..sc.layout.len() {
             let block = sc.layout[i];
-            if block == entry || body.blocks[block.index()].params.is_empty() {
+            if block == entry || body.blocks[block].params.is_empty() {
                 continue;
             }
             let s = sc.in_start[block.index()] as usize;
             let e = sc.in_start[block.index() + 1] as usize;
             let is_cleanup = sc.in_edges[s..e].iter().any(|edge| edge.cleanup);
             sc.keep.clear();
-            for &param in &body.blocks[block.index()].params {
+            for &param in &body.blocks[block].params {
                 sc.keep.push(sc.live_value[param.index()] == stamp);
             }
             if is_cleanup {
@@ -244,7 +244,7 @@ pub fn run(body: &mut Body) -> bool {
                     }
                 }
                 let list = body.make_list(&sc.kept);
-                body.block_calls[edge.call.index()].args = list;
+                body.block_calls[edge.call].args = list;
             }
             remove_params(body, block, &sc.keep);
         }

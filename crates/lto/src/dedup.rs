@@ -662,8 +662,8 @@ fn dedup_funcs(
 
 pub(crate) fn rewrite_body_symbols(body: &mut Body, func_alias: &[FuncId], data_alias: &[DataId]) {
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match &mut body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match &mut body.insts[inst] {
                 InstData::FuncAddr { func } => *func = peek_func(func_alias, *func),
                 InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = peek_data(data_alias, *data),
                 InstData::Call {
