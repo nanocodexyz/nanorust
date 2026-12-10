@@ -685,7 +685,43 @@ pub enum Outcome {
     Failed(i32),
 }
 
-fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, String)]) -> Option<i32> {
+fn infer_target_dir(units: &Units) -> Option<PathBuf> {
+    if let Some(found) = units.units.iter().find_map(|unit| {
+        unit.outputs.first().and_then(|output| {
+            Path::new(output)
+                .ancestors()
+                .find(|directory| directory.join("CACHEDIR.TAG").is_file())
+                .map(Path::to_path_buf)
+        })
+    }) {
+        return Some(found);
+    }
+    if let Some((_, dir)) = units
+        .driver_env
+        .iter()
+        .find(|(name, value)| name == "CARGO_TARGET_DIR" && !value.is_empty())
+    {
+        let path = PathBuf::from(dir);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    units.units.iter().find_map(|unit| {
+        unit.outputs.first().and_then(|output| {
+            Path::new(output).ancestors().find_map(|directory| {
+                let is_profile =
+                    directory.join(".cargo-lock").is_file() || directory.join("incremental").is_dir() || directory.join("deps").is_dir();
+                if is_profile {
+                    directory.parent().map(Path::to_path_buf)
+                } else {
+                    None
+                }
+            })
+        })
+    })
+}
+
+fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, String)], target: Option<&Path>) -> Option<i32> {
     let mut cold_tried = false;
     if unit.argv.len() >= 2
         && let Ok(invocation) = nanorust::invocation::parse(&unit.argv[1..])
@@ -725,6 +761,26 @@ fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, Strin
     for (name, value) in driver_env.iter().chain(unit.env.iter()) {
         if !DROPPED.contains(&name.as_str()) {
             command.env(name, value);
+        }
+    }
+    let has_export_env = driver_env
+        .iter()
+        .chain(unit.env.iter())
+        .any(|(name, value)| name == "NANORUST_EXPORT" && !value.is_empty());
+    if !has_export_env
+        && crate::fastpath::enabled()
+        && let Some(target_dir) = target
+    {
+        let export_dir = target_dir.join(crate::fastpath::EXPORT_DIRECTORY);
+        if fs::create_dir_all(&export_dir).is_ok() {
+            command.env("NANORUST_EXPORT", &export_dir);
+            let has_extern = driver_env
+                .iter()
+                .chain(unit.env.iter())
+                .any(|(name, value)| name == "NANORUST_EXPORT_EXTERN" && !value.is_empty());
+            if !has_extern {
+                command.env("NANORUST_EXPORT_EXTERN", "missing");
+            }
         }
     }
     command
@@ -927,14 +983,7 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
     if dirty.iter().any(|index| units.units[*index].build_script()) {
         return Outcome::Cargo("a build script changed".to_string());
     }
-    let target = units.units.iter().find_map(|unit| {
-        unit.outputs.first().and_then(|output| {
-            Path::new(output)
-                .ancestors()
-                .find(|directory| directory.join("CACHEDIR.TAG").is_file())
-                .map(Path::to_path_buf)
-        })
-    });
+    let target = infer_target_dir(&units);
     let live_sidecar = plan.path.with_extension("live");
     if !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents)
         && let Some(target_dir) = target.as_deref()
@@ -1021,8 +1070,8 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     .iter()
                     .map(|index| {
                         let unit = &units.units[*index];
-                        let (wrapper, log, driver_env) = (&wrapper, &log, &units.driver_env);
-                        scope.spawn(move || run_unit(unit, wrapper, log, driver_env))
+                        let (wrapper, log, driver_env, target_ref) = (&wrapper, &log, &units.driver_env, target.as_deref());
+                        scope.spawn(move || run_unit(unit, wrapper, log, driver_env, target_ref))
                     })
                     .collect();
                 handles
