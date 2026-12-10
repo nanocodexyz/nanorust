@@ -1,0 +1,55 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir" --check-prefix=IR
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%t.nir" "%t.a64.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.a64.o" | %FileCheck "%s" --check-prefix=A64
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%t.nir" "%t.x86.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.x86.o" | %FileCheck "%s" --check-prefix=X86
+
+; IR-LABEL: func f0 "v128_slot_split_copy"
+; IR-NOT: extract_lane
+; IR-NOT: insert_lane
+; IR: [[X:v[0-9]+]] = vxor.i64x2 v0, v1
+; IR-NEXT: [[Y:v[0-9]+]] = vand.i64x2 [[X]], v1
+; IR-NEXT: return [[Y]]
+; A64-LABEL: <v128_slot_split_copy>:
+; A64-NEXT: eor v[[X:[0-9]+]].16b, v0.16b, v1.16b
+; A64-NEXT: and v0.16b, v[[X]].16b, v1.16b
+; A64-NEXT: ret
+; X86-LABEL: <v128_slot_split_copy>:
+; X86-NEXT: pxor %xmm1, %xmm0
+; X86-NEXT: pand %xmm1, %xmm0
+; X86-NEXT: retq
+func f0 "v128_slot_split_copy" export default c (v128, v128) -> (v128) {
+    ss0 = slot 16 align 16
+    ss1 = slot 16 align 16
+block0(v0: v128, v1: v128):
+    v2 = vxor.i64x2 v0, v1
+    v3 = stack_addr ss0 + 0
+    v4 = stack_addr ss1 + 0
+    store v2, [v3 + 0] align 16
+    v5 = load.i64 [v3 + 0] align 8
+    v6 = load.i64 [v3 + 8] align 8
+    store v5, [v4 + 0] align 8
+    store v6, [v4 + 8] align 8
+    v7 = load.v128 [v4 + 0] align 16
+    v8 = vand.i64x2 v7, v1
+    return v8
+}
+
+; IR-LABEL: func f1 "v128_lane_reinsert"
+; IR-NEXT: block0(v0: v128, v1: i64):
+; IR-NEXT: return v0
+; A64-LABEL: <v128_lane_reinsert>:
+; A64-NEXT: ret
+; X86-LABEL: <v128_lane_reinsert>:
+; X86-NEXT: retq
+func f1 "v128_lane_reinsert" export default c (v128, i64) -> (v128) {
+block0(v0: v128, v1: i64):
+    v2 = extract_lane.i32x4 v0, 2
+    v3 = insert_lane.i32x4 v0, v2, 2
+    v4 = extract_lane.i64x2 v3, 0
+    v5 = extract_lane.i64x2 v3, 1
+    v6 = splat.i64x2 v4
+    v7 = insert_lane.i64x2 v6, v5, 1
+    return v7
+}

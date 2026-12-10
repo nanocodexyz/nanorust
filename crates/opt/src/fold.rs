@@ -978,11 +978,34 @@ impl Folder<'_> {
                 }
                 Action::Keep
             }
+            InstData::InsertLane { lanes, lane, args }
+                if def_data(body, args[1]) == Some(InstData::ExtractLane { lanes, lane, arg: args[0] }) =>
+            {
+                self.replace(body, inst, args[0])
+            }
             InstData::InsertLane {
                 lanes: Lanes::I64x2,
                 lane: 1,
                 args,
             } => {
+                if let Some(InstData::Splat {
+                    lanes: Lanes::I64x2,
+                    arg: lo,
+                }) = def_data(body, args[0])
+                    && let Some(InstData::ExtractLane {
+                        lanes: Lanes::I64x2,
+                        lane: 0,
+                        arg: whole,
+                    }) = def_data(body, lo)
+                    && def_data(body, args[1])
+                        == Some(InstData::ExtractLane {
+                            lanes: Lanes::I64x2,
+                            lane: 1,
+                            arg: whole,
+                        })
+                {
+                    return self.replace(body, inst, whole);
+                }
                 if let Some(InstData::Splat {
                     lanes: Lanes::I64x2,
                     arg: lo,
