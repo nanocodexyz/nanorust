@@ -378,6 +378,7 @@ pub struct Allocator {
 
     save_slot_ends: Vec<(RegClass, u32, u32)>,
     edge_pending: Vec<Move>,
+    edge_remat: Vec<u8>,
     loop_weight: Vec<u64>,
     weight: Vec<u64>,
     edge_out: Vec<Move>,
@@ -548,6 +549,7 @@ impl Default for Allocator {
 
             save_slot_ends: Vec::new(),
             edge_pending: Vec::new(),
+            edge_remat: Vec::new(),
             loop_weight: Vec::new(),
             weight: Vec::new(),
             edge_out: Vec::new(),
@@ -6311,7 +6313,55 @@ impl Allocator {
         true
     }
 
+    fn mark_edge_remats<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) -> bool {
+        let vreg_count = func.vreg_classes.len();
+        reset(&mut self.edge_remat, vreg_count, 0);
+        let mut any = false;
+        for block_index in 0..func.blocks.len() {
+            let edges = func.block_edges(block_index as u32);
+            for edge in edges {
+                let params = func.block_params(edge.block);
+                for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
+                    let a = arg.index();
+                    if self.edge_remat[a] == 2 {
+                        continue;
+                    }
+                    let param_home = self.homes[param.index()];
+                    let eligible = edges.len() == 1
+                        && self.remat_def[a] != INST_NONE
+                        && matches!(self.homes[a], Home::Reg(_))
+                        && (param_home == Home::Unassigned || self.location(param.0) != self.location(arg.0));
+                    if !eligible {
+                        self.edge_remat[a] = 2;
+                    } else if param_home != Home::Unassigned {
+                        self.edge_remat[a] = 1;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        for operand in &self.operands {
+            if let Reg::Virtual(vreg) = operand.reg
+                && operand.kind != OperandKind::Def
+            {
+                self.edge_remat[vreg.index()] = 2;
+            }
+        }
+        let mut kept = false;
+        for vreg in 0..vreg_count {
+            if self.edge_remat[vreg] == 1 {
+                out.remat_defs.push(self.remat_def[vreg]);
+                kept = true;
+            }
+        }
+        kept
+    }
+
     fn edge_moves<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
+        let edge_remats = self.mark_edge_remats(func, out);
         for (block_index, block) in func.blocks.iter().enumerate() {
             let edges = func.block_edges(block_index as u32);
             if edges.len() != 1 {
@@ -6333,7 +6383,11 @@ impl Allocator {
                     if self.homes[param.index()] == Home::Unassigned {
                         continue;
                     }
-                    let from = self.location(arg.0);
+                    let from = if edge_remats && self.edge_remat[arg.index()] == 1 {
+                        Location::Slot(REMAT_SLOT_BASE | self.remat_def[arg.index()])
+                    } else {
+                        self.location(arg.0)
+                    };
                     let to = self.location(param.0);
                     if from != to {
                         self.edge_pending.push(Move { from, to });

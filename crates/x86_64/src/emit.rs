@@ -3227,6 +3227,7 @@ fn emit_insts(
                 fused_copy_next = true;
             }
         }
+        let eff_inst = if fused_copy_next { inst + 1 } else { inst };
         if !emitter.stencil
             && emitter.frame.has_uncovered_disp32
             && !emitter.frame.frame_pointer
@@ -4081,7 +4082,7 @@ fn emit_insts(
                         bv.wrapping_add(i64::from(disp))
                     };
                     let w = if is32 { Width::W32 } else { Width::W64 };
-                    if res == 0 && live.flags_dead_after(inst, &code.func.insts, allocation, PReg::new(RegClass::Int, 0)) {
+                    if res == 0 && live.flags_dead_after(eff_inst, &code.func.insts, allocation, PReg::new(RegClass::Int, 0)) {
                         if !mirrors.zeroed.contains(dst_p) {
                             emitter.put(Inst::AluRR {
                                 op: AluOp::Xor,
@@ -4393,7 +4394,7 @@ fn emit_insts(
             MInst::Setcc { dst: Reg::Physical(d), .. }
                 if !keeps_defs
                     && !inst_edits.iter().any(|edit| edit.after)
-                    && live.gpr_dead_after(inst, &code.func.insts, allocation, edit_cursor, d) => {}
+                    && live.gpr_dead_after(eff_inst, &code.func.insts, allocation, edit_cursor, d) => {}
             MInst::Extend {
                 signed,
                 from,
@@ -4412,7 +4413,7 @@ fn emit_insts(
                     (_, Width::W64) => v,
                 };
                 let norm = if to == Width::W64 { res } else { i64::from(res as u32) };
-                if norm == 0 && live.flags_dead_after(inst, &code.func.insts, allocation, PReg::new(RegClass::Int, 0)) {
+                if norm == 0 && live.flags_dead_after(eff_inst, &code.func.insts, allocation, PReg::new(RegClass::Int, 0)) {
                     if !mirrors.zeroed.contains(dst_p) {
                         emitter.put(Inst::AluRR {
                             op: AluOp::Xor,
@@ -5306,7 +5307,8 @@ fn emit_insts(
         } else {
             &[]
         };
-        emitter.flags_live = !live.flags_dead_after(inst, &code.func.insts, allocation, PReg::new(RegClass::Int, 0));
+        let eff_inst = if fused_copy_next { inst + 1 } else { inst };
+        emitter.flags_live = !live.flags_dead_after(eff_inst, &code.func.insts, allocation, PReg::new(RegClass::Int, 0));
         for edit in inst_edits.iter().filter(|edit| edit.after) {
             if next_is_simple
                 && let (Location::Reg(from_reg), Location::Slot(slot)) = (edit.from, edit.to)

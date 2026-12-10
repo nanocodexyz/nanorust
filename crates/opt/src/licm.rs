@@ -1257,7 +1257,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                         &memory,
                         lp,
                         in_loop,
-                        pre,
+                        Some(pre),
                         defined_in,
                         noalias,
                         hoist.dom_nonnull,
@@ -1276,6 +1276,25 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
                     ) || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
+                {
+                    for block in &lp.blocks {
+                        in_loop[block.index()] = false;
+                    }
+                    return (true, true);
+                }
+                if existing_preheader(body, &cfg, lp, in_loop).is_none()
+                    && promote(
+                        body,
+                        &memory,
+                        lp,
+                        in_loop,
+                        None,
+                        defined_in,
+                        noalias,
+                        hoist.dom_nonnull,
+                        hoist.dom_derefs,
+                    )
+                    && make_preheader(body, lp, in_loop)
                 {
                     for block in &lp.blocks {
                         in_loop[block.index()] = false;
@@ -1363,7 +1382,7 @@ fn promote(
     memory: &Memory,
     lp: &Loop,
     in_loop: &[bool],
-    pre: Block,
+    pre: Option<Block>,
     defined_in: &[u32],
     noalias: &[Option<u32>],
     dom_nonnull: &[bool],
@@ -1455,6 +1474,9 @@ fn promote(
                     continue;
                 }
                 if has_calls && memory.escaped[slot as usize] {
+                    continue;
+                }
+                if !memory.escaped[slot as usize] && candidate.loc.offset == 0 && size == i64::from(candidate.ty.bytes()) {
                     continue;
                 }
                 let mut cur = slot_head[slot as usize];
@@ -1564,6 +1586,9 @@ fn promote(
                 needs_dirty = false;
             }
         }
+        let Some(pre) = pre else {
+            return true;
+        };
         let align_log2 = group.iter().map(|access| access.flags.align_log2).min().expect("non-empty group");
         let outer = MemFlags {
             align_log2,

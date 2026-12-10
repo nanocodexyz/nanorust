@@ -3,7 +3,7 @@ use crate::wrapper::{UNIT_FIELD, UNIT_RECORD};
 use nanorust::journal::{self, Stamp, View};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -721,7 +721,34 @@ fn infer_target_dir(units: &Units) -> Option<PathBuf> {
     })
 }
 
-fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, String)], target: Option<&Path>) -> Option<i32> {
+fn metadata_artifact(unit: &Unit, line: &[u8]) -> bool {
+    let marker = br#""emit":"metadata""#;
+    if line.first() != Some(&b'{') || !line.windows(marker.len()).any(|window| window == marker) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let Ok(message) = nanorust::json::parse(text.trim_end()) else {
+        return false;
+    };
+    let Some(artifact) = message.get("artifact").and_then(nanorust::json::Value::text) else {
+        return false;
+    };
+    let resolved = resolve(artifact, &unit.cwd);
+    unit.outputs
+        .iter()
+        .any(|output| output.ends_with(".rmeta") && resolve(output, &unit.cwd) == resolved)
+}
+
+fn run_unit(
+    unit: &Unit,
+    wrapper: &str,
+    log: &Path,
+    driver_env: &[(String, String)],
+    target: Option<&Path>,
+    on_metadata: &dyn Fn(),
+) -> Option<i32> {
     let mut cold_tried = false;
     if unit.argv.len() >= 2
         && let Ok(invocation) = nanorust::invocation::parse(&unit.argv[1..])
@@ -798,15 +825,36 @@ fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, Strin
     if cold_tried {
         command.env("NANORUST_COLD_FRONT", "0").env("NANORUST_TRACE_RUSTC", "0");
     }
-    match command.output() {
-        Ok(output) => {
-            render_stderr(&output.stderr);
-            if output.status.success() {
-                None
-            } else {
-                Some(output.status.code().unwrap_or(101))
-            }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("nanorust: cannot run {wrapper}: {error}");
+            return Some(1);
         }
+    };
+    let mut stderr = Vec::new();
+    if let Some(pipe) = child.stderr.take() {
+        let mut reader = std::io::BufReader::new(pipe);
+        let mut line = Vec::new();
+        let mut announced = false;
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if !announced && metadata_artifact(unit, &line) {
+                announced = true;
+                on_metadata();
+            }
+            stderr.extend_from_slice(&line);
+        }
+    }
+    let status = child.wait();
+    render_stderr(&stderr);
+    match status {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(status.code().unwrap_or(101)),
         Err(error) => {
             eprintln!("nanorust: cannot run {wrapper}: {error}");
             Some(1)
@@ -1068,80 +1116,149 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
         .clamp(1, JOBS_MAX);
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
     let skip_dependents_canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
+    let mut gates: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+    for &index in &dirty {
+        let externs = units.units[index].externs();
+        let metadata_only = externs.iter().all(|path| path.ends_with(".rmeta"));
+        let gate: Vec<(usize, bool)> = if metadata_only {
+            deps[index]
+                .iter()
+                .copied()
+                .filter(|dep| dirty.contains(dep))
+                .collect::<BTreeSet<usize>>()
+                .into_iter()
+                .map(|dep| (dep, false))
+                .collect()
+        } else {
+            let mut closure: BTreeSet<usize> = BTreeSet::new();
+            let mut stack: Vec<usize> = deps[index].clone();
+            while let Some(node) = stack.pop() {
+                if closure.insert(node) {
+                    stack.extend(deps[node].iter().copied());
+                }
+            }
+            closure
+                .into_iter()
+                .filter(|dep| dirty.contains(dep))
+                .map(|dep| (dep, true))
+                .collect()
+        };
+        gates.insert(index, gate);
+    }
     let mut done: BTreeSet<usize> = BTreeSet::new();
     let mut rebuilt: BTreeSet<usize> = BTreeSet::new();
     let mut rmeta_propagates_change: BTreeSet<usize> = BTreeSet::new();
-    while done.len() < dirty.len() {
-        let ready: Vec<usize> = dirty
-            .iter()
-            .copied()
-            .filter(|index| !done.contains(index) && deps[*index].iter().all(|dep| !dirty.contains(dep) || done.contains(dep)))
-            .collect();
-        if ready.is_empty() {
-            return Outcome::Cargo("unit graph has a cycle".to_string());
-        }
-        let mut to_run: Vec<usize> = Vec::with_capacity(ready.len());
-        for index in ready {
-            let upstream_rmeta_unchanged = deps[index]
-                .iter()
-                .all(|dep| !dirty.contains(dep) || !rmeta_propagates_change.contains(dep));
-            if !skip_dependents_canary
-                && !root_dirty.contains(&index)
-                && !sidecar_added.contains(&index)
-                && upstream_rmeta_unchanged
-                && unit_is_rlib_only(&units.units[index])
-            {
-                if debug {
-                    eprintln!("nanorust: debug: direct skipped unit {} (unchanged upstream rmeta)", index);
-                }
-                done.insert(index);
-            } else {
-                to_run.push(index);
-            }
-        }
-        for wave in to_run.chunks(jobs) {
-            let before_rmetas: Vec<Option<nanorust::sha256::Digest>> = wave
-                .iter()
-                .map(|&index| {
+    let mut metadata_ready: BTreeSet<usize> = BTreeSet::new();
+    let mut started: BTreeSet<usize> = BTreeSet::new();
+    type Before = (Option<nanorust::sha256::Digest>, Option<nanorust::sha256::Digest>);
+    let mut before: BTreeMap<usize, Before> = BTreeMap::new();
+    let mut failure: Option<i32> = None;
+    let scheduled: Result<(), String> = std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel::<(usize, Option<Option<i32>>)>();
+        let mut running = 0usize;
+        loop {
+            let mut progressed = failure.is_none();
+            while progressed {
+                progressed = false;
+                for &index in &dirty {
+                    if started.contains(&index) || done.contains(&index) {
+                        continue;
+                    }
+                    let direct: Vec<usize> = deps[index].iter().copied().filter(|dep| dirty.contains(dep)).collect();
+                    let all_done = direct.iter().all(|dep| done.contains(dep));
+                    let any_propagates = direct.iter().any(|dep| rmeta_propagates_change.contains(dep));
+                    if all_done
+                        && !any_propagates
+                        && !skip_dependents_canary
+                        && !root_dirty.contains(&index)
+                        && !sidecar_added.contains(&index)
+                        && unit_is_rlib_only(&units.units[index])
+                    {
+                        if debug {
+                            eprintln!("nanorust: debug: direct skipped unit {} (unchanged upstream rmeta)", index);
+                        }
+                        done.insert(index);
+                        progressed = true;
+                        continue;
+                    }
+                    if running >= jobs || (!all_done && !any_propagates) {
+                        continue;
+                    }
+                    let ready = gates[&index]
+                        .iter()
+                        .all(|(dep, full)| done.contains(dep) || (!*full && metadata_ready.contains(dep)));
+                    if !ready {
+                        continue;
+                    }
+                    let unit = &units.units[index];
                     let can_cutoff = !skip_dependents_canary
+                        && !any_propagates
                         && !sidecar_added.contains(&index)
                         && !dependents[index].is_empty()
-                        && deps[index]
-                            .iter()
-                            .all(|dep| !dirty.contains(dep) || !rmeta_propagates_change.contains(dep))
-                        && unit_is_rlib_only(&units.units[index]);
-                    if can_cutoff { unit_rmeta_digest(&units.units[index]) } else { None }
-                })
-                .collect();
-            let failures: Vec<i32> = std::thread::scope(|scope| {
-                let handles: Vec<_> = wave
-                    .iter()
-                    .map(|index| {
-                        let unit = &units.units[*index];
-                        let (wrapper, log, driver_env, target_ref) = (&wrapper, &log, &units.driver_env, target.as_deref());
-                        scope.spawn(move || run_unit(unit, wrapper, log, driver_env, target_ref))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().unwrap_or(Some(101)))
-                    .collect()
-            });
-            if let Some(code) = failures.first() {
-                let _ = fs::remove_file(&log);
-                return Outcome::Failed(*code);
+                        && unit_is_rlib_only(unit);
+                    let digests = if can_cutoff {
+                        (unit_rmeta_digest(unit), rmeta_file_digest(unit))
+                    } else {
+                        (None, None)
+                    };
+                    before.insert(index, digests);
+                    started.insert(index);
+                    running += 1;
+                    let (wrapper, log, driver_env, target_ref) = (&wrapper, &log, &units.driver_env, target.as_deref());
+                    let finished = sender.clone();
+                    let announce = sender.clone();
+                    scope.spawn(move || {
+                        let result = run_unit(unit, wrapper, log, driver_env, target_ref, &|| {
+                            let _ = announce.send((index, None));
+                        });
+                        let _ = finished.send((index, Some(result)));
+                    });
+                }
             }
-            for (&index, before) in wave.iter().zip(before_rmetas.iter()) {
-                done.insert(index);
-                rebuilt.insert(index);
-                let unchanged = before.is_some() && *before == unit_rmeta_digest(&units.units[index]);
-                if !unchanged {
-                    rmeta_propagates_change.insert(index);
-                } else if debug {
-                    eprintln!("nanorust: debug: direct unit {} rmeta unchanged", index);
+            if running == 0 {
+                if failure.is_some() || done.len() >= dirty.len() {
+                    return Ok(());
+                }
+                return Err("unit graph has a cycle".to_string());
+            }
+            let Ok((index, event)) = receiver.recv() else {
+                return Err("direct scheduler lost its workers".to_string());
+            };
+            let unit = &units.units[index];
+            let (full_before, file_before) = before.get(&index).copied().unwrap_or((None, None));
+            match event {
+                None => {
+                    metadata_ready.insert(index);
+                    let changed = full_before.is_none() || (file_before.is_some() && file_before != rmeta_file_digest(unit));
+                    if changed {
+                        rmeta_propagates_change.insert(index);
+                    }
+                }
+                Some(Some(code)) => {
+                    running -= 1;
+                    failure.get_or_insert(code);
+                }
+                Some(None) => {
+                    running -= 1;
+                    done.insert(index);
+                    rebuilt.insert(index);
+                    let unchanged = full_before.is_some() && full_before == unit_rmeta_digest(unit);
+                    if !unchanged {
+                        rmeta_propagates_change.insert(index);
+                    } else if debug {
+                        eprintln!("nanorust: debug: direct unit {} rmeta unchanged", index);
+                    }
                 }
             }
         }
+    });
+    if let Err(reason) = scheduled {
+        let _ = fs::remove_file(&log);
+        return Outcome::Cargo(reason);
+    }
+    if let Some(code) = failure {
+        let _ = fs::remove_file(&log);
+        return Outcome::Failed(code);
     }
     let summary = crate::driver::summarize(&log);
     let _ = fs::remove_file(&log);
@@ -1404,6 +1521,26 @@ fn read_ar_rmeta_member(rlib_bytes: &[u8]) -> Option<&[u8]> {
         pos = data_end + (size & 1);
     }
     None
+}
+
+fn rmeta_file_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {
+    let mut rmeta_paths: Vec<&str> = unit
+        .outputs
+        .iter()
+        .map(String::as_str)
+        .filter(|out| out.ends_with(".rmeta"))
+        .collect();
+    rmeta_paths.sort_unstable();
+    if rmeta_paths.is_empty() {
+        return None;
+    }
+    let mut hasher = nanorust::sha256::Sha256::new();
+    for path in rmeta_paths {
+        let bytes = fs::read(path).ok()?;
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Some(hasher.finish())
 }
 
 fn unit_rmeta_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {

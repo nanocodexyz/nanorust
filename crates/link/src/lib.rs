@@ -257,7 +257,7 @@ pub fn link(
         options.icf = args::Icf::Safe;
     }
     par::set_threads(options.threads);
-    if output.wants_incremental() && !options.strip_all && !options.strip_debug && options.optimize == 0 && options.icf == args::Icf::None {
+    if output.wants_incremental() && !options.strip_all && options.optimize == 0 && options.icf == args::Icf::None {
         match patch::try_patch(arguments, &options, files, output, mark) {
             Ok(outcome) => {
                 mark("patch");

@@ -8253,6 +8253,7 @@ fn try_patch_archive_inplace(
     uplifts: &[PathBuf],
     old_cgu_globals: Option<&HashSet<Vec<u8>>>,
     clone_tmp: Option<&Path>,
+    crate_name_hint: Option<&str>,
 ) -> Option<Result<InPlaceArchiveOutcome, String>> {
     use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
     let meta = fs::metadata(archive_path).ok()?;
@@ -8285,133 +8286,197 @@ fn try_patch_archive_inplace(
     let src_file = fs::File::open(archive_path).ok()?;
     let mapped = MappedArchive::open(&src_file).ok()?;
     let rlib_bytes = mapped.as_slice();
-    if rlib_bytes.len() < 8
-        || &rlib_bytes[..8]
-            != b"!<arch>
-"
-    {
+    if rlib_bytes.len() < 8 || &rlib_bytes[..8] != b"!<arch>\n" {
         return None;
     }
-    let mut symtab_info: Option<(usize, usize, bool)> = None;
-    let mut max_delta_id = 0u32;
-    let mut member_spans: HashMap<u64, (usize, usize)> = HashMap::new();
-    let mut pos = 8usize;
-    while pos + 60 <= rlib_bytes.len() {
-        let hdr = &rlib_bytes[pos..pos + 60];
-        if hdr[58] != b'`' || hdr[59] != b'\n' {
-            return None;
-        }
-        let size_str = std::str::from_utf8(&hdr[48..58]).ok()?.trim();
-        let size = size_str.parse::<usize>().ok()?;
-        let data_start = pos + 60;
-        let data_end = data_start.checked_add(size)?;
-        if data_end > rlib_bytes.len() {
-            return None;
-        }
-        let trimmed = std::str::from_utf8(&hdr[0..16]).unwrap_or("").trim_end();
-        if trimmed == "/" {
-            symtab_info = Some((data_start, size, false));
-        } else if trimmed == "/SYM64/" {
-            symtab_info = Some((data_start, size, true));
-        } else if trimmed == "__.SYMDEF" || trimmed == "__.SYMDEF SORTED" {
-            return None;
-        } else if !(trimmed.len() == 2 && trimmed.bytes().all(|b| b == b'/')) {
-            let clean = trimmed.trim_end_matches('/');
-            if let Some(id_str) = clean.strip_prefix("nr_d").and_then(|s| s.strip_suffix(".o"))
-                && let Ok(id) = id_str.parse::<u32>()
-            {
-                max_delta_id = max_delta_id.max(id + 1);
-            }
-            member_spans.insert(pos as u64, (data_start, size));
-        }
-        pos = data_end + (size & 1);
+    let first = rlib_bytes.get(8..68)?;
+    if first[58] != b'`' || first[59] != b'\n' {
+        return None;
     }
-    let (symtab_off, symtab_len, is_sym64) = symtab_info?;
+    let is_sym64 = match std::str::from_utf8(&first[0..16]).ok()?.trim_end() {
+        "/" => false,
+        "/SYM64/" => true,
+        _ => return None,
+    };
+    let symtab_len = std::str::from_utf8(&first[48..58]).ok()?.trim().parse::<usize>().ok()?;
+    let symtab_off = 68usize;
     let word = if is_sym64 { 8usize } else { 4usize };
-    let symtab_slice = &rlib_bytes[symtab_off..symtab_off + symtab_len];
-    let entries = parse_gnu_ar_symtab(symtab_slice, is_sym64)?;
-    let mut found_syms: HashSet<&[u8]> = HashSet::with_capacity(delta_syms_vec.len());
-    let mut sym_slot_offsets: Vec<usize> = Vec::with_capacity(delta_syms_vec.len());
-    let mut target_offsets: BTreeSet<u64> = BTreeSet::new();
-    for (idx, &(name, mem_off)) in entries.iter().enumerate() {
-        if delta_sym_refs.contains(name) {
-            found_syms.insert(name);
-            sym_slot_offsets.push(symtab_off + word + idx * word);
-            target_offsets.insert(mem_off);
-        }
-    }
-    if target_offsets.is_empty() {
+    let symtab_slice = rlib_bytes.get(symtab_off..symtab_off.checked_add(symtab_len)?)?;
+    let (walk, scan) = std::thread::scope(|scope| {
+        let walker = scope.spawn(|| walk_gnu_archive(rlib_bytes));
+        let scan = scan_gnu_ar_symtab(symtab_slice, is_sym64, &delta_sym_refs);
+        (walker.join().ok().flatten(), scan)
+    });
+    let walk = walk?;
+    let scan = scan?;
+    if walk.symtab != Some((symtab_off, symtab_len, is_sym64)) {
         return None;
     }
+    let ArchiveWalk {
+        long_names,
+        max_delta_id,
+        member_spans,
+        member_order,
+        ..
+    } = walk;
+    let mut found_syms: HashSet<&[u8]> = HashSet::with_capacity(delta_sym_refs.len());
+    let mut sym_slot_indices: Vec<usize> = Vec::with_capacity(scan.hits.len());
+    let mut target_offsets: BTreeSet<u64> = BTreeSet::new();
+    for &(idx, name, mem_off) in &scan.hits {
+        found_syms.insert(name);
+        sym_slot_indices.push(idx);
+        target_offsets.insert(mem_off);
+    }
+    sym_slot_indices.sort_unstable();
+    let mut merge_members: Vec<u64> = Vec::new();
     if found_syms.len() != delta_sym_refs.len() {
-        let old_globals = old_cgu_globals?;
-        if target_offsets.len() != 1 {
-            return None;
-        }
-        let target_off = *target_offsets.iter().next()?;
-        for &(name, mem_off) in &entries {
-            if mem_off == target_off && old_globals.contains(name) && !found_syms.contains(name) {
+        if let Some(old_globals) = old_cgu_globals {
+            if target_offsets.len() != 1 {
                 return None;
             }
-        }
-        for sym in &delta_sym_refs {
-            if !found_syms.contains(sym) && !is_rust_mangled_symbol(sym) {
-                return None;
+            let entries = parse_gnu_ar_symtab(symtab_slice, is_sym64)?;
+            let target_off = *target_offsets.iter().next()?;
+            for &(name, mem_off) in &entries {
+                if mem_off == target_off && old_globals.contains(name) && !found_syms.contains(name) {
+                    return None;
+                }
+            }
+            for sym in &delta_sym_refs {
+                if !found_syms.contains(sym) && !is_rust_mangled_symbol(sym) {
+                    return None;
+                }
+            }
+            for &(name, mem_off) in &entries {
+                if mem_off == target_off {
+                    demote_syms.insert(name.to_vec());
+                }
+            }
+            for g in old_globals {
+                demote_syms.insert(g.clone());
+            }
+        } else {
+            let crate_prefix = crate_name_hint?;
+            let missing: HashSet<&[u8]> = delta_sym_refs.iter().copied().filter(|name| !found_syms.contains(name)).collect();
+            for &(mem_off, raw_name) in &member_order {
+                let resolved = resolve_ar_member_name(raw_name, long_names)?;
+                let is_hint_obj = resolved.ends_with(b".o")
+                    && (resolved.starts_with(b"nr_d")
+                        || (resolved.starts_with(crate_prefix.as_bytes()) && resolved.get(crate_prefix.len()) == Some(&b'.')));
+                if !is_hint_obj {
+                    continue;
+                }
+                let &(data_start, size) = member_spans.get(&mem_off)?;
+                let data = &rlib_bytes[data_start..data_start + size];
+                if elf64_strtab_mentions_any(data, &missing) && elf64_contains_any_defined(data, &missing) {
+                    merge_members.push(mem_off);
+                }
             }
         }
-        for &(name, mem_off) in &entries {
-            if mem_off == target_off {
-                demote_syms.insert(name.to_vec());
+    }
+    let mut merge_slots: Vec<Vec<usize>> = vec![Vec::new(); merge_members.len()];
+    if !merge_members.is_empty() {
+        for idx in 0..scan.count {
+            let at = word + idx * word;
+            let mem_off = if is_sym64 {
+                u64::from_be_bytes(symtab_slice[at..at + 8].try_into().ok()?)
+            } else {
+                u64::from(u32::from_be_bytes(symtab_slice[at..at + 4].try_into().ok()?))
+            };
+            if let Some(which) = merge_members.iter().position(|&m| m == mem_off)
+                && sym_slot_indices.binary_search(&idx).is_err()
+            {
+                merge_slots[which].push(idx);
             }
         }
-        for g in old_globals {
-            demote_syms.insert(g.clone());
+        let mut kept = 0usize;
+        for which in 0..merge_members.len() {
+            if !merge_slots[which].is_empty() {
+                merge_members.swap(kept, which);
+                merge_slots.swap(kept, which);
+                kept += 1;
+            }
         }
+        merge_members.truncate(kept);
+        merge_slots.truncate(kept);
+    }
+    if target_offsets.is_empty() && merge_members.is_empty() {
+        return None;
     }
     let old_len = rlib_bytes.len();
-    let pad_before = old_len & 1;
-    let append_off = old_len + pad_before;
-    if !is_sym64 && append_off > u32::MAX as usize {
-        return None;
-    }
-    let mut symtab_writes: Vec<(u64, Vec<u8>)> = Vec::with_capacity(target_offsets.len());
+    let mut member_writes: Vec<(u64, Vec<u8>)> = Vec::with_capacity(target_offsets.len() + merge_members.len());
+    let mut push_diff = |data_start: usize, original: &[u8], owned: &[u8]| {
+        let first = original.iter().zip(owned).position(|(a, b)| a != b);
+        let last = original.iter().zip(owned).rposition(|(a, b)| a != b);
+        if let (Some(first), Some(last)) = (first, last) {
+            member_writes.push(((data_start + first) as u64, owned[first..=last].to_vec()));
+        }
+    };
     let mut replaced_count = 0usize;
-    for mem_off in target_offsets {
+    for &mem_off in &target_offsets {
+        if merge_members.contains(&mem_off) {
+            continue;
+        }
         let &(data_start, size) = member_spans.get(&mem_off)?;
-        let mut owned = rlib_bytes[data_start..data_start + size].to_vec();
+        let original = &rlib_bytes[data_start..data_start + size];
+        let mut owned = original.to_vec();
         let (demoted, _) = match demote_elf64_symbols(&mut owned, &demote_syms) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         if demoted > 0 {
-            let info = parse_elf64_sym_info(&owned)?;
-            symtab_writes.push((
-                (data_start + info.symtab_off) as u64,
-                owned[info.symtab_off..info.symtab_off + info.symtab_size].to_vec(),
-            ));
+            push_diff(data_start, original, &owned);
             replaced_count += demoted;
         }
+    }
+    let mut merged_objects: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(merge_members.len());
+    for &mem_off in &merge_members {
+        let &(data_start, size) = member_spans.get(&mem_off)?;
+        let original = &rlib_bytes[data_start..data_start + size];
+        let merged = merge_delta_into_member(original, delta_obj, &found_syms)?;
+        let globals: HashSet<Vec<u8>> = collect_elf64_defined_globals(original)?.into_iter().collect();
+        let mut owned = original.to_vec();
+        match demote_elf64_symbols(&mut owned, &globals) {
+            Ok((_, true)) => {}
+            Ok((_, false)) => return None,
+            Err(e) => return Some(Err(e)),
+        }
+        push_diff(data_start, original, &owned);
+        let raw_name = member_order.iter().find(|(off, _)| *off == mem_off)?.1;
+        merged_objects.push((raw_name, merged));
+        replaced_count += 1;
     }
     if replaced_count == 0 {
         return None;
     }
+    let mut tail: Vec<u8> = Vec::new();
+    if old_len & 1 == 1 {
+        tail.push(b'\n');
+    }
+    let append_member = |tail: &mut Vec<u8>, raw_name: &[u8], data: &[u8]| -> Option<usize> {
+        let at = old_len + tail.len();
+        let mut name_field = [b' '; 16];
+        name_field[..raw_name.len().min(16)].copy_from_slice(&raw_name[..raw_name.len().min(16)]);
+        tail.extend_from_slice(&format_ar_header(&name_field, data.len()));
+        tail.extend_from_slice(data);
+        if data.len() & 1 == 1 {
+            tail.push(b'\n');
+        }
+        if !is_sym64 && at > u32::MAX as usize {
+            return None;
+        }
+        Some(at)
+    };
+    let mut slot_writes: Vec<(usize, usize)> = Vec::new();
+    if !sym_slot_indices.is_empty() {
+        let delta_name = format!("nr_d{max_delta_id}.o/");
+        let delta_off = append_member(&mut tail, delta_name.as_bytes(), delta_obj)?;
+        slot_writes.extend(sym_slot_indices.iter().map(|&idx| (idx, delta_off)));
+    }
+    for ((raw_name, merged), slots) in merged_objects.iter().zip(&merge_slots) {
+        let merged_off = append_member(&mut tail, raw_name, merged)?;
+        slot_writes.extend(slots.iter().map(|&idx| (idx, merged_off)));
+    }
     drop(mapped);
-
-    let delta_name = format!("nr_d{max_delta_id}.o/");
-    let mut delta_raw = [b' '; 16];
-    let nb = delta_name.as_bytes();
-    delta_raw[..nb.len().min(16)].copy_from_slice(&nb[..nb.len().min(16)]);
-    let hdr = format_ar_header(&delta_raw, delta_obj.len());
-    let pad_after = delta_obj.len() & 1;
-    let mut tail = Vec::with_capacity(pad_before + 60 + delta_obj.len() + pad_after);
-    if pad_before == 1 {
-        tail.push(b'\n');
-    }
-    tail.extend_from_slice(&hdr);
-    tail.extend_from_slice(delta_obj);
-    if pad_after == 1 {
-        tail.push(b'\n');
-    }
 
     let (rw, cloned_path) = if can_edit_in_place {
         drop(src_file);
@@ -8432,30 +8497,30 @@ fn try_patch_archive_inplace(
             }
         }
     };
-    if let Err(e) = rw.write_all_at(&tail, old_len as u64) {
-        if let Some(ref tmp) = cloned_path {
+    let discard = |cloned: &Option<PathBuf>| {
+        if let Some(tmp) = cloned {
             let _ = fs::remove_file(tmp);
         }
+    };
+    if let Err(e) = rw.write_all_at(&tail, old_len as u64) {
+        discard(&cloned_path);
         return Some(Err(format!("append delta member {}: {e}", archive_path.display())));
     }
-    for (off, bytes) in &symtab_writes {
+    for (off, bytes) in &member_writes {
         if let Err(e) = rw.write_all_at(bytes, *off) {
-            if let Some(ref tmp) = cloned_path {
-                let _ = fs::remove_file(tmp);
-            }
+            discard(&cloned_path);
             return Some(Err(format!("demote archive member {}: {e}", archive_path.display())));
         }
     }
-    for slot_off in sym_slot_offsets {
+    for &(idx, target) in &slot_writes {
+        let slot_off = (symtab_off + word + idx * word) as u64;
         let res = if is_sym64 {
-            rw.write_all_at(&(append_off as u64).to_be_bytes(), slot_off as u64)
+            rw.write_all_at(&(target as u64).to_be_bytes(), slot_off)
         } else {
-            rw.write_all_at(&(append_off as u32).to_be_bytes(), slot_off as u64)
+            rw.write_all_at(&(target as u32).to_be_bytes(), slot_off)
         };
         if let Err(e) = res {
-            if let Some(ref tmp) = cloned_path {
-                let _ = fs::remove_file(tmp);
-            }
+            discard(&cloned_path);
             return Some(Err(format!("update archive symtab {}: {e}", archive_path.display())));
         }
     }
@@ -8476,6 +8541,728 @@ fn try_patch_archive_inplace(
             Some(Ok(InPlaceArchiveOutcome::InPlace(replaced_count, delta_obj.len(), patched_paths)))
         }
     }
+}
+
+struct ArmapScan<'a> {
+    count: usize,
+    hits: Vec<(usize, &'a [u8], u64)>,
+}
+
+fn next_nul_byte(bytes: &[u8], from: usize) -> Option<usize> {
+    const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut at = from;
+    while at + 8 <= bytes.len() {
+        let chunk = u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
+        let zero_mask = chunk.wrapping_sub(LOW_BITS) & !chunk & HIGH_BITS;
+        if zero_mask != 0 {
+            return Some(at + (zero_mask.trailing_zeros() / 8) as usize);
+        }
+        at += 8;
+    }
+    bytes[at..].iter().position(|&b| b == 0).map(|rel| at + rel)
+}
+
+struct ArchiveWalk<'a> {
+    symtab: Option<(usize, usize, bool)>,
+    long_names: &'a [u8],
+    max_delta_id: u32,
+    member_spans: HashMap<u64, (usize, usize)>,
+    member_order: Vec<(u64, &'a [u8])>,
+}
+
+fn walk_gnu_archive(rlib_bytes: &[u8]) -> Option<ArchiveWalk<'_>> {
+    let mut walk = ArchiveWalk {
+        symtab: None,
+        long_names: &[],
+        max_delta_id: 0,
+        member_spans: HashMap::new(),
+        member_order: Vec::new(),
+    };
+    let mut pos = 8usize;
+    while pos + 60 <= rlib_bytes.len() {
+        let hdr = &rlib_bytes[pos..pos + 60];
+        if hdr[58] != b'`' || hdr[59] != b'\n' {
+            return None;
+        }
+        let size_str = std::str::from_utf8(&hdr[48..58]).ok()?.trim();
+        let size = size_str.parse::<usize>().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > rlib_bytes.len() {
+            return None;
+        }
+        let trimmed = std::str::from_utf8(&hdr[0..16]).unwrap_or("").trim_end();
+        if trimmed == "/" {
+            walk.symtab = Some((data_start, size, false));
+        } else if trimmed == "/SYM64/" {
+            walk.symtab = Some((data_start, size, true));
+        } else if trimmed == "__.SYMDEF" || trimmed == "__.SYMDEF SORTED" {
+            return None;
+        } else if trimmed.len() == 2 && trimmed.bytes().all(|b| b == b'/') {
+            walk.long_names = &rlib_bytes[data_start..data_end];
+        } else {
+            let clean = trimmed.trim_end_matches('/');
+            if let Some(id_str) = clean.strip_prefix("nr_d").and_then(|s| s.strip_suffix(".o"))
+                && let Ok(id) = id_str.parse::<u32>()
+            {
+                walk.max_delta_id = walk.max_delta_id.max(id + 1);
+            }
+            walk.member_spans.insert(pos as u64, (data_start, size));
+            walk.member_order.push((pos as u64, &hdr[0..16]));
+        }
+        pos = data_end + (size & 1);
+    }
+    Some(walk)
+}
+
+fn scan_gnu_ar_symtab<'a>(symtab: &'a [u8], is_sym64: bool, targets: &HashSet<&[u8]>) -> Option<ArmapScan<'a>> {
+    let word = if is_sym64 { 8usize } else { 4usize };
+    if symtab.len() < word {
+        return None;
+    }
+    let count = if is_sym64 {
+        usize::try_from(u64::from_be_bytes(symtab[0..8].try_into().ok()?)).ok()?
+    } else {
+        u32::from_be_bytes(symtab[0..4].try_into().ok()?) as usize
+    };
+    let names_start = word.checked_add(count.checked_mul(word)?)?;
+    if names_start > symtab.len() {
+        return None;
+    }
+    let mut target_lengths: Vec<usize> = targets.iter().map(|t| t.len()).collect();
+    target_lengths.sort_unstable();
+    target_lengths.dedup();
+    let mut hits = Vec::new();
+    let mut name_pos = names_start;
+    for idx in 0..count {
+        let end = next_nul_byte(symtab, name_pos)?;
+        let name = &symtab[name_pos..end];
+        if target_lengths.binary_search(&name.len()).is_ok() && targets.contains(name) {
+            let off_pos = word + idx * word;
+            let mem_off = if is_sym64 {
+                u64::from_be_bytes(symtab[off_pos..off_pos + 8].try_into().ok()?)
+            } else {
+                u64::from(u32::from_be_bytes(symtab[off_pos..off_pos + 4].try_into().ok()?))
+            };
+            hits.push((idx, name, mem_off));
+        }
+        name_pos = end + 1;
+    }
+    Some(ArmapScan { count, hits })
+}
+
+fn resolve_ar_member_name<'a>(raw_name: &'a [u8], long_names: &'a [u8]) -> Option<&'a [u8]> {
+    let trimmed_len = raw_name.iter().rposition(|&b| b != b' ').map_or(0, |p| p + 1);
+    let trimmed = &raw_name[..trimmed_len];
+    if let Some(rest) = trimmed.strip_prefix(b"/") {
+        let off = std::str::from_utf8(rest).ok()?.parse::<usize>().ok()?;
+        let tail = long_names.get(off..)?;
+        let end = tail.iter().position(|&b| b == b'/' || b == b'\n').unwrap_or(tail.len());
+        Some(&tail[..end])
+    } else {
+        Some(trimmed.strip_suffix(b"/").unwrap_or(trimmed))
+    }
+}
+
+fn elf64_strtab_mentions_any(obj: &[u8], targets: &HashSet<&[u8]>) -> bool {
+    let Some(info) = parse_elf64_sym_info(obj) else {
+        return true;
+    };
+    let strtab = &obj[info.strtab_off..info.strtab_off + info.strtab_size];
+    let mut lengths: Vec<usize> = targets.iter().map(|t| t.len()).collect();
+    lengths.sort_unstable();
+    lengths.dedup();
+    let mut at = 0usize;
+    while at < strtab.len() {
+        let end = next_nul_byte(strtab, at).unwrap_or(strtab.len());
+        let name = &strtab[at..end];
+        for &len in &lengths {
+            if len > name.len() {
+                break;
+            }
+            if targets.contains(&name[name.len() - len..]) {
+                return true;
+            }
+        }
+        at = end + 1;
+    }
+    false
+}
+
+#[derive(Clone)]
+struct ElfSection {
+    name: u32,
+    kind: u32,
+    flags: u64,
+    offset: usize,
+    size: usize,
+    link: u32,
+    info: u32,
+    align: u64,
+    entsize: u64,
+}
+
+#[derive(Clone)]
+struct ElfSymbol {
+    name: u32,
+    info: u8,
+    other: u8,
+    shndx: u16,
+    value: u64,
+    size: u64,
+}
+
+const ELF_SHT_SYMTAB: u32 = 2;
+const ELF_SHT_STRTAB: u32 = 3;
+const ELF_SHT_RELA: u32 = 4;
+const ELF_SHT_NOBITS: u32 = 8;
+const ELF_SHT_REL: u32 = 9;
+const ELF_SHT_GROUP: u32 = 17;
+const ELF_SHT_SYMTAB_SHNDX: u32 = 18;
+const ELF_SHT_LLVM_ADDRSIG: u32 = 0x6fff_4c03;
+const ELF_SHF_LINK_ORDER: u64 = 0x80;
+const ELF_SHF_GROUP: u64 = 0x200;
+const ELF_SHN_ABS: u16 = 0xfff1;
+const ELF_SECTION_HEADER_BYTES: usize = 64;
+const ELF_SYMBOL_BYTES: usize = 24;
+const ELF_RELA_BYTES: usize = 24;
+
+fn elf64_sections(obj: &[u8]) -> Option<(Vec<ElfSection>, usize)> {
+    if obj.len() < 64 || &obj[0..4] != b"\x7fELF" || obj[4] != 2 || obj[5] != 1 || read_u16_le(obj, 16)? != 1 {
+        return None;
+    }
+    let shoff = usize::try_from(read_u64_le(obj, 40)?).ok()?;
+    let shentsize = read_u16_le(obj, 58)? as usize;
+    let shnum = read_u16_le(obj, 60)? as usize;
+    let shstrndx = read_u16_le(obj, 62)? as usize;
+    if shentsize != ELF_SECTION_HEADER_BYTES || shnum == 0 || shstrndx >= shnum {
+        return None;
+    }
+    if shoff.checked_add(ELF_SECTION_HEADER_BYTES.checked_mul(shnum)?)? > obj.len() {
+        return None;
+    }
+    let mut sections = Vec::with_capacity(shnum);
+    for i in 0..shnum {
+        let h = shoff + i * ELF_SECTION_HEADER_BYTES;
+        let section = ElfSection {
+            name: read_u32_le(obj, h)?,
+            kind: read_u32_le(obj, h + 4)?,
+            flags: read_u64_le(obj, h + 8)?,
+            offset: usize::try_from(read_u64_le(obj, h + 24)?).ok()?,
+            size: usize::try_from(read_u64_le(obj, h + 32)?).ok()?,
+            link: read_u32_le(obj, h + 40)?,
+            info: read_u32_le(obj, h + 44)?,
+            align: read_u64_le(obj, h + 48)?,
+            entsize: read_u64_le(obj, h + 56)?,
+        };
+        if section.kind != ELF_SHT_NOBITS && section.kind != 0 && section.offset.checked_add(section.size)? > obj.len() {
+            return None;
+        }
+        sections.push(section);
+    }
+    Some((sections, shstrndx))
+}
+
+fn elf64_section_bytes<'a>(obj: &'a [u8], section: &ElfSection) -> &'a [u8] {
+    if section.kind == ELF_SHT_NOBITS || section.kind == 0 {
+        return &[];
+    }
+    &obj[section.offset..section.offset + section.size]
+}
+
+fn elf64_symbols(obj: &[u8], symtab: &ElfSection) -> Option<Vec<ElfSymbol>> {
+    if symtab.entsize as usize != ELF_SYMBOL_BYTES || !symtab.size.is_multiple_of(ELF_SYMBOL_BYTES) {
+        return None;
+    }
+    let bytes = elf64_section_bytes(obj, symtab);
+    let mut symbols = Vec::with_capacity(bytes.len() / ELF_SYMBOL_BYTES);
+    for at in (0..bytes.len()).step_by(ELF_SYMBOL_BYTES) {
+        symbols.push(ElfSymbol {
+            name: read_u32_le(bytes, at)?,
+            info: bytes[at + 4],
+            other: bytes[at + 5],
+            shndx: read_u16_le(bytes, at + 6)?,
+            value: read_u64_le(bytes, at + 8)?,
+            size: read_u64_le(bytes, at + 16)?,
+        });
+    }
+    Some(symbols)
+}
+
+fn push_elf64_symbol(out: &mut Vec<u8>, symbol: &ElfSymbol) {
+    out.extend_from_slice(&symbol.name.to_le_bytes());
+    out.push(symbol.info);
+    out.push(symbol.other);
+    out.extend_from_slice(&symbol.shndx.to_le_bytes());
+    out.extend_from_slice(&symbol.value.to_le_bytes());
+    out.extend_from_slice(&symbol.size.to_le_bytes());
+}
+
+fn push_elf64_section(out: &mut Vec<u8>, section: &ElfSection) {
+    out.extend_from_slice(&section.name.to_le_bytes());
+    out.extend_from_slice(&section.kind.to_le_bytes());
+    out.extend_from_slice(&section.flags.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&(section.offset as u64).to_le_bytes());
+    out.extend_from_slice(&(section.size as u64).to_le_bytes());
+    out.extend_from_slice(&section.link.to_le_bytes());
+    out.extend_from_slice(&section.info.to_le_bytes());
+    out.extend_from_slice(&section.align.to_le_bytes());
+    out.extend_from_slice(&section.entsize.to_le_bytes());
+}
+
+fn push_aligned(out: &mut Vec<u8>, data: &[u8], align_bytes: u64) -> usize {
+    let align_bytes = usize::try_from(align_bytes.max(1)).unwrap_or(1);
+    while !out.len().is_multiple_of(align_bytes) {
+        out.push(0);
+    }
+    let at = out.len();
+    out.extend_from_slice(data);
+    at
+}
+
+fn push_cstr(table: &mut Vec<u8>, name: &[u8]) -> Option<u32> {
+    if name.is_empty() {
+        return Some(0);
+    }
+    let at = u32::try_from(table.len()).ok()?;
+    table.extend_from_slice(name);
+    table.push(0);
+    Some(at)
+}
+
+fn read_uleb128(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        if shift >= 64 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+}
+
+fn push_uleb128(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeltaSectionPlace {
+    Drop,
+    EhFrame,
+    Appended(usize),
+}
+
+#[derive(Clone, Copy)]
+enum DeltaSymbolPlace {
+    Member(usize),
+    NewLocal(usize),
+    NewGlobal(usize),
+}
+
+fn merge_delta_into_member(member: &[u8], delta: &[u8], external: &HashSet<&[u8]>) -> Option<Vec<u8>> {
+    if member.get(18..20)? != delta.get(18..20)? {
+        return None;
+    }
+    let (mut xs, x_shstrndx) = elf64_sections(member)?;
+    let (ds, d_shstrndx) = elf64_sections(delta)?;
+    if xs
+        .iter()
+        .chain(&ds)
+        .any(|s| s.kind == ELF_SHT_REL || s.kind == ELF_SHT_SYMTAB_SHNDX)
+    {
+        return None;
+    }
+    if ds
+        .iter()
+        .any(|s| s.kind == ELF_SHT_GROUP || s.flags & (ELF_SHF_LINK_ORDER | ELF_SHF_GROUP) != 0)
+    {
+        return None;
+    }
+    let single_symtab = |sections: &[ElfSection]| -> Option<usize> {
+        let mut found = None;
+        for (i, s) in sections.iter().enumerate() {
+            if s.kind == ELF_SHT_SYMTAB {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i);
+            }
+        }
+        found
+    };
+    let x_symtab_idx = single_symtab(&xs)?;
+    let d_symtab_idx = single_symtab(&ds)?;
+    let x_strtab_idx = xs[x_symtab_idx].link as usize;
+    let d_strtab_idx = ds[d_symtab_idx].link as usize;
+    if xs.get(x_strtab_idx)?.kind != ELF_SHT_STRTAB || ds.get(d_strtab_idx)?.kind != ELF_SHT_STRTAB {
+        return None;
+    }
+    let x_strtab = elf64_section_bytes(member, &xs[x_strtab_idx]);
+    let x_shstr = elf64_section_bytes(member, &xs[x_shstrndx]);
+    let d_strtab = elf64_section_bytes(delta, &ds[d_strtab_idx]);
+    let d_shstr = elf64_section_bytes(delta, &ds[d_shstrndx]);
+    let x_syms = elf64_symbols(member, &xs[x_symtab_idx])?;
+    let d_syms = elf64_symbols(delta, &ds[d_symtab_idx])?;
+    let x_sh_info = xs[x_symtab_idx].info as usize;
+    let d_sh_info = ds[d_symtab_idx].info as usize;
+    if x_sh_info == 0 || x_sh_info > x_syms.len() || d_sh_info == 0 || d_sh_info > d_syms.len() {
+        return None;
+    }
+    let x_eh = xs
+        .iter()
+        .position(|s| s.kind != ELF_SHT_NOBITS && cstr_at(x_shstr, s.name as usize) == Some(b".eh_frame".as_slice()));
+    let mut place = vec![DeltaSectionPlace::Drop; ds.len()];
+    let mut appended: Vec<usize> = Vec::new();
+    for (j, s) in ds.iter().enumerate().skip(1) {
+        if j == d_symtab_idx || j == d_strtab_idx || j == d_shstrndx || s.kind == ELF_SHT_RELA || s.kind == ELF_SHT_LLVM_ADDRSIG {
+            continue;
+        }
+        let name = cstr_at(d_shstr, s.name as usize)?;
+        if name.starts_with(b".debug") || name.starts_with(b".note") || name == b".comment" || name == b".llvm_addrsig" {
+            continue;
+        }
+        if name == b".eh_frame" && x_eh.is_some() {
+            place[j] = DeltaSectionPlace::EhFrame;
+            continue;
+        }
+        place[j] = DeltaSectionPlace::Appended(xs.len() + appended.len());
+        appended.push(j);
+    }
+    let mut delta_relas: Vec<(usize, DeltaSectionPlace)> = Vec::new();
+    for (j, s) in ds.iter().enumerate() {
+        if s.kind != ELF_SHT_RELA {
+            continue;
+        }
+        if s.link as usize != d_symtab_idx || s.entsize as usize != ELF_RELA_BYTES || !s.size.is_multiple_of(ELF_RELA_BYTES) {
+            return None;
+        }
+        let target = *place.get(s.info as usize)?;
+        if target != DeltaSectionPlace::Drop {
+            delta_relas.push((j, target));
+        }
+    }
+    let appended_relas = delta_relas
+        .iter()
+        .filter(|(_, t)| matches!(t, DeltaSectionPlace::Appended(_)))
+        .count();
+    if xs.len() + appended.len() + appended_relas >= 0xff00 {
+        return None;
+    }
+    let eh_base = match x_eh {
+        Some(i) if place.contains(&DeltaSectionPlace::EhFrame) => {
+            if !xs[i].size.is_multiple_of(4) {
+                return None;
+            }
+            xs[i].size as u64
+        }
+        _ => 0,
+    };
+    let mut x_local_defs: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for (i, sym) in x_syms.iter().enumerate().take(x_sh_info).skip(1) {
+        let kind = sym.info & 0x0f;
+        if kind == 3 || kind == 4 || sym.shndx == 0 || sym.shndx >= 0xff00 {
+            continue;
+        }
+        let name = cstr_at(x_strtab, sym.name as usize)?;
+        if !name.is_empty() {
+            x_local_defs.entry(name).or_default().push(i);
+        }
+    }
+    let mut x_globals: HashMap<&[u8], usize> = HashMap::new();
+    for (i, sym) in x_syms.iter().enumerate().skip(x_sh_info) {
+        let name = cstr_at(x_strtab, sym.name as usize)?;
+        if !name.is_empty() {
+            x_globals.entry(name).or_insert(i);
+        }
+    }
+    let remap_shndx = |shndx: u16| -> Option<(u16, u64)> {
+        if shndx == ELF_SHN_ABS {
+            return Some((shndx, 0));
+        }
+        match *place.get(shndx as usize)? {
+            DeltaSectionPlace::Appended(n) => Some((u16::try_from(n).ok()?, 0)),
+            DeltaSectionPlace::EhFrame => Some((u16::try_from(x_eh?).ok()?, eh_base)),
+            DeltaSectionPlace::Drop => None,
+        }
+    };
+    let mut new_locals: Vec<(ElfSymbol, &[u8])> = Vec::new();
+    let mut new_globals: Vec<(ElfSymbol, &[u8])> = Vec::new();
+    let mut redirects: Vec<(usize, ElfSymbol)> = Vec::new();
+    let mut force_undef: Vec<usize> = Vec::new();
+    let mut d_map: Vec<Option<DeltaSymbolPlace>> = vec![None; d_syms.len()];
+    d_map[0] = Some(DeltaSymbolPlace::Member(0));
+    for (i, sym) in d_syms.iter().enumerate().skip(1) {
+        let name = cstr_at(d_strtab, sym.name as usize)?;
+        let kind = sym.info & 0x0f;
+        if i < d_sh_info {
+            if kind == 4 || sym.shndx == 0 {
+                continue;
+            }
+            let Some((shndx, add)) = remap_shndx(sym.shndx) else {
+                continue;
+            };
+            if kind == 3 && add != 0 {
+                continue;
+            }
+            let mut local = sym.clone();
+            local.shndx = shndx;
+            local.value = sym.value.checked_add(add)?;
+            d_map[i] = Some(DeltaSymbolPlace::NewLocal(new_locals.len()));
+            new_locals.push((local, name));
+            continue;
+        }
+        if sym.shndx == 0 {
+            d_map[i] = Some(if let Some(&xi) = x_globals.get(name) {
+                DeltaSymbolPlace::Member(xi)
+            } else if let Some(locals) = x_local_defs.get(name) {
+                DeltaSymbolPlace::Member(locals[0])
+            } else {
+                new_globals.push((sym.clone(), name));
+                DeltaSymbolPlace::NewGlobal(new_globals.len() - 1)
+            });
+            continue;
+        }
+        let (shndx, add) = remap_shndx(sym.shndx)?;
+        let mut defined = sym.clone();
+        defined.shndx = shndx;
+        defined.value = sym.value.checked_add(add)?;
+        if let Some(locals) = x_local_defs.get(name) {
+            for &xi in locals {
+                let mut redirected = x_syms[xi].clone();
+                redirected.info = kind;
+                redirected.shndx = defined.shndx;
+                redirected.value = defined.value;
+                redirected.size = defined.size;
+                redirects.push((xi, redirected));
+            }
+            d_map[i] = Some(DeltaSymbolPlace::Member(locals[0]));
+        } else if external.contains(name) {
+            d_map[i] = Some(if let Some(&xi) = x_globals.get(name) {
+                if x_syms[xi].shndx != 0 {
+                    force_undef.push(xi);
+                }
+                DeltaSymbolPlace::Member(xi)
+            } else {
+                let mut undef = sym.clone();
+                undef.shndx = 0;
+                undef.value = 0;
+                undef.size = 0;
+                new_globals.push((undef, name));
+                DeltaSymbolPlace::NewGlobal(new_globals.len() - 1)
+            });
+        } else if x_globals.contains_key(name) {
+            return None;
+        } else {
+            defined.info = kind;
+            defined.other = 0;
+            d_map[i] = Some(DeltaSymbolPlace::NewLocal(new_locals.len()));
+            new_locals.push((defined, name));
+        }
+    }
+    if redirects.is_empty() {
+        return None;
+    }
+    let replaced_sections: HashSet<u16> = redirects.iter().map(|(xi, _)| x_syms[*xi].shndx).collect();
+    let replaced_section_syms: HashSet<u64> = x_syms
+        .iter()
+        .enumerate()
+        .take(x_sh_info)
+        .filter(|(_, s)| s.info & 0x0f == 3 && replaced_sections.contains(&s.shndx))
+        .map(|(i, _)| i as u64)
+        .collect();
+    let new_local_count = new_locals.len();
+    let final_index = |place: DeltaSymbolPlace| -> u64 {
+        match place {
+            DeltaSymbolPlace::Member(xi) if xi < x_sh_info => xi as u64,
+            DeltaSymbolPlace::Member(xi) => (xi + new_local_count) as u64,
+            DeltaSymbolPlace::NewLocal(n) => (x_sh_info + n) as u64,
+            DeltaSymbolPlace::NewGlobal(n) => (x_syms.len() + new_local_count + n) as u64,
+        }
+    };
+    let mut out = member.to_vec();
+    for (i, s) in xs.iter().enumerate() {
+        if s.kind != ELF_SHT_RELA {
+            continue;
+        }
+        if s.link as usize != x_symtab_idx || s.entsize as usize != ELF_RELA_BYTES || !s.size.is_multiple_of(ELF_RELA_BYTES) {
+            return None;
+        }
+        let target_name = cstr_at(x_shstr, xs.get(s.info as usize)?.name as usize)?;
+        let checks_section_refs =
+            !replaced_sections.contains(&(s.info as u16)) && !target_name.starts_with(b".debug") && target_name != b".eh_frame" && i != 0;
+        for at in (s.offset..s.offset + s.size).step_by(ELF_RELA_BYTES) {
+            let r_info = read_u64_le(member, at + 8)?;
+            let sym = r_info >> 32;
+            if checks_section_refs && replaced_section_syms.contains(&sym) {
+                return None;
+            }
+            if new_local_count > 0 && sym as usize >= x_sh_info {
+                let moved = ((sym + new_local_count as u64) << 32) | (r_info & 0xffff_ffff);
+                out[at + 8..at + 16].copy_from_slice(&moved.to_le_bytes());
+            }
+        }
+    }
+    for s in xs.iter_mut() {
+        if s.kind == ELF_SHT_GROUP && s.info as usize >= x_sh_info {
+            s.info = u32::try_from(s.info as usize + new_local_count).ok()?;
+        }
+    }
+    let shared_names = x_shstrndx == x_strtab_idx;
+    let mut new_strtab = x_strtab.to_vec();
+    let mut new_shstr = if shared_names { Vec::new() } else { x_shstr.to_vec() };
+    let mut symtab = Vec::with_capacity((x_syms.len() + new_locals.len() + new_globals.len()) * ELF_SYMBOL_BYTES);
+    let mut x_out = x_syms.clone();
+    for (xi, redirected) in &redirects {
+        x_out[*xi] = redirected.clone();
+    }
+    for &xi in &force_undef {
+        x_out[xi].shndx = 0;
+        x_out[xi].value = 0;
+        x_out[xi].size = 0;
+    }
+    for sym in &x_out[..x_sh_info] {
+        push_elf64_symbol(&mut symtab, sym);
+    }
+    for (sym, name) in &new_locals {
+        let mut sym = sym.clone();
+        sym.name = push_cstr(&mut new_strtab, name)?;
+        push_elf64_symbol(&mut symtab, &sym);
+    }
+    for sym in &x_out[x_sh_info..] {
+        push_elf64_symbol(&mut symtab, sym);
+    }
+    for (sym, name) in &new_globals {
+        let mut sym = sym.clone();
+        sym.name = push_cstr(&mut new_strtab, name)?;
+        push_elf64_symbol(&mut symtab, &sym);
+    }
+    let map_rela = |rela: &[u8], offset_add: u64, out_rela: &mut Vec<u8>| -> Option<()> {
+        for at in (0..rela.len()).step_by(ELF_RELA_BYTES) {
+            let r_offset = read_u64_le(rela, at)?.checked_add(offset_add)?;
+            let r_info = read_u64_le(rela, at + 8)?;
+            let sym = (r_info >> 32) as usize;
+            let mapped = final_index((*d_map.get(sym)?)?);
+            out_rela.extend_from_slice(&r_offset.to_le_bytes());
+            out_rela.extend_from_slice(&((mapped << 32) | (r_info & 0xffff_ffff)).to_le_bytes());
+            out_rela.extend_from_slice(&rela[at + 16..at + 24]);
+        }
+        Some(())
+    };
+    let mut new_sections: Vec<ElfSection> = Vec::new();
+    let mut appended_names: Vec<(usize, &[u8])> = Vec::new();
+    for &j in &appended {
+        let mut s = ds[j].clone();
+        let data = elf64_section_bytes(delta, &ds[j]);
+        s.offset = if s.kind == ELF_SHT_NOBITS {
+            out.len()
+        } else {
+            push_aligned(&mut out, data, s.align)
+        };
+        s.link = 0;
+        appended_names.push((xs.len() + new_sections.len(), cstr_at(d_shstr, ds[j].name as usize)?));
+        new_sections.push(s);
+    }
+    for &(j, target) in &delta_relas {
+        let rela = elf64_section_bytes(delta, &ds[j]);
+        match target {
+            DeltaSectionPlace::Appended(n) => {
+                let mut mapped = Vec::with_capacity(rela.len());
+                map_rela(rela, 0, &mut mapped)?;
+                let mut s = ds[j].clone();
+                s.offset = push_aligned(&mut out, &mapped, 8);
+                s.size = mapped.len();
+                s.link = u32::try_from(x_symtab_idx).ok()?;
+                s.info = u32::try_from(n).ok()?;
+                appended_names.push((xs.len() + new_sections.len(), cstr_at(d_shstr, ds[j].name as usize)?));
+                new_sections.push(s);
+            }
+            DeltaSectionPlace::EhFrame => {
+                let x_eh_idx = x_eh?;
+                let x_rela_idx = xs.iter().position(|s| s.kind == ELF_SHT_RELA && s.info as usize == x_eh_idx)?;
+                let x_rela = &xs[x_rela_idx];
+                let mut merged = out[x_rela.offset..x_rela.offset + x_rela.size].to_vec();
+                map_rela(rela, eh_base, &mut merged)?;
+                let at = push_aligned(&mut out, &merged, 8);
+                xs[x_rela_idx].offset = at;
+                xs[x_rela_idx].size = merged.len();
+            }
+            DeltaSectionPlace::Drop => {}
+        }
+    }
+    if let Some(x_eh_idx) = x_eh
+        && let Some(d_eh) = place.iter().position(|p| *p == DeltaSectionPlace::EhFrame)
+    {
+        let mut merged = elf64_section_bytes(member, &xs[x_eh_idx]).to_vec();
+        merged.extend_from_slice(elf64_section_bytes(delta, &ds[d_eh]));
+        let at = push_aligned(&mut out, &merged, xs[x_eh_idx].align.max(8));
+        xs[x_eh_idx].offset = at;
+        xs[x_eh_idx].size = merged.len();
+    }
+    if new_local_count > 0 {
+        for section in xs.iter_mut() {
+            if section.kind != ELF_SHT_LLVM_ADDRSIG {
+                continue;
+            }
+            let old = elf64_section_bytes(member, section);
+            let mut rewritten = Vec::with_capacity(old.len() + 8);
+            let mut at = 0usize;
+            while at < old.len() {
+                let sym = read_uleb128(old, &mut at)?;
+                push_uleb128(
+                    &mut rewritten,
+                    if sym as usize >= x_sh_info {
+                        sym + new_local_count as u64
+                    } else {
+                        sym
+                    },
+                );
+            }
+            section.offset = push_aligned(&mut out, &rewritten, 1);
+            section.size = rewritten.len();
+        }
+    }
+    for (index, name) in appended_names {
+        let table = if shared_names { &mut new_strtab } else { &mut new_shstr };
+        let off = push_cstr(table, name)?;
+        new_sections[index - xs.len()].name = off;
+    }
+    let symtab_at = push_aligned(&mut out, &symtab, 8);
+    xs[x_symtab_idx].offset = symtab_at;
+    xs[x_symtab_idx].size = symtab.len();
+    xs[x_symtab_idx].info = u32::try_from(x_sh_info + new_local_count).ok()?;
+    let strtab_at = push_aligned(&mut out, &new_strtab, 1);
+    xs[x_strtab_idx].offset = strtab_at;
+    xs[x_strtab_idx].size = new_strtab.len();
+    if !shared_names {
+        let shstr_at = push_aligned(&mut out, &new_shstr, 1);
+        xs[x_shstrndx].offset = shstr_at;
+        xs[x_shstrndx].size = new_shstr.len();
+    }
+    let mut headers = Vec::with_capacity((xs.len() + new_sections.len()) * ELF_SECTION_HEADER_BYTES);
+    for s in xs.iter().chain(&new_sections) {
+        push_elf64_section(&mut headers, s);
+    }
+    let shnum = u16::try_from(xs.len() + new_sections.len()).ok()?;
+    let shoff = push_aligned(&mut out, &headers, 8);
+    out[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    out[60..62].copy_from_slice(&shnum.to_le_bytes());
+    Some(out)
 }
 
 fn patch_archive_targets(
@@ -8504,7 +9291,7 @@ fn patch_archive_targets_cgu(
     let patch_one = |(idx, (path, uplifts)): (usize, &(PathBuf, Vec<PathBuf>))| -> Result<PreparedArchive, String> {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let clone_tmp = parent.join(format!(".nanorust-arch-clone-{pid}-{unique}-{idx}.tmp"));
-        if let Some(res) = try_patch_archive_inplace(delta_obj, path, uplifts, old_cgu_globals, Some(&clone_tmp)) {
+        if let Some(res) = try_patch_archive_inplace(delta_obj, path, uplifts, old_cgu_globals, Some(&clone_tmp), crate_name_hint) {
             return match res? {
                 InPlaceArchiveOutcome::InPlace(syms, bytes, paths) => Ok(PreparedArchive::InPlace(syms, bytes, paths)),
                 InPlaceArchiveOutcome::ClonedTemp(tmp, syms, bytes) => Ok(PreparedArchive::Temp(tmp, syms, bytes)),

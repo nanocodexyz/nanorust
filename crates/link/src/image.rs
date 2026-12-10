@@ -494,7 +494,6 @@ impl<'l, 'a> Image<'l, 'a> {
         let size_opt = self.direct_has_size_marker();
         let incremental = output.wants_incremental()
             && !self.linker.options.strip_all
-            && !self.linker.options.strip_debug
             && self.linker.options.optimize == 0
             && !size_opt
             && self.linker.options.icf == crate::args::Icf::None;

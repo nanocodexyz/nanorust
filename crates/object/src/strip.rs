@@ -266,7 +266,7 @@ pub fn strip_elf_object(bytes: &[u8], options: StripOptions) -> Option<Vec<u8>> 
 
     if let Some(sym_i) = symtab_idx {
         let sym_sh = &shdrs[sym_i];
-        if sym_sh.entsize as usize != SYM_SIZE || sym_sh.size as usize % SYM_SIZE != 0 {
+        if sym_sh.entsize as usize != SYM_SIZE || !(sym_sh.size as usize).is_multiple_of(SYM_SIZE) {
             return None;
         }
         let sym_bytes = &bytes[sym_sh.offset as usize..(sym_sh.offset + sym_sh.size) as usize];
@@ -287,7 +287,7 @@ pub fn strip_elf_object(bytes: &[u8], options: StripOptions) -> Option<Vec<u8>> 
             new_shndx_bytes.reserve(sym_count * 4);
         }
         let mut next_sym = 0u32;
-        for s in 0..sym_count {
+        for (s, remap_slot) in sym_remap.iter_mut().enumerate().take(sym_count) {
             let at = s * SYM_SIZE;
             let st_info = sym_bytes[at + 4];
             let st_bind = st_info >> 4;
@@ -328,9 +328,7 @@ pub fn strip_elf_object(bytes: &[u8], options: StripOptions) -> Option<Vec<u8>> 
                     }
                     let mapped = sec_remap[full];
                     if mapped >= u32::from(SHN_LORESERVE) {
-                        if old_shndx_table.is_none() {
-                            return None;
-                        }
+                        old_shndx_table?;
                         new_raw_shndx = SHN_XINDEX;
                         new_ext_shndx = mapped;
                     } else {
@@ -339,7 +337,7 @@ pub fn strip_elf_object(bytes: &[u8], options: StripOptions) -> Option<Vec<u8>> 
                 }
             }
 
-            sym_remap[s] = next_sym;
+            *remap_slot = next_sym;
             next_sym += 1;
             if (s as u32) < sym_sh.info {
                 new_symtab_info = next_sym;
@@ -399,7 +397,7 @@ pub fn strip_elf_object(bytes: &[u8], options: StripOptions) -> Option<Vec<u8>> 
             }
             sh.info = sec_remap[target_old];
             let entry_size = if sh.kind == SHT_RELA { RELA_SIZE } else { REL_SIZE };
-            if sh.entsize as usize != entry_size || sh.size as usize % entry_size != 0 {
+            if sh.entsize as usize != entry_size || !(sh.size as usize).is_multiple_of(entry_size) {
                 return None;
             }
             let raw = &bytes[sh.offset as usize..(sh.offset + sh.size) as usize];

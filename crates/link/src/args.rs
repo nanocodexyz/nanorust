@@ -268,7 +268,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         }
     }
     options.icf_explicit = icf_explicit;
-    if !icf_explicit && options.gc_sections && (options.optimize > 0 || options.strip_all || options.strip_debug) {
+    if !icf_explicit && options.gc_sections && (options.optimize > 0 || options.strip_all) {
         options.icf = Icf::Safe;
     }
     Ok(options)

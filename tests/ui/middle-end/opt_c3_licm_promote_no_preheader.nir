@@ -1,0 +1,27 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "accumulate_field"
+; CHECK: load.i64 [v0 + 8]
+; CHECK: jump [[LOOP:block[0-9]+]](
+; CHECK: [[LOOP]](
+; CHECK-NOT: load.i64
+; CHECK-NOT: store
+; CHECK: brif
+; CHECK: store {{v[0-9]+}}, [v0 + 8]
+func f0 "accumulate_field" export default c (ptr noalias(16), i64) -> () {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v1, v2
+    brif v3, block2, block1(v2)
+block1(v4: i64):
+    v5 = load.i64 [v0 + 8] align 8
+    v6 = iadd.i64 v5, v4
+    store v6, [v0 + 8] align 8
+    v7 = iconst.i64 1
+    v8 = iadd.i64 v4, v7
+    v9 = icmp ult v8, v1
+    brif v9, block1(v8), block2
+block2:
+    return
+}

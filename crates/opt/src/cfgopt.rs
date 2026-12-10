@@ -8,6 +8,7 @@ pub const THREAD_ROUNDS_MAX: u32 = 32;
 pub const THREAD_INSTS_MAX: usize = 12;
 pub const THREAD_COPIES_MAX: usize = 128;
 pub const FACT_DEPTH_MAX: u32 = 8;
+pub const DEDUP_PARAMS_MAX: usize = 64;
 
 pub(crate) fn is_cold_symbol(name: &str) -> bool {
     name == "_Unwind_Resume"
@@ -2036,6 +2037,30 @@ fn forward_params(body: &mut Body) -> bool {
             if let (true, Some(value)) = (single, unique) {
                 repl.set(*param, value);
                 keep[index] = false;
+            }
+        }
+        if params.len() <= DEDUP_PARAMS_MAX {
+            for later in 0..params.len() {
+                if !keep[later] {
+                    continue;
+                }
+                for earlier in 0..later {
+                    if !keep[earlier] || body.value_type(params[earlier]) != body.value_type(params[later]) {
+                        continue;
+                    }
+                    let pair = [params[earlier], params[later]];
+                    let same = edges.iter().all(|edge| {
+                        let args = body.block_call_args(edge.call);
+                        let first = repl.get(args[earlier]);
+                        let second = repl.get(args[later]);
+                        first == second || (pair.contains(&first) && pair.contains(&second))
+                    });
+                    if same {
+                        repl.set(params[later], params[earlier]);
+                        keep[later] = false;
+                        break;
+                    }
+                }
             }
         }
         if keep.iter().all(|flag| *flag) {
