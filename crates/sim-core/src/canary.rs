@@ -134,6 +134,7 @@ pub enum Canary {
     AssertIgnoresUnwind,
     BackendParallelOrder,
     OptSroaAliasBounds,
+    OptCopyFactCallArg,
     LtoCrossCguIcfSpec,
     RegallocEdgeMoveCycle,
     IncrMultiCrateDepGraph,
@@ -334,6 +335,7 @@ impl Canary {
         Canary::AssertIgnoresUnwind,
         Canary::BackendParallelOrder,
         Canary::OptSroaAliasBounds,
+        Canary::OptCopyFactCallArg,
         Canary::LtoCrossCguIcfSpec,
         Canary::RegallocEdgeMoveCycle,
         Canary::IncrMultiCrateDepGraph,
@@ -493,6 +495,7 @@ impl Canary {
             Canary::BinaryLosesMemflags => "binary-loses-memflags",
             Canary::BackendParallelOrder => "backend-parallel-order",
             Canary::OptSroaAliasBounds => "opt-sroa-alias-bounds",
+            Canary::OptCopyFactCallArg => "opt-copy-fact-call-arg",
             Canary::LtoCrossCguIcfSpec => "lto-cross-cgu-icf-spec",
             Canary::RegallocEdgeMoveCycle => "regalloc-edge-move-cycle",
             Canary::IncrMultiCrateDepGraph => "incr-multi-crate-dep-graph",
@@ -591,6 +594,7 @@ impl Canary {
             | Canary::OptNoAlias
             | Canary::OptFill
             | Canary::OptSroaAliasBounds
+            | Canary::OptCopyFactCallArg
             | Canary::OptLoopUnrollVectorThread => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir

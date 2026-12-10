@@ -151,6 +151,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         ));
     }
     check_sroa_alias_bounds(seed, stats)?;
+    check_copy_fact_call_arg(seed, stats)?;
     check_loop_unroll_vector_thread(seed, stats)?;
     check_idiom_opts(seed, stats)?;
     stats.ir_modules += 1;
@@ -359,6 +360,48 @@ fn check_sroa_alias_bounds(seed: u64, stats: &mut Stats) -> Result<(), Violation
         plant_sroa_alias_drop(&mut optimized);
     }
     compare(seed, "sroa-alias-bounds", &module, &optimized, &calls, &expected)?;
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+fn check_copy_fact_call_arg(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let size = 1024 + (seed % 4) * 512;
+    let offset = 8 * (seed % 16);
+    let text = format!(
+        r#"func f0 "fill_sret" local default c (ptr sret, i64) -> () inline_never {{
+block0(v0: ptr, v1: i64):
+    store v1, [v0 + {offset}] align 8
+    return
+}}
+func f1 "copy_then_refill" export default c (i64, i64) -> (i64) {{
+    ss0 = slot {size} align 8
+    ss1 = slot {size} align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = stack_addr ss1 + 0
+    v4 = iconst.ptr {size}
+    call f0(v2, v0)
+    memcpy v3, v2, v4
+    call f0(v2, v1)
+    v5 = load.i64 [v3 + {offset}] align 8
+    v6 = load.i64 [v2 + {offset}] align 8
+    v7 = iconst.i64 3
+    v8 = imul.i64 v5, v7
+    v9 = iadd.i64 v8, v6
+    return v9
+}}
+"#
+    );
+    let module = parse_module(&text).expect("copy fact call arg module parses");
+    verify_module(&module).expect("copy fact call arg module verifies");
+    let calls: Vec<(String, Vec<u128>)> = vec![
+        ("copy_then_refill".to_string(), vec![seed as u128 + 1, seed as u128 * 7 + 5]),
+        ("copy_then_refill".to_string(), vec![seed as u128 * 3 + 11, seed as u128 + 2]),
+    ];
+    let expected = interpret(&module, &calls);
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "copy-fact-call-arg", &module, &optimized, &calls, &expected)?;
     stats.ir_calls += expected.len() as u64;
     Ok(())
 }

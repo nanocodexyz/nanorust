@@ -1776,6 +1776,29 @@ fn invalidate_facts_call(facts: &mut Vec<CopyFact>, memory: &Memory) {
     });
 }
 
+fn invalidate_facts_call_args(facts: &mut Vec<CopyFact>, memory: &Memory, body: &Body, inst: Inst) {
+    if facts.is_empty() || armed(Canary::OptCopyFactCallArg) {
+        return;
+    }
+    let mut arg_slots: Vec<u32> = Vec::new();
+    body.for_each_arg(inst, |value| {
+        let slot = memory.slot_of_value(value);
+        if slot != crate::alias::NO_OWNER {
+            arg_slots.push(slot);
+        }
+    });
+    if arg_slots.is_empty() {
+        return;
+    }
+    facts.retain(|f| {
+        let dst_slot = root_slot(memory, f.dst_root);
+        let src_slot = root_slot(memory, f.src_root);
+        let dst_ok = dst_slot == crate::alias::NO_OWNER || !arg_slots.contains(&dst_slot);
+        let src_ok = f.src_ro || src_slot == crate::alias::NO_OWNER || !arg_slots.contains(&src_slot);
+        dst_ok && src_ok
+    });
+}
+
 fn materialize_ptr(body: &mut Body, out: &mut Vec<Inst>, root: Root, off: i64) -> Option<Value> {
     match root {
         Root::Slot(s) => {
@@ -1909,7 +1932,7 @@ fn safe_load_align(module: &Module, body: &Body, root: Root, off: i64, orig: u32
     orig_p2.min(base_align).min(off_align).max(1)
 }
 
-pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u32>], nocapture: &[u64]) -> bool {
     if body.slots.is_empty() {
         return false;
     }
@@ -1932,7 +1955,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let memory = Memory::new(module, body, &cfg, noalias);
+    let memory = Memory::new_nc(module, body, &cfg, noalias, nocapture);
     let n_blocks = body.blocks.len();
     let entry = body.entry();
     let mut single_pred: Vec<Option<Block>> = vec![None; n_blocks];
@@ -2178,6 +2201,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
                 | InstData::Arm { .. }
                 | InstData::X86 { .. } => {
                     invalidate_facts_call(&mut facts, &memory);
+                    invalidate_facts_call_args(&mut facts, &memory, body, inst);
                     out.push(inst);
                 }
                 _ => {

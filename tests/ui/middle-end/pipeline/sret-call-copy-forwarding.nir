@@ -1,0 +1,99 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%t.nir" "%t.x86.o"
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%t.nir" "%t.a64.o"
+
+func f0 "decode_128k" import default c (ptr sret, ptr noalias, i64) -> ()
+func f1 "alloc_shim" import default c () -> ()
+func f2 "alloc" import default c (i64, i64) -> (ptr)
+func f3 "alloc_error" import default c (i64, i64) -> ()
+func f4 "inspect" import default c (ptr) -> ()
+
+; CHECK-LABEL: func f5 "map_box_new"
+; CHECK: ss0 = slot 131073 align 1
+; CHECK-NOT: ss1 = slot
+; CHECK: call f0(
+; CHECK: call f2(
+; CHECK: memcpy
+; CHECK-NOT: memcpy
+; CHECK-LABEL: func f6 "sret_rewritten_before_use"
+func f5 "map_box_new" export default c (ptr noalias, i64) -> (ptr) {
+    ss0 = slot 131073 align 1
+    ss1 = slot 131072 align 1
+block0(v0: ptr, v1: i64):
+    v2 = iconst.ptr 0
+    v7 = stack_addr ss0 + 0
+    v8 = stack_addr ss1 + 0
+    call f0(v7, v0, v1)
+    v9 = load.i8 [v7 + 0] align 1
+    brif v9, block1(v2), block2
+block1(v10: ptr):
+    return v10
+block2:
+    v3 = iconst.ptr 1
+    v4 = iconst.ptr 131072
+    v5 = iconst.i64 1
+    v6 = iconst.i64 131072
+    v11 = iadd.ptr v7, v3
+    memcpy v8, v11, v4
+    call f1()
+    v12 = call f2(v6, v5)
+    brif v12, block3, block4
+block3:
+    memcpy v12, v8, v4
+    jump block1(v12)
+block4 cold:
+    call f3(v5, v6)
+    trap
+}
+
+; CHECK: ss0 = slot 131073 align 1
+; CHECK: ss1 = slot 131072 align 1
+; CHECK: memcpy
+; CHECK: call f0(
+; CHECK: memcpy
+; CHECK-LABEL: func f7 "inspected_before_use"
+func f6 "sret_rewritten_before_use" export default c (ptr noalias, i64) -> (ptr) {
+    ss0 = slot 131073 align 1
+    ss1 = slot 131072 align 1
+block0(v0: ptr, v1: i64):
+    v3 = iconst.ptr 1
+    v4 = iconst.ptr 131072
+    v5 = iconst.i64 1
+    v6 = iconst.i64 131072
+    v7 = stack_addr ss0 + 0
+    v8 = stack_addr ss1 + 0
+    call f0(v7, v0, v1)
+    v11 = iadd.ptr v7, v3
+    memcpy v8, v11, v4
+    call f0(v7, v0, v1)
+    v12 = call f2(v6, v5)
+    memcpy v12, v8, v4
+    v13 = load.i8 [v7 + 0] align 1
+    store v13, [v12 + 0] align 1
+    return v12
+}
+
+; CHECK: ss0 = slot 131073 align 1
+; CHECK: ss1 = slot 131072 align 1
+; CHECK: memcpy
+; CHECK: call f4(
+; CHECK: memcpy
+func f7 "inspected_before_use" export default c (ptr noalias, i64) -> (ptr) {
+    ss0 = slot 131073 align 1
+    ss1 = slot 131072 align 1
+block0(v0: ptr, v1: i64):
+    v3 = iconst.ptr 1
+    v4 = iconst.ptr 131072
+    v5 = iconst.i64 1
+    v6 = iconst.i64 131072
+    v7 = stack_addr ss0 + 0
+    v8 = stack_addr ss1 + 0
+    call f0(v7, v0, v1)
+    v11 = iadd.ptr v7, v3
+    memcpy v8, v11, v4
+    call f4(v7)
+    v12 = call f2(v6, v5)
+    memcpy v12, v8, v4
+    return v12
+}

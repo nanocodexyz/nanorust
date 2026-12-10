@@ -188,7 +188,11 @@ impl LoopMemoryBase {
 
 impl Memory {
     pub fn new(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
-        let (slot_owner, escaped) = escapes_with_owners(body, cfg, &mut |_, _| {});
+        Memory::new_nc(module, body, cfg, noalias, &[])
+    }
+
+    pub fn new_nc(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) -> Memory {
+        let (slot_owner, escaped) = escapes_with_owners_nc(body, cfg, nocapture, &mut |_, _| {}, &mut |_, _| {});
         let has_noalias = noalias.iter().any(|x| x.is_some());
         let has_escaped = escaped.iter().any(|&e| e);
         let (entry_param, entry_noalias) = if has_noalias || has_escaped {
@@ -1517,15 +1521,15 @@ pub fn compute_nocapture(module: &Module) -> Vec<u64> {
     let mut derived: Vec<u64> = Vec::new();
     for (idx, func) in module.funcs.iter().enumerate() {
         let Some(body) = &func.body else {
-            if func.linkage == nanorust_ir::Linkage::Import && is_nocapture_import(&func.name) {
-                let mut mask = 0u64;
-                for (p, param) in func.sig.params.iter().enumerate() {
-                    if p < 64 && param.ty == Type::Ptr {
-                        mask |= 1u64 << p;
-                    }
+            let libc = func.linkage == nanorust_ir::Linkage::Import && is_nocapture_import(&func.name);
+            let mut mask = 0u64;
+            for (p, param) in func.sig.params.iter().enumerate() {
+                let sret = matches!(param.kind, nanorust_ir::ParamKind::Sret);
+                if p < 64 && param.ty == Type::Ptr && (libc || sret) {
+                    mask |= 1u64 << p;
                 }
-                nc[idx] = mask;
             }
+            nc[idx] = mask;
             continue;
         };
         let entry = body.entry();

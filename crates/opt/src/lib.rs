@@ -282,7 +282,7 @@ fn early(
     let mut dirty = cfgopt::tco(module, func, body);
     dirty |= step(module, body, Pass::Fold, observer, noalias);
     let sret = sret_param_of(module, func, body);
-    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias) {
+    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, &[]) {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
@@ -301,7 +301,7 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias) {
+    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, &[]) {
         dirty = true;
         step(module, body, Pass::Gvn, observer, noalias);
         step(module, body, Pass::Fold, observer, noalias);
@@ -420,7 +420,7 @@ fn late(
         return;
     }
     if !branchy(body) {
-        let mut single_changed = sroa::forward_slot_copies(module, body, noalias);
+        let mut single_changed = sroa::forward_slot_copies(module, body, noalias, nocapture);
         if single_changed {
             dse::run(module, body, noalias, nounwind);
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
@@ -518,7 +518,7 @@ fn late(
     }
     let sret_val = sret_param_of(module, func, body);
     let fwd_changed = if !changed && !body.slots.is_empty() {
-        sroa::forward_slot_copies(module, body, noalias)
+        sroa::forward_slot_copies(module, body, noalias, nocapture)
             | sroa::elide_sret_copies(module, body, sret_val)
             | sroa::elide_slot_sret_copies(module, func, body)
     } else {
@@ -531,11 +531,11 @@ fn late(
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
         }
-        if sroa::forward_slot_copies(module, body, noalias)
+        if sroa::forward_slot_copies(module, body, noalias, nocapture)
             | sroa::elide_sret_copies(module, body, sret_val)
             | sroa::elide_slot_sret_copies(module, func, body)
         {
-            sroa::forward_slot_copies(module, body, noalias);
+            sroa::forward_slot_copies(module, body, noalias, nocapture);
         }
         dse::run(module, body, noalias, nounwind);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
