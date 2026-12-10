@@ -52,7 +52,7 @@ impl StdHasher for FastHasher {
 
     #[inline]
     fn finish(&self) -> u64 {
-        self.state
+        self.state ^ (self.state >> 32)
     }
 }
 

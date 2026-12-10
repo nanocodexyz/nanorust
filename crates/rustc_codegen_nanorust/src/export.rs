@@ -213,7 +213,7 @@ pub fn shards<'tcx>(tcx: TyCtxt<'tcx>) {
             MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name,
             MonoItem::GlobalAsm(_) => "",
         });
-        let mut cx = Cx::new(tcx, LOCAL_CRATE);
+        let mut cx = Cx::new(tcx, LOCAL_CRATE, false);
         let root = cx.def(DefId {
             krate: LOCAL_CRATE,
             index: rustc_hir::def_id::CRATE_DEF_INDEX,
@@ -345,7 +345,8 @@ pub fn beside(tcx: TyCtxt<'_>) {
                 continue;
             }
             let crate_hash = tcx.crate_hash(cnum).as_u128();
-            export_crate(tcx, cnum, crate_hash, exporter, &mut out);
+            tcx.dep_graph
+                .with_ignore(|| export_crate(tcx, cnum, crate_hash, exporter, &mut out));
             write_record(tcx, &record, &out);
         }
     }
@@ -383,15 +384,29 @@ fn try_claim(path: &Path) -> Option<ClaimGuard> {
     None
 }
 
-fn sysroot_cache_dir(tcx: TyCtxt<'_>, exporter: u128) -> Option<PathBuf> {
+fn frontend_threads(tcx: TyCtxt<'_>) -> usize {
+    match tcx.sess.opts.jobs.frontend {
+        rustc_session::config::JobsMode::Parallel(threads) => threads.get(),
+        _ => 1,
+    }
+}
+
+fn export_cache_dir(tcx: TyCtxt<'_>, subdir: &str, exporter: u128) -> Option<PathBuf> {
     let base = std::env::var_os("NANORUST_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".nanorust")))?;
-    Some(
-        base.join("sysroot-export")
-            .join(format!("{:032x}-{:032x}", backend_key(tcx), exporter)),
-    )
+    Some(base.join(subdir).join(format!("{:032x}-{:032x}", backend_key(tcx), exporter)))
+}
+
+fn link_or_copy_atomic(src: &Path, dir: &Path, name: &str, dst: &Path) -> bool {
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let ok = (std::fs::hard_link(src, &tmp).is_ok() || std::fs::copy(src, &tmp).is_ok()) && std::fs::rename(&tmp, dst).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    ok
 }
 
 pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
@@ -428,7 +443,12 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     let mut out = Vec::new();
     let exporter = exporter_key(tcx);
     let sysroot_cache = if missing_mode && !check {
-        sysroot_cache_dir(tcx, exporter)
+        export_cache_dir(tcx, "sysroot-export", exporter)
+    } else {
+        None
+    };
+    let extern_cache = if missing_mode && !check {
+        export_cache_dir(tcx, "extern-export", exporter)
     } else {
         None
     };
@@ -453,12 +473,19 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
         }
         let mut _claim = None;
         let is_sysroot = cnum != LOCAL_CRATE && sysroot_crate(tcx, cnum);
+        let cache_dir = if cnum == LOCAL_CRATE {
+            None
+        } else if is_sysroot {
+            sysroot_cache.as_deref()
+        } else {
+            extern_cache.as_deref()
+        };
         if missing_mode && !check && cnum != LOCAL_CRATE {
-            if is_sysroot && let Some(cache_dir) = sysroot_cache.as_deref() {
+            if crate_hash != 0
+                && let Some(cache_dir) = cache_dir
+            {
                 let cached = cache_dir.join(&name);
-                if unchanged(&cached, crate_hash, exporter)
-                    && (std::fs::hard_link(&cached, &path).is_ok() || std::fs::copy(&cached, &path).is_ok())
-                {
+                if unchanged(&cached, crate_hash, exporter) && link_or_copy_atomic(&cached, dir, &name, &path) {
                     continue;
                 }
             }
@@ -481,6 +508,9 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
                     instances: Vec::new(),
                 },
             )
+        } else if cnum != LOCAL_CRATE {
+            tcx.dep_graph
+                .with_ignore(|| export_crate(tcx, cnum, crate_hash, exporter, &mut out))
         } else {
             export_crate(tcx, cnum, crate_hash, exporter, &mut out)
         };
@@ -505,8 +535,8 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
                     .fatal(format!("nanorust-export: {} export disagrees with rustc", tcx.crate_name(cnum)));
             }
         }
-        if is_sysroot
-            && let Some(cache_dir) = sysroot_cache.as_deref()
+        if crate_hash != 0
+            && let Some(cache_dir) = cache_dir
             && std::fs::create_dir_all(cache_dir).is_ok()
         {
             let cached = cache_dir.join(&name);
@@ -514,7 +544,7 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
             if std::fs::write(&tmp_cached, written_bytes)
                 .and_then(|()| std::fs::rename(&tmp_cached, &cached))
                 .is_ok()
-                && std::fs::hard_link(&cached, &path).is_ok()
+                && link_or_copy_atomic(&cached, dir, &name, &path)
             {
                 if timing {
                     eprintln!(
@@ -614,14 +644,20 @@ pub struct Cx<'tcx> {
     tys: HashMap<Ty<'tcx>, u32>,
     regions: HashMap<ty::Region<'tcx>, u32>,
     consts: HashMap<ty::Const<'tcx>, u32>,
-    generics: HashMap<DefId, u32>,
+    generics: HashMap<DefId, (u32, bool)>,
     layouts: HashMap<Ty<'tcx>, u32>,
     pub mir_consts: HashMap<(u8, u32, u32, u32, u128), u32>,
     pub allocs: HashMap<rustc_middle::mir::interpret::AllocId, u32>,
     pub ga_dedup: HashMap<(u8, u32, u32, u32), u32>,
     pub mem_dedup: HashMap<MemKey, u32>,
+    check: bool,
+    freeze: bool,
     layout_flags: u8,
     layout_infos: HashMap<Ty<'tcx>, Option<LayoutInfo<'tcx>>>,
+    modules: Vec<DefId>,
+    concrete_tys: Vec<ty::Unnormalized<'tcx, Ty<'tcx>>>,
+    concrete_sigs: Vec<ty::Unnormalized<'tcx, ty::PolyFnSig<'tcx>>>,
+    mono_candidates: Vec<MonoItem<'tcx>>,
     side: crate::export_check::Side<'tcx>,
 }
 
@@ -721,7 +757,8 @@ fn export_crate<'tcx>(
     exporter: u128,
     out: &mut Vec<u8>,
 ) -> (usize, crate::export_check::Side<'tcx>) {
-    let mut cx = Cx::new(tcx, cnum);
+    let check = crate::env_flag("NANORUST_EXPORT_CHECK");
+    let mut cx = Cx::new(tcx, cnum, check);
     let defs: Vec<DefId> = if cnum == LOCAL_CRATE {
         tcx.iter_local_def_id().map(|def| def.to_def_id()).collect()
     } else {
@@ -732,10 +769,12 @@ fn export_crate<'tcx>(
             })
             .collect()
     };
-    let mut hashed: Vec<(DefId, rustc_hir::definitions::DefPathHash)> =
-        rustc_data_structures::sync::par_map(defs, |def| (def, tcx.def_path_hash(def)));
+    let mut hashed: Vec<(DefId, rustc_hir::definitions::DefPathHash)> = if frontend_threads(tcx) > 1 {
+        rustc_data_structures::sync::par_map(defs, |def| (def, tcx.def_path_hash(def)))
+    } else {
+        defs.into_iter().map(|def| (def, tcx.def_path_hash(def))).collect()
+    };
     hashed.sort_unstable_by_key(|&(_, hash)| hash);
-    let defs: Vec<DefId> = hashed.into_iter().map(|(def, _)| def).collect();
     let root = cx.def(DefId {
         krate: cnum,
         index: rustc_hir::def_id::CRATE_DEF_INDEX,
@@ -743,8 +782,7 @@ fn export_crate<'tcx>(
     assert!(root == 0, "the crate root is def 0");
     let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
     let start = Instant::now();
-    let incremental = tcx.dep_graph.is_fully_enabled();
-    let check = crate::env_flag("NANORUST_EXPORT_CHECK");
+    let incremental = cnum == LOCAL_CRATE && tcx.dep_graph.is_fully_enabled();
     let skip_bodies = skip_bodies_mode(check);
     let prev_bytes = if cnum == LOCAL_CRATE
         && incremental
@@ -758,8 +796,8 @@ fn export_crate<'tcx>(
         None
     };
     let prev_record = prev_bytes.as_deref().and_then(|bytes| nanorust_export::Record::parse(bytes).ok());
-    if !incremental {
-        rustc_data_structures::sync::par_for_each_in(defs.as_slice(), |&def| {
+    if !incremental && frontend_threads(tcx) > 1 {
+        rustc_data_structures::sync::par_for_each_in(hashed.as_slice(), |&(def, _)| {
             let kind = tcx.def_kind(def);
             match kind {
                 DefKind::Struct | DefKind::Union | DefKind::Enum => {
@@ -783,20 +821,21 @@ fn export_crate<'tcx>(
         });
     }
     let mut exported = 0;
-    for &def in &defs {
-        if cx.item(def) {
+    for &(def, hash) in &hashed {
+        let (hi, lo) = hash.0.split();
+        let hash128 = ((hi.as_u64() as u128) << 64) | lo.as_u64() as u128;
+        if cx.item(def, hash128) {
             exported += 1;
         }
     }
-    cx.export_concrete_layouts(&defs);
-    let modules: Vec<DefId> = defs
-        .iter()
-        .copied()
-        .filter(|&def| matches!(tcx.def_kind(def), DefKind::Mod | DefKind::Enum | DefKind::Trait))
-        .collect();
+    let only_items_done = start.elapsed();
+    cx.export_concrete_layouts();
+    let layouts_done = start.elapsed();
+    let modules = std::mem::take(&mut cx.modules);
     cx.children(&modules);
     let items_done = start.elapsed();
     if !skip_bodies {
+        let defs: Vec<DefId> = hashed.iter().map(|&(def, _)| def).collect();
         cx.bodies(&defs, prev_record.as_ref());
     }
     let bodies_done = start.elapsed();
@@ -817,18 +856,20 @@ fn export_crate<'tcx>(
     }
     if cnum == LOCAL_CRATE && shard_mode(tcx) {
         if !crate::env_flag("NANORUST_EXPORT_SHARDS") && tcx.crate_types().iter().any(|ct| ct.to_string() != "bin") {
-            cx.extern_monos(LOCAL_CRATE, &defs);
+            cx.extern_monos(LOCAL_CRATE);
         }
     } else if cnum == LOCAL_CRATE && all_monos() {
         cx.monos();
     } else {
-        cx.extern_monos(cnum, &defs);
+        cx.extern_monos(cnum);
     }
     if timing {
         eprintln!(
-            "nanorust-export: timing {} items={:.1}ms bodies={:.1}ms monos={:.1}ms layouts={} monos={}",
+            "nanorust-export: timing {} items={:.1}ms concrete={:.1}ms children={:.1}ms bodies={:.1}ms monos={:.1}ms layouts={} monos={}",
             tcx.crate_name(cnum),
-            items_done.as_secs_f64() * 1000.0,
+            only_items_done.as_secs_f64() * 1000.0,
+            (layouts_done - only_items_done).as_secs_f64() * 1000.0,
+            (items_done - layouts_done).as_secs_f64() * 1000.0,
             (bodies_done - items_done).as_secs_f64() * 1000.0,
             (start.elapsed() - bodies_done).as_secs_f64() * 1000.0,
             cx.b.rows(S::LayTy),
@@ -844,7 +885,7 @@ fn export_crate<'tcx>(
 }
 
 impl<'tcx> Cx<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, cnum: CrateNum) -> Cx<'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, cnum: CrateNum, check: bool) -> Cx<'tcx> {
         Cx {
             tcx,
             b: Builder::new(),
@@ -862,8 +903,14 @@ impl<'tcx> Cx<'tcx> {
             allocs: HashMap::default(),
             ga_dedup: HashMap::default(),
             mem_dedup: HashMap::default(),
+            check,
+            freeze: crate::env_flag("NANORUST_EXPORT_FREEZE"),
             layout_flags: 0,
             layout_infos: HashMap::default(),
+            modules: Vec::new(),
+            concrete_tys: Vec::new(),
+            concrete_sigs: Vec::new(),
+            mono_candidates: Vec::new(),
             side: crate::export_check::Side {
                 tys: Vec::new(),
                 instances: Vec::new(),
@@ -875,13 +922,21 @@ impl<'tcx> Cx<'tcx> {
         if let Some(&id) = self.defs.get(&def) {
             return id;
         }
-        let tcx = self.tcx;
-        let (hi, lo) = tcx.def_path_hash(def).0.split();
+        let (hi, lo) = self.tcx.def_path_hash(def).0.split();
         let hash = ((hi.as_u64() as u128) << 64) | lo.as_u64() as u128;
+        let kind = self.tcx.def_kind(def);
+        self.def_with_hash_kind(def, hash, kind)
+    }
+
+    fn def_with_hash_kind(&mut self, def: DefId, hash: u128, kind: DefKind) -> u32 {
+        if let Some(&id) = self.defs.get(&def) {
+            return id;
+        }
         if let Some(id) = self.b.def_of(hash) {
             self.defs.insert(def, id);
             return id;
         }
+        let tcx = self.tcx;
         let path_sym = if def.index == rustc_hir::def_id::CRATE_DEF_INDEX {
             None
         } else {
@@ -890,7 +945,6 @@ impl<'tcx> Cx<'tcx> {
         let path = path_sym.as_ref().map(|sym| sym.as_str()).unwrap_or("");
         let name_sym = tcx.opt_item_name(def);
         let name = name_sym.as_ref().map(|sym| sym.as_str()).unwrap_or("");
-        let kind = tcx.def_kind(def);
         let mut flags = 0;
         if def.krate != self.cnum {
             flags |= schema::DEF_FOREIGN;
@@ -955,7 +1009,7 @@ impl<'tcx> Cx<'tcx> {
         self.b.set(S::DefFlags, id, flags as u128);
     }
 
-    fn item(&mut self, def: DefId) -> bool {
+    fn item(&mut self, def: DefId, hash: u128) -> bool {
         let tcx = self.tcx;
         let kind = tcx.def_kind(def);
         let exported = matches!(
@@ -983,51 +1037,66 @@ impl<'tcx> Cx<'tcx> {
         if !exported {
             return false;
         }
-        let id = self.def(def);
-        if let Some((file, lo, hi)) = self.def_span_cached(def) {
+        if matches!(kind, DefKind::Mod | DefKind::Enum | DefKind::Trait) {
+            self.modules.push(def);
+        }
+        let id = self.def_with_hash_kind(def, hash, kind);
+        if def.is_local()
+            && let Some((file, lo, hi)) = self.def_span_cached(def)
+        {
             self.b.set(S::DefSpanFile, id, file as u128);
             self.b.set(S::DefSpanLo, id, lo as u128);
             self.b.set(S::DefSpanHi, id, hi as u128);
         }
-        if !matches!(
+        let is_public = !matches!(
             kind,
             DefKind::Impl { .. } | DefKind::Ctor(..) | DefKind::OpaqueTy | DefKind::Static { nested: true, .. }
-        ) && tcx.visibility(def).is_public()
-        {
+        ) && tcx.visibility(def).is_public();
+        if is_public {
             self.flag(id, schema::DEF_PUBLIC);
         }
         match kind {
             DefKind::Struct | DefKind::Union | DefKind::Enum => {
-                let generics = self.generics(def);
+                let (generics, zero_gen) = self.generics(def);
                 self.b.set(S::DefGenerics, id, generics as u128);
-                let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
+                let raw_ty = tcx.type_of(def).instantiate_identity().skip_normalization();
+                let ty = self.ty(raw_ty);
                 self.b.set(S::DefType, id, ty as u128);
                 let adt = self.adt(def);
                 self.b.set(S::DefExtra, id, adt as u128);
-                if tcx.generics_of(def).count() == 0 {
-                    self.layout(tcx.type_of(def).instantiate_identity().skip_normalization());
+                if zero_gen {
+                    self.layout(raw_ty);
                 }
             }
             DefKind::Trait => {
-                let generics = self.generics(def);
+                let (generics, _) = self.generics(def);
                 self.b.set(S::DefGenerics, id, generics as u128);
                 let row = self.trait_row(def);
                 self.b.set(S::DefExtra, id, row as u128);
             }
             DefKind::Impl { .. } => {
-                let generics = self.generics(def);
+                let (generics, zero_gen) = self.generics(def);
                 self.b.set(S::DefGenerics, id, generics as u128);
-                let row = self.impl_row(def);
+                let (row, raw_self) = self.impl_row(def);
                 self.b.set(S::DefExtra, id, row as u128);
+                if zero_gen {
+                    self.concrete_tys.push(raw_self);
+                }
             }
             DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(_, CtorKind::Fn) => {
-                if !matches!(kind, DefKind::Ctor(..)) {
-                    let generics = self.generics(def);
+                let zero_gen = if !matches!(kind, DefKind::Ctor(..)) {
+                    let (generics, zero_gen) = self.generics(def);
                     self.b.set(S::DefGenerics, id, generics as u128);
-                }
-                let sig = self.fn_sig(tcx.fn_sig(def).instantiate_identity().skip_normalization());
+                    zero_gen
+                } else {
+                    false
+                };
+                let raw_sig = tcx.fn_sig(def).instantiate_identity();
+                let poly_sig = raw_sig.skip_normalization();
+                let sig = self.fn_sig(poly_sig);
                 self.b.set(S::DefType, id, sig as u128);
-                if tcx.is_mir_available(def) {
+                let is_mir = tcx.is_mir_available(def);
+                if is_mir {
                     self.flag(id, schema::DEF_MIR);
                 }
                 if tcx.is_const_fn(def) {
@@ -1043,32 +1112,69 @@ impl<'tcx> Cx<'tcx> {
                 {
                     self.flag(id, schema::DEF_TRACK_CALLER);
                 }
-                if tcx.intrinsic(def).is_some() {
+                let is_intrinsic = tcx.intrinsic(def).is_some();
+                if is_intrinsic {
                     self.flag(id, schema::DEF_INTRINSIC);
+                }
+                if zero_gen && !is_intrinsic && matches!(kind, DefKind::Fn | DefKind::AssocFn) {
+                    self.concrete_sigs.push(raw_sig);
+                    let inner_sig = poly_sig.skip_binder();
+                    if !inner_sig.c_variadic()
+                        && matches!(
+                            inner_sig.abi(),
+                            rustc_abi::ExternAbi::Rust
+                                | rustc_abi::ExternAbi::C { .. }
+                                | rustc_abi::ExternAbi::System { .. }
+                                | rustc_abi::ExternAbi::SysV64 { .. }
+                                | rustc_abi::ExternAbi::Win64 { .. }
+                                | rustc_abi::ExternAbi::Aapcs { .. }
+                                | rustc_abi::ExternAbi::RustCold
+                        )
+                    {
+                        let is_foreign = tcx.is_foreign_item(def);
+                        let ok = is_foreign
+                            || ((self.cnum == LOCAL_CRATE || is_public) && (kind != DefKind::AssocFn || self.defaultness(def).0) && is_mir);
+                        if ok {
+                            self.mono_candidates.push(MonoItem::Fn(Instance::mono(tcx, def)));
+                        }
+                    }
                 }
             }
             DefKind::Const | DefKind::AssocConst | DefKind::Static { nested: false, .. } | DefKind::TyAlias => {
-                if !matches!(kind, DefKind::Static { .. }) {
-                    let generics = self.generics(def);
+                let zero_gen = if !matches!(kind, DefKind::Static { .. }) {
+                    let (generics, zero_gen) = self.generics(def);
                     self.b.set(S::DefGenerics, id, generics as u128);
-                }
+                    zero_gen
+                } else {
+                    tcx.generics_of(def).count() == 0
+                };
                 if def_has_type_of(tcx, def) {
-                    let ty = tcx.type_of(def).instantiate_identity().skip_normalization();
+                    let raw_ty = tcx.type_of(def).instantiate_identity();
+                    let ty = raw_ty.skip_normalization();
                     let ty_id = self.ty(ty);
                     self.b.set(S::DefType, id, ty_id as u128);
+                    if zero_gen {
+                        self.concrete_tys.push(raw_ty);
+                    }
                     let has_value = kind != DefKind::AssocConst || self.defaultness(def).0;
                     if matches!(kind, DefKind::Const | DefKind::AssocConst)
                         && has_value
-                        && tcx.generics_of(def).count() == 0
+                        && zero_gen
                         && let Ok(value) = tcx.const_eval_poly(def)
                     {
                         let value = self.mir_const(rustc_middle::mir::Const::Val(value, ty));
                         self.b.set(S::DefExtra, id, value as u128);
                     }
                 }
+                if matches!(kind, DefKind::Static { nested: false, .. })
+                    && zero_gen
+                    && (tcx.is_foreign_item(def) || self.cnum == LOCAL_CRATE || is_public)
+                {
+                    self.mono_candidates.push(MonoItem::Static(def));
+                }
             }
             DefKind::AssocTy | DefKind::OpaqueTy => {
-                let generics = self.generics(def);
+                let (generics, _) = self.generics(def);
                 self.b.set(S::DefGenerics, id, generics as u128);
                 if def_has_type_of(tcx, def) {
                     let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
@@ -1091,6 +1197,17 @@ impl<'tcx> Cx<'tcx> {
     }
 
     pub fn args(&mut self, args: ty::GenericArgs<'tcx>) -> u32 {
+        let len = args.len();
+        if len == 0 {
+            return 0;
+        }
+        if len <= 8 {
+            let mut buf = [0u32; 8];
+            for (i, arg) in args.iter().enumerate() {
+                buf[i] = self.arg(arg);
+            }
+            return self.b.list(&buf[..len]);
+        }
         let items: Vec<u32> = args.iter().map(|arg| self.arg(arg)).collect();
         self.b.list(&items)
     }
@@ -1111,6 +1228,17 @@ impl<'tcx> Cx<'tcx> {
     }
 
     fn tys(&mut self, tys: &[Ty<'tcx>]) -> u32 {
+        let len = tys.len();
+        if len == 0 {
+            return 0;
+        }
+        if len <= 8 {
+            let mut buf = [0u32; 8];
+            for (i, &ty) in tys.iter().enumerate() {
+                buf[i] = tagged(TAG_TY, self.ty(ty));
+            }
+            return self.b.list(&buf[..len]);
+        }
         let items: Vec<u32> = tys.iter().map(|&ty| tagged(TAG_TY, self.ty(ty))).collect();
         self.b.list(&items)
     }
@@ -1292,11 +1420,13 @@ impl<'tcx> Cx<'tcx> {
             ty::Error(_) => self.b.ty(K::Error, 0, 0, 0, 0),
         };
         self.tys.insert(ty, id);
-        if self.side.tys.len() <= id as usize {
-            self.side.tys.resize(id as usize + 1, None);
-        }
-        if self.side.tys[id as usize].is_none() {
-            self.side.tys[id as usize] = Some(ty);
+        if self.check {
+            if self.side.tys.len() <= id as usize {
+                self.side.tys.resize(id as usize + 1, None);
+            }
+            if self.side.tys[id as usize].is_none() {
+                self.side.tys[id as usize] = Some(ty);
+            }
         }
         id
     }
@@ -1383,13 +1513,14 @@ impl<'tcx> Cx<'tcx> {
         }
     }
 
-    fn generics(&mut self, def: DefId) -> u32 {
-        if let Some(&id) = self.generics.get(&def) {
-            return id;
+    fn generics(&mut self, def: DefId) -> (u32, bool) {
+        if let Some(&entry) = self.generics.get(&def) {
+            return entry;
         }
         let tcx = self.tcx;
         let generics = tcx.generics_of(def);
-        let parent = generics.parent.map(|parent| self.generics(parent)).unwrap_or(NONE);
+        let zero_gen = generics.count() == 0;
+        let parent = generics.parent.map(|parent| self.generics(parent).0).unwrap_or(NONE);
         let clauses: Vec<u32> = tcx
             .clauses_of(def)
             .clauses
@@ -1431,8 +1562,8 @@ impl<'tcx> Cx<'tcx> {
             self.b.push(S::ParamDef, param_def as u128);
             self.b.push(S::ParamDefault, default as u128);
         }
-        self.generics.insert(def, id);
-        id
+        self.generics.insert(def, (id, zero_gen));
+        (id, zero_gen)
     }
 
     fn adt(&mut self, def: DefId) -> u32 {
@@ -1546,16 +1677,21 @@ impl<'tcx> Cx<'tcx> {
                 ),
                 ty::AssocKind::Const { .. } => (schema::ASSOC_CONST, 0),
             };
-            let (has_value, is_final) = self.defaultness(item.def_id);
+            let (has_value, is_final) = match item.container {
+                ty::AssocContainer::InherentImpl => (true, true),
+                ty::AssocContainer::Trait | ty::AssocContainer::TraitImpl(_) => {
+                    let defaultness = tcx.defaultness(item.def_id);
+                    (defaultness.has_value(), defaultness.is_final())
+                }
+            };
             if has_value {
                 flags |= schema::ASSOC_HAS_VALUE;
             }
             if is_final {
                 flags |= schema::ASSOC_FINAL;
             }
-            let name = self
-                .b
-                .str(item.opt_name().map(|name| name.to_string()).unwrap_or_default().as_str());
+            let name_sym = item.opt_name();
+            let name = self.b.str(name_sym.as_ref().map_or("", |name| name.as_str()));
             let trait_item = match item.trait_item_def_id() {
                 Some(trait_item) => self.def(trait_item),
                 None => NONE,
@@ -1652,10 +1788,10 @@ impl<'tcx> Cx<'tcx> {
         id
     }
 
-    fn impl_row(&mut self, def: DefId) -> u32 {
+    fn impl_row(&mut self, def: DefId) -> (u32, ty::Unnormalized<'tcx, Ty<'tcx>>) {
         let tcx = self.tcx;
-        assert!(matches!(tcx.def_kind(def), DefKind::Impl { .. }));
-        let raw_self = tcx.type_of(def).instantiate_identity().skip_normalization();
+        let raw_self_unnorm = tcx.type_of(def).instantiate_identity();
+        let raw_self = raw_self_unnorm.skip_normalization();
         let self_ty = self.ty(raw_self);
         let mut flags = 0;
         let (trait_def, trait_list) = match tcx.impl_opt_trait_ref(def) {
@@ -1684,7 +1820,7 @@ impl<'tcx> Cx<'tcx> {
         self.b.push(S::ImplSimple, simple);
         let assoc = self.push_assoc(rows);
         self.b.push(S::ImplAssoc, assoc as u128);
-        id
+        (id, raw_self_unnorm)
     }
 
     fn simple(&mut self, ty: Ty<'tcx>) -> u128 {
@@ -1734,7 +1870,7 @@ impl<'tcx> Cx<'tcx> {
 
     fn children(&mut self, modules: &[DefId]) {
         let tcx = self.tcx;
-        let mut rows: Vec<(u32, String, u32, u8, u8)> = Vec::new();
+        let mut rows: Vec<(u32, rustc_span::Symbol, u32, u8, u8)> = Vec::new();
         for &module in modules {
             let module_id = self.def(module);
             let children = match module.as_local() {
@@ -1775,12 +1911,18 @@ impl<'tcx> Cx<'tcx> {
                 if !child.reexport_chain.is_empty() {
                     flags |= schema::CHILD_REEXPORT;
                 }
-                rows.push((module_id, child.ident.name.to_string(), res, prim, flags));
+                rows.push((module_id, child.ident.name, res, prim, flags));
             }
         }
-        rows.sort();
+        rows.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.as_str().cmp(b.1.as_str()))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
+        });
         for (module_id, name, res, prim, flags) in rows {
-            let name = self.b.str(&name);
+            let name = self.b.str(name.as_str());
             self.b.push(S::ChildModule, module_id as u128);
             self.b.push(S::ChildName, name as u128);
             self.b.push(S::ChildRes, res as u128);
@@ -1799,7 +1941,10 @@ impl<'tcx> Cx<'tcx> {
 
     fn prefetch_layouts(&mut self, roots: Vec<Ty<'tcx>>) {
         let tcx = self.tcx;
-        let freeze = crate::env_flag("NANORUST_EXPORT_FREEZE");
+        if frontend_threads(tcx) <= 1 {
+            return;
+        }
+        let freeze = self.freeze;
         let mut queued: HashSet<Ty<'tcx>> = HashSet::default();
         let mut frontier: Vec<Ty<'tcx>> = roots
             .into_iter()
@@ -1827,7 +1972,7 @@ impl<'tcx> Cx<'tcx> {
         }
         let info = match self.layout_infos.remove(&ty) {
             Some(info) => info,
-            None => layout_info(self.tcx, ty, crate::env_flag("NANORUST_EXPORT_FREEZE")),
+            None => layout_info(self.tcx, ty, self.freeze),
         };
         self.layouts.insert(ty, NONE);
         let Some(info) = info else {
@@ -2001,84 +2146,56 @@ impl<'tcx> Cx<'tcx> {
         self.emit_monos(items, true);
     }
 
-    fn export_concrete_layouts(&mut self, defs: &[DefId]) {
+    fn export_concrete_layouts(&mut self) {
         use rustc_middle::ty::TypeVisitableExt;
         let tcx = self.tcx;
         let typing_env = TypingEnv::fully_monomorphized();
+        let concrete_tys = std::mem::take(&mut self.concrete_tys);
+        let concrete_sigs = std::mem::take(&mut self.concrete_sigs);
+        let mut seen: HashSet<Ty<'tcx>> = HashSet::default();
         let mut roots: Vec<Ty<'tcx>> = Vec::new();
-        for &def in defs {
-            let kind = tcx.def_kind(def);
-            if !matches!(
-                kind,
-                DefKind::Struct
-                    | DefKind::Union
-                    | DefKind::Enum
-                    | DefKind::TyAlias
-                    | DefKind::Const
-                    | DefKind::AssocConst
-                    | DefKind::Static { nested: false, .. }
-                    | DefKind::Impl { .. }
-                    | DefKind::Fn
-                    | DefKind::AssocFn
-            ) {
-                continue;
+        for raw in concrete_tys {
+            let skipped = raw.skip_normalization();
+            let ty = if skipped.has_aliases() {
+                tcx.try_normalize_erasing_regions(typing_env, raw).unwrap_or(skipped)
+            } else {
+                tcx.erase_and_anonymize_regions(skipped)
+            };
+            if !ty.has_param() && !ty.has_escaping_bound_vars() && !self.layouts.contains_key(&ty) && seen.insert(ty) {
+                roots.push(ty);
             }
-            if tcx.generics_of(def).count() != 0 {
-                continue;
-            }
-            match kind {
-                DefKind::Struct
-                | DefKind::Union
-                | DefKind::Enum
-                | DefKind::TyAlias
-                | DefKind::Const
-                | DefKind::AssocConst
-                | DefKind::Static { nested: false, .. }
-                | DefKind::Impl { .. } => {
-                    if !def_has_type_of(tcx, def) {
-                        continue;
-                    }
-                    let raw = tcx.type_of(def).instantiate_identity();
-                    let ty = tcx
-                        .try_normalize_erasing_regions(typing_env, raw)
-                        .unwrap_or_else(|_| raw.skip_normalization());
-                    if !ty.has_param() && !ty.has_escaping_bound_vars() {
+        }
+        for raw in concrete_sigs {
+            let skipped = raw.skip_normalization();
+            let poly_sig = if skipped.has_aliases() {
+                tcx.try_normalize_erasing_regions(typing_env, raw).unwrap_or(skipped)
+            } else {
+                tcx.erase_and_anonymize_regions(skipped)
+            };
+            if let Some(sig) = poly_sig.no_bound_vars() {
+                for ty in sig.inputs().iter().copied().chain(std::iter::once(sig.output())) {
+                    if !ty.has_param() && !ty.has_escaping_bound_vars() && !self.layouts.contains_key(&ty) && seen.insert(ty) {
                         roots.push(ty);
                     }
                 }
-                DefKind::Fn | DefKind::AssocFn => {
-                    if tcx.intrinsic(def).is_some() {
-                        continue;
-                    }
-                    let raw_sig = tcx.fn_sig(def).instantiate_identity();
-                    let poly_sig = tcx
-                        .try_normalize_erasing_regions(typing_env, raw_sig)
-                        .unwrap_or_else(|_| raw_sig.skip_normalization());
-                    if let Some(sig) = poly_sig.no_bound_vars() {
-                        for ty in sig.inputs().iter().copied().chain(std::iter::once(sig.output())) {
-                            if !ty.has_param() && !ty.has_escaping_bound_vars() {
-                                roots.push(ty);
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         if roots.is_empty() {
             return;
         }
-        self.prefetch_layouts(roots.clone());
+        if frontend_threads(tcx) > 1 {
+            self.prefetch_layouts(roots.clone());
+        }
         for ty in roots {
             self.layout(ty);
         }
     }
 
-    fn extern_monos(&mut self, cnum: CrateNum, defs: &[DefId]) {
+    fn extern_monos(&mut self, cnum: CrateNum) {
         use rustc_middle::middle::exported_symbols::ExportedSymbol;
         let tcx = self.tcx;
         let mut items: Vec<MonoItem<'tcx>> = Vec::new();
-        let mut seen: std::collections::HashSet<MonoItem<'tcx>> = std::collections::HashSet::new();
+        let mut seen: HashSet<MonoItem<'tcx>> = HashSet::default();
         let symbols = tcx
             .exported_non_generic_symbols(cnum)
             .iter()
@@ -2102,58 +2219,10 @@ impl<'tcx> Cx<'tcx> {
                 items.push(item);
             }
         }
-        for &def in defs {
-            let kind = tcx.def_kind(def);
-            match kind {
-                DefKind::Fn | DefKind::AssocFn => {
-                    if tcx.generics_of(def).count() != 0 || tcx.intrinsic(def).is_some() {
-                        continue;
-                    }
-                    let sig = tcx.fn_sig(def).instantiate_identity().skip_normalization().skip_binder();
-                    if sig.c_variadic()
-                        || !matches!(
-                            sig.abi(),
-                            rustc_abi::ExternAbi::Rust
-                                | rustc_abi::ExternAbi::C { .. }
-                                | rustc_abi::ExternAbi::System { .. }
-                                | rustc_abi::ExternAbi::SysV64 { .. }
-                                | rustc_abi::ExternAbi::Win64 { .. }
-                                | rustc_abi::ExternAbi::Aapcs { .. }
-                                | rustc_abi::ExternAbi::RustCold
-                        )
-                    {
-                        continue;
-                    }
-                    let is_foreign = tcx.is_foreign_item(def);
-                    if !is_foreign {
-                        if cnum != LOCAL_CRATE && !tcx.visibility(def).is_public() {
-                            continue;
-                        }
-                        if kind == DefKind::AssocFn && !self.defaultness(def).0 {
-                            continue;
-                        }
-                        if !tcx.is_mir_available(def) {
-                            continue;
-                        }
-                    }
-                    let item = MonoItem::Fn(Instance::mono(tcx, def));
-                    if seen.insert(item) {
-                        items.push(item);
-                    }
-                }
-                DefKind::Static { nested: false, .. } => {
-                    if tcx.generics_of(def).count() != 0 {
-                        continue;
-                    }
-                    if !tcx.is_foreign_item(def) && cnum != LOCAL_CRATE && !tcx.visibility(def).is_public() {
-                        continue;
-                    }
-                    let item = MonoItem::Static(def);
-                    if seen.insert(item) {
-                        items.push(item);
-                    }
-                }
-                _ => {}
+        let candidates = std::mem::take(&mut self.mono_candidates);
+        for item in candidates {
+            if seen.insert(item) {
+                items.push(item);
             }
         }
         self.emit_monos(items, false);
@@ -2353,20 +2422,34 @@ pub struct LayoutInfo<'tcx> {
     children: Vec<Ty<'tcx>>,
 }
 
+fn push_layout_children<'tcx>(cx: &LayoutCx<'tcx>, layout: &rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>, children: &mut Vec<Ty<'tcx>>) {
+    match layout.fields {
+        FieldsShape::Primitive => {}
+        FieldsShape::Array { count, .. } => {
+            if count > 0 {
+                children.push(layout.field(cx, 0).ty);
+            }
+        }
+        FieldsShape::Union(_) | FieldsShape::Arbitrary { .. } => {
+            let count = layout.fields.count();
+            children.reserve(count);
+            for at in 0..count {
+                children.push(layout.field(cx, at).ty);
+            }
+        }
+    }
+}
+
 fn layout_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, freeze: bool) -> Option<LayoutInfo<'tcx>> {
     let typing_env = TypingEnv::fully_monomorphized();
     let cx = LayoutCx::new(tcx, typing_env);
     let layout = cx.layout_of(ty).ok()?;
-    let mut children = Vec::with_capacity(layout.fields.count());
-    for at in 0..layout.fields.count() {
-        children.push(layout.field(&cx, at).ty);
-    }
+    let mut children = Vec::new();
+    push_layout_children(&cx, &layout, &mut children);
     if let Variants::Multiple { variants, .. } = &layout.variants {
         for index in variants.indices() {
             let variant = layout.for_variant(&cx, index);
-            for at in 0..variant.fields.count() {
-                children.push(variant.field(&cx, at).ty);
-            }
+            push_layout_children(&cx, &variant, &mut children);
         }
     }
     let mut flags = 0u8;
