@@ -5,6 +5,11 @@ cargo fmt --all --check
 cargo clippy --release --workspace --all-targets -- -D warnings
 cargo build --release --workspace
 scripts/ui
+if command -v lake >/dev/null; then
+  scripts/proofs
+else
+  echo "scripts/check: lake is not on PATH, skipping scripts/proofs"
+fi
 if [ -x bin/nanorust-sim/sweep.sh ]; then
   bin/nanorust-sim/sweep.sh "${SWEEP_SEEDS:-200}"
 fi

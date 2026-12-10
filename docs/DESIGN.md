@@ -13,6 +13,7 @@ crates/rustc_codegen_nanorust   MIR → nanorust IR (-Zcodegen-backend plugin, t
 crates/backend                  verify → optimize → select → allocate → encode → object, one CGU per worker
   ├─ crates/ir                  SSA IR with block parameters, flat Vec storage, u32 handles, builder, verifier, text form
   ├─ crates/interp              reference interpreter of the IR, the simulator's oracle
+  ├─ crates/kernels             reference bodies of the kernels, the crate programs call
   ├─ crates/opt                 passes MIR cannot do: mem2reg after inlining, GVN on addresses, LICM, bounds checks
   ├─ crates/codegen             target-independent machine layer: TargetIsa, legalization, register allocation
   ├─ crates/x86_64              System V selection, frames and the encoder
@@ -40,6 +41,12 @@ Hundreds of agents building in parallel share one cache through `nanorust store 
 The simulator checks the frame codec (round trip, truncation, bounds, trailing bytes, unknown tags), the packing plan, routing (determinism, order independence, spread, minimal movement) and the tier's coalescing (one fetch in flight per object, nothing unchecked stored, answers equal the good bytes) under `--check keys`, with a canary for each. The node tier runs there too: up to 24 racing starters with spawn failures, slow and exiting daemons, crashes, wedges, hung lock holders, binary upgrades and slow forwards, checking one daemon per binary at a time, no client ever routed to a silent or stale daemon, a dead or stale daemon replaced, every start bounded and no exit with a forward pending.
 
 The LLVM fallback reruns the same rustc command with the plugin in delegate mode (`NANORUST_DELEGATE_LLVM=1`), so cargo may already have started the crate's dependents against the metadata of the first attempt. That works only if the crate hash does not depend on the backend. rustc records ABI target features in the metadata, and the crate hash covers them, so `target_config` must report the same features as LLVM (on aarch64 macOS the Apple M1 defaults and `fp-armv8`). The simulator's crates check compares the crate hash of its generated library under both, built in the same directory (the hash covers source paths) with the incremental directory removed between them (otherwise the second run reuses the features the first one recorded and hides the difference) (canary `target-config-drops-features`). On x86_64 rustc records no default feature, so today only aarch64 can hit this; the check also runs for the aarch64 cross target when the simulator has it.
+
+## Kernels
+
+Hot domain code (256-bit arithmetic first) goes through kernels: functions in `crates/kernels` (`nanorust-kernels`, no_std, no dependencies) that programs call directly. The plugin recognizes a call by crate and path and by its signature, `[u64; N]` arrays in and out, and lowers it to one `kernel` instruction whose operands and results are the 64-bit limbs. The instruction reads and writes no memory and never unwinds. `Kernel::info` in `crates/ir` is the table: path, limb types, and per target the instruction count and CPU features of its expansion. Instruction selection expands it on virtual registers, so the register allocator sees through it; the interpreter runs the reference body, so the simulator checks the expansion against it. The plugin also overrides `cross_crate_inlinable` for kernels on targets with an expansion, so rustc's MIR inliner leaves the call in place. Where a target has no expansion, the call stays an ordinary, inlinable call to the reference body.
+
+`proofs/` is a lake project on core Lean. Each expansion has a model in Lean and a theorem that it equals the kernel's spec over `BitVec`, proved with `bv_decide`. `scripts/proofs` builds it and rejects any axiom beyond Lean's three and `bv_decide`'s own.
 
 ## Simulator
 

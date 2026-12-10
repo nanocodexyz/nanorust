@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+PROOFS = ROOT / "proofs"
+THEOREMS = [
+    "Kernels.U256Add.aarch64_eq_spec",
+]
+STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+DEPENDS = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
+NONE = re.compile(r"'([^']+)' does not depend on any axioms")
+
+
+def allowed(theorem, axiom):
+    return axiom in STANDARD_AXIOMS or re.fullmatch(re.escape(theorem) + r"\._native\.bv_decide\.ax_\d+_\d+", axiom)
+
+
+def main():
+    lake = shutil.which("lake")
+    if not lake:
+        sys.exit("scripts/proofs: put lake on PATH (install elan)")
+    subprocess.run([lake, "build"], cwd=PROOFS, check=True)
+    source = "import Kernels\n" + "".join(f"#print axioms {name}\n" for name in THEOREMS)
+    output = subprocess.run(
+        [lake, "env", "lean", "--stdin"], cwd=PROOFS, input=source, text=True, capture_output=True, check=True
+    ).stdout
+    found = {name: [] for name in NONE.findall(output)}
+    for name, axioms in DEPENDS.findall(output):
+        found[name] = [axiom.strip() for axiom in axioms.split(",") if axiom.strip()]
+    failures = []
+    for theorem in THEOREMS:
+        if theorem not in found:
+            failures.append(f"{theorem}: no axiom report")
+            continue
+        failures.extend(f"{theorem}: axiom {axiom}" for axiom in found[theorem] if not allowed(theorem, axiom))
+    for failure in failures:
+        print(f"scripts/proofs: {failure}", file=sys.stderr)
+    print(f"scripts/proofs: {len(THEOREMS) - len(failures)} of {len(THEOREMS)} theorems checked")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
