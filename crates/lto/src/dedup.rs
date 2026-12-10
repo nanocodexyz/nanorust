@@ -1,5 +1,6 @@
 use crate::{DataTable, FxBuild};
 use nanorust_fncache::{Key, StreamDigest};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     Body, Callee, Data, DataId, DataInit, FuncId, Function, FunctionBuilder, InstData, Linkage, ParamKind, Signature, SymbolRef, Type,
     Value, Visibility,
@@ -24,13 +25,21 @@ pub(crate) struct FuncDedupInfo<'a> {
     pub body_insts: u16,
     pub body_hash: Key,
     pub refs: &'a [SymbolRef],
-    pub addr_taken: &'a [bool],
+    pub addr_taken: &'a DenseBitSet<usize>,
+    pub addr_taken_start: usize,
+}
+
+impl FuncDedupInfo<'_> {
+    #[inline]
+    fn taken(&self, index: usize) -> bool {
+        self.addr_taken.contains(self.addr_taken_start + index)
+    }
 }
 
 pub(crate) struct DedupResult {
-    pub func_alias: Vec<FuncId>,
-    pub data_alias: Vec<DataId>,
-    pub stub_target: Vec<Option<FuncId>>,
+    pub func_alias: IndexVec<FuncId, FuncId>,
+    pub data_alias: IndexVec<DataId, DataId>,
+    pub stub_target: IndexVec<FuncId, Option<FuncId>>,
     pub stats: DedupStats,
 }
 
@@ -130,51 +139,51 @@ impl CallerLists {
 }
 
 #[inline(always)]
-fn resolve_func(alias: &mut [FuncId], mut id: FuncId) -> FuncId {
+fn resolve_func(alias: &mut IndexSlice<FuncId, FuncId>, mut id: FuncId) -> FuncId {
     let mut cur = id;
-    while alias[cur.index()] != cur {
-        cur = alias[cur.index()];
+    while alias[cur] != cur {
+        cur = alias[cur];
     }
-    while alias[id.index()] != cur {
-        let next = alias[id.index()];
-        alias[id.index()] = cur;
+    while alias[id] != cur {
+        let next = alias[id];
+        alias[id] = cur;
         id = next;
     }
     cur
 }
 
 #[inline(always)]
-fn resolve_data(alias: &mut [DataId], mut id: DataId) -> DataId {
+fn resolve_data(alias: &mut IndexSlice<DataId, DataId>, mut id: DataId) -> DataId {
     let mut cur = id;
-    while alias[cur.index()] != cur {
-        cur = alias[cur.index()];
+    while alias[cur] != cur {
+        cur = alias[cur];
     }
-    while alias[id.index()] != cur {
-        let next = alias[id.index()];
-        alias[id.index()] = cur;
+    while alias[id] != cur {
+        let next = alias[id];
+        alias[id] = cur;
         id = next;
     }
     cur
 }
 
 #[inline(always)]
-fn peek_func(alias: &[FuncId], mut id: FuncId) -> FuncId {
-    while alias[id.index()] != id {
-        id = alias[id.index()];
+fn peek_func(alias: &IndexSlice<FuncId, FuncId>, mut id: FuncId) -> FuncId {
+    while alias[id] != id {
+        id = alias[id];
     }
     id
 }
 
 #[inline(always)]
-fn peek_data(alias: &[DataId], mut id: DataId) -> DataId {
-    while alias[id.index()] != id {
-        id = alias[id.index()];
+fn peek_data(alias: &IndexSlice<DataId, DataId>, mut id: DataId) -> DataId {
+    while alias[id] != id {
+        id = alias[id];
     }
     id
 }
 
 #[inline(always)]
-fn resolve_sym(target: SymbolRef, func_alias: &[FuncId], data_alias: &[DataId]) -> SymbolRef {
+fn resolve_sym(target: SymbolRef, func_alias: &IndexSlice<FuncId, FuncId>, data_alias: &IndexSlice<DataId, DataId>) -> SymbolRef {
     match target {
         SymbolRef::Func(f) => SymbolRef::Func(peek_func(func_alias, f)),
         SymbolRef::Data(d) => SymbolRef::Data(peek_data(data_alias, d)),
@@ -242,7 +251,7 @@ fn hash_data_base(data: &Data) -> (Key, bool) {
     (sink.finish_key(), has_relocs)
 }
 
-fn hash_data_with_base(base: Key, data: &Data, func_alias: &[FuncId], data_alias: &[DataId]) -> Key {
+fn hash_data_with_base(base: Key, data: &Data, func_alias: &IndexSlice<FuncId, FuncId>, data_alias: &IndexSlice<DataId, DataId>) -> Key {
     let Some(DataInit::Bytes { relocs, .. }) = &data.init else {
         return base;
     };
@@ -263,7 +272,7 @@ fn hash_data_with_base(base: Key, data: &Data, func_alias: &[FuncId], data_alias
     sink.finish_key()
 }
 
-fn data_equal_canonical(a: &Data, b: &Data, func_alias: &[FuncId], data_alias: &[DataId]) -> bool {
+fn data_equal_canonical(a: &Data, b: &Data, func_alias: &IndexSlice<FuncId, FuncId>, data_alias: &IndexSlice<DataId, DataId>) -> bool {
     if a.align != b.align {
         return false;
     }
@@ -291,14 +300,15 @@ fn data_equal_canonical(a: &Data, b: &Data, func_alias: &[FuncId], data_alias: &
     }
 }
 
-fn build_image_callers(func_infos: &[Option<FuncDedupInfo<'_>>], live_funcs: &[bool], data_count: usize) -> (CallerLists, CallerLists) {
+fn build_image_callers(
+    func_infos: &[Option<FuncDedupInfo<'_>>],
+    live_funcs: &DenseBitSet<usize>,
+    data_count: usize,
+) -> (CallerLists, CallerLists) {
     let mut data_edges = 0usize;
     let mut func_edges = 0usize;
-    for (idx, info) in func_infos.iter().enumerate() {
-        if !live_funcs[idx] {
-            continue;
-        }
-        if let Some(info) = info
+    for idx in live_funcs.iter() {
+        if let Some(info) = &func_infos[idx]
             && info.is_image
         {
             for sym in info.refs {
@@ -311,11 +321,8 @@ fn build_image_callers(func_infos: &[Option<FuncDedupInfo<'_>>], live_funcs: &[b
     }
     let mut data_callers = CallerLists::new(data_count, data_edges, func_infos.len());
     let mut func_callers = CallerLists::new(func_infos.len(), func_edges, func_infos.len());
-    for (idx, info) in func_infos.iter().enumerate() {
-        if !live_funcs[idx] {
-            continue;
-        }
-        if let Some(info) = info
+    for idx in live_funcs.iter() {
+        if let Some(info) = &func_infos[idx]
             && info.is_image
         {
             for &sym in info.refs {
@@ -334,10 +341,10 @@ fn dedup_rodata(
     datas: &DataTable<'_>,
     base_hashes: &[Option<(Key, bool)>],
     only_relocs: bool,
-    live_datas: &mut [bool],
-    pinned_datas: &[bool],
-    func_alias: &[FuncId],
-    data_alias: &mut [DataId],
+    live_datas: &mut DenseBitSet<usize>,
+    pinned_datas: &DenseBitSet<usize>,
+    func_alias: &IndexSlice<FuncId, FuncId>,
+    data_alias: &mut IndexSlice<DataId, DataId>,
     image_callers: &mut CallerLists,
     entries: &mut Vec<(Key, u32)>,
     reps: &mut Vec<u32>,
@@ -347,10 +354,7 @@ fn dedup_rodata(
     for round in 0..RODATA_ROUNDS_MAX {
         let skip_plain = only_relocs || round > 0;
         entries.clear();
-        for idx in 0..datas.len() {
-            if !live_datas[idx] {
-                continue;
-            }
+        for idx in live_datas.iter() {
             let Some((base, has_relocs)) = base_hashes[idx] else {
                 continue;
             };
@@ -383,13 +387,13 @@ fn dedup_rodata(
                 }
                 bucket.sort_unstable_by_key(|&idx| {
                     let i = idx as usize;
-                    let keep_alive = !can_eliminate_rodata(datas.get(i), datas.linkage(i), pinned_datas[i]);
+                    let keep_alive = !can_eliminate_rodata(datas.get(i), datas.linkage(i), pinned_datas.contains(i));
                     (!keep_alive, idx)
                 });
                 reps.clear();
                 for &cand_u32 in bucket.iter() {
                     let cand = cand_u32 as usize;
-                    if !can_eliminate_rodata(datas.get(cand), datas.linkage(cand), pinned_datas[cand]) {
+                    if !can_eliminate_rodata(datas.get(cand), datas.linkage(cand), pinned_datas.contains(cand)) {
                         reps.push(cand_u32);
                         continue;
                     }
@@ -407,8 +411,8 @@ fn dedup_rodata(
                         }
                     }
                     if let Some(rep) = merged_into {
-                        data_alias[cand] = DataId(rep as u32);
-                        live_datas[cand] = false;
+                        data_alias[DataId::new(cand)] = DataId::new(rep);
+                        live_datas.remove(cand);
                         image_callers.splice(rep, cand);
                         round_merged += 1;
                     } else {
@@ -423,8 +427,8 @@ fn dedup_rodata(
             break;
         }
     }
-    for idx in 0..data_alias.len() {
-        let _ = resolve_data(data_alias, DataId(idx as u32));
+    for idx in data_alias.indices() {
+        let _ = resolve_data(data_alias, idx);
     }
     total_merged
 }
@@ -432,31 +436,27 @@ fn dedup_rodata(
 fn compute_func_addr_taken(
     funcs_len: usize,
     datas: &DataTable<'_>,
-    live_datas: &[bool],
+    live_datas: &DenseBitSet<usize>,
     func_infos: &[Option<FuncDedupInfo<'_>>],
-    live_funcs: &[bool],
-) -> Vec<bool> {
-    let mut addr_taken = vec![false; funcs_len];
-    for (idx, info) in func_infos.iter().enumerate() {
-        if !live_funcs[idx] {
-            continue;
-        }
-        if let Some(info) = info {
-            for (&sym, &taken) in info.refs.iter().zip(info.addr_taken.iter()) {
-                if taken && let SymbolRef::Func(f) = sym {
-                    addr_taken[f.index()] = true;
+    live_funcs: &DenseBitSet<usize>,
+) -> DenseBitSet<usize> {
+    let mut addr_taken = DenseBitSet::new_empty(funcs_len);
+    for idx in live_funcs.iter() {
+        if let Some(info) = &func_infos[idx] {
+            for (index, &sym) in info.refs.iter().enumerate() {
+                if info.taken(index)
+                    && let SymbolRef::Func(f) = sym
+                {
+                    addr_taken.insert(f.index());
                 }
             }
         }
     }
-    for (idx, &live) in live_datas.iter().enumerate().take(datas.len()) {
-        if !live {
-            continue;
-        }
+    for idx in live_datas.iter() {
         if let Some(DataInit::Bytes { relocs, .. }) = &datas.get(idx).init {
             for reloc in relocs {
                 if let SymbolRef::Func(f) = reloc.target {
-                    addr_taken[f.index()] = true;
+                    addr_taken.insert(f.index());
                 }
             }
         }
@@ -474,15 +474,21 @@ fn hash_func_base(func: &Function, info: &FuncDedupInfo<'_>) -> (Key, bool) {
     (sink.finish_key(), !info.refs.is_empty())
 }
 
-fn hash_func_with_base(base: Key, self_idx: u32, info: &FuncDedupInfo<'_>, func_alias: &[FuncId], data_alias: &[DataId]) -> Key {
+fn hash_func_with_base(
+    base: Key,
+    self_idx: u32,
+    info: &FuncDedupInfo<'_>,
+    func_alias: &IndexSlice<FuncId, FuncId>,
+    data_alias: &IndexSlice<DataId, DataId>,
+) -> Key {
     if info.refs.is_empty() {
         return base;
     }
     let mut sink = StreamDigest::new();
     sink.push_u64(base.0[0]);
     sink.push_u64(base.0[1]);
-    for (&sym, &taken) in info.refs.iter().zip(info.addr_taken.iter()) {
-        let t = u64::from(taken);
+    for (index, &sym) in info.refs.iter().enumerate() {
+        let t = u64::from(info.taken(index));
         match resolve_sym(sym, func_alias, data_alias) {
             SymbolRef::Func(f) if f.0 == self_idx => {
                 sink.push_u64(t | (2 << 1));
@@ -506,8 +512,8 @@ fn funcs_equal_canonical(
     b_self: u32,
     b_fn: &Function,
     b_info: &FuncDedupInfo<'_>,
-    func_alias: &[FuncId],
-    data_alias: &[DataId],
+    func_alias: &IndexSlice<FuncId, FuncId>,
+    data_alias: &IndexSlice<DataId, DataId>,
 ) -> bool {
     if a_info.body_hash != b_info.body_hash {
         return false;
@@ -519,7 +525,7 @@ fn funcs_equal_canonical(
         return false;
     }
     for i in 0..a_info.refs.len() {
-        if a_info.addr_taken[i] != b_info.addr_taken[i] {
+        if a_info.taken(i) != b_info.taken(i) {
             return false;
         }
         let ra = resolve_sym(a_info.refs[i], func_alias, data_alias);
@@ -528,7 +534,7 @@ fn funcs_equal_canonical(
             (SymbolRef::Func(fa), SymbolRef::Func(fb)) => {
                 let a_is_self = fa.0 == a_self;
                 let b_is_self = fb.0 == b_self;
-                if a_is_self != b_is_self || (a_is_self && a_info.addr_taken[i]) || (!a_is_self && fa != fb) {
+                if a_is_self != b_is_self || (a_is_self && a_info.taken(i)) || (!a_is_self && fa != fb) {
                     return false;
                 }
             }
@@ -545,11 +551,11 @@ fn dedup_funcs(
     func_infos: &[Option<FuncDedupInfo<'_>>],
     base_hashes: &[Option<(Key, bool)>],
     only_refs: bool,
-    live_funcs: &mut [bool],
-    pinned_funcs: &[bool],
-    addr_taken: &[bool],
-    func_alias: &mut [FuncId],
-    data_alias: &[DataId],
+    live_funcs: &mut DenseBitSet<usize>,
+    pinned_funcs: &DenseBitSet<usize>,
+    addr_taken: &DenseBitSet<usize>,
+    func_alias: &mut IndexSlice<FuncId, FuncId>,
+    data_alias: &IndexSlice<DataId, DataId>,
     image_callers: &mut CallerLists,
     entries: &mut Vec<(Key, u32)>,
     reps: &mut Vec<u32>,
@@ -559,17 +565,14 @@ fn dedup_funcs(
     for round in 0..FUNC_ROUNDS_MAX {
         let skip_plain = only_refs || round > 0;
         entries.clear();
-        for (idx, info) in func_infos.iter().enumerate() {
-            if !live_funcs[idx] {
-                continue;
-            }
+        for idx in live_funcs.iter() {
             let Some((base, has_refs)) = base_hashes[idx] else {
                 continue;
             };
             if skip_plain && !has_refs {
                 continue;
             }
-            let Some(info) = info.as_ref() else {
+            let Some(info) = func_infos[idx].as_ref() else {
                 continue;
             };
             let key = if has_refs {
@@ -598,7 +601,7 @@ fn dedup_funcs(
                 }
                 bucket.sort_unstable_by_key(|&idx| {
                     let i = idx as usize;
-                    let keep_alive = !can_eliminate_func(&funcs[i], pinned_funcs[i], addr_taken[i]);
+                    let keep_alive = !can_eliminate_func(&funcs[i], pinned_funcs.contains(i), addr_taken.contains(i));
                     let is_img = func_infos[i].as_ref().is_some_and(|info| info.is_image);
                     (!keep_alive, !is_img, idx)
                 });
@@ -606,7 +609,7 @@ fn dedup_funcs(
                 for &cand_u32 in bucket.iter() {
                     let cand = cand_u32 as usize;
                     let cand_info = func_infos[cand].as_ref().expect("dedup candidate has info");
-                    if !can_eliminate_func(&funcs[cand], pinned_funcs[cand], addr_taken[cand]) {
+                    if !can_eliminate_func(&funcs[cand], pinned_funcs.contains(cand), addr_taken.contains(cand)) {
                         reps.push(cand_u32);
                         continue;
                     }
@@ -638,8 +641,8 @@ fn dedup_funcs(
                         break;
                     }
                     if let Some(rep) = merged_into {
-                        func_alias[cand] = FuncId(rep as u32);
-                        live_funcs[cand] = false;
+                        func_alias[FuncId::new(cand)] = FuncId::new(rep);
+                        live_funcs.remove(cand);
                         image_callers.splice(rep, cand);
                         round_merged += 1;
                     } else {
@@ -654,16 +657,16 @@ fn dedup_funcs(
             break;
         }
     }
-    for idx in 0..func_alias.len() {
-        let _ = resolve_func(func_alias, FuncId(idx as u32));
+    for idx in func_alias.indices() {
+        let _ = resolve_func(func_alias, idx);
     }
     total_merged
 }
 
-pub(crate) fn rewrite_body_symbols(body: &mut Body, func_alias: &[FuncId], data_alias: &[DataId]) {
+pub(crate) fn rewrite_body_symbols(body: &mut Body, func_alias: &IndexSlice<FuncId, FuncId>, data_alias: &IndexSlice<DataId, DataId>) {
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match &mut body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match &mut body.insts[inst] {
                 InstData::FuncAddr { func } => *func = peek_func(func_alias, *func),
                 InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = peek_data(data_alias, *data),
                 InstData::Call {
@@ -689,13 +692,13 @@ pub(crate) fn deduplicate(
     funcs: &[Function],
     datas: &DataTable<'_>,
     func_infos: &[Option<FuncDedupInfo<'_>>],
-    live_funcs: &mut [bool],
-    pinned_funcs: &[bool],
-    live_datas: &mut [bool],
-    pinned_datas: &[bool],
+    live_funcs: &mut DenseBitSet<usize>,
+    pinned_funcs: &DenseBitSet<usize>,
+    live_datas: &mut DenseBitSet<usize>,
+    pinned_datas: &DenseBitSet<usize>,
 ) -> DedupResult {
-    let mut func_alias: Vec<FuncId> = (0..funcs.len()).map(|i| FuncId(i as u32)).collect();
-    let mut data_alias: Vec<DataId> = (0..datas.len()).map(|i| DataId(i as u32)).collect();
+    let mut func_alias = IndexVec::from_fn_n(|i| i, funcs.len());
+    let mut data_alias = IndexVec::from_fn_n(|i| i, datas.len());
     let mut stats = DedupStats::default();
 
     let (mut data_callers, mut func_callers) = build_image_callers(func_infos, live_funcs, datas.len());
@@ -705,7 +708,7 @@ pub(crate) fn deduplicate(
         .map(|idx| {
             let data = datas.get(idx);
             let linkage = datas.linkage(idx);
-            if is_rodata_participant(data, linkage, live_datas[idx]) {
+            if is_rodata_participant(data, linkage, live_datas.contains(idx)) {
                 Some(hash_data_base(data))
             } else {
                 None
@@ -717,7 +720,7 @@ pub(crate) fn deduplicate(
         .iter()
         .enumerate()
         .map(|(idx, info)| {
-            if !is_func_participant(&funcs[idx], live_funcs[idx]) {
+            if !is_func_participant(&funcs[idx], live_funcs.contains(idx)) {
                 return None;
             }
             info.as_ref().map(|info| hash_func_base(&funcs[idx], info))
@@ -820,19 +823,16 @@ fn stub_duplicate_funcs(
     funcs: &[Function],
     func_infos: &[Option<FuncDedupInfo<'_>>],
     base_hashes: &[Option<(Key, bool)>],
-    live_funcs: &[bool],
-    func_alias: &[FuncId],
-    data_alias: &[DataId],
+    live_funcs: &DenseBitSet<usize>,
+    func_alias: &IndexSlice<FuncId, FuncId>,
+    data_alias: &IndexSlice<DataId, DataId>,
     entries: &mut Vec<(Key, u32)>,
     reps: &mut Vec<u32>,
     bucket: &mut Vec<u32>,
-) -> (Vec<Option<FuncId>>, u32) {
-    let mut stub_target = vec![None; funcs.len()];
+) -> (IndexVec<FuncId, Option<FuncId>>, u32) {
+    let mut stub_target = IndexVec::from_elem_n(None, funcs.len());
     entries.clear();
-    for idx in 0..funcs.len() {
-        if !live_funcs[idx] {
-            continue;
-        }
+    for idx in live_funcs.iter() {
         let Some((base, has_refs)) = base_hashes[idx] else {
             continue;
         };
@@ -894,7 +894,7 @@ fn stub_duplicate_funcs(
                     }
                 }
                 if let Some(rep) = matched_rep {
-                    stub_target[cand] = Some(FuncId(rep as u32));
+                    stub_target[FuncId(cand_u32)] = Some(FuncId(rep as u32));
                     stubbed += 1;
                 } else {
                     reps.push(cand_u32);

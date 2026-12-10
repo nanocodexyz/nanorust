@@ -3,13 +3,14 @@ use crate::encode::{Encoder, RelocKind};
 use crate::inst::Label;
 use crate::lower::{
     ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, callee_saved_for, classify_params, classify_returns,
-    int_arg_regs_for, unsupported,
+    unsupported,
 };
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
+use nanorust_abi::x86_64::CALLEE_SAVED_GPRS;
 use nanorust_codegen::{Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, PReg, PRegSet, Reg, RegClass};
-use nanorust_ir::{FuncId, Module};
+use nanorust_ir::{CallConv, FuncId, Module};
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 
 pub const ALLOCATABLE_GPRS: [Gpr; 14] = [
@@ -101,7 +102,7 @@ pub struct StencilRewire {
 
 fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, rewire: &StencilRewire) -> Lowered<()> {
     let sig = &module.func(id).sig;
-    let params = classify_params(int_arg_regs_for(sig.call_conv), &sig.params)?;
+    let params = classify_params(sig.call_conv, &sig.params)?;
     let mut map: Vec<(PReg, PReg)> = Vec::new();
     for (loc, pin) in params.locs.iter().zip(&rewire.inputs) {
         match *loc {
@@ -294,7 +295,7 @@ impl Compiler {
                     .collect();
                 ints.sort_by_key(|preg| pinned.contains(preg));
                 let floats: Vec<PReg> = (0..XMM_COUNT).map(xmm_preg).filter(|preg| scratch.contains(*preg)).collect();
-                let uses_floats = lowered.func.vreg_classes.contains(&RegClass::Float);
+                let uses_floats = lowered.func.vreg_classes.raw.contains(&RegClass::Float);
                 if uses_floats && floats.len() < STENCIL_FLOAT_REGISTERS_MIN {
                     return unsupported("a pinned float stencil needs STENCIL_FLOAT_REGISTERS_MIN allowed vector registers");
                 }
@@ -332,7 +333,16 @@ impl Compiler {
             self.stencil_writes = written_registers(&lowered.func, &self.allocation, env);
         }
         observe(Phase::Allocated);
-        let func_csr = callee_saved_for(module.func(func).sig.call_conv);
+        let func_sig = &module.func(func).sig;
+        let func_csr = callee_saved_for(func_sig);
+        let mut used = self.allocation.used;
+        if func_sig.call_conv == CallConv::PreserveMost {
+            for &number in func_csr {
+                if !CALLEE_SAVED_GPRS.contains(&number) {
+                    used.insert(gpr_preg(Gpr::from_number(number)));
+                }
+            }
+        }
         let leaf = !lowered
             .func
             .insts
@@ -345,7 +355,7 @@ impl Compiler {
             &lowered.func.insts,
             lowered.outgoing_bytes,
             lowered.outgoing_align,
-            self.allocation.used,
+            used,
             leaf,
             slot_markers.is_some(),
             use_local,
@@ -458,7 +468,7 @@ impl Compiler {
             .map(|reloc| CodeReloc {
                 offset: reloc.offset,
                 kind: reloc.kind,
-                target: lowered.symbols[reloc.symbol.0 as usize],
+                target: lowered.symbols[reloc.symbol],
                 addend: reloc.addend,
             })
             .collect();

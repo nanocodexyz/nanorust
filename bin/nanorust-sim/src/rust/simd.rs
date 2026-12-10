@@ -2,7 +2,7 @@ use super::ast::{Stmt, Ty};
 use super::expr::Gen;
 
 pub const SIMD_ITEMS: &str = r#"pub mod vx {
-    pub const OPS: u8 = 28;
+    pub const OPS: u8 = 32;
 
     fn l16(a: [u8; 16]) -> [u16; 8] {
         core::array::from_fn(|i| u16::from_le_bytes([a[2 * i], a[2 * i + 1]]))
@@ -37,6 +37,10 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
         o[..8].copy_from_slice(&v[0].to_le_bytes());
         o[8..].copy_from_slice(&v[1].to_le_bytes());
         o
+    }
+
+    fn ext5(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+        core::array::from_fn(|i| if i + 5 < 16 { a[i + 5] } else { b[i - 11] })
     }
 
     pub fn scalar(k: u8, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
@@ -75,6 +79,10 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
             24 => f16(core::array::from_fn(|i| ((x16[i] as i16) >> 5) as u16)),
             25 => core::array::from_fn(|i| if i >= 3 { a[i - 3] } else { 0 }),
             26 => f32x(core::array::from_fn(|i| if x32[i] == y32[i] { u32::MAX } else { 0 })),
+            27 => f64x(core::array::from_fn(|i| (x64[i] ^ y64[i]).rotate_right(13))),
+            28 => f64x(core::array::from_fn(|i| x64[i] ^ y64[i].rotate_left(1))),
+            29 => core::array::from_fn(|i| a[i] ^ b[i] ^ ext5(a, b)[i]),
+            30 => core::array::from_fn(|i| a[i] ^ (b[i] & !ext5(a, b)[i])),
             _ => core::array::from_fn(|i| a[i] | b[i]),
         }
     }
@@ -86,6 +94,9 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
     #[cfg(target_arch = "x86_64")]
     pub fn op(k: u8, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
         use core::arch::x86_64::*;
+        if (27..31).contains(&(k % OPS)) {
+            return scalar(k, a, b);
+        }
         unsafe {
             let x = _mm_loadu_si128(a.as_ptr().cast());
             let y = _mm_loadu_si128(b.as_ptr().cast());
@@ -188,6 +199,16 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
                 24 => vreinterpretq_u8_s16(vshrq_n_s16::<5>(s16x)),
                 25 => vextq_u8::<13>(vdupq_n_u8(0), x),
                 26 => vreinterpretq_u8_u32(vceqq_u32(vreinterpretq_u32_u8(x), vreinterpretq_u32_u8(y))),
+                #[cfg(target_feature = "sha3")]
+                27 => vreinterpretq_u8_u64(vxarq_u64::<13>(vreinterpretq_u64_u8(x), vreinterpretq_u64_u8(y))),
+                #[cfg(target_feature = "sha3")]
+                28 => vreinterpretq_u8_u64(vrax1q_u64(vreinterpretq_u64_u8(x), vreinterpretq_u64_u8(y))),
+                #[cfg(target_feature = "sha3")]
+                29 => veor3q_u8(x, y, vextq_u8::<5>(x, y)),
+                #[cfg(target_feature = "sha3")]
+                30 => vbcaxq_u8(x, y, vextq_u8::<5>(x, y)),
+                #[cfg(not(target_feature = "sha3"))]
+                27..=30 => return scalar(k, a, b),
                 _ => vorrq_u8(x, y),
             };
             let mut o = [0u8; 16];
@@ -252,7 +273,7 @@ impl Gen {
         let x = self.expr(&Ty::u64(), 2);
         let y = self.expr(&Ty::u64(), 2);
         let ops: Vec<String> = (0..self.between(1, SIMD_CHAIN_MAX))
-            .map(|_| format!("{}u8", self.prng.below(28)))
+            .map(|_| format!("{}u8", self.prng.below(32)))
             .collect();
         let ops = ops.join(", ");
         out.push(Stmt::line(

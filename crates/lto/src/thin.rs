@@ -2,6 +2,7 @@ use crate::codec::{Reader, Writer};
 use crate::image::ShellFunc;
 use crate::{DataTable, FxBuild};
 use nanorust_backend::{OptLevel, optimize_module_unchecked};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     BinaryOp, Block, BlockCall, BlockCallData, Body, CallConv, Callee, CastOp, Data, DataId, DataInit, FuncId, Function, InlineHint, Inst,
     InstData, IntCC, JumpTable, JumpTableData, Linkage, Module, OverflowOp, ParamKind, SigId, Signature, StackSlot, StackSlotData,
@@ -66,7 +67,7 @@ pub enum RetInfo {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ThinSummary {
-    pub func: u32,
+    pub func: FuncId,
     pub cost: u32,
     pub flags: u8,
     pub const_param_mask: u64,
@@ -384,13 +385,15 @@ fn fold_icmp(cond: IntCC, ty: Type, a: u128, b: u128) -> Option<u128> {
     Some(u128::from(res))
 }
 
-fn func_name<'a>(funcs: &'a [Function], upstream_funcs: Option<&'a [ShellFunc]>, idx: usize) -> &'a str {
-    if idx < funcs.len() && !funcs[idx].name.is_empty() {
-        funcs[idx].name.as_str()
-    } else if let Some(up) = upstream_funcs
-        && idx < up.len()
+fn func_name<'a>(funcs: &'a IndexSlice<FuncId, Function>, upstream_funcs: Option<&'a [ShellFunc]>, id: FuncId) -> &'a str {
+    if let Some(func) = funcs.get(id)
+        && !func.name.is_empty()
     {
-        up[idx].name.as_str()
+        func.name.as_str()
+    } else if let Some(up) = upstream_funcs
+        && let Some(shell) = up.get(id.index())
+    {
+        shell.name.as_str()
     } else {
         ""
     }
@@ -518,7 +521,7 @@ fn compute_unused_param_mask(body: &Body) -> u64 {
         return 0;
     }
     let entry = body.layout[0];
-    let params = &body.blocks[entry.index()].params;
+    let params = &body.blocks[entry].params;
     if params.is_empty() {
         return 0;
     }
@@ -526,7 +529,7 @@ fn compute_unused_param_mask(body: &Body) -> u64 {
     let mut used = 0u64;
     let mark = |v: Value, used: &mut u64| {
         let rv = body.resolve(v);
-        if let ValueDef::Param(b, idx) = body.values[rv.index()].def
+        if let ValueDef::Param(b, idx) = body.values[rv].def
             && b == entry
             && (idx as usize) < count
         {
@@ -612,20 +615,20 @@ fn analyze_body_properties(
         return (u32::MAX, THIN_FLAG_IS_PANIC, 0, 0, RetInfo::None);
     }
     let entry = body.layout[0];
-    let entry_params = &body.blocks[entry.index()].params;
+    let entry_params = &body.blocks[entry].params;
     let param_count = entry_params.len().min(64);
     let param_of_val = &mut scratch.param_of_val;
     param_of_val.clear();
     param_of_val.resize(body.values.len(), 0u64);
     for (idx, &v) in entry_params.iter().take(param_count).enumerate() {
-        param_of_val[v.index()] = 1u64 << idx;
+        param_of_val[v] = 1u64 << idx;
     }
 
     let block_ord = &mut scratch.block_ord;
     block_ord.clear();
     block_ord.resize(body.blocks.len(), u32::MAX);
     for (ord, &b) in body.layout.iter().enumerate() {
-        block_ord[b.index()] = ord as u32;
+        block_ord[b] = ord as u32;
     }
 
     let mut cost = 0u32;
@@ -637,15 +640,15 @@ fn analyze_body_properties(
     let mut call_count = 0u32;
 
     for (ord, &block) in body.layout.iter().enumerate() {
-        let bdata = &body.blocks[block.index()];
+        let bdata = &body.blocks[block];
         let is_diverging_cold = bdata
             .insts
             .last()
-            .is_some_and(|&t| matches!(body.insts[t.index()], InstData::Trap | InstData::Unreachable));
+            .is_some_and(|&t| matches!(body.insts[t], InstData::Trap | InstData::Unreachable));
         let mut block_cost = 0u32;
         for &inst in &bdata.insts {
             placed_insts = placed_insts.saturating_add(1);
-            let data = &body.insts[inst.index()];
+            let data = &body.insts[inst];
             block_cost = block_cost.saturating_add(inst_cost(data));
             let res = body.inst_results(inst);
             let mut dep = 0u64;
@@ -654,62 +657,62 @@ fn analyze_body_properties(
                     if matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem) {
                         is_pure = false;
                     }
-                    dep = param_of_val[body.resolve(args[0]).index()] | param_of_val[body.resolve(args[1]).index()];
+                    dep = param_of_val[body.resolve(args[0])] | param_of_val[body.resolve(args[1])];
                 }
                 InstData::Unary { arg, .. } | InstData::Cast { arg, .. } => {
-                    dep = param_of_val[body.resolve(arg).index()];
+                    dep = param_of_val[body.resolve(arg)];
                 }
                 InstData::Icmp { args, .. } | InstData::Fcmp { args, .. } => {
-                    dep = param_of_val[body.resolve(args[0]).index()] | param_of_val[body.resolve(args[1]).index()];
+                    dep = param_of_val[body.resolve(args[0])] | param_of_val[body.resolve(args[1])];
                 }
                 InstData::Select { args } => {
-                    let c = param_of_val[body.resolve(args[0]).index()];
+                    let c = param_of_val[body.resolve(args[0])];
                     if c != 0 {
                         const_param_mask |= c;
                         flags |= THIN_FLAG_HAS_CONST_BRANCH;
                     }
-                    dep = c | param_of_val[body.resolve(args[1]).index()] | param_of_val[body.resolve(args[2]).index()];
+                    dep = c | param_of_val[body.resolve(args[1])] | param_of_val[body.resolve(args[2])];
                 }
                 InstData::Load { flags: mflags, addr, .. } => {
                     if mflags.volatile {
                         is_pure = false;
                     }
-                    dep = param_of_val[body.resolve(addr).index()];
+                    dep = param_of_val[body.resolve(addr)];
                 }
                 InstData::Brif {
                     cond,
                     then_dest,
                     else_dest,
                 } => {
-                    let c = param_of_val[body.resolve(cond).index()];
+                    let c = param_of_val[body.resolve(cond)];
                     if c != 0 {
                         const_param_mask |= c;
                         flags |= THIN_FLAG_HAS_CONST_BRANCH;
                     }
-                    let t_ord = block_ord[body.block_call(then_dest).block.index()];
-                    let e_ord = block_ord[body.block_call(else_dest).block.index()];
+                    let t_ord = block_ord[body.block_call(then_dest).block];
+                    let e_ord = block_ord[body.block_call(else_dest).block];
                     if t_ord <= ord as u32 || e_ord <= ord as u32 {
                         is_pure = false;
                     }
                 }
                 InstData::Switch { arg, table } => {
-                    let c = param_of_val[body.resolve(arg).index()];
+                    let c = param_of_val[body.resolve(arg)];
                     if c != 0 {
                         const_param_mask |= c;
                         flags |= THIN_FLAG_HAS_CONST_BRANCH;
                     }
-                    let jt = &body.jump_tables[table.index()];
-                    if block_ord[body.block_call(jt.default).block.index()] <= ord as u32 {
+                    let jt = &body.jump_tables[table];
+                    if block_ord[body.block_call(jt.default).block] <= ord as u32 {
                         is_pure = false;
                     }
                     for &(_, call) in &jt.cases {
-                        if block_ord[body.block_call(call).block.index()] <= ord as u32 {
+                        if block_ord[body.block_call(call).block] <= ord as u32 {
                             is_pure = false;
                         }
                     }
                 }
                 InstData::Jump { dest } => {
-                    if block_ord[body.block_call(dest).block.index()] <= ord as u32 {
+                    if block_ord[body.block_call(dest).block] <= ord as u32 {
                         is_pure = false;
                     }
                 }
@@ -720,7 +723,7 @@ fn analyze_body_properties(
                         flags |= THIN_FLAG_HAS_INDIRECT_CALL;
                         let slice = body.list(args);
                         if let Some(&first) = slice.first() {
-                            const_param_mask |= param_of_val[body.resolve(first).index()];
+                            const_param_mask |= param_of_val[body.resolve(first)];
                         }
                     }
                 }
@@ -746,7 +749,7 @@ fn analyze_body_properties(
             }
             if dep != 0 {
                 for &r in res {
-                    param_of_val[r.index()] = dep;
+                    param_of_val[r] = dep;
                 }
             }
         }
@@ -793,10 +796,10 @@ fn analyze_body_properties(
 
 #[derive(Default)]
 struct AnalyzeScratch {
-    param_of_val: Vec<u64>,
-    block_ord: Vec<u32>,
-    known: Vec<KnownVal>,
-    phi_lat: Vec<PhiLat>,
+    param_of_val: IndexVec<Value, u64>,
+    block_ord: IndexVec<Block, u32>,
+    known: IndexVec<Value, KnownVal>,
+    phi_lat: IndexVec<Value, PhiLat>,
     slot_stores: Vec<(u32, i64, u8, KnownVal)>,
 }
 
@@ -864,11 +867,11 @@ fn analyze_known_values(
     body: &Body,
     datas: &DataTable<'_>,
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[u32],
+    upstream_by_func: &IndexSlice<FuncId, u32>,
     own_summaries: &[ThinSummary],
-    own_by_func: &[u32],
-    known: &mut Vec<KnownVal>,
-    phi_lat: &mut Vec<PhiLat>,
+    own_by_func: &IndexSlice<FuncId, u32>,
+    known: &mut IndexVec<Value, KnownVal>,
+    phi_lat: &mut IndexVec<Value, PhiLat>,
     slot_stores: &mut Vec<(u32, i64, u8, KnownVal)>,
 ) {
     known.clear();
@@ -881,11 +884,11 @@ fn analyze_known_values(
         if pass > 0 {
             let mut changed = false;
             for &b in body.layout.iter().skip(1) {
-                for &p in &body.blocks[b.index()].params {
-                    if let PhiLat::Known(kv) = phi_lat[p.index()]
-                        && known[p.index()] != kv
+                for &p in &body.blocks[b].params {
+                    if let PhiLat::Known(kv) = phi_lat[p]
+                        && known[p] != kv
                     {
-                        known[p.index()] = kv;
+                        known[p] = kv;
                         changed = true;
                     }
                 }
@@ -893,44 +896,44 @@ fn analyze_known_values(
             if !changed {
                 break;
             }
-            phi_lat.fill(PhiLat::Unset);
+            phi_lat.raw.fill(PhiLat::Unset);
         }
 
         for &block in &body.layout {
             slot_stores.clear();
-            let bdata = &body.blocks[block.index()];
+            let bdata = &body.blocks[block];
             for &inst in &bdata.insts {
                 let results = body.inst_results(inst);
-                let data = &body.insts[inst.index()];
+                let data = &body.insts[inst];
                 match *data {
                     InstData::Iconst { ty, imm } => {
                         if let Some(&r) = results.first() {
-                            known[r.index()] = KnownVal::Int(ty, mask_int(ty, imm));
+                            known[r] = KnownVal::Int(ty, mask_int(ty, imm));
                         }
                     }
                     InstData::FuncAddr { func } => {
                         if let Some(&r) = results.first() {
-                            known[r.index()] = KnownVal::Func(func);
+                            known[r] = KnownVal::Func(func);
                         }
                     }
                     InstData::DataAddr { data: d, offset } => {
                         if let Some(&r) = results.first() {
-                            known[r.index()] = KnownVal::Data(d, i64::from(offset));
+                            known[r] = KnownVal::Data(d, i64::from(offset));
                         }
                     }
                     InstData::StackAddr { slot, offset } => {
                         if let Some(&r) = results.first() {
-                            known[r.index()] = KnownVal::Stack(slot, i64::from(offset));
+                            known[r] = KnownVal::Stack(slot, i64::from(offset));
                         }
                     }
                     InstData::Unary { op, arg } => {
                         if let Some(&r) = results.first() {
                             let av = body.resolve(arg);
-                            let rty = body.values[r.index()].ty;
-                            if let KnownVal::Int(_, a) = known[av.index()]
+                            let rty = body.values[r].ty;
+                            if let KnownVal::Int(_, a) = known[av]
                                 && let Some(v) = fold_unary_int(op, rty, a)
                             {
-                                known[r.index()] = KnownVal::Int(rty, v);
+                                known[r] = KnownVal::Int(rty, v);
                             }
                         }
                     }
@@ -938,21 +941,21 @@ fn analyze_known_values(
                         if results.len() >= 2 {
                             let av = body.resolve(args[0]);
                             let bv = body.resolve(args[1]);
-                            let rty = body.values[results[0].index()].ty;
-                            let oty = body.values[results[1].index()].ty;
-                            if let (KnownVal::Int(_, a), KnownVal::Int(_, b)) = (known[av.index()], known[bv.index()])
+                            let rty = body.values[results[0]].ty;
+                            let oty = body.values[results[1]].ty;
+                            if let (KnownVal::Int(_, a), KnownVal::Int(_, b)) = (known[av], known[bv])
                                 && let Some((v, ovf)) = fold_overflow_int(op, rty, a, b)
                             {
-                                known[results[0].index()] = KnownVal::Int(rty, v);
-                                known[results[1].index()] = KnownVal::Int(oty, u128::from(ovf));
+                                known[results[0]] = KnownVal::Int(rty, v);
+                                known[results[1]] = KnownVal::Int(oty, u128::from(ovf));
                             }
                         }
                     }
                     InstData::Binary { op, args } => {
                         if let Some(&r) = results.first() {
-                            let ka = known[body.resolve(args[0]).index()];
-                            let kb = known[body.resolve(args[1]).index()];
-                            let rty = body.values[r.index()].ty;
+                            let ka = known[body.resolve(args[0])];
+                            let kb = known[body.resolve(args[1])];
+                            let rty = body.values[r].ty;
                             let out = match (op, ka, kb) {
                                 (BinaryOp::Iadd, KnownVal::Data(d, off), KnownVal::Int(_, k))
                                 | (BinaryOp::Iadd, KnownVal::Int(_, k), KnownVal::Data(d, off)) => {
@@ -973,26 +976,26 @@ fn analyze_known_values(
                                 }
                                 _ => KnownVal::Unknown,
                             };
-                            known[r.index()] = out;
+                            known[r] = out;
                         }
                     }
                     InstData::Icmp { cond, args } => {
                         if let Some(&r) = results.first() {
                             let a_val = body.resolve(args[0]);
                             let b_val = body.resolve(args[1]);
-                            let aty = body.values[a_val.index()].ty;
-                            if let (KnownVal::Int(_, a), KnownVal::Int(_, b)) = (known[a_val.index()], known[b_val.index()])
+                            let aty = body.values[a_val].ty;
+                            if let (KnownVal::Int(_, a), KnownVal::Int(_, b)) = (known[a_val], known[b_val])
                                 && let Some(v) = fold_icmp(cond, aty, a, b)
                             {
-                                known[r.index()] = KnownVal::Int(body.values[r.index()].ty, v);
+                                known[r] = KnownVal::Int(body.values[r].ty, v);
                             }
                         }
                     }
                     InstData::Cast { op, to, arg } => {
                         if let Some(&r) = results.first() {
                             let av = body.resolve(arg);
-                            let from_ty = body.values[av.index()].ty;
-                            let ka = known[av.index()];
+                            let from_ty = body.values[av].ty;
+                            let ka = known[av];
                             let out = match op {
                                 CastOp::Bitcast => match ka {
                                     KnownVal::Func(f) if to == Type::Ptr || to == Type::I64 => KnownVal::Func(f),
@@ -1019,15 +1022,15 @@ fn analyze_known_values(
                                 },
                                 _ => KnownVal::Unknown,
                             };
-                            known[r.index()] = out;
+                            known[r] = out;
                         }
                     }
                     InstData::Select { args } => {
                         if let Some(&r) = results.first() {
-                            let kc = known[body.resolve(args[0]).index()];
-                            let kt = known[body.resolve(args[1]).index()];
-                            let kf = known[body.resolve(args[2]).index()];
-                            known[r.index()] = match kc {
+                            let kc = known[body.resolve(args[0])];
+                            let kt = known[body.resolve(args[1])];
+                            let kf = known[body.resolve(args[2])];
+                            known[r] = match kc {
                                 KnownVal::Int(_, c) => {
                                     if c != 0 {
                                         kt
@@ -1044,10 +1047,10 @@ fn analyze_known_values(
                         if !flags.volatile
                             && let Some(&r) = results.first()
                         {
-                            match known[body.resolve(addr).index()] {
+                            match known[body.resolve(addr)] {
                                 KnownVal::Data(d, base) => {
                                     if let Some(total) = base.checked_add(i64::from(offset)) {
-                                        known[r.index()] = read_rodata_known(datas, d, total, ty);
+                                        known[r] = read_rodata_known(datas, d, total, ty);
                                     }
                                 }
                                 KnownVal::Stack(slot, base) => {
@@ -1061,7 +1064,7 @@ fn analyze_known_values(
                                                     KnownVal::Unknown => false,
                                                 };
                                                 if ty_ok {
-                                                    known[r.index()] = kv;
+                                                    known[r] = kv;
                                                 }
                                                 break;
                                             }
@@ -1076,14 +1079,14 @@ fn analyze_known_values(
                         let val_res = body.resolve(args[0]);
                         let addr_res = body.resolve(args[1]);
                         if !flags.volatile
-                            && let KnownVal::Stack(slot, base) = known[addr_res.index()]
+                            && let KnownVal::Stack(slot, base) = known[addr_res]
                             && let Some(total) = base.checked_add(i64::from(offset))
                         {
-                            let sz = body.values[val_res.index()].ty.bytes() as i64;
+                            let sz = body.values[val_res].ty.bytes() as i64;
                             let end = total.saturating_add(sz);
                             slot_stores
                                 .retain(|&(s, off, ssz, _)| s != slot.0 || off.saturating_add(i64::from(ssz)) <= total || off >= end);
-                            let kv = known[val_res.index()];
+                            let kv = known[val_res];
                             if !matches!(kv, KnownVal::Unknown) && sz > 0 && sz <= 16 && slot_stores.len() < 32 {
                                 slot_stores.push((slot.0, total, sz as u8, kv));
                             }
@@ -1104,11 +1107,11 @@ fn analyze_known_values(
                                 RetInfo::ConstData(d, off) => KnownVal::Data(d, i64::from(off)),
                                 RetInfo::Param(k) => {
                                     let slice = body.list(args);
-                                    slice.get(k as usize).map_or(KnownVal::Unknown, |&v| known[body.resolve(v).index()])
+                                    slice.get(k as usize).map_or(KnownVal::Unknown, |&v| known[body.resolve(v)])
                                 }
                             };
                             if !matches!(kv, KnownVal::Unknown) {
-                                known[results[0].index()] = kv;
+                                known[results[0]] = kv;
                             }
                         }
                         if let InstData::Invoke { normal, .. } = *data {
@@ -1131,7 +1134,7 @@ fn analyze_known_values(
                         cond,
                         then_dest,
                         else_dest,
-                    } => match known[body.resolve(cond).index()] {
+                    } => match known[body.resolve(cond)] {
                         KnownVal::Int(_, c) => {
                             let dest = if c != 0 { then_dest } else { else_dest };
                             record_block_call_phi(body, dest, known, phi_lat);
@@ -1142,7 +1145,7 @@ fn analyze_known_values(
                         }
                     },
                     InstData::Switch { table, .. } => {
-                        let jt = &body.jump_tables[table.index()];
+                        let jt = &body.jump_tables[table];
                         record_block_call_phi(body, jt.default, known, phi_lat);
                         for &(_, call) in &jt.cases {
                             record_block_call_phi(body, call, known, phi_lat);
@@ -1156,13 +1159,13 @@ fn analyze_known_values(
 }
 
 #[inline(always)]
-fn record_block_call_phi(body: &Body, call: BlockCall, known: &[KnownVal], phi_lat: &mut [PhiLat]) {
+fn record_block_call_phi(body: &Body, call: BlockCall, known: &IndexSlice<Value, KnownVal>, phi_lat: &mut IndexSlice<Value, PhiLat>) {
     let bc = body.block_call(call);
-    let dest_params = &body.blocks[bc.block.index()].params;
+    let dest_params = &body.blocks[bc.block].params;
     let args = body.list(bc.args);
     for (&param, &arg) in dest_params.iter().zip(args.iter()) {
-        let kv = known[body.resolve(arg).index()];
-        phi_lat[param.index()] = phi_lat[param.index()].meet(kv);
+        let kv = known[body.resolve(arg)];
+        phi_lat[param] = phi_lat[param].meet(kv);
     }
 }
 
@@ -1170,17 +1173,16 @@ fn record_block_call_phi(body: &Body, call: BlockCall, known: &[KnownVal], phi_l
 fn lookup_ret_info(
     target: FuncId,
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[u32],
+    upstream_by_func: &IndexSlice<FuncId, u32>,
     own_summaries: &[ThinSummary],
-    own_by_func: &[u32],
+    own_by_func: &IndexSlice<FuncId, u32>,
 ) -> RetInfo {
-    let idx = target.index();
-    if let Some(&s) = upstream_by_func.get(idx)
+    if let Some(&s) = upstream_by_func.get(target)
         && s != NO_SUMMARY
     {
         return upstream_summaries[s as usize].ret_info;
     }
-    if let Some(&s) = own_by_func.get(idx)
+    if let Some(&s) = own_by_func.get(target)
         && s != NO_SUMMARY
     {
         return own_summaries[s as usize].ret_info;
@@ -1192,17 +1194,16 @@ fn lookup_ret_info(
 fn lookup_summary<'a>(
     target: FuncId,
     upstream_summaries: &'a [ThinSummary],
-    upstream_by_func: &[u32],
+    upstream_by_func: &IndexSlice<FuncId, u32>,
     own_summaries: &'a [ThinSummary],
-    own_by_func: &[u32],
+    own_by_func: &IndexSlice<FuncId, u32>,
 ) -> Option<&'a ThinSummary> {
-    let idx = target.index();
-    if let Some(&s) = upstream_by_func.get(idx)
+    if let Some(&s) = upstream_by_func.get(target)
         && s != NO_SUMMARY
     {
         return Some(&upstream_summaries[s as usize]);
     }
-    if let Some(&s) = own_by_func.get(idx)
+    if let Some(&s) = own_by_func.get(target)
         && s != NO_SUMMARY
     {
         return Some(&own_summaries[s as usize]);
@@ -1213,31 +1214,41 @@ fn lookup_summary<'a>(
 fn extract_ret_info(
     body: &Body,
     datas: &DataTable<'_>,
-    known: &mut Vec<KnownVal>,
-    phi_lat: &mut Vec<PhiLat>,
+    known: &mut IndexVec<Value, KnownVal>,
+    phi_lat: &mut IndexVec<Value, PhiLat>,
     slot_stores: &mut Vec<(u32, i64, u8, KnownVal)>,
 ) -> RetInfo {
-    analyze_known_values(body, datas, &[], &[], &[], &[], known, phi_lat, slot_stores);
+    analyze_known_values(
+        body,
+        datas,
+        &[],
+        IndexSlice::from_raw(&[]),
+        &[],
+        IndexSlice::from_raw(&[]),
+        known,
+        phi_lat,
+        slot_stores,
+    );
     let entry = body.layout[0];
     let mut found: Option<RetInfo> = None;
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            if matches!(body.insts[inst.index()], InstData::TailCall { .. }) {
+        for &inst in &body.blocks[block].insts {
+            if matches!(body.insts[inst], InstData::TailCall { .. }) {
                 return RetInfo::None;
             }
-            if let InstData::Return { args } = body.insts[inst.index()] {
+            if let InstData::Return { args } = body.insts[inst] {
                 let slice = body.list(args);
                 if slice.len() != 1 {
                     return RetInfo::None;
                 }
                 let rv = body.resolve(slice[0]);
-                let cand = if let ValueDef::Param(b, idx) = body.values[rv.index()].def
+                let cand = if let ValueDef::Param(b, idx) = body.values[rv].def
                     && b == entry
                     && idx < 255
                 {
                     RetInfo::Param(idx as u8)
                 } else {
-                    match known[rv.index()] {
+                    match known[rv] {
                         KnownVal::Int(ty, imm) => RetInfo::ConstInt(ty, imm),
                         KnownVal::Func(f) => RetInfo::ConstFunc(f),
                         KnownVal::Data(d, off) => match i32::try_from(off) {
@@ -1258,8 +1269,8 @@ fn extract_ret_info(
     found.unwrap_or(RetInfo::None)
 }
 
-fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scratch: &mut AnalyzeScratch) -> Option<ThinSummary> {
-    let func = &module.funcs[index];
+fn extract_one_summary(module: &Module, datas: &DataTable<'_>, id: FuncId, scratch: &mut AnalyzeScratch) -> Option<ThinSummary> {
+    let func = &module.funcs[id];
     let body = func.body.as_ref()?;
     if body.layout.is_empty() {
         return None;
@@ -1280,7 +1291,7 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
     if keep_body {
         flags |= THIN_FLAG_HAS_BODY;
         return Some(ThinSummary {
-            func: index as u32,
+            func: id,
             cost,
             flags,
             const_param_mask,
@@ -1292,7 +1303,7 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
     }
     if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 {
         return Some(ThinSummary {
-            func: index as u32,
+            func: id,
             cost,
             flags,
             const_param_mask: 0,
@@ -1307,15 +1318,15 @@ fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scr
 
 pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
     assert!(threads >= 1);
-    let datas = DataTable::from_slice(&module.datas);
+    let datas = DataTable::from_slice(&module.datas.raw);
     let datas_ref = &datas;
     let count = module.funcs.len();
     let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
     let summaries = if threads <= 1 || chunks <= 1 {
         let mut scratch = AnalyzeScratch::default();
         let mut out = Vec::new();
-        for index in 0..count {
-            if let Some(summary) = extract_one_summary(module, datas_ref, index, &mut scratch) {
+        for id in module.funcs.indices() {
+            if let Some(summary) = extract_one_summary(module, datas_ref, id, &mut scratch) {
                 out.push(summary);
             }
         }
@@ -1338,7 +1349,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                             let end = (start + THIN_EXTRACT_CHUNK).min(count);
                             let mut local = Vec::new();
                             for index in start..end {
-                                if let Some(summary) = extract_one_summary(module, datas_ref, index, &mut scratch) {
+                                if let Some(summary) = extract_one_summary(module, datas_ref, FuncId::new(index), &mut scratch) {
                                     local.push(summary);
                                 }
                             }
@@ -1362,59 +1373,53 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         out
     };
 
-    let mut summary_by_func = vec![NO_SUMMARY; count];
+    let mut summary_by_func = IndexVec::from_elem_n(NO_SUMMARY, count);
     for (slot, summary) in summaries.iter().enumerate() {
-        summary_by_func[summary.func as usize] = slot as u32;
+        summary_by_func[summary.func] = slot as u32;
     }
-    let mut reachable = vec![false; count];
-    let mut worklist: Vec<u32> = Vec::with_capacity(summaries.len());
-    for (idx, func) in module.funcs.iter().enumerate() {
+    let mut reachable = DenseBitSet::new_empty(count);
+    let mut worklist: Vec<FuncId> = Vec::with_capacity(summaries.len());
+    for (idx, func) in module.funcs.iter_enumerated() {
         if func.linkage != Linkage::Local {
-            reachable[idx] = true;
+            reachable.insert(idx);
             if summary_by_func[idx] != NO_SUMMARY {
-                worklist.push(idx as u32);
+                worklist.push(idx);
             }
         }
     }
-    for (index, data) in module.datas.iter().enumerate() {
-        let resolved = module.resolve_data_alias(DataId::new(index));
+    for (index, data) in module.datas.iter_enumerated() {
+        let resolved = module.resolve_data_alias(index);
         if data.linkage != Linkage::Local
-            && let Some(DataInit::Bytes { relocs, .. }) = &module.datas[resolved.index()].init
+            && let Some(DataInit::Bytes { relocs, .. }) = &module.datas[resolved].init
         {
             for reloc in relocs {
-                if let SymbolRef::Func(f) = reloc.target {
-                    let idx = f.index();
-                    if !reachable[idx] {
-                        reachable[idx] = true;
-                        if summary_by_func[idx] != NO_SUMMARY {
-                            worklist.push(idx as u32);
-                        }
-                    }
+                if let SymbolRef::Func(f) = reloc.target
+                    && reachable.insert(f)
+                    && summary_by_func[f] != NO_SUMMARY
+                {
+                    worklist.push(f);
                 }
             }
         }
     }
     let mut head = 0usize;
     while head < worklist.len() {
-        let fid = worklist[head] as usize;
+        let fid = worklist[head];
         head += 1;
         let slot = summary_by_func[fid] as usize;
         let summary = &summaries[slot];
-        if let RetInfo::ConstFunc(f) = summary.ret_info {
-            let idx = f.index();
-            if !reachable[idx] {
-                reachable[idx] = true;
-                if summary_by_func[idx] != NO_SUMMARY {
-                    worklist.push(idx as u32);
-                }
-            }
+        if let RetInfo::ConstFunc(f) = summary.ret_info
+            && reachable.insert(f)
+            && summary_by_func[f] != NO_SUMMARY
+        {
+            worklist.push(f);
         }
         if (summary.flags & THIN_FLAG_HAS_BODY) != 0
             && let Some(body) = module.funcs[fid].body.as_ref()
         {
             for &b in &body.layout {
-                for &inst in &body.blocks[b.index()].insts {
-                    match body.insts[inst.index()] {
+                for &inst in &body.blocks[b].insts {
+                    match body.insts[inst] {
                         InstData::FuncAddr { func }
                         | InstData::Call {
                             callee: Callee::Direct(func),
@@ -1428,12 +1433,8 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                             callee: Callee::Direct(func),
                             ..
                         } => {
-                            let idx = func.index();
-                            if !reachable[idx] {
-                                reachable[idx] = true;
-                                if summary_by_func[idx] != NO_SUMMARY {
-                                    worklist.push(idx as u32);
-                                }
+                            if reachable.insert(func) && summary_by_func[func] != NO_SUMMARY {
+                                worklist.push(func);
                             }
                         }
                         _ => {}
@@ -1443,15 +1444,15 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         }
     }
     let mut summaries = summaries;
-    summaries.retain(|s| reachable[s.func as usize]);
+    summaries.retain(|s| reachable.contains(s.func));
 
-    let mut sig_remap: Vec<u32> = vec![u32::MAX; module.sigs.len()];
+    let mut sig_remap = IndexVec::from_elem_n(u32::MAX, module.sigs.len());
     let mut summary_sigs: Vec<Signature> = Vec::new();
     for summary in &summaries {
         if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
             continue;
         }
-        let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+        let body = module.funcs[summary.func].body.as_ref().expect("summary func has body");
         for inst in &body.insts {
             if let InstData::Call {
                 callee: Callee::Indirect(sig),
@@ -1465,13 +1466,11 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                 callee: Callee::Indirect(sig),
                 ..
             } = *inst
+                && sig_remap[sig] == u32::MAX
             {
-                let old = sig.index();
-                if sig_remap[old] == u32::MAX {
-                    let id = summary_sigs.len() as u32;
-                    sig_remap[old] = id;
-                    summary_sigs.push(module.sigs[old].clone());
-                }
+                let id = summary_sigs.len() as u32;
+                sig_remap[sig] = id;
+                summary_sigs.push(module.sigs[sig].clone());
             }
         }
     }
@@ -1487,7 +1486,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                 continue;
             }
             let start = writer.bytes.len();
-            let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+            let body = module.funcs[summary.func].body.as_ref().expect("summary func has body");
             writer.body_with_sig_remap(body, Some(&sig_remap));
             let end = writer.bytes.len();
             summary.body_start = u32::try_from(start).expect("inline body bytes fit in u32");
@@ -1499,7 +1498,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         type EncChunk = (Vec<u8>, Vec<(u32, u32)>);
         let mut chunk_outs: Vec<Option<EncChunk>> = (0..enc_chunks).map(|_| None).collect();
         let summaries_ref: &[ThinSummary] = &summaries;
-        let sig_remap_ref: &[u32] = &sig_remap;
+        let sig_remap_ref: &IndexSlice<SigId, u32> = &sig_remap;
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..threads.min(enc_chunks))
                 .map(|_| {
@@ -1522,7 +1521,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                                     continue;
                                 }
                                 let s = writer.bytes.len() as u32;
-                                let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+                                let body = module.funcs[summary.func].body.as_ref().expect("summary func has body");
                                 writer.body_with_sig_remap(body, Some(sig_remap_ref));
                                 let e = writer.bytes.len() as u32;
                                 spans.push((s, e));
@@ -1560,9 +1559,9 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
 }
 
 fn extract_one_own_summary(
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     datas: &DataTable<'_>,
-    fid: usize,
+    fid: FuncId,
     body: &Body,
     need_frozen_body: bool,
     scratch: &mut AnalyzeScratch,
@@ -1588,7 +1587,7 @@ fn extract_one_own_summary(
         flags |= THIN_FLAG_HAS_BODY;
         return Some((
             ThinSummary {
-                func: fid as u32,
+                func: fid,
                 cost,
                 flags,
                 const_param_mask,
@@ -1603,7 +1602,7 @@ fn extract_one_own_summary(
     if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 {
         return Some((
             ThinSummary {
-                func: fid as u32,
+                func: fid,
                 cost,
                 flags,
                 const_param_mask: 0,
@@ -1619,13 +1618,13 @@ fn extract_one_own_summary(
 }
 
 fn extract_own_summaries(
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     datas: &DataTable<'_>,
     own_func_ids: &[FuncId],
     taken_bodies: &[Option<Body>],
-    own_referenced: &[bool],
+    own_referenced: &DenseBitSet<usize>,
     threads: usize,
-) -> (Vec<ThinSummary>, Vec<Option<Body>>, Vec<u32>) {
+) -> (Vec<ThinSummary>, Vec<Option<Body>>, IndexVec<FuncId, u32>) {
     let count = own_func_ids.len();
     let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
     let pairs: Vec<(ThinSummary, Option<Body>)> = if threads <= 1 || chunks <= 1 {
@@ -1635,7 +1634,7 @@ fn extract_own_summaries(
             let Some(body) = taken_bodies[pos].as_ref() else {
                 continue;
             };
-            if let Some(pair) = extract_one_own_summary(funcs, datas, fid_id.index(), body, own_referenced[pos], &mut scratch) {
+            if let Some(pair) = extract_one_own_summary(funcs, datas, fid_id, body, own_referenced.contains(pos), &mut scratch) {
                 out.push(pair);
             }
         }
@@ -1662,8 +1661,10 @@ fn extract_own_summaries(
                                 let Some(body) = taken_bodies[pos].as_ref() else {
                                     continue;
                                 };
-                                let fid = own_func_ids[pos].index();
-                                if let Some(pair) = extract_one_own_summary(funcs, datas, fid, body, own_referenced[pos], &mut scratch) {
+                                let fid = own_func_ids[pos];
+                                if let Some(pair) =
+                                    extract_one_own_summary(funcs, datas, fid, body, own_referenced.contains(pos), &mut scratch)
+                                {
                                     local.push(pair);
                                 }
                             }
@@ -1689,10 +1690,10 @@ fn extract_own_summaries(
 
     let mut summaries = Vec::with_capacity(pairs.len());
     let mut frozen = Vec::with_capacity(pairs.len());
-    let mut by_func = vec![NO_SUMMARY; funcs.len()];
+    let mut by_func = IndexVec::from_elem_n(NO_SUMMARY, funcs.len());
     for (summary, body_opt) in pairs {
         let slot = summaries.len() as u32;
-        by_func[summary.func as usize] = slot;
+        by_func[summary.func] = slot;
         summaries.push(summary);
         frozen.push(body_opt);
     }
@@ -1700,39 +1701,39 @@ fn extract_own_summaries(
 }
 
 pub(crate) struct CrossCguInput<'a> {
-    pub funcs: &'a mut Vec<Function>,
+    pub funcs: &'a mut IndexVec<FuncId, Function>,
     pub datas: &'a DataTable<'a>,
-    pub sigs: &'a mut Vec<Signature>,
+    pub sigs: &'a mut IndexVec<SigId, Signature>,
     pub own_func_ids: &'a [FuncId],
     pub upstream_count: usize,
     pub upstream_funcs: Option<&'a [ShellFunc]>,
     pub summaries: &'a [ThinSummary],
     pub summary_bodies: &'a [u8],
     pub summary_sigs: &'a [Signature],
-    pub upstream_active: &'a [bool],
+    pub upstream_active: &'a DenseBitSet<usize>,
     pub threads: usize,
 }
 
 #[derive(Default)]
 struct InlineScratch {
-    known: Vec<KnownVal>,
-    phi_lat: Vec<PhiLat>,
+    known: IndexVec<Value, KnownVal>,
+    phi_lat: IndexVec<Value, PhiLat>,
     slot_stores: Vec<(u32, i64, u8, KnownVal)>,
-    in_loop: Vec<bool>,
-    dfs_state: Vec<u8>,
-    dfs_stack: Vec<(u32, u32)>,
-    pred_head: Vec<u32>,
-    pred_from: Vec<u32>,
+    in_loop: DenseBitSet<Block>,
+    dfs_state: IndexVec<Block, u8>,
+    dfs_stack: Vec<(Block, u32)>,
+    pred_head: IndexVec<Block, u32>,
+    pred_from: Vec<Block>,
     pred_next: Vec<u32>,
-    loop_work: Vec<u32>,
-    backedges: Vec<(u32, u32)>,
-    val_map: Vec<Value>,
-    block_map: Vec<Block>,
-    slot_map: Vec<StackSlot>,
-    call_map: Vec<BlockCall>,
-    table_map: Vec<JumpTable>,
+    loop_work: Vec<Block>,
+    backedges: Vec<(Block, Block)>,
+    val_map: IndexVec<Value, Value>,
+    block_map: IndexVec<Block, Block>,
+    slot_map: IndexVec<StackSlot, StackSlot>,
+    call_map: IndexVec<BlockCall, BlockCall>,
+    table_map: IndexVec<JumpTable, JumpTable>,
     shuffle_map: Vec<u32>,
-    used_vals: Vec<bool>,
+    used_vals: DenseBitSet<Value>,
     args_vec: Vec<Value>,
     old_results: Vec<Value>,
     res_tys: Vec<Type>,
@@ -1745,8 +1746,7 @@ struct InlineScratch {
 
 fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
     let n = body.blocks.len();
-    scratch.in_loop.clear();
-    scratch.in_loop.resize(n, false);
+    scratch.in_loop.clear_to(n);
     if body.layout.len() <= 1 {
         return;
     }
@@ -1755,44 +1755,43 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
     scratch.pred_from.clear();
     scratch.pred_next.clear();
 
-    let add_edge = |from: u32, to: u32, head: &mut [u32], pfrom: &mut Vec<u32>, pnext: &mut Vec<u32>| {
+    let add_edge = |from: Block, to: Block, head: &mut IndexSlice<Block, u32>, pfrom: &mut Vec<Block>, pnext: &mut Vec<u32>| {
         let idx = pfrom.len() as u32;
         pfrom.push(from);
-        pnext.push(head[to as usize]);
-        head[to as usize] = idx;
+        pnext.push(head[to]);
+        head[to] = idx;
     };
 
     for &b in &body.layout {
-        let bi = b.0;
-        if let Some(&term) = body.blocks[b.index()].insts.last() {
-            match body.insts[term.index()] {
+        if let Some(&term) = body.blocks[b].insts.last() {
+            match body.insts[term] {
                 InstData::Jump { dest } => {
-                    let to = body.block_call(dest).block.0;
-                    add_edge(bi, to, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
+                    let to = body.block_call(dest).block;
+                    add_edge(b, to, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
                 }
                 InstData::Brif { then_dest, else_dest, .. } => {
-                    let t = body.block_call(then_dest).block.0;
-                    let e = body.block_call(else_dest).block.0;
-                    add_edge(bi, t, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
+                    let t = body.block_call(then_dest).block;
+                    let e = body.block_call(else_dest).block;
+                    add_edge(b, t, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
                     if e != t {
-                        add_edge(bi, e, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
+                        add_edge(b, e, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let jt = &body.jump_tables[table.index()];
-                    let d = body.block_call(jt.default).block.0;
-                    add_edge(bi, d, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
+                    let jt = &body.jump_tables[table];
+                    let d = body.block_call(jt.default).block;
+                    add_edge(b, d, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
                     for &(_, call) in &jt.cases {
-                        let c = body.block_call(call).block.0;
-                        add_edge(bi, c, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
+                        let c = body.block_call(call).block;
+                        add_edge(b, c, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
                     }
                 }
                 InstData::Invoke { normal, cleanup, .. } => {
-                    let t = body.block_call(normal).block.0;
-                    let c = body.block_call(cleanup).block.0;
-                    add_edge(bi, t, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
+                    let t = body.block_call(normal).block;
+                    let c = body.block_call(cleanup).block;
+                    add_edge(b, t, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
                     if c != t {
-                        add_edge(bi, c, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
+                        add_edge(b, c, &mut scratch.pred_head, &mut scratch.pred_from, &mut scratch.pred_next);
                     }
                 }
                 _ => {}
@@ -1803,41 +1802,41 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
     scratch.dfs_state.clear();
     scratch.dfs_state.resize(n, 0);
     scratch.dfs_stack.clear();
-    let entry = body.layout[0].0;
-    scratch.dfs_state[entry as usize] = 1;
+    let entry = body.layout[0];
+    scratch.dfs_state[entry] = 1;
     scratch.dfs_stack.push((entry, 0));
 
     scratch.backedges.clear();
     while let Some((u, step)) = scratch.dfs_stack.pop() {
-        let mut next_succ: Option<u32> = None;
+        let mut next_succ: Option<Block> = None;
         let next_step = step + 1;
-        if let Some(&term) = body.blocks[u as usize].insts.last() {
-            match body.insts[term.index()] {
+        if let Some(&term) = body.blocks[u].insts.last() {
+            match body.insts[term] {
                 InstData::Jump { dest } => {
                     if step == 0 {
-                        next_succ = Some(body.block_call(dest).block.0);
+                        next_succ = Some(body.block_call(dest).block);
                     }
                 }
                 InstData::Brif { then_dest, else_dest, .. } => {
                     if step == 0 {
-                        next_succ = Some(body.block_call(then_dest).block.0);
+                        next_succ = Some(body.block_call(then_dest).block);
                     } else if step == 1 {
-                        next_succ = Some(body.block_call(else_dest).block.0);
+                        next_succ = Some(body.block_call(else_dest).block);
                     }
                 }
                 InstData::Invoke { normal, cleanup, .. } => {
                     if step == 0 {
-                        next_succ = Some(body.block_call(normal).block.0);
+                        next_succ = Some(body.block_call(normal).block);
                     } else if step == 1 {
-                        next_succ = Some(body.block_call(cleanup).block.0);
+                        next_succ = Some(body.block_call(cleanup).block);
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     if step == 0 {
-                        next_succ = Some(body.block_call(jt.default).block.0);
+                        next_succ = Some(body.block_call(jt.default).block);
                     } else if ((step - 1) as usize) < jt.cases.len() {
-                        next_succ = Some(body.block_call(jt.cases[(step - 1) as usize].1).block.0);
+                        next_succ = Some(body.block_call(jt.cases[(step - 1) as usize].1).block);
                     }
                 }
                 _ => {}
@@ -1845,9 +1844,9 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
         }
         if let Some(v) = next_succ {
             scratch.dfs_stack.push((u, next_step));
-            match scratch.dfs_state[v as usize] {
+            match scratch.dfs_state[v] {
                 0 => {
-                    scratch.dfs_state[v as usize] = 1;
+                    scratch.dfs_state[v] = 1;
                     scratch.dfs_stack.push((v, 0));
                 }
                 1 => {
@@ -1856,27 +1855,26 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
                 _ => {}
             }
         } else {
-            scratch.dfs_state[u as usize] = 2;
+            scratch.dfs_state[u] = 2;
         }
     }
 
     for idx in 0..scratch.backedges.len() {
         let (latch, header) = scratch.backedges[idx];
-        scratch.in_loop[header as usize] = true;
+        scratch.in_loop.insert(header);
         if latch == header {
             continue;
         }
         scratch.loop_work.clear();
-        if !scratch.in_loop[latch as usize] {
-            scratch.in_loop[latch as usize] = true;
+        if scratch.in_loop.insert(latch) {
             scratch.loop_work.push(latch);
         }
         while let Some(cur) = scratch.loop_work.pop() {
-            let mut edge = scratch.pred_head[cur as usize];
+            let mut edge = scratch.pred_head[cur];
             while edge != u32::MAX {
                 let p = scratch.pred_from[edge as usize];
-                if !scratch.in_loop[p as usize] && scratch.dfs_state[p as usize] != 0 {
-                    scratch.in_loop[p as usize] = true;
+                if !scratch.in_loop.contains(p) && scratch.dfs_state[p] != 0 {
+                    scratch.in_loop.insert(p);
                     scratch.loop_work.push(p);
                 }
                 edge = scratch.pred_next[edge as usize];
@@ -1888,12 +1886,12 @@ fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
 #[allow(clippy::too_many_arguments)]
 fn devirtualize_and_fold_body(
     body: &mut Body,
-    funcs: &[Function],
-    sigs: &[Signature],
+    funcs: &IndexSlice<FuncId, Function>,
+    sigs: &IndexSlice<SigId, Signature>,
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[u32],
+    upstream_by_func: &IndexSlice<FuncId, u32>,
     own_summaries: &[ThinSummary],
-    own_by_func: &[u32],
+    own_by_func: &IndexSlice<FuncId, u32>,
     scratch: &mut InlineScratch,
 ) -> (usize, bool) {
     let mut devirtualized = 0usize;
@@ -1903,11 +1901,11 @@ fn devirtualize_and_fold_body(
 
     while layout_idx < body.layout.len() {
         let block = body.layout[layout_idx];
-        let cold_block = body.blocks[block.index()].cold;
+        let cold_block = body.blocks[block].cold;
         let mut pos = 0usize;
-        while pos < body.blocks[block.index()].insts.len() {
-            let inst = body.blocks[block.index()].insts[pos];
-            match body.insts[inst.index()] {
+        while pos < body.blocks[block].insts.len() {
+            let inst = body.blocks[block].insts[pos];
+            match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Indirect(sig_id),
                     args,
@@ -1915,13 +1913,13 @@ fn devirtualize_and_fold_body(
                     let slice = body.list(args);
                     if let Some(&fn_ptr) = slice.first() {
                         let resolved = body.resolve(fn_ptr);
-                        if let KnownVal::Func(target) = scratch.known[resolved.index()]
+                        if let KnownVal::Func(target) = scratch.known[resolved]
                             && target.index() < funcs.len()
-                            && funcs[target.index()].sig == sigs[sig_id.index()]
+                            && funcs[target].sig == sigs[sig_id]
                         {
                             let tail: Vec<Value> = body.list(args)[1..].to_vec();
                             let new_args = body.make_list(&tail);
-                            body.insts[inst.index()] = InstData::Call {
+                            body.insts[inst] = InstData::Call {
                                 callee: Callee::Direct(target),
                                 args: new_args,
                             };
@@ -1932,15 +1930,15 @@ fn devirtualize_and_fold_body(
                         }
                         if !cold_block
                             && splits < THIN_DEVIRT_SPLITS_MAX
-                            && let ValueDef::Result(sel_inst, 0) = body.values[resolved.index()].def
-                            && let InstData::Select { args: sel_args } = body.insts[sel_inst.index()]
-                            && let KnownVal::Func(f1) = scratch.known[body.resolve(sel_args[1]).index()]
-                            && let KnownVal::Func(f2) = scratch.known[body.resolve(sel_args[2]).index()]
+                            && let ValueDef::Result(sel_inst, 0) = body.values[resolved].def
+                            && let InstData::Select { args: sel_args } = body.insts[sel_inst]
+                            && let KnownVal::Func(f1) = scratch.known[body.resolve(sel_args[1])]
+                            && let KnownVal::Func(f2) = scratch.known[body.resolve(sel_args[2])]
                             && f1 != f2
                             && f1.index() < funcs.len()
                             && f2.index() < funcs.len()
-                            && funcs[f1.index()].sig == sigs[sig_id.index()]
-                            && funcs[f2.index()].sig == sigs[sig_id.index()]
+                            && funcs[f1].sig == sigs[sig_id]
+                            && funcs[f2].sig == sigs[sig_id]
                             && (lookup_summary(f1, upstream_summaries, upstream_by_func, own_summaries, own_by_func)
                                 .is_some_and(|s| (s.flags & THIN_FLAG_HAS_BODY) != 0)
                                 || lookup_summary(f2, upstream_summaries, upstream_by_func, own_summaries, own_by_func)
@@ -1949,8 +1947,8 @@ fn devirtualize_and_fold_body(
                             let cond = body.resolve(sel_args[0]);
                             let call_args_tail: Vec<Value> = body.list(args)[1..].to_vec();
                             let old_results: Vec<Value> = body.inst_results(inst).to_vec();
-                            let res_tys: Vec<Type> = old_results.iter().map(|v| body.values[v.index()].ty).collect();
-                            let tail_insts: Vec<Inst> = body.blocks[block.index()].insts.split_off(pos + 1);
+                            let res_tys: Vec<Type> = old_results.iter().map(|v| body.values[*v].ty).collect();
+                            let tail_insts: Vec<Inst> = body.blocks[block].insts.split_off(pos + 1);
 
                             let b_then = body.make_block();
                             let b_else = body.make_block();
@@ -1959,7 +1957,7 @@ fn devirtualize_and_fold_body(
                             for (i, &ty) in res_tys.iter().enumerate() {
                                 let p = body.append_block_param(b_cont, ty);
                                 cont_params.push(p);
-                                body.values[old_results[i].index()].def = ValueDef::Alias(p);
+                                body.values[old_results[i]].def = ValueDef::Alias(p);
                             }
 
                             let args1 = body.make_list(&call_args_tail);
@@ -1988,15 +1986,15 @@ fn devirtualize_and_fold_body(
                             let j2 = body.make_block_call(b_cont, &c2_res);
                             body.append_inst(b_else, InstData::Jump { dest: j2 }, &[]);
 
-                            body.blocks[b_cont.index()].insts = tail_insts;
+                            body.blocks[b_cont].insts = tail_insts;
                             let then_bc = body.make_block_call(b_then, &[]);
                             let else_bc = body.make_block_call(b_else, &[]);
-                            body.insts[inst.index()] = InstData::Brif {
+                            body.insts[inst] = InstData::Brif {
                                 cond,
                                 then_dest: then_bc,
                                 else_dest: else_bc,
                             };
-                            body.results[inst.index()] = ValueList { start: 0, len: 0 };
+                            body.results[inst] = ValueList { start: 0, len: 0 };
 
                             body.layout.splice(layout_idx + 1..layout_idx + 1, [b_then, b_else, b_cont]);
                             scratch.known.resize(body.values.len(), KnownVal::Unknown);
@@ -2016,13 +2014,13 @@ fn devirtualize_and_fold_body(
                     let slice = body.list(args);
                     if let Some(&fn_ptr) = slice.first() {
                         let resolved = body.resolve(fn_ptr);
-                        if let KnownVal::Func(target) = scratch.known[resolved.index()]
+                        if let KnownVal::Func(target) = scratch.known[resolved]
                             && target.index() < funcs.len()
-                            && funcs[target.index()].sig == sigs[sig_id.index()]
+                            && funcs[target].sig == sigs[sig_id]
                         {
                             let tail: Vec<Value> = body.list(args)[1..].to_vec();
                             let new_args = body.make_list(&tail);
-                            body.insts[inst.index()] = InstData::Invoke {
+                            body.insts[inst] = InstData::Invoke {
                                 callee: Callee::Direct(target),
                                 args: new_args,
                                 normal,
@@ -2042,7 +2040,7 @@ fn devirtualize_and_fold_body(
                         && body.inst_results(inst).len() == 1
                     {
                         let r = body.inst_results(inst)[0];
-                        let rty = body.values[r.index()].ty;
+                        let rty = body.values[r].ty;
                         let replacement = match summary.ret_info {
                             RetInfo::ConstInt(ty, imm) if ty == rty => Some(InstData::Iconst { ty, imm }),
                             RetInfo::ConstFunc(f) if rty == Type::Ptr => Some(InstData::FuncAddr { func: f }),
@@ -2050,7 +2048,7 @@ fn devirtualize_and_fold_body(
                             _ => None,
                         };
                         if let Some(new_inst) = replacement {
-                            body.insts[inst.index()] = new_inst;
+                            body.insts[inst] = new_inst;
                             changed = true;
                         }
                     }
@@ -2066,21 +2064,21 @@ fn devirtualize_and_fold_body(
 }
 
 fn callee_call_counts_and_refs(
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     datas: &DataTable<'_>,
     own_func_ids: &[FuncId],
     taken_bodies: &[Option<Body>],
     upstream_count: usize,
-) -> (Vec<u32>, Vec<bool>) {
-    let mut counts = vec![0u32; funcs.len()];
-    let mut addr_taken = vec![false; funcs.len()];
+) -> (IndexVec<FuncId, u32>, DenseBitSet<usize>) {
+    let mut counts = IndexVec::from_elem_n(0u32, funcs.len());
+    let mut addr_taken = DenseBitSet::new_empty(funcs.len());
     for (pos, _) in own_func_ids.iter().enumerate() {
         let Some(body) = taken_bodies[pos].as_ref() else {
             continue;
         };
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                match body.insts[inst] {
                     InstData::Call {
                         callee: Callee::Direct(target),
                         ..
@@ -2093,14 +2091,12 @@ fn callee_call_counts_and_refs(
                         callee: Callee::Direct(target),
                         ..
                     } => {
-                        if let Some(slot) = counts.get_mut(target.index()) {
+                        if let Some(slot) = counts.get_mut(target) {
                             *slot = slot.saturating_add(1);
                         }
                     }
-                    InstData::FuncAddr { func } => {
-                        if let Some(slot) = addr_taken.get_mut(func.index()) {
-                            *slot = true;
-                        }
+                    InstData::FuncAddr { func } if func.index() < addr_taken.domain_size() => {
+                        addr_taken.insert(func);
                     }
                     _ => {}
                 }
@@ -2111,20 +2107,17 @@ fn callee_call_counts_and_refs(
         if let Some(DataInit::Bytes { relocs, .. }) = &datas.get(idx).init {
             for reloc in relocs {
                 if let SymbolRef::Func(func) = reloc.target
-                    && let Some(slot) = addr_taken.get_mut(func.index())
+                    && func.index() < addr_taken.domain_size()
                 {
-                    *slot = true;
+                    addr_taken.insert(func);
                 }
             }
         }
     }
-    let own_referenced: Vec<bool> = own_func_ids
-        .iter()
-        .map(|&fid| {
-            let idx = fid.index();
-            counts[idx] > 0 || addr_taken[idx] || idx < upstream_count
-        })
-        .collect();
+    let mut own_referenced = DenseBitSet::new_empty(own_func_ids.len());
+    for (pos, &fid) in own_func_ids.iter().enumerate() {
+        own_referenced.set(pos, counts[fid] > 0 || addr_taken.contains(fid) || fid.index() < upstream_count);
+    }
     (counts, own_referenced)
 }
 
@@ -2135,7 +2128,7 @@ fn should_inline_site(
     callee_name: &str,
     summary: &ThinSummary,
     args: &[Value],
-    known: &[KnownVal],
+    known: &IndexSlice<Value, KnownVal>,
     cold_block: bool,
     in_loop: bool,
     call_sites: u32,
@@ -2202,7 +2195,7 @@ fn should_inline_site(
         budget = budget.saturating_sub(THIN_INVOKE_NONLEAF_PENALTY);
     }
     if callee_func.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret))
-        && args.first().is_some_and(|a| matches!(known[a.index()], KnownVal::Stack(_, _)))
+        && args.first().is_some_and(|a| matches!(known[*a], KnownVal::Stack(_, _)))
     {
         budget = budget.saturating_add(BONUS_SRET_SLOT);
     }
@@ -2229,7 +2222,7 @@ fn should_inline_site(
             if (summary.const_param_mask & (1u64 << i)) == 0 {
                 continue;
             }
-            match known[arg.index()] {
+            match known[arg] {
                 KnownVal::Func(_) => const_bonus = const_bonus.saturating_add(BONUS_FUNC_ARG),
                 KnownVal::Data(_, _) => const_bonus = const_bonus.saturating_add(BONUS_DATA_ARG),
                 KnownVal::Int(_, _) => const_bonus = const_bonus.saturating_add(int_bonus),
@@ -2256,8 +2249,8 @@ fn can_inline_callee(caller_func: &Function, callee_func: &Function, caller_body
     }
     if is_invoke {
         for &b in &callee_body.layout {
-            for &inst in &callee_body.blocks[b.index()].insts {
-                if matches!(callee_body.insts[inst.index()], InstData::Invoke { .. }) {
+            for &inst in &callee_body.blocks[b].insts {
+                if matches!(callee_body.insts[inst], InstData::Invoke { .. }) {
                     return false;
                 }
             }
@@ -2276,13 +2269,13 @@ fn splice_callee(
     call_pos: usize,
     call_inst: Inst,
     callee: &Body,
-    summary_sig_map: &[SigId],
+    summary_sig_map: &IndexSlice<SigId, SigId>,
     remap_summary_sigs: bool,
     invoke_targets: Option<(BlockCall, BlockCall)>,
     scratch: &mut InlineScratch,
 ) -> bool {
     let entry_block = callee.layout[0];
-    let entry_params = &callee.blocks[entry_block.index()].params;
+    let entry_params = &callee.blocks[entry_block].params;
     if entry_params.len() != scratch.args_vec.len() {
         return false;
     }
@@ -2291,8 +2284,8 @@ fn splice_callee(
     scratch.old_results.extend_from_slice(caller.inst_results(call_inst));
     let mut has_return = false;
     for &b in &callee.layout {
-        for &ci in &callee.blocks[b.index()].insts {
-            match callee.insts[ci.index()] {
+        for &ci in &callee.blocks[b].insts {
+            match callee.insts[ci] {
                 InstData::TailCall { .. } => return false,
                 InstData::Return { args } => {
                     if callee.list(args).len() != scratch.old_results.len() {
@@ -2310,7 +2303,7 @@ fn splice_callee(
 
     scratch.res_tys.clear();
     for &v in &scratch.old_results {
-        scratch.res_tys.push(caller.values[v.index()].ty);
+        scratch.res_tys.push(caller.values[v].ty);
     }
 
     scratch.slot_map.clear();
@@ -2332,14 +2325,14 @@ fn splice_callee(
         scratch.shuffle_map.push(id);
     }
 
-    let caller_cold = caller.blocks[caller_block.index()].cold;
+    let caller_cold = caller.blocks[caller_block].cold;
     scratch.block_map.clear();
     scratch.block_map.resize(callee.blocks.len(), Block(u32::MAX));
     for &b in &callee.layout {
         let nb = caller.make_block();
-        caller.blocks[nb.index()].cold = caller_cold || callee.blocks[b.index()].cold;
-        caller.blocks[nb.index()].catch = callee.blocks[b.index()].catch;
-        scratch.block_map[b.index()] = nb;
+        caller.blocks[nb].cold = caller_cold || callee.blocks[b].cold;
+        caller.blocks[nb].catch = callee.blocks[b].catch;
+        scratch.block_map[b] = nb;
     }
 
     let mut invoke_ret_block: Option<Block> = None;
@@ -2357,11 +2350,11 @@ fn splice_callee(
             .extend_from_slice(caller.list(caller.block_call(cleanup).args));
         if !scratch.res_tys.is_empty() {
             let rb = caller.make_block();
-            caller.blocks[rb.index()].cold = caller.blocks[caller_block.index()].cold;
+            caller.blocks[rb].cold = caller.blocks[caller_block].cold;
             for i in 0..scratch.res_tys.len() {
                 let ty = scratch.res_tys[i];
                 let p = caller.append_block_param(rb, ty);
-                caller.values[scratch.old_results[i].index()].def = ValueDef::Alias(p);
+                caller.values[scratch.old_results[i]].def = ValueDef::Alias(p);
             }
             scratch.dest_args.clear();
             for &a in &scratch.invoke_normal_args {
@@ -2369,7 +2362,7 @@ fn splice_callee(
             }
             let dest = caller.make_block_call(norm_block, &scratch.dest_args);
             let jump_inst = caller.make_inst(InstData::Jump { dest }, &[]);
-            caller.blocks[rb.index()].insts.push(jump_inst);
+            caller.blocks[rb].insts.push(jump_inst);
             invoke_ret_block = Some(rb);
             rb
         } else {
@@ -2377,13 +2370,13 @@ fn splice_callee(
         }
     } else {
         let nb = caller.make_block();
-        caller.blocks[nb.index()].cold = caller.blocks[caller_block.index()].cold;
-        let tail_insts = caller.blocks[caller_block.index()].insts.split_off(call_pos + 1);
-        caller.blocks[nb.index()].insts = tail_insts;
+        caller.blocks[nb].cold = caller.blocks[caller_block].cold;
+        let tail_insts = caller.blocks[caller_block].insts.split_off(call_pos + 1);
+        caller.blocks[nb].insts = tail_insts;
         for i in 0..scratch.res_tys.len() {
             let ty = scratch.res_tys[i];
             let p = caller.append_block_param(nb, ty);
-            caller.values[scratch.old_results[i].index()].def = ValueDef::Alias(p);
+            caller.values[scratch.old_results[i]].def = ValueDef::Alias(p);
         }
         nb
     };
@@ -2391,48 +2384,48 @@ fn splice_callee(
     scratch.val_map.clear();
     scratch.val_map.resize(callee.values.len(), Value(u32::MAX));
     for (i, &p) in entry_params.iter().enumerate() {
-        scratch.val_map[p.index()] = caller.resolve(scratch.args_vec[i]);
+        scratch.val_map[p] = caller.resolve(scratch.args_vec[i]);
     }
     for &b in callee.layout.iter().skip(1) {
-        let nb = scratch.block_map[b.index()];
-        for &p in &callee.blocks[b.index()].params {
-            let ty = callee.values[p.index()].ty;
+        let nb = scratch.block_map[b];
+        for &p in &callee.blocks[b].params {
+            let ty = callee.values[p].ty;
             let np = caller.append_block_param(nb, ty);
-            scratch.val_map[p.index()] = np;
+            scratch.val_map[p] = np;
         }
     }
 
     scratch.cloned_inst_ids.clear();
     for &b in &callee.layout {
-        let nb = scratch.block_map[b.index()];
-        for &ci in &callee.blocks[b.index()].insts {
+        let nb = scratch.block_map[b];
+        for &ci in &callee.blocks[b].insts {
             let c_res = callee.inst_results(ci);
             let new_inst = Inst::new(caller.insts.len());
             caller.insts.push(InstData::Trap);
             let res_start = caller.pool.len() as u32;
             for (r_idx, &rv) in c_res.iter().enumerate() {
-                let ty = callee.values[rv.index()].ty;
+                let ty = callee.values[rv].ty;
                 let nv = caller.make_value(ty, ValueDef::Result(new_inst, r_idx as u32));
                 caller.pool.push(nv);
-                scratch.val_map[rv.index()] = nv;
+                scratch.val_map[rv] = nv;
             }
             caller.results.push(ValueList {
                 start: res_start,
                 len: c_res.len() as u32,
             });
-            caller.blocks[nb.index()].insts.push(new_inst);
+            caller.blocks[nb].insts.push(new_inst);
             scratch.cloned_inst_ids.push((nb, ci, new_inst));
         }
     }
 
-    let map_val = |v: Value, callee: &Body, val_map: &[Value]| -> Value {
+    let map_val = |v: Value, callee: &Body, val_map: &IndexSlice<Value, Value>| -> Value {
         let rv = callee.resolve(v);
-        let mapped = val_map[rv.index()];
+        let mapped = val_map[rv];
         assert!(mapped.0 != u32::MAX, "unmapped value during thin inline");
         mapped
     };
 
-    let map_list = |list: ValueList, callee: &Body, caller: &mut Body, val_map: &[Value]| -> ValueList {
+    let map_list = |list: ValueList, callee: &Body, caller: &mut Body, val_map: &IndexSlice<Value, Value>| -> ValueList {
         let src = callee.list(list);
         let start = caller.pool.len() as u32;
         for &v in src {
@@ -2449,22 +2442,22 @@ fn splice_callee(
     let map_bc = |bc: BlockCall,
                   callee: &Body,
                   caller: &mut Body,
-                  block_map: &[Block],
-                  val_map: &[Value],
-                  call_map: &mut [BlockCall]|
+                  block_map: &IndexSlice<Block, Block>,
+                  val_map: &IndexSlice<Value, Value>,
+                  call_map: &mut IndexSlice<BlockCall, BlockCall>|
      -> BlockCall {
-        if call_map[bc.index()].0 != u32::MAX {
-            return call_map[bc.index()];
+        if call_map[bc].0 != u32::MAX {
+            return call_map[bc];
         }
         let data = callee.block_call(bc);
-        let target = block_map[data.block.index()];
+        let target = block_map[data.block];
         let mapped_args = map_list(data.args, callee, caller, val_map);
         let id = BlockCall::new(caller.block_calls.len());
         caller.block_calls.push(BlockCallData {
             block: target,
             args: mapped_args,
         });
-        call_map[bc.index()] = id;
+        call_map[bc] = id;
         id
     };
 
@@ -2481,7 +2474,7 @@ fn splice_callee(
             cur_block = nb;
             scratch.new_blocks.push(nb);
         }
-        let orig = callee.insts[ci.index()];
+        let orig = callee.insts[ci];
         let mapped_inst = match orig {
             InstData::Iconst { ty, imm } => InstData::Iconst { ty, imm },
             InstData::Fconst { ty, bits } => InstData::Fconst { ty, bits },
@@ -2544,7 +2537,7 @@ fn splice_callee(
                 ],
             },
             InstData::StackAddr { slot, offset } => InstData::StackAddr {
-                slot: scratch.slot_map[slot.index()],
+                slot: scratch.slot_map[slot],
                 offset,
             },
             InstData::FuncAddr { func } => InstData::FuncAddr { func },
@@ -2554,21 +2547,21 @@ fn splice_callee(
             InstData::Call { callee: target, args } => {
                 let target = match target {
                     Callee::Direct(f) => Callee::Direct(f),
-                    Callee::Indirect(s) => Callee::Indirect(if remap_summary_sigs { summary_sig_map[s.index()] } else { s }),
+                    Callee::Indirect(s) => Callee::Indirect(if remap_summary_sigs { summary_sig_map[s] } else { s }),
                 };
                 let mapped_args = map_list(args, callee, caller, &scratch.val_map);
                 if invoke_targets.is_some() {
                     let b_after = caller.make_block();
-                    caller.blocks[b_after.index()].cold = caller.blocks[cur_block.index()].cold;
+                    caller.blocks[b_after].cold = caller.blocks[cur_block].cold;
                     let after_bc = caller.make_block_call(b_after, &[]);
                     let fresh_cleanup = caller.make_block_call(invoke_cleanup_block, &scratch.invoke_cleanup_args);
-                    let pos_in_cur = caller.blocks[cur_block.index()]
+                    let pos_in_cur = caller.blocks[cur_block]
                         .insts
                         .iter()
                         .position(|&x| x == new_inst)
                         .expect("inst in block");
-                    let tail = caller.blocks[cur_block.index()].insts.split_off(pos_in_cur + 1);
-                    caller.blocks[b_after.index()].insts = tail;
+                    let tail = caller.blocks[cur_block].insts.split_off(pos_in_cur + 1);
+                    caller.blocks[b_after].insts = tail;
                     scratch.new_blocks.push(b_after);
                     cur_block = b_after;
                     InstData::Invoke {
@@ -2669,10 +2662,10 @@ fn splice_callee(
                 ),
             },
             InstData::Switch { arg, table } => {
-                let mapped_table = if scratch.table_map[table.index()].0 != u32::MAX {
-                    scratch.table_map[table.index()]
+                let mapped_table = if scratch.table_map[table].0 != u32::MAX {
+                    scratch.table_map[table]
                 } else {
-                    let src = &callee.jump_tables[table.index()];
+                    let src = &callee.jump_tables[table];
                     let default = map_bc(
                         src.default,
                         callee,
@@ -2690,7 +2683,7 @@ fn splice_callee(
                     }
                     let id = JumpTable::new(caller.jump_tables.len());
                     caller.jump_tables.push(JumpTableData { cases, default });
-                    scratch.table_map[table.index()] = id;
+                    scratch.table_map[table] = id;
                     id
                 };
                 InstData::Switch {
@@ -2722,7 +2715,7 @@ fn splice_callee(
             } => {
                 let target = match target {
                     Callee::Direct(f) => Callee::Direct(f),
-                    Callee::Indirect(s) => Callee::Indirect(if remap_summary_sigs { summary_sig_map[s.index()] } else { s }),
+                    Callee::Indirect(s) => Callee::Indirect(if remap_summary_sigs { summary_sig_map[s] } else { s }),
                 };
                 InstData::Invoke {
                     callee: target,
@@ -2785,13 +2778,13 @@ fn splice_callee(
                 args: map_list(args, callee, caller, &scratch.val_map),
             },
         };
-        caller.insts[new_inst.index()] = mapped_inst;
+        caller.insts[new_inst] = mapped_inst;
     }
 
-    let mapped_entry = scratch.block_map[entry_block.index()];
+    let mapped_entry = scratch.block_map[entry_block];
     let jump_to_entry = caller.make_block_call(mapped_entry, &[]);
-    caller.insts[call_inst.index()] = InstData::Jump { dest: jump_to_entry };
-    caller.results[call_inst.index()] = ValueList { start: 0, len: 0 };
+    caller.insts[call_inst] = InstData::Jump { dest: jump_to_entry };
+    caller.results[call_inst] = ValueList { start: 0, len: 0 };
 
     if invoke_targets.is_none() {
         scratch.new_blocks.push(cont_block);
@@ -2806,23 +2799,23 @@ fn splice_callee(
 
 #[allow(clippy::too_many_arguments)]
 fn inline_into_body(
-    caller_fid: usize,
+    caller_fid: FuncId,
     caller_func: &Function,
     body: &mut Body,
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     upstream_funcs: Option<&[ShellFunc]>,
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[u32],
+    upstream_by_func: &IndexSlice<FuncId, u32>,
     upstream_cache: &UpstreamBodyCache<'_>,
     own_summaries: &[ThinSummary],
     own_frozen: &[Option<Body>],
-    own_by_func: &[u32],
-    summary_sig_map: &[SigId],
-    call_counts: &[u32],
+    own_by_func: &IndexSlice<FuncId, u32>,
+    summary_sig_map: &IndexSlice<SigId, SigId>,
+    call_counts: &IndexSlice<FuncId, u32>,
     scratch: &mut InlineScratch,
 ) -> usize {
     let mut total_inlined = 0usize;
-    let initial_insts: u32 = body.layout.iter().map(|b| body.blocks[b.index()].insts.len() as u32).sum();
+    let initial_insts: u32 = body.layout.iter().map(|b| body.blocks[*b].insts.len() as u32).sum();
     let mut current_insts = initial_insts;
     let growth_limit = initial_insts.saturating_add(THIN_CALLER_GROWTH_MAX).min(THIN_CALLER_TOTAL_MAX);
 
@@ -2830,11 +2823,11 @@ fn inline_into_body(
     let mut layout_idx = 0usize;
     while layout_idx < body.layout.len() {
         let block = body.layout[layout_idx];
-        let cold_block = body.blocks[block.index()].cold;
+        let cold_block = body.blocks[block].cold;
         let mut pos = 0usize;
-        while pos < body.blocks[block.index()].insts.len() {
-            let inst = body.blocks[block.index()].insts[pos];
-            let (callee_id, args_list, invoke_targets) = match body.insts[inst.index()] {
+        while pos < body.blocks[block].insts.len() {
+            let inst = body.blocks[block].insts[pos];
+            let (callee_id, args_list, invoke_targets) = match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(f),
                     args,
@@ -2850,15 +2843,15 @@ fn inline_into_body(
                     continue;
                 }
             };
-            if callee_id.index() == caller_fid {
+            if callee_id == caller_fid {
                 pos += 1;
                 continue;
             }
-            let (summary, summary_slot, remap_sigs) = if let Some(&s) = upstream_by_func.get(callee_id.index())
+            let (summary, summary_slot, remap_sigs) = if let Some(&s) = upstream_by_func.get(callee_id)
                 && s != NO_SUMMARY
             {
                 (&upstream_summaries[s as usize], s as usize, true)
-            } else if let Some(&s) = own_by_func.get(callee_id.index())
+            } else if let Some(&s) = own_by_func.get(callee_id)
                 && s != NO_SUMMARY
             {
                 (&own_summaries[s as usize], s as usize, false)
@@ -2866,7 +2859,7 @@ fn inline_into_body(
                 pos += 1;
                 continue;
             };
-            let callee_func = &funcs[callee_id.index()];
+            let callee_func = &funcs[callee_id];
             let caller_cap = if callee_func.inline == InlineHint::Always {
                 THIN_CALLER_ALWAYS_TOTAL_MAX
             } else {
@@ -2884,9 +2877,9 @@ fn inline_into_body(
                 compute_loop_blocks(body, scratch);
                 loops_computed = true;
             }
-            let in_loop = scratch.in_loop.get(block.index()).copied().unwrap_or(false);
-            let call_sites = call_counts.get(callee_id.index()).copied().unwrap_or(0);
-            let callee_name = func_name(funcs, upstream_funcs, callee_id.index());
+            let in_loop = block.index() < scratch.in_loop.domain_size() && scratch.in_loop.contains(block);
+            let call_sites = call_counts.get(callee_id).copied().unwrap_or(0);
+            let callee_name = func_name(funcs, upstream_funcs, callee_id);
             if !should_inline_site(
                 caller_func.name.as_str(),
                 callee_func,
@@ -2904,7 +2897,7 @@ fn inline_into_body(
                 continue;
             }
             if callee_func.cold || is_cold_symbol_name(callee_name) {
-                body.blocks[block.index()].cold = true;
+                body.blocks[block].cold = true;
             }
             let callee_body: &Body = if remap_sigs {
                 upstream_cache.get(summary_slot)
@@ -2968,46 +2961,45 @@ struct SpecSite {
     from_upstream: bool,
 }
 
-fn mark_used_values(body: &Body, used: &mut Vec<bool>) {
-    used.clear();
-    used.resize(body.values.len(), false);
+fn mark_used_values(body: &Body, used: &mut DenseBitSet<Value>) {
+    used.clear_to(body.values.len());
     for &b in &body.layout {
-        for &inst in &body.blocks[b.index()].insts {
-            let data = body.insts[inst.index()];
+        for &inst in &body.blocks[b].insts {
+            let data = body.insts[inst];
             for_each_inst_val(body, &data, |v| {
-                used[body.resolve(v).index()] = true;
+                used.insert(body.resolve(v));
             });
             match data {
                 InstData::Jump { dest } => {
                     for &v in body.list(body.block_call(dest).args) {
-                        used[body.resolve(v).index()] = true;
+                        used.insert(body.resolve(v));
                     }
                 }
                 InstData::Brif { then_dest, else_dest, .. } => {
                     for &v in body.list(body.block_call(then_dest).args) {
-                        used[body.resolve(v).index()] = true;
+                        used.insert(body.resolve(v));
                     }
                     for &v in body.list(body.block_call(else_dest).args) {
-                        used[body.resolve(v).index()] = true;
+                        used.insert(body.resolve(v));
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     for &v in body.list(body.block_call(jt.default).args) {
-                        used[body.resolve(v).index()] = true;
+                        used.insert(body.resolve(v));
                     }
                     for &(_, bc) in &jt.cases {
                         for &v in body.list(body.block_call(bc).args) {
-                            used[body.resolve(v).index()] = true;
+                            used.insert(body.resolve(v));
                         }
                     }
                 }
                 InstData::Invoke { normal, cleanup, .. } => {
                     for &v in body.list(body.block_call(normal).args) {
-                        used[body.resolve(v).index()] = true;
+                        used.insert(body.resolve(v));
                     }
                     for &v in body.list(body.block_call(cleanup).args) {
-                        used[body.resolve(v).index()] = true;
+                        used.insert(body.resolve(v));
                     }
                 }
                 _ => {}
@@ -3019,23 +3011,23 @@ fn mark_used_values(body: &Body, used: &mut Vec<bool>) {
 #[allow(clippy::too_many_arguments)]
 fn collect_specialization_sites(
     caller_pos: usize,
-    caller_fid: usize,
+    caller_fid: FuncId,
     body: &Body,
-    funcs: &[Function],
+    funcs: &IndexSlice<FuncId, Function>,
     upstream_summaries: &[ThinSummary],
-    upstream_by_func: &[u32],
+    upstream_by_func: &IndexSlice<FuncId, u32>,
     own_summaries: &[ThinSummary],
-    own_by_func: &[u32],
+    own_by_func: &IndexSlice<FuncId, u32>,
     scratch: &mut InlineScratch,
     out: &mut Vec<SpecSite>,
 ) {
     let mut used_marked = false;
     for &b in &body.layout {
-        if body.blocks[b.index()].cold {
+        if body.blocks[b].cold {
             continue;
         }
-        for &inst in &body.blocks[b.index()].insts {
-            let (callee, args_list) = match body.insts[inst.index()] {
+        for &inst in &body.blocks[b].insts {
+            let (callee, args_list) = match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(f),
                     args,
@@ -3047,14 +3039,14 @@ fn collect_specialization_sites(
                 } => (f, args),
                 _ => continue,
             };
-            if callee.index() == caller_fid {
+            if callee == caller_fid {
                 continue;
             }
-            let (summary, from_upstream) = if let Some(&s) = upstream_by_func.get(callee.index())
+            let (summary, from_upstream) = if let Some(&s) = upstream_by_func.get(callee)
                 && s != NO_SUMMARY
             {
                 (&upstream_summaries[s as usize], true)
-            } else if let Some(&s) = own_by_func.get(callee.index())
+            } else if let Some(&s) = own_by_func.get(callee)
                 && s != NO_SUMMARY
             {
                 (&own_summaries[s as usize], false)
@@ -3064,7 +3056,7 @@ fn collect_specialization_sites(
             if (summary.flags & THIN_FLAG_HAS_BODY) == 0 || (summary.flags & THIN_FLAG_IS_PANIC) != 0 {
                 continue;
             }
-            let callee_func = &funcs[callee.index()];
+            let callee_func = &funcs[callee];
             if callee_func.sig.variadic.is_some() || callee_func.sig.call_conv != CallConv::C {
                 continue;
             }
@@ -3085,7 +3077,7 @@ fn collect_specialization_sites(
                     continue;
                 }
                 let rv = body.resolve(arg);
-                let spec_arg = match scratch.known[rv.index()] {
+                let spec_arg = match scratch.known[rv] {
                     KnownVal::Func(f) if param.ty == Type::Ptr => Some(SpecArg::Func(f)),
                     KnownVal::Data(d, off) if param.ty == Type::Ptr => i32::try_from(off).ok().map(|o| SpecArg::Data(d, o)),
                     KnownVal::Int(ty, imm) if ty == param.ty => Some(SpecArg::Int(ty, imm)),
@@ -3111,7 +3103,7 @@ fn collect_specialization_sites(
                         mark_used_values(body, &mut scratch.used_vals);
                         used_marked = true;
                     }
-                    !scratch.used_vals[results[0].index()]
+                    !scratch.used_vals.contains(results[0])
                 } else {
                     false
                 };
@@ -3139,7 +3131,7 @@ fn build_specialized_function(
     callee_func: &Function,
     callee_body: &Body,
     key: &SpecKey,
-    summary_sig_map: &[SigId],
+    summary_sig_map: &IndexSlice<SigId, SigId>,
     from_upstream: bool,
     name: String,
 ) -> Function {
@@ -3159,7 +3151,7 @@ fn build_specialized_function(
                 ..
             } = inst
             {
-                *sig = summary_sig_map[sig.index()];
+                *sig = summary_sig_map[*sig];
             }
         }
     }
@@ -3170,7 +3162,7 @@ fn build_specialized_function(
         fixed_by_idx[idx as usize] = Some(arg);
     }
 
-    let old_params = std::mem::take(&mut body.blocks[entry.index()].params);
+    let old_params = std::mem::take(&mut body.blocks[entry].params);
     let mut new_sig_params = Vec::with_capacity(callee_func.sig.params.len());
     let mut new_entry_params = Vec::with_capacity(old_params.len());
     let mut prefix_insts: Vec<Inst> = Vec::with_capacity(key.fixed.len());
@@ -3185,35 +3177,35 @@ fn build_specialized_function(
             let new_inst = Inst::new(body.insts.len());
             body.insts.push(inst_data);
             let res_start = body.pool.len() as u32;
-            let ty = body.values[val.index()].ty;
+            let ty = body.values[val].ty;
             let nv = body.make_value(ty, ValueDef::Result(new_inst, 0));
             body.pool.push(nv);
             body.results.push(ValueList { start: res_start, len: 1 });
-            body.values[val.index()].def = ValueDef::Alias(nv);
+            body.values[val].def = ValueDef::Alias(nv);
             prefix_insts.push(new_inst);
         } else if (key.drop_params & (1u64 << i)) != 0 {
-            body.values[val.index()].def = ValueDef::Unused;
+            body.values[val].def = ValueDef::Unused;
         } else {
             let new_idx = new_entry_params.len() as u32;
-            body.values[val.index()].def = ValueDef::Param(entry, new_idx);
+            body.values[val].def = ValueDef::Param(entry, new_idx);
             new_entry_params.push(val);
             new_sig_params.push(*param);
         }
     }
 
-    body.blocks[entry.index()].params = new_entry_params;
+    body.blocks[entry].params = new_entry_params;
     if !prefix_insts.is_empty() {
-        let old_insts = std::mem::take(&mut body.blocks[entry.index()].insts);
+        let old_insts = std::mem::take(&mut body.blocks[entry].insts);
         prefix_insts.extend(old_insts);
-        body.blocks[entry.index()].insts = prefix_insts;
+        body.blocks[entry].insts = prefix_insts;
     }
 
     let mut new_returns = callee_func.sig.returns.clone();
     if key.drop_return {
         new_returns.clear();
         for &b in &body.layout {
-            for &inst in &body.blocks[b.index()].insts {
-                if let InstData::Return { args } = &mut body.insts[inst.index()] {
+            for &inst in &body.blocks[b].insts {
+                if let InstData::Return { args } = &mut body.insts[inst] {
                     *args = ValueList { start: 0, len: 0 };
                 }
             }
@@ -3242,7 +3234,7 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
     for &(idx, _) in &key.fixed {
         fixed_mask |= 1u64 << idx;
     }
-    let old_args = match body.insts[inst.index()] {
+    let old_args = match body.insts[inst] {
         InstData::Call { args, .. } | InstData::Invoke { args, .. } => args,
         _ => return,
     };
@@ -3254,7 +3246,7 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
         .map(|(_, &v)| v)
         .collect();
     let new_args = body.make_list(&kept);
-    match &mut body.insts[inst.index()] {
+    match &mut body.insts[inst] {
         InstData::Call { callee, args } => {
             *callee = Callee::Direct(spec_fid);
             *args = new_args;
@@ -3267,37 +3259,36 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
     }
     if key.drop_return {
         for &r in body.inst_results(inst).to_vec().iter() {
-            body.values[r.index()].def = ValueDef::Unused;
+            body.values[r].def = ValueDef::Unused;
         }
-        body.results[inst.index()] = ValueList { start: 0, len: 0 };
+        body.results[inst] = ValueList { start: 0, len: 0 };
     }
 }
 
 fn optimize_modified_bodies(
-    funcs: &mut Vec<Function>,
+    funcs: &mut IndexVec<FuncId, Function>,
     upstream_funcs: Option<&[ShellFunc]>,
     datas: &DataTable<'_>,
-    sigs: &mut Vec<Signature>,
+    sigs: &mut IndexVec<SigId, Signature>,
     targets: &[FuncId],
     threads: usize,
 ) {
     if targets.is_empty() {
         return;
     }
-    let mut is_target = vec![false; funcs.len()];
-    let mut need_data = vec![false; datas.len()];
+    let mut is_target = DenseBitSet::new_empty(funcs.len());
+    let mut need_data = DenseBitSet::new_empty(datas.len());
     let mut data_work: Vec<usize> = Vec::new();
-    let mut populated_names: Vec<usize> = Vec::new();
+    let mut populated_names: Vec<FuncId> = Vec::new();
     for &func in targets {
-        is_target[func.index()] = true;
-        if let Some(body) = funcs[func.index()].body.as_ref() {
+        is_target.insert(func);
+        if let Some(body) = funcs[func].body.as_ref() {
             for &b in &body.layout {
-                for &inst in &body.blocks[b.index()].insts {
-                    match body.insts[inst.index()] {
+                for &inst in &body.blocks[b].insts {
+                    match body.insts[inst] {
                         InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
                             let d = data.index();
-                            if d < need_data.len() && !need_data[d] {
-                                need_data[d] = true;
+                            if d < need_data.domain_size() && need_data.insert(d) {
                                 data_work.push(d);
                             }
                         }
@@ -3314,13 +3305,12 @@ fn optimize_modified_bodies(
                             ..
                         }
                         | InstData::FuncAddr { func: callee } => {
-                            let ci = callee.index();
                             if let Some(up) = upstream_funcs
-                                && ci < up.len()
-                                && funcs[ci].name.is_empty()
-                                && !up[ci].name.is_empty()
+                                && callee.index() < up.len()
+                                && funcs[callee].name.is_empty()
+                                && !up[callee.index()].name.is_empty()
                             {
-                                populated_names.push(ci);
+                                populated_names.push(callee);
                             }
                         }
                         _ => {}
@@ -3335,7 +3325,7 @@ fn optimize_modified_bodies(
         populated_names.sort_unstable();
         populated_names.dedup();
         for &ci in &populated_names {
-            funcs[ci].name = up[ci].name.clone();
+            funcs[ci].name = up[ci.index()].name.clone();
         }
     }
     while let Some(d) = data_work.pop() {
@@ -3344,8 +3334,7 @@ fn optimize_modified_bodies(
                 for reloc in relocs {
                     if let SymbolRef::Data(next) = reloc.target {
                         let ni = next.index();
-                        if ni < need_data.len() && !need_data[ni] {
-                            need_data[ni] = true;
+                        if ni < need_data.domain_size() && need_data.insert(ni) {
                             data_work.push(ni);
                         }
                     }
@@ -3353,8 +3342,7 @@ fn optimize_modified_bodies(
             }
             Some(DataInit::Alias(next)) => {
                 let ni = next.index();
-                if ni < need_data.len() && !need_data[ni] {
-                    need_data[ni] = true;
+                if ni < need_data.domain_size() && need_data.insert(ni) {
                     data_work.push(ni);
                 }
             }
@@ -3362,8 +3350,8 @@ fn optimize_modified_bodies(
         }
     }
     let mut opt_datas: Vec<Data> = Vec::with_capacity(datas.len());
-    for (idx, &needed) in need_data.iter().enumerate() {
-        if needed {
+    for idx in 0..datas.len() {
+        if need_data.contains(idx) {
             let mut cloned = datas.get(idx).clone();
             cloned.linkage = datas.linkage(idx);
             opt_datas.push(cloned);
@@ -3380,10 +3368,10 @@ fn optimize_modified_bodies(
             });
         }
     }
-    let mut saved: Vec<Option<Body>> = Vec::with_capacity(funcs.len());
-    let mut saved_linkages: Vec<(usize, Linkage)> = Vec::new();
-    for (index, func) in funcs.iter_mut().enumerate() {
-        if is_target[index] {
+    let mut saved: IndexVec<FuncId, Option<Body>> = IndexVec::with_capacity(funcs.len());
+    let mut saved_linkages: Vec<(FuncId, Linkage)> = Vec::new();
+    for (index, func) in funcs.iter_enumerated_mut() {
+        if is_target.contains(index) {
             saved.push(None);
             if func.linkage == Linkage::Local {
                 saved_linkages.push((index, func.linkage));
@@ -3395,7 +3383,7 @@ fn optimize_modified_bodies(
     }
     let mut module = Module {
         funcs: std::mem::take(funcs),
-        datas: opt_datas,
+        datas: IndexVec::from_raw(opt_datas),
         sigs: std::mem::take(sigs),
     };
     optimize_module_unchecked(&mut module, OptLevel::Speed, threads, &mut || {});
@@ -3404,7 +3392,7 @@ fn optimize_modified_bodies(
     for (index, linkage) in saved_linkages {
         funcs[index].linkage = linkage;
     }
-    for (index, body) in saved.into_iter().enumerate() {
+    for (index, body) in saved.into_iter_enumerated() {
         if let Some(body) = body {
             funcs[index].body = Some(body);
         }
@@ -3418,10 +3406,10 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     if input.own_func_ids.is_empty() {
         return (ThinStats::default(), Vec::new());
     }
-    let mut own_bodies: Vec<Option<Body>> = input.own_func_ids.iter().map(|&fid| input.funcs[fid.index()].body.take()).collect();
+    let mut own_bodies: Vec<Option<Body>> = input.own_func_ids.iter().map(|&fid| input.funcs[fid].body.take()).collect();
 
-    let summary_sig_map: Vec<SigId> = if input.summary_sigs.is_empty() {
-        Vec::new()
+    let summary_sig_map: IndexVec<SigId, SigId> = if input.summary_sigs.is_empty() {
+        IndexVec::new()
     } else {
         let hash_sig = |sig: &Signature| -> usize { FxBuild.hash_one(sig) as usize };
         let cap = (input.sigs.len().saturating_add(input.summary_sigs.len()).saturating_mul(2))
@@ -3429,32 +3417,31 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
             .max(64);
         let mask = cap - 1;
         let mut sig_table: Vec<u32> = vec![u32::MAX; cap];
-        for (i, sig) in input.sigs.iter().enumerate() {
+        for (i, sig) in input.sigs.iter_enumerated() {
             let mut slot = hash_sig(sig) & mask;
             loop {
                 let existing = sig_table[slot];
                 if existing == u32::MAX {
-                    sig_table[slot] = i as u32;
+                    sig_table[slot] = i.0;
                     break;
                 }
-                if input.sigs[existing as usize] == *sig {
+                if input.sigs[SigId(existing)] == *sig {
                     break;
                 }
                 slot = (slot + 1) & mask;
             }
         }
-        let mut map = Vec::with_capacity(input.summary_sigs.len());
+        let mut map = IndexVec::with_capacity(input.summary_sigs.len());
         for sig in input.summary_sigs {
             let mut slot = hash_sig(sig) & mask;
             let id = loop {
                 let existing = sig_table[slot];
                 if existing == u32::MAX {
-                    let id = input.sigs.len() as u32;
-                    input.sigs.push(sig.clone());
-                    sig_table[slot] = id;
-                    break SigId(id);
+                    let id = input.sigs.push(sig.clone());
+                    sig_table[slot] = id.0;
+                    break id;
                 }
-                if input.sigs[existing as usize] == *sig {
+                if input.sigs[SigId(existing)] == *sig {
                     break SigId(existing);
                 }
                 slot = (slot + 1) & mask;
@@ -3464,11 +3451,11 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
         map
     };
 
-    let mut upstream_by_func: Vec<u32> = vec![NO_SUMMARY; input.funcs.len()];
+    let mut upstream_by_func = IndexVec::from_elem_n(NO_SUMMARY, input.funcs.len());
     for (slot, summary) in input.summaries.iter().enumerate() {
-        let fid = summary.func as usize;
-        if fid < input.upstream_count && input.upstream_active[fid] {
-            upstream_by_func[fid] = slot as u32;
+        let fid = summary.func.index();
+        if fid < input.upstream_count && input.upstream_active.contains(fid) {
+            upstream_by_func[summary.func] = slot as u32;
         }
     }
 
@@ -3486,19 +3473,19 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
 
     let upstream_cache = UpstreamBodyCache::new(input.summaries, input.summary_bodies);
 
-    let funcs_ref: &[Function] = input.funcs;
+    let funcs_ref: &IndexSlice<FuncId, Function> = input.funcs;
     let upstream_funcs_ref: Option<&[ShellFunc]> = input.upstream_funcs;
     let datas_ref: &DataTable<'_> = input.datas;
-    let sigs_ref: &[Signature] = input.sigs;
+    let sigs_ref: &IndexSlice<SigId, Signature> = input.sigs;
     let summaries_ref: &[ThinSummary] = input.summaries;
     let own_func_ids = input.own_func_ids;
     let own_count = own_func_ids.len();
 
     let process_one = |pos: usize, body: &mut Body, scratch: &mut InlineScratch| -> (usize, usize, bool, Vec<SpecSite>) {
         let has_call = body.layout.iter().any(|&b| {
-            body.blocks[b.index()].insts.iter().any(|&i| {
+            body.blocks[b].insts.iter().any(|&i| {
                 matches!(
-                    body.insts[i.index()],
+                    body.insts[i],
                     InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
                 )
             })
@@ -3506,7 +3493,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
         if !has_call {
             return (0, 0, false, Vec::new());
         }
-        let fid = own_func_ids[pos].index();
+        let fid = own_func_ids[pos];
         let caller_func = &funcs_ref[fid];
         let mut total_inlined = 0usize;
         let mut total_devirt = 0usize;
@@ -3610,19 +3597,19 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     };
 
     let mut stats = ThinStats::default();
-    let mut modified_pos: Vec<bool> = vec![false; own_count];
+    let mut modified_pos = DenseBitSet::new_empty(own_count);
     let mut all_sites: Vec<SpecSite> = Vec::new();
 
     if input.threads <= 1 || own_count < THIN_INLINE_CHUNK {
         let mut scratch = InlineScratch::default();
-        for pos in 0..own_count {
-            let Some(body) = own_bodies[pos].as_mut() else {
+        for (pos, body) in own_bodies.iter_mut().enumerate() {
+            let Some(body) = body.as_mut() else {
                 continue;
             };
             let (inl, dev, chg, sites) = process_one(pos, body, &mut scratch);
             stats.inlined += inl;
             stats.devirtualized += dev;
-            modified_pos[pos] = chg;
+            modified_pos.set(pos, chg);
             all_sites.extend(sites);
         }
     } else {
@@ -3671,7 +3658,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
             if let Some((inl, dev, chg, sites, body_opt)) = entry {
                 stats.inlined += inl;
                 stats.devirtualized += dev;
-                modified_pos[pos] = chg;
+                modified_pos.set(pos, chg);
                 all_sites.extend(sites);
                 own_bodies[pos] = body_opt;
             }
@@ -3714,16 +3701,16 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                 }
                 let callee_idx = site.key.callee.index();
                 let callee_body: &Body = if site.from_upstream {
-                    let slot = upstream_by_func[callee_idx];
+                    let slot = upstream_by_func[site.key.callee];
                     debug_assert_ne!(slot, NO_SUMMARY);
                     upstream_cache.get(slot as usize)
                 } else {
-                    let slot = own_by_func[callee_idx];
+                    let slot = own_by_func[site.key.callee];
                     debug_assert_ne!(slot, NO_SUMMARY);
                     own_frozen[slot as usize].as_ref().expect("own summary body")
                 };
-                let base_name = if !input.funcs[callee_idx].name.is_empty() {
-                    input.funcs[callee_idx].name.as_str()
+                let base_name = if !input.funcs[site.key.callee].name.is_empty() {
+                    input.funcs[site.key.callee].name.as_str()
                 } else if let Some(up) = input.upstream_funcs
                     && callee_idx < up.len()
                 {
@@ -3741,15 +3728,14 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                     suffix += 1;
                 };
                 let spec_fn = build_specialized_function(
-                    &input.funcs[callee_idx],
+                    &input.funcs[site.key.callee],
                     callee_body,
                     &site.key,
                     &summary_sig_map,
                     site.from_upstream,
                     name,
                 );
-                let fid = FuncId::new(input.funcs.len());
-                input.funcs.push(spec_fn);
+                let fid = input.funcs.push(spec_fn);
                 spec_map.insert(site.key.clone(), fid);
                 specialized_ids.push(fid);
                 created += 1;
@@ -3758,20 +3744,18 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
             };
             if let Some(body) = own_bodies[site.caller_pos].as_mut() {
                 rewrite_call_to_specialized(body, site.inst, spec_fid, &site.key);
-                modified_pos[site.caller_pos] = true;
+                modified_pos.insert(site.caller_pos);
             }
         }
     }
 
     for (pos, body) in own_bodies.into_iter().enumerate() {
-        input.funcs[own_func_ids[pos].index()].body = body;
+        input.funcs[own_func_ids[pos]].body = body;
     }
 
     let mut to_optimize: Vec<FuncId> = Vec::new();
-    for (pos, &fid) in own_func_ids.iter().enumerate() {
-        if modified_pos[pos] {
-            to_optimize.push(fid);
-        }
+    for pos in modified_pos.iter() {
+        to_optimize.push(own_func_ids[pos]);
     }
     to_optimize.extend_from_slice(&specialized_ids);
 

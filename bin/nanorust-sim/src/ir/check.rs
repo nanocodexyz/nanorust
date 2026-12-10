@@ -3,8 +3,8 @@ use super::native;
 use crate::{Stats, Violation};
 use nanorust_interp::{BasicHost, Interp, Trap};
 use nanorust_ir::{
-    Module, Type, decode_module, decode_module_threads, encode_module, encode_module_threads, parse_module, print_module, verify_module,
-    verify_module_threads,
+    FuncId, Module, Type, decode_module, decode_module_threads, encode_module, encode_module_threads, parse_module, print_module,
+    verify_module, verify_module_threads,
 };
 use nanorust_sim_core::{Check, Prng};
 
@@ -279,7 +279,7 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
             let object = match native::compile_for(module, target, opt) {
                 Ok(object) => object,
                 Err(native::NativeError::Unsupported(what)) => {
-                    skipped.push(if target == nanorust_object::Target::X86_64Linux {
+                    skipped.push(if target == native::host() {
                         what
                     } else {
                         format!("{}: {what}", target.name())
@@ -528,7 +528,7 @@ fn check_regalloc_edge_cycles(seed: u64, settings: &crate::programs::Settings, s
     }
     if nanorust_sim_core::armed(nanorust_sim_core::Canary::RegallocEdgeMoveCycle) {
         let mut compile_mod = module.clone();
-        if let Some(body) = compile_mod.funcs[1].body.as_mut() {
+        if let Some(body) = compile_mod.funcs[FuncId(1)].body.as_mut() {
             let mut target_range = None;
             for block_call in &body.block_calls {
                 let range = block_call.args.range();
@@ -542,7 +542,7 @@ fn check_regalloc_edge_cycles(seed: u64, settings: &crate::programs::Settings, s
                 body.pool[range.start + 2] = first_val;
             }
         }
-        let target = nanorust_object::Target::X86_64Linux;
+        let target = native::host();
         let object = native::compile_for(&compile_mod, target, nanorust_backend::OptLevel::Speed).map_err(|error| {
             let detail = match error {
                 native::NativeError::Unsupported(what) | native::NativeError::Failed(what) => what,
@@ -664,7 +664,7 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
     }
     if nanorust_sim_core::armed(nanorust_sim_core::Canary::RegallocRematLiveRangeSplit) {
         let mut compile_mod = module.clone();
-        if let Some(body) = compile_mod.funcs[1].body.as_mut() {
+        if let Some(body) = compile_mod.funcs[FuncId(1)].body.as_mut() {
             for inst in &mut body.insts {
                 if let nanorust_ir::InstData::Iconst { imm, .. } = inst
                     && *imm == k2 as u128
@@ -674,7 +674,7 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
                 }
             }
         }
-        let target = nanorust_object::Target::X86_64Linux;
+        let target = native::host();
         let object = native::compile_for(&compile_mod, target, nanorust_backend::OptLevel::Speed).map_err(|error| {
             let detail = match error {
                 native::NativeError::Unsupported(what) | native::NativeError::Failed(what) => what,
@@ -743,7 +743,7 @@ block0(v0: i64):
                     reproducer: Some(print_module(&module)),
                 }
             })?;
-        for (idx, func) in compiled.iter().enumerate() {
+        for (idx, func) in compiled.iter_enumerated() {
             let Some(func) = func else { continue };
             let name = &module.funcs[idx].name;
             let words: Vec<u32> = func
@@ -790,6 +790,7 @@ pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut
     check_regalloc_remat_split(seed, settings, stats)?;
     super::workloads::check_invoke_unwind_live_values(seed, settings, stats)?;
     super::workloads::check_pow2_udiv_urem(seed, settings, stats)?;
+    super::workloads::check_carry_chains(seed, settings, stats)?;
     super::workloads::check_nullable_noalias(seed, settings, stats)?;
     super::workloads::check_debug_non_rpo_liveness(seed, settings, stats)?;
     crate::link_gc::check_parallel_link_small_sections(seed, stats)?;

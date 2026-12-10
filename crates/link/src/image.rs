@@ -5,6 +5,7 @@ use crate::input::STATE_LIVE;
 use crate::merge::MergeTable;
 use crate::resolve::{EXPORT, Linker, STRONG_REF, State};
 use crate::{FastMap, LinkError, state};
+use nanorust_index::DenseBitSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const R_X86_64_NONE: u32 = 0;
@@ -204,7 +205,7 @@ pub struct Image<'l, 'a> {
     shstrtab_offset: u64,
     symtab: SymbolTable,
     growth: Growth,
-    command_line: Vec<bool>,
+    command_line: DenseBitSet<usize>,
     section_headers_offset: u64,
     synthetic_values: FastMap<u32, u64>,
     got_addr: u64,
@@ -445,7 +446,7 @@ impl<'l, 'a> Image<'l, 'a> {
             shstrtab_offset: 0,
             symtab: SymbolTable::default(),
             growth: Growth::default(),
-            command_line: Vec::new(),
+            command_line: DenseBitSet::new_empty(0),
             section_headers_offset: 0,
             synthetic_values: FastMap::default(),
             got_addr: 0,
@@ -1187,8 +1188,8 @@ impl<'l, 'a> Image<'l, 'a> {
         let results = crate::par::map_unit(linker.objects.len(), |object_index| {
             shared.scan_object(object_index, &frames_of[object_index], &global_targets)
         });
-        let mut seen_import = vec![false; symbol_count];
-        let mut seen_plt = vec![false; symbol_count];
+        let mut seen_import = DenseBitSet::new_empty(symbol_count);
+        let mut seen_plt = DenseBitSet::new_empty(symbol_count);
         let mut undefined: Vec<String> = Vec::new();
         let mut any_saw_tls_ld = false;
         let mut any_unrelaxed_tls_ld = false;
@@ -1199,14 +1200,12 @@ impl<'l, 'a> Image<'l, 'a> {
             any_unrelaxed_tls_ld |= out.unrelaxed_tls_ld;
             skipped_tls_ld.extend(out.tls_ld_skipped);
             for &id in &out.imports {
-                if !seen_import[id as usize] {
-                    seen_import[id as usize] = true;
+                if seen_import.insert(id) {
                     self.import(id);
                 }
             }
             for &id in &out.plt {
-                if !seen_plt[id as usize] {
-                    seen_plt[id as usize] = true;
+                if seen_plt.insert(id) {
                     self.plt_index.insert(id, self.plt.len() as u32);
                     self.plt.push(id);
                 }
@@ -1232,14 +1231,12 @@ impl<'l, 'a> Image<'l, 'a> {
                 self.scan_rela(obj, next_rela, data, writable, &global_targets, &mut fallback)?;
             }
             for &id in &fallback.imports {
-                if !seen_import[id as usize] {
-                    seen_import[id as usize] = true;
+                if seen_import.insert(id) {
                     self.import(id);
                 }
             }
             for &id in &fallback.plt {
-                if !seen_plt[id as usize] {
-                    seen_plt[id as usize] = true;
+                if seen_plt.insert(id) {
                     self.plt_index.insert(id, self.plt.len() as u32);
                     self.plt.push(id);
                 }
@@ -1678,7 +1675,7 @@ impl<'l, 'a> Image<'l, 'a> {
 
     fn mark_command_line(&mut self) {
         let linker = self.linker;
-        let mut command_line = vec![false; linker.objects.len()];
+        let mut command_line = DenseBitSet::new_empty(linker.objects.len());
         let mut object_of_source: FastMap<u32, u32> = FastMap::default();
         for (index, object) in linker.objects.iter().enumerate() {
             object_of_source.insert(object.file, index as u32);
@@ -1687,7 +1684,7 @@ impl<'l, 'a> Image<'l, 'a> {
             if input.kind == state::INPUT_OBJECT
                 && let Some(&object) = object_of_source.get(&input.source)
             {
-                command_line[object as usize] = true;
+                command_line.insert(object as usize);
             }
         }
         self.command_line = command_line;
@@ -1703,7 +1700,7 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut fde_bytes = vec![0u64; linker.objects.len()];
         for frame in self.frames.iter() {
             let obj = frame.object as usize;
-            if self.command_line[obj] {
+            if self.command_line.contains(obj) {
                 let bytes: u64 = frame
                     .records
                     .iter()
@@ -1715,10 +1712,8 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let (mut text, mut rodata, mut data, mut fdes) = (0u64, 0u64, 0u64, 0u64);
         let mut totals = [0u64; 3];
-        for (index, object) in linker.objects.iter().enumerate() {
-            if !self.command_line[index] {
-                continue;
-            }
+        for index in self.command_line.iter() {
+            let object = &linker.objects[index];
             let (mut object_text, mut object_rodata, mut object_data) = (0u64, 0u64, 0u64);
             for (section, header) in object.sections.iter().enumerate() {
                 if object.state[section] != STATE_LIVE || header.flags & elf::SHF_TLS != 0 {
@@ -4253,19 +4248,17 @@ impl<'l, 'a> Image<'l, 'a> {
         }
     }
 
-    fn chunk_layout(&self) -> (Vec<bool>, Vec<bool>) {
+    fn chunk_layout(&self) -> (DenseBitSet<usize>, DenseBitSet<usize>) {
         let num_chunks = (self.file_bytes as usize).div_ceil(DIGEST_CHUNK_BYTES);
-        let mut is_mixed = vec![false; num_chunks];
-        let mut has_data = vec![false; num_chunks];
-        let mark = |flags: &mut [bool], start: u64, len: u64| {
+        let mut is_mixed = DenseBitSet::new_empty(num_chunks);
+        let mut has_data = DenseBitSet::new_empty(num_chunks);
+        let mark = |flags: &mut DenseBitSet<usize>, start: u64, len: u64| {
             if len == 0 {
                 return;
             }
             let c0 = (start / DIGEST_CHUNK_BYTES as u64) as usize;
             let c1 = ((start + len - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
-            for flag in &mut flags[c0..=c1] {
-                *flag = true;
-            }
+            flags.insert_range(c0..=c1);
         };
         mark(&mut is_mixed, 0, (elf::EHDR_BYTES + self.segments.len() * elf::PHDR_BYTES) as u64);
         for out in &self.outputs {
@@ -4318,9 +4311,9 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut mixed_spans_def: Vec<(usize, usize)> = Vec::new();
         let mut idx = 0;
         while idx < num_chunks {
-            if is_mixed[idx] {
+            if is_mixed.contains(idx) {
                 let start = idx;
-                while idx < num_chunks && is_mixed[idx] {
+                while idx < num_chunks && is_mixed.contains(idx) {
                     idx += 1;
                 }
                 mixed_spans_def.push((start, idx));
@@ -4348,7 +4341,7 @@ impl<'l, 'a> Image<'l, 'a> {
             let out_c0 = (output.address / DIGEST_CHUNK_BYTES as u64) as usize;
             let out_c1 = ((output.address + output.size - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
             let mut span_cursor = 0usize;
-            for c in out_c0..=out_c1 {
+            for (c, ranges) in pure_ranges.iter_mut().enumerate().take(out_c1 + 1).skip(out_c0) {
                 let c_start = c as u64 * DIGEST_CHUNK_BYTES as u64;
                 let c_end = (c_start + DIGEST_CHUNK_BYTES as u64).min(self.file_bytes);
                 let lo = output.members.partition_point(|&(object, section)| {
@@ -4361,8 +4354,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 if lo >= hi {
                     continue;
                 }
-                if !is_mixed[c] {
-                    pure_ranges[c].push((out_idx, lo, hi));
+                if !is_mixed.contains(c) {
+                    ranges.push((out_idx, lo, hi));
                     for &member_idx in &[lo, hi - 1] {
                         let (object, section) = output.members[member_idx];
                         let file = &linker.objects[object as usize];
@@ -4376,7 +4369,7 @@ impl<'l, 'a> Image<'l, 'a> {
                         let mc1 = ((end - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
                         if mc0 != mc1 && !file.relocations(section).is_empty() {
                             straddler_map.entry((object, section)).or_insert_with(|| {
-                                let any_mixed = (mc0..=mc1).any(|cc| is_mixed[cc]);
+                                let any_mixed = (mc0..=mc1).any(|cc| is_mixed.contains(cc));
                                 let si = straddlers.len();
                                 straddlers.push((object, section, any_mixed));
                                 si
@@ -4398,7 +4391,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     if mc0 < c {
                         continue;
                     }
-                    let any_pure = (mc0..=mc1).any(|cc| !is_mixed[cc]);
+                    let any_pure = (mc0..=mc1).any(|cc| !is_mixed.contains(cc));
                     if mc0 != mc1 && any_pure && !file.relocations(section).is_empty() {
                         straddler_map.entry((object, section)).or_insert_with(|| {
                             let si = straddlers.len();
@@ -4481,8 +4474,9 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
             }
         }
-        let pure_chunks: Vec<usize> = (0..num_chunks)
-            .filter(|&c| !is_mixed[c] && has_data[c] && !pure_ranges[c].is_empty())
+        let pure_chunks: Vec<usize> = has_data
+            .iter()
+            .filter(|&c| !is_mixed.contains(c) && !pure_ranges[c].is_empty())
             .collect();
         let mut parts: Vec<[u8; BUILD_ID_BYTES]> = if want_build_id {
             vec![[0u8; BUILD_ID_BYTES]; num_chunks]
@@ -4492,7 +4486,7 @@ impl<'l, 'a> Image<'l, 'a> {
         if want_build_id {
             let zero = zero_chunk_digest();
             for c in 0..num_chunks {
-                if !is_mixed[c] && (!has_data[c] || pure_ranges[c].is_empty()) {
+                if !is_mixed.contains(c) && (!has_data.contains(c) || pure_ranges[c].is_empty()) {
                     parts[c] = zero;
                 }
             }
@@ -4738,7 +4732,7 @@ impl<'l, 'a> Image<'l, 'a> {
             let (is_mixed, has_data) = self.chunk_layout();
             let zero = zero_chunk_digest();
             parts = crate::par::map(out.len().div_ceil(DIGEST_CHUNK_BYTES), |index| {
-                if !is_mixed[index] && !has_data[index] {
+                if !is_mixed.contains(index) && !has_data.contains(index) {
                     zero
                 } else {
                     digest(digest_chunk(out, index))
@@ -4813,7 +4807,7 @@ impl<'l, 'a> Image<'l, 'a> {
 
     pub fn state_serial(&self, fingerprint: u64) -> state::Builder {
         let linker = self.linker;
-        let mut command_line = vec![false; linker.objects.len()];
+        let mut command_line = DenseBitSet::new_empty(linker.objects.len());
         let mut object_of_source: FastMap<u32, u32> = FastMap::default();
         for (index, object) in linker.objects.iter().enumerate() {
             object_of_source.insert(object.file, index as u32);
@@ -4822,7 +4816,7 @@ impl<'l, 'a> Image<'l, 'a> {
             if input.kind == state::INPUT_OBJECT
                 && let Some(&object) = object_of_source.get(&input.source)
             {
-                command_line[object as usize] = true;
+                command_line.insert(object as usize);
             }
         }
         let identities: Vec<state::Identity> = crate::par::map_limited(linker.resolved.len(), 8, |index| {
@@ -4857,7 +4851,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 let syms = &self.symtab.listed[unit_idx];
                 if unit.globals {
                     let file = &linker.objects[unit.object as usize];
-                    let is_cmd = command_line[unit.object as usize];
+                    let is_cmd = command_line.contains(unit.object as usize);
                     let entry_map = if is_cmd {
                         Some(cmd_symtab.entry(unit.object).or_default())
                     } else {
@@ -4877,7 +4871,7 @@ impl<'l, 'a> Image<'l, 'a> {
                         }
                     }
                 } else {
-                    if command_line[unit.object as usize] {
+                    if command_line.contains(unit.object as usize) {
                         let map = cmd_symtab.entry(unit.object).or_default();
                         for &sym_idx in syms {
                             let out_idx = local_cursor;
@@ -4941,12 +4935,12 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut all_placed: Vec<state::Placed> = Vec::new();
         let mut groups: Vec<u64> = Vec::new();
         let mut functions: Vec<state::FunctionRecord> = Vec::new();
-        let mut wanted = vec![false; linker.symbols.len()];
+        let mut wanted = DenseBitSet::new_empty(linker.symbols.len());
         for &id in &self.imports {
-            wanted[id as usize] = true;
+            wanted.insert(id as usize);
         }
         for &id in &self.exports {
-            wanted[id as usize] = true;
+            wanted.insert(id as usize);
         }
         let mut per_object = per_object.into_iter();
         for (input, (identity, hash)) in linker.resolved.iter().zip(hashes) {
@@ -4962,7 +4956,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 let file = &linker.objects[object as usize];
                 for &id in &file.globals {
                     if id != u32::MAX {
-                        wanted[id as usize] = true;
+                        wanted.insert(id as usize);
                     }
                 }
                 let (placed, object_groups, object_functions) = per_object.next().expect("one record per command-line object");
@@ -5011,7 +5005,7 @@ impl<'l, 'a> Image<'l, 'a> {
             let mut local_syms = Vec::new();
             let mut local_addrs = Vec::new();
             for id in start..end {
-                if !wanted[id] {
+                if !wanted.contains(id) {
                     let symbol = &linker.symbols[id];
                     let gk = self.global_kinds[id];
                     let placed = gk == GK_SECTION || gk == GK_SYNTHETIC;

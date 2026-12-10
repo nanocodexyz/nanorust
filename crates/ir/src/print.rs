@@ -1,4 +1,4 @@
-use crate::entity::{BlockCall, FuncId, Inst};
+use crate::entity::{BlockCall, DataId, FuncId, Inst};
 use crate::function::Body;
 use crate::inst::{Callee, InstData, MemFlags, ValueList};
 use crate::module::{AbiParam, Data, DataInit, Module, ParamKind, Signature, SymbolRef};
@@ -6,14 +6,14 @@ use std::fmt::Write;
 
 pub fn print_module(module: &Module) -> String {
     let mut out = String::new();
-    for (index, sig) in module.sigs.iter().enumerate() {
-        let _ = writeln!(out, "sig{index} = {}", sig_text(sig));
+    for (id, sig) in module.sigs.iter_enumerated() {
+        let _ = writeln!(out, "{id} = {}", sig_text(sig));
     }
-    for (index, data) in module.datas.iter().enumerate() {
-        print_data(&mut out, index, data);
+    for (id, data) in module.datas.iter_enumerated() {
+        print_data(&mut out, id, data);
     }
-    for index in 0..module.funcs.len() {
-        out.push_str(&print_function(module, FuncId::new(index)));
+    for func in module.funcs.indices() {
+        out.push_str(&print_function(module, func));
     }
     out
 }
@@ -57,10 +57,10 @@ fn sig_text(sig: &Signature) -> String {
     format!("{} ({}) -> ({})", sig.call_conv, params.join(", "), returns.join(", "))
 }
 
-fn print_data(out: &mut String, index: usize, data: &Data) {
+fn print_data(out: &mut String, id: DataId, data: &Data) {
     let _ = write!(
         out,
-        "data d{index} {} {} {} align {} {}",
+        "data {id} {} {} {} align {} {}",
         quote(&data.name),
         data.linkage,
         data.visibility,
@@ -136,7 +136,7 @@ pub fn print_function(module: &Module, func: FuncId) -> String {
         let _ = writeln!(out, "    ss{index} = slot {} align {}", slot.size, slot.align);
     }
     for block in &body.layout {
-        let data = &body.blocks[block.index()];
+        let data = &body.blocks[*block];
         out.push_str(&block.to_string());
         if !data.params.is_empty() {
             out.push('(');
@@ -205,7 +205,7 @@ pub(crate) fn print_inst(out: &mut String, body: &Body, inst: Inst) {
     if !results.is_empty() {
         let _ = write!(out, "{} = ", join(results));
     }
-    let data = body.insts[inst.index()];
+    let data = body.insts[inst];
     let name = data.opcode_name();
     let result_ty = results.first().map(|value| body.value_type(*value));
     let _ = match data {
@@ -266,7 +266,7 @@ pub(crate) fn print_inst(out: &mut String, body: &Body, inst: Inst) {
             )
         }
         InstData::Switch { arg, table } => {
-            let data = &body.jump_tables[table.index()];
+            let data = &body.jump_tables[table];
             let cases: Vec<String> = data
                 .cases
                 .iter()

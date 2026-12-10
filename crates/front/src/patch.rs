@@ -1,3 +1,4 @@
+use nanorust_index::DenseBitSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::hash::Hasher;
@@ -1075,7 +1076,7 @@ pub fn patch_binary_with(
         });
     }
 
-    let mut skip_sec = vec![false; shnum];
+    let mut skip_sec = DenseBitSet::new_empty(shnum);
     if !require_all_symbols {
         let mut sec_funcs: Vec<Vec<&[u8]>> = vec![Vec::new(); shnum];
         for sym in &syms {
@@ -1105,7 +1106,7 @@ pub fn patch_binary_with(
                     || symtab.get_v0_instantiation(&image_path, name).is_some()
             });
             if !any_in_binary {
-                skip_sec[idx] = true;
+                skip_sec.insert(idx);
             }
         }
     }
@@ -1113,7 +1114,7 @@ pub fn patch_binary_with(
     let mut sec_addrs: Vec<Option<u64>> = vec![None; shnum];
     let mut sec_data: Vec<Option<Vec<u8>>> = vec![None; shnum];
     for (idx, sec) in sections.iter().enumerate() {
-        if sec.flags & SHF_ALLOC == 0 || sec.size == 0 || skip_sec[idx] {
+        if sec.flags & SHF_ALLOC == 0 || sec.size == 0 || skip_sec.contains(idx) {
             continue;
         }
         let addr = grow(&mut header, sec.flags, sec.size as u64, sec.align)?;
@@ -1180,7 +1181,7 @@ pub fn patch_binary_with(
             let r_type = (r_info & 0xffff_ffff) as u32;
             let sym = &syms[sym_idx];
             let (resolved, record): (Resolved, Option<SymbolRecord>) = if sym.shndx != 0 && (sym.shndx as usize) < shnum {
-                if skip_sec[sym.shndx as usize] {
+                if skip_sec.contains(sym.shndx as usize) {
                     continue;
                 }
                 let base = sec_addrs[sym.shndx as usize].ok_or("reloc targets unallocated section")?;

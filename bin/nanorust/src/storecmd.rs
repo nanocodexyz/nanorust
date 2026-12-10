@@ -3,6 +3,7 @@ use crate::store::{Store, StoreError};
 use nanorust::key::{self, Manifest};
 use nanorust::retain;
 use nanorust::sha256::Digest;
+use nanorust_index::DenseBitSet;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -260,17 +261,13 @@ pub fn gc(store: &Store, limit: u64) -> i32 {
         paths.push(path);
     }
     let plan = retain::entries_to_remove(&entries, &blobs, limit);
-    let mut removed = vec![false; entries.len()];
+    let mut removed = DenseBitSet::new_empty(entries.len());
     for index in plan.expired.iter().chain(&plan.evicted) {
-        removed[*index] = fs::remove_file(&paths[*index]).is_ok();
+        removed.set(*index, fs::remove_file(&paths[*index]).is_ok());
     }
-    let gone = |kind: retain::Kind| {
-        (0..entries.len())
-            .filter(|index| removed[*index] && entries[*index].kind == kind)
-            .count()
-    };
+    let gone = |kind: retain::Kind| removed.iter().filter(|&index| entries[index].kind == kind).count();
     let (removed_actions, removed_records) = (gone(retain::Kind::Action), gone(retain::Kind::Incremental));
-    let expired_records = plan.expired.iter().filter(|index| removed[**index]).count();
+    let expired_records = plan.expired.iter().filter(|&&index| removed.contains(index)).count();
     let live_bytes = plan.live_bytes;
     let mut removed_blobs = 0u64;
     let mut freed = 0u64;

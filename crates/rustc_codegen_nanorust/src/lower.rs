@@ -4,7 +4,8 @@ use nanorust_ir::{BinaryOp, Block, FuncId, FunctionBuilder, IntCC, Type, UnaryOp
 use rustc_abi::{BackendRepr, FieldIdx, Primitive, TagEncoding, VariantIdx, Variants};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashMap;
-use rustc_index::{Idx, IndexVec};
+use rustc_index::bit_set::{DenseBitSet, GrowableBitSet};
+use rustc_index::{Idx, IndexSlice, IndexVec};
 use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::{self, *};
 use rustc_middle::ty::adjustment::PointerCoercion;
@@ -37,11 +38,11 @@ pub struct FunctionCx<'m, 'tcx> {
     pub locals: IndexVec<Local, CPlace<'tcx>>,
     pub caller_location: Option<CValue<'tcx>>,
     pub exception: Option<Variable>,
-    pub pads: Vec<Option<Block>>,
+    pub pads: IndexVec<BasicBlock, Option<Block>>,
     pub terminate_pads: Vec<((u8, Option<Span>), Block)>,
-    pub empty_cleanup: Vec<bool>,
+    pub empty_cleanup: GrowableBitSet<BasicBlock>,
     pub pending_unwind: Option<(UnwindAction, Span)>,
-    pub const_locals: Vec<Option<&'tcx ConstOperand<'tcx>>>,
+    pub const_locals: IndexVec<Local, Option<&'tcx ConstOperand<'tcx>>>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub call_args: Vec<Value>,
     pub call_values: Vec<(CValue<'tcx>, bool)>,
@@ -84,21 +85,21 @@ const CONST_LOCAL_BYTES_MIN: u64 = 32;
 
 struct BodyScan<'a, 'tcx> {
     mir: &'tcx Body<'tcx>,
-    reachable: &'a [bool],
-    local_used: &'a mut [bool],
-    needs_addr: IndexVec<Local, bool>,
+    reachable: &'a GrowableBitSet<BasicBlock>,
+    local_used: &'a mut GrowableBitSet<Local>,
+    needs_addr: GrowableBitSet<Local>,
     field_checks: &'a mut Vec<(Local, FieldIdx)>,
     stores: IndexVec<Local, u32>,
     constants: IndexVec<Local, Option<&'tcx ConstOperand<'tcx>>>,
-    disqualified: IndexVec<Local, bool>,
+    disqualified: GrowableBitSet<Local>,
 }
 
 impl<'tcx> BodyScan<'_, 'tcx> {
     #[inline]
     fn check_local_use(&mut self, place: &Place<'tcx>, context: PlaceContext) {
         let local = place.local;
-        self.local_used[local.index()] = true;
-        if self.needs_addr[local] {
+        self.local_used.insert(local);
+        if self.needs_addr.contains(local) {
             return;
         }
         if place.projection.first() == Some(&PlaceElem::Deref) {
@@ -111,7 +112,7 @@ impl<'tcx> BodyScan<'_, 'tcx> {
             ) | PlaceContext::MutatingUse(MutatingUseContext::Borrow | MutatingUseContext::RawBorrow)
         );
         if borrowed {
-            self.needs_addr[local] = true;
+            self.needs_addr.insert(local);
             return;
         }
         if place.projection.is_empty() {
@@ -122,7 +123,7 @@ impl<'tcx> BodyScan<'_, 'tcx> {
                 self.field_checks.push((local, *field));
             }
             _ => {
-                self.needs_addr[local] = true;
+                self.needs_addr.insert(local);
             }
         }
     }
@@ -162,29 +163,26 @@ fn place_is_noop_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, place: Place<'tcx>) -
 
 fn compute_empty_cleanup<'tcx>(fx: &mut FunctionCx<'_, 'tcx>) {
     let mir = fx.mir;
-    fx.empty_cleanup.clear();
+    fx.empty_cleanup.clone_from(&GrowableBitSet::new_empty());
     if !mir.basic_blocks.iter().any(|data| data.is_cleanup) {
         return;
     }
     let n = mir.basic_blocks.len();
-    fx.empty_cleanup.resize(n, false);
-    let mut state = vec![0u8; n];
-    let mut path: Vec<usize> = Vec::new();
+    let mut state: IndexVec<BasicBlock, u8> = IndexVec::from_elem_n(0, n);
+    let mut path: Vec<BasicBlock> = Vec::new();
     for (bb, data) in mir.basic_blocks.iter_enumerated() {
-        let start = bb.index();
-        if !data.is_cleanup || state[start] != 0 {
+        if !data.is_cleanup || state[bb] != 0 {
             continue;
         }
         path.clear();
         let mut cur = bb;
         let result = loop {
-            let ci = cur.index();
-            let s = state[ci];
+            let s = state[cur];
             if s != 0 {
                 break s == 2;
             }
-            state[ci] = 1;
-            path.push(ci);
+            state[cur] = 1;
+            path.push(cur);
             let cur_data = &mir.basic_blocks[cur];
             if !cur_data.is_cleanup || !cur_data.statements.iter().all(|st| is_noop_statement(&st.kind)) {
                 break false;
@@ -204,9 +202,9 @@ fn compute_empty_cleanup<'tcx>(fx: &mut FunctionCx<'_, 'tcx>) {
             }
         };
         if result {
-            for &idx in &path {
-                state[idx] = 2;
-                fx.empty_cleanup[idx] = true;
+            for &block in &path {
+                state[block] = 2;
+                fx.empty_cleanup.insert(block);
             }
         }
     }
@@ -229,15 +227,19 @@ fn is_pure_zst_rvalue(rvalue: &Rvalue<'_>) -> bool {
     }
 }
 
-fn compute_cold_blocks<'tcx>(mcx: &ModuleCx<'tcx>, mir: &Body<'tcx>, reachable: &[bool], cold: &mut Vec<bool>, fast_debug: bool) {
+fn compute_cold_blocks<'tcx>(
+    mcx: &ModuleCx<'tcx>,
+    mir: &Body<'tcx>,
+    reachable: &GrowableBitSet<BasicBlock>,
+    cold: &mut GrowableBitSet<BasicBlock>,
+    fast_debug: bool,
+) {
     let count = mir.basic_blocks.len();
-    cold.clear();
-    cold.resize(count, false);
+    cold.clone_from(&GrowableBitSet::new_empty());
     let mut any_cold = false;
     for (bb, data) in mir.basic_blocks.iter_enumerated() {
-        let index = bb.index();
-        if !reachable[index] || data.is_cleanup {
-            cold[index] = true;
+        if !reachable.contains(bb) || data.is_cleanup {
+            cold.insert(bb);
             any_cold = true;
             continue;
         }
@@ -259,8 +261,8 @@ fn compute_cold_blocks<'tcx>(mcx: &ModuleCx<'tcx>, mir: &Body<'tcx>, reachable: 
                 }
                 _ => false,
             };
-            if is_cold_term && index != 0 {
-                cold[index] = true;
+            if is_cold_term && bb != START_BLOCK {
+                cold.insert(bb);
                 any_cold = true;
             }
         }
@@ -270,20 +272,20 @@ fn compute_cold_blocks<'tcx>(mcx: &ModuleCx<'tcx>, mir: &Body<'tcx>, reachable: 
     }
     for _ in 0..count {
         let mut changed = false;
-        for index in (1..count).rev() {
-            if cold[index] {
+        for bb in mir.basic_blocks.indices().skip(1).rev() {
+            if cold.contains(bb) {
                 continue;
             }
-            let data = &mir.basic_blocks[BasicBlock::from_usize(index)];
+            let data = &mir.basic_blocks[bb];
             let (has_succ, all_cold) = match &data.terminator().kind {
-                TerminatorKind::Goto { target, .. } => (true, cold[target.index()]),
+                TerminatorKind::Goto { target, .. } => (true, cold.contains(*target)),
                 TerminatorKind::SwitchInt { targets, .. } => {
                     let mut all = true;
                     let mut any = false;
                     for target in targets.all_targets() {
-                        if reachable[target.index()] {
+                        if reachable.contains(*target) {
                             any = true;
-                            if !cold[target.index()] {
+                            if !cold.contains(*target) {
                                 all = false;
                                 break;
                             }
@@ -293,14 +295,14 @@ fn compute_cold_blocks<'tcx>(mcx: &ModuleCx<'tcx>, mir: &Body<'tcx>, reachable: 
                 }
                 TerminatorKind::Drop { target, .. }
                 | TerminatorKind::Assert { target, .. }
-                | TerminatorKind::Call { target: Some(target), .. } => (true, cold[target.index()]),
+                | TerminatorKind::Call { target: Some(target), .. } => (true, cold.contains(*target)),
                 TerminatorKind::FalseEdge { real_target, .. } | TerminatorKind::FalseUnwind { real_target, .. } => {
-                    (true, cold[real_target.index()])
+                    (true, cold.contains(*real_target))
                 }
                 _ => (false, false),
             };
             if has_succ && all_cold {
-                cold[index] = true;
+                cold.insert(bb);
                 changed = true;
             }
         }
@@ -351,17 +353,16 @@ fn assert_always_succeeds<'tcx>(fx: &FunctionCx<'_, 'tcx>, cond: &Operand<'tcx>,
     }
 }
 
-fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<BasicBlock>, reachable: &mut Vec<bool>) {
+fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<BasicBlock>, reachable: &mut GrowableBitSet<BasicBlock>) {
     let mir = fx.mir;
     let unwind = fx.mcx.unwind;
     let n = mir.basic_blocks.len();
-    reachable.clear();
-    reachable.resize(n, false);
+    reachable.clone_from(&GrowableBitSet::new_empty());
     if n == 0 {
         return;
     }
     worklist.clear();
-    reachable[START_BLOCK.index()] = true;
+    reachable.insert(START_BLOCK);
     worklist.push(START_BLOCK);
     while let Some(bb) = worklist.pop() {
         let data = &mir.basic_blocks[bb];
@@ -370,8 +371,7 @@ fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<Bas
             TerminatorKind::SwitchInt { .. } => {
                 if let Some((bits, targets)) = const_mono_switchint(fx, data) {
                     let succ = targets.target_for_value(bits);
-                    if (unwind || !mir.basic_blocks[succ].is_cleanup) && !reachable[succ.index()] {
-                        reachable[succ.index()] = true;
+                    if (unwind || !mir.basic_blocks[succ].is_cleanup) && reachable.insert(succ) {
                         worklist.push(succ);
                     }
                     continue;
@@ -385,8 +385,7 @@ fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<Bas
             } if unwind => {
                 if place_is_noop_drop(fx, *place) {
                     let succ = *target;
-                    if !reachable[succ.index()] {
-                        reachable[succ.index()] = true;
+                    if reachable.insert(succ) {
                         worklist.push(succ);
                     }
                     continue;
@@ -404,8 +403,7 @@ fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<Bas
                     || assert_always_succeeds(fx, cond, *expected)) =>
             {
                 let succ = *target;
-                if !reachable[succ.index()] {
-                    reachable[succ.index()] = true;
+                if reachable.insert(succ) {
                     worklist.push(succ);
                 }
                 continue;
@@ -414,7 +412,7 @@ fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<Bas
         }
         let elided_unwind = if unwind {
             match term.unwind() {
-                Some(UnwindAction::Cleanup(target)) if fx.empty_cleanup.get(target.index()).copied().unwrap_or(false) => Some(*target),
+                Some(UnwindAction::Cleanup(target)) if fx.empty_cleanup.contains(*target) => Some(*target),
                 _ => None,
             }
         } else {
@@ -439,8 +437,7 @@ fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<Bas
                     continue;
                 }
             }
-            if !reachable[succ.index()] {
-                reachable[succ.index()] = true;
+            if reachable.insert(succ) {
                 worklist.push(succ);
             }
         }
@@ -449,10 +446,9 @@ fn compute_reachable<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, worklist: &mut Vec<Bas
 
 impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
     fn visit_body(&mut self, body: &Body<'tcx>) {
-        for (bb, data) in body.basic_blocks.iter_enumerated() {
-            if self.reachable[bb.index()] {
-                self.visit_basic_block_data(bb, data);
-            }
+        let reachable = self.reachable;
+        for bb in reachable.iter() {
+            self.visit_basic_block_data(bb, &body.basic_blocks[bb]);
         }
     }
 
@@ -481,7 +477,7 @@ impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
             && let StatementKind::Assign(assign) = &self.mir.basic_blocks[location.block].statements[location.statement_index].kind
             && let (_, Rvalue::Use(Operand::Constant(constant), _)) = &**assign
         {
-            self.local_used[place.local.index()] = true;
+            self.local_used.insert(place.local);
             self.stores[place.local] += 1;
             self.constants[place.local] = Some(&**constant);
             return;
@@ -491,7 +487,7 @@ impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
 
     fn visit_operand(&mut self, operand: &Operand<'tcx>, location: Location) {
         if let Operand::Move(place) = operand {
-            self.disqualified[place.local] = true;
+            self.disqualified.insert(place.local);
         }
         self.super_operand(operand, location);
     }
@@ -503,7 +499,7 @@ impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
             PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) | PlaceContext::MutatingUse(_)
         );
         if raw && place.projection.first() != Some(&PlaceElem::Deref) {
-            self.disqualified[place.local] = true;
+            self.disqualified.insert(place.local);
         }
         self.super_place(place, context, location);
     }
@@ -571,7 +567,7 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
     scratch.pads.clear();
     scratch.pads.resize(mir.basic_blocks.len(), None);
     scratch.terminate_pads.clear();
-    scratch.empty_cleanup.clear();
+    scratch.empty_cleanup.clone_from(&GrowableBitSet::new_empty());
     scratch.worklist.clear();
     scratch.mono_tys.clear();
     scratch.call_args.clear();
@@ -603,11 +599,11 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         locals: IndexVec::from_raw(scratch.locals),
         caller_location: None,
         exception: None,
-        pads: scratch.pads,
+        pads: IndexVec::from_raw(scratch.pads),
         terminate_pads: scratch.terminate_pads,
         empty_cleanup: scratch.empty_cleanup,
         pending_unwind: None,
-        const_locals: scratch.const_operands,
+        const_locals: IndexVec::from_raw(scratch.const_operands),
         mono_tys: scratch.mono_tys,
         call_args: scratch.call_args,
         call_values: scratch.call_values,
@@ -662,11 +658,11 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         layouts,
         needs_addr,
         const_stores,
-        const_operands: const_locals,
+        const_operands: const_locals.raw,
         const_disqualified,
         entry_params,
         call_results,
-        pads,
+        pads: pads.raw,
         terminate_pads,
         empty_cleanup,
         worklist,
@@ -686,7 +682,7 @@ pub(crate) fn verify_ir_enabled() -> bool {
 }
 
 fn mcx_define(mcx: &mut ModuleCx<'_>, func: nanorust_ir::FuncId, body: nanorust_ir::Body) -> R<()> {
-    mcx.module.funcs[func.index()].body = Some(body);
+    mcx.module.funcs[func].body = Some(body);
     if verify_ir_enabled()
         && let Err(error) = nanorust_ir::verify_function_scratch(&mcx.module, func, &mut mcx.verify)
     {
@@ -797,13 +793,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     fn lower_body(
         &mut self,
         layouts_buf: &mut Vec<TyAndLayout<'tcx>>,
-        needs_addr_buf: &mut Vec<bool>,
+        needs_addr_buf: &mut GrowableBitSet<Local>,
         const_stores_buf: &mut Vec<u32>,
-        const_disqualified_buf: &mut Vec<bool>,
+        const_disqualified_buf: &mut GrowableBitSet<Local>,
         worklist: &mut Vec<BasicBlock>,
-        reachable: &mut Vec<bool>,
-        cold: &mut Vec<bool>,
-        local_used: &mut Vec<bool>,
+        reachable: &mut GrowableBitSet<BasicBlock>,
+        cold: &mut GrowableBitSet<BasicBlock>,
+        local_used: &mut GrowableBitSet<Local>,
         field_checks: &mut Vec<(Local, FieldIdx)>,
     ) -> R<()> {
         let mir = self.mir;
@@ -827,10 +823,9 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         }
         let bb_count = mir.basic_blocks.len();
         if bb_count <= 1 {
-            reachable.clear();
-            reachable.resize(bb_count, true);
-            if bb_count == 1 && mir.basic_blocks[START_BLOCK].is_cleanup && !self.mcx.unwind {
-                reachable[0] = false;
+            reachable.clone_from(&GrowableBitSet::new_empty());
+            if bb_count == 1 && (!mir.basic_blocks[START_BLOCK].is_cleanup || self.mcx.unwind) {
+                reachable.insert(START_BLOCK);
             }
         } else {
             if self.mcx.unwind {
@@ -838,46 +833,36 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             }
             compute_reachable(self, worklist, reachable);
         }
-        let mut reachable_count = 0usize;
-        for &is_reach in reachable.iter() {
-            if is_reach {
-                reachable_count += 1;
-            }
-        }
+        let reachable_count = reachable.count();
         self.b.reserve_blocks(reachable_count + 1);
-        for bb in mir.basic_blocks.indices() {
-            if reachable[bb.index()] {
-                self.blocks[bb] = Some(self.b.create_block());
-            }
+        for bb in reachable.iter() {
+            self.blocks[bb] = Some(self.b.create_block());
         }
         let local_count = mir.local_decls.len();
-        local_used.clear();
-        local_used.resize(local_count, false);
-        local_used[RETURN_PLACE.index()] = true;
+        local_used.clone_from(&GrowableBitSet::new_empty());
+        local_used.insert(RETURN_PLACE);
         for local in mir.args_iter() {
-            local_used[local.index()] = true;
+            local_used.insert(local);
         }
         if let Some(spread) = mir.spread_arg {
-            local_used[spread.index()] = true;
+            local_used.insert(spread);
         }
-        needs_addr_buf.clear();
-        needs_addr_buf.resize(local_count, false);
+        needs_addr_buf.clone_from(&GrowableBitSet::new_empty());
         field_checks.clear();
         const_stores_buf.clear();
         const_stores_buf.resize(local_count, 0);
-        self.const_locals.clear();
+        self.const_locals.raw.clear();
         self.const_locals.resize(local_count, None);
-        const_disqualified_buf.clear();
-        const_disqualified_buf.resize(local_count, false);
+        const_disqualified_buf.clone_from(&GrowableBitSet::new_empty());
         let mut scan = BodyScan {
             mir,
-            reachable: reachable.as_slice(),
-            local_used: local_used.as_mut_slice(),
-            needs_addr: IndexVec::from_raw(std::mem::take(needs_addr_buf)),
+            reachable,
+            local_used,
+            needs_addr: std::mem::take(needs_addr_buf),
             field_checks,
             stores: IndexVec::from_raw(std::mem::take(const_stores_buf)),
-            constants: IndexVec::from_raw(std::mem::take(&mut self.const_locals)),
-            disqualified: IndexVec::from_raw(std::mem::take(const_disqualified_buf)),
+            constants: std::mem::take(&mut self.const_locals),
+            disqualified: std::mem::take(const_disqualified_buf),
         };
         scan.visit_body(mir);
         let BodyScan {
@@ -892,7 +877,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         let ret_layout = self.fn_abi.ret.layout;
         let mut has_const_candidate = false;
         for (local, decl) in mir.local_decls.iter_enumerated() {
-            if !local_used[local.index()] {
+            if !local_used.contains(local) {
                 layouts_buf.push(ret_layout);
                 continue;
             }
@@ -908,13 +893,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 has_const_candidate = true;
             }
             if !can_be_var(self.tcx, layout) {
-                needs_addr[local] = true;
+                needs_addr.insert(local);
             }
             layouts_buf.push(layout);
         }
         let layouts = IndexVec::from_raw(std::mem::take(layouts_buf));
         for &(local, field) in field_checks.iter() {
-            if needs_addr[local] {
+            if needs_addr.contains(local) {
                 continue;
             }
             let layout = layouts[local];
@@ -930,7 +915,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     _ => false,
                 };
             if !allowed {
-                needs_addr[local] = true;
+                needs_addr.insert(local);
             }
         }
         if has_const_candidate {
@@ -943,9 +928,9 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     continue;
                 }
                 let layout = layouts[local];
-                let keep = local_used[local.index()]
+                let keep = local_used.contains(local)
                     && stores[local] == 1
-                    && !disqualified[local]
+                    && !disqualified.contains(local)
                     && matches!(layout.backend_repr, BackendRepr::Memory { .. })
                     && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
                     && self.mcx.type_const_flags(layout.ty) == 1;
@@ -953,28 +938,26 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     constants[local] = None;
                 }
             }
-            self.const_locals = constants.raw;
+            self.const_locals = constants;
         } else {
             constants.raw.clear();
-            self.const_locals = constants.raw;
+            self.const_locals = constants;
         }
         *const_stores_buf = stores.raw;
-        *const_disqualified_buf = disqualified.raw;
-        let slot_plan = plan_stack_slots(self, &layouts, &needs_addr, local_used.as_slice(), reachable);
-        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used.as_slice(), &slot_plan);
+        *const_disqualified_buf = disqualified;
+        let slot_plan = plan_stack_slots(self, &layouts, &needs_addr, local_used, reachable);
+        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used, &slot_plan);
         *layouts_buf = layouts.raw;
-        *needs_addr_buf = needs_addr.raw;
+        *needs_addr_buf = needs_addr;
         prelude_res?;
         let start = self.block(START_BLOCK);
         self.b.jump(start, &[]);
         compute_cold_blocks(self.mcx, mir, reachable, cold, self.mcx.fast_debug);
-        for (bb, data) in mir.basic_blocks.iter_enumerated() {
-            if !reachable[bb.index()] {
-                continue;
-            }
+        for bb in reachable.iter() {
+            let data = &mir.basic_blocks[bb];
             let block = self.blocks[bb].expect("reachable block created");
             self.b.switch_to_block(block);
-            if cold[bb.index()] {
+            if cold.contains(bb) {
                 self.b.set_cold(block);
             }
             for statement in &data.statements {
@@ -1017,7 +1000,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             StatementKind::Assign(assign) => {
                 let (place, rvalue) = &**assign;
                 if place.projection.is_empty() {
-                    if self.const_locals.get(place.local.index()).copied().flatten().is_some() {
+                    if self.const_locals.get(place.local).copied().flatten().is_some() {
                         return Ok(());
                     }
                     if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue
@@ -1920,10 +1903,10 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         match action {
             UnwindAction::Continue | UnwindAction::Unreachable => Ok(None),
             UnwindAction::Cleanup(bb) => {
-                if self.empty_cleanup.get(bb.index()).copied().unwrap_or(false) {
+                if self.empty_cleanup.contains(bb) {
                     return Ok(None);
                 }
-                if let Some(pad) = self.pads[bb.index()] {
+                if let Some(pad) = self.pads[bb] {
                     return Ok(Some(pad));
                 }
                 let saved = self.b.current_block();
@@ -1935,7 +1918,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 self.b.def_var(var, exception);
                 let target = self.block(bb);
                 self.b.jump(target, &[]);
-                self.pads[bb.index()] = Some(pad);
+                self.pads[bb] = Some(pad);
                 if let Some(saved) = saved {
                     self.b.switch_to_block(saved);
                 }
@@ -2132,6 +2115,12 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     span: *fn_span,
                     ..source_info
                 };
+                if nanorust_sim_core::armed(nanorust_sim_core::Canary::BecomePlainCall) {
+                    let next = self.b.create_block();
+                    crate::abi::lower_call(self, info, func, args, Place::return_place(), Some(next))?;
+                    self.b.switch_to_block(next);
+                    return crate::abi::lower_return(self);
+                }
                 crate::abi::lower_tail_call(self, info, func, args)
             }
             TerminatorKind::Drop { place, target, .. } => {
@@ -2198,12 +2187,12 @@ pub enum SlotKind {
 }
 
 pub struct StackSlotPlan {
-    pub locals: Vec<SlotKind>,
+    pub locals: IndexVec<Local, SlotKind>,
     pub shared: Vec<(u64, u64)>,
 }
 
-const SLOT_COALESCE_MIN_BYTES: u64 = 16;
-const SLOT_COLOR_MIN_BYTES: u64 = 16;
+const SLOT_COALESCE_MIN_BYTES: u64 = 64;
+const SLOT_COLOR_MIN_BYTES: u64 = 1024;
 const SLOT_CANDIDATES_MAX: usize = 256;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2271,10 +2260,10 @@ fn place_is_deref(place: Place<'_>) -> bool {
     place.projection.first() == Some(&PlaceElem::Deref)
 }
 
-fn add_place_index_reads(place: Place<'_>, cand_of: &[u16], bits: &mut BitSet256) {
+fn add_place_index_reads(place: Place<'_>, cand_of: &IndexSlice<Local, u16>, bits: &mut BitSet256) {
     for elem in place.projection {
         if let PlaceElem::Index(idx_local) = elem {
-            let ic = cand_of[idx_local.index()];
+            let ic = cand_of[idx_local];
             if ic != u16::MAX {
                 bits.set(usize::from(ic));
             }
@@ -2282,21 +2271,21 @@ fn add_place_index_reads(place: Place<'_>, cand_of: &[u16], bits: &mut BitSet256
     }
 }
 
-fn add_place_reads(place: Place<'_>, cand_of: &[u16], bits: &mut BitSet256) {
-    let c = cand_of[place.local.index()];
+fn add_place_reads(place: Place<'_>, cand_of: &IndexSlice<Local, u16>, bits: &mut BitSet256) {
+    let c = cand_of[place.local];
     if c != u16::MAX {
         bits.set(usize::from(c));
     }
     add_place_index_reads(place, cand_of, bits);
 }
 
-fn add_operand_reads(operand: &Operand<'_>, cand_of: &[u16], bits: &mut BitSet256) {
+fn add_operand_reads(operand: &Operand<'_>, cand_of: &IndexSlice<Local, u16>, bits: &mut BitSet256) {
     if let Operand::Copy(place) | Operand::Move(place) = operand {
         add_place_reads(*place, cand_of, bits);
     }
 }
 
-fn add_rvalue_reads(rvalue: &Rvalue<'_>, cand_of: &[u16], bits: &mut BitSet256) {
+fn add_rvalue_reads(rvalue: &Rvalue<'_>, cand_of: &IndexSlice<Local, u16>, bits: &mut BitSet256) {
     match rvalue {
         Rvalue::Use(op, _) | Rvalue::Repeat(op, _) | Rvalue::Cast(_, op, _) | Rvalue::UnaryOp(_, op) | Rvalue::WrapUnsafeBinder(op, _) => {
             add_operand_reads(op, cand_of, bits)
@@ -2317,11 +2306,11 @@ fn add_rvalue_reads(rvalue: &Rvalue<'_>, cand_of: &[u16], bits: &mut BitSet256) 
     }
 }
 
-fn classify_whole_copy(place: Place<'_>, rvalue: &Rvalue<'_>, cand_of: &[u16]) -> Option<(usize, usize)> {
+fn classify_whole_copy(place: Place<'_>, rvalue: &Rvalue<'_>, cand_of: &IndexSlice<Local, u16>) -> Option<(usize, usize)> {
     if !place.projection.is_empty() {
         return None;
     }
-    let dc = cand_of[place.local.index()];
+    let dc = cand_of[place.local];
     if dc == u16::MAX {
         return None;
     }
@@ -2336,7 +2325,7 @@ fn classify_whole_copy(place: Place<'_>, rvalue: &Rvalue<'_>, cand_of: &[u16]) -
     if !src.projection.is_empty() || place.local == src.local {
         return None;
     }
-    let sc = cand_of[src.local.index()];
+    let sc = cand_of[src.local];
     if sc == u16::MAX {
         return None;
     }
@@ -2350,7 +2339,7 @@ struct TermEffects {
     is_noop_cfg: bool,
 }
 
-fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
+fn term_effects(term: &Terminator<'_>, cand_of: &IndexSlice<Local, u16>) -> TermEffects {
     let mut reads = BitSet256::default();
     let mut defs = BitSet256::default();
     let mut call_norm_kill = None;
@@ -2365,7 +2354,7 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
             is_noop_cfg = true;
         }
         TerminatorKind::Return => {
-            let c = cand_of[RETURN_PLACE.index()];
+            let c = cand_of[RETURN_PLACE];
             if c != u16::MAX {
                 reads.set(usize::from(c));
             }
@@ -2376,7 +2365,7 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
         TerminatorKind::Drop { place, .. } => {
             add_place_reads(*place, cand_of, &mut reads);
             if !place_is_deref(*place) {
-                let c = cand_of[place.local.index()];
+                let c = cand_of[place.local];
                 if c != u16::MAX {
                     defs.set(usize::from(c));
                 }
@@ -2391,7 +2380,7 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
                 if let Operand::Move(p) = &arg.node
                     && !place_is_deref(*p)
                 {
-                    let c = cand_of[p.local.index()];
+                    let c = cand_of[p.local];
                     if c != u16::MAX {
                         defs.set(usize::from(c));
                     }
@@ -2399,7 +2388,7 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
             }
             add_place_index_reads(*destination, cand_of, &mut reads);
             if destination.projection.is_empty() {
-                let dc = cand_of[destination.local.index()];
+                let dc = cand_of[destination.local];
                 if dc != u16::MAX {
                     let d = usize::from(dc);
                     defs.set(d);
@@ -2409,7 +2398,7 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
                 add_place_reads(*destination, cand_of, &mut reads);
             } else {
                 add_place_reads(*destination, cand_of, &mut reads);
-                let dc = cand_of[destination.local.index()];
+                let dc = cand_of[destination.local];
                 if dc != u16::MAX {
                     defs.set(usize::from(dc));
                 }
@@ -2422,13 +2411,13 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
                 if let Operand::Move(p) = &arg.node
                     && !place_is_deref(*p)
                 {
-                    let c = cand_of[p.local.index()];
+                    let c = cand_of[p.local];
                     if c != u16::MAX {
                         defs.set(usize::from(c));
                     }
                 }
             }
-            let rc = cand_of[RETURN_PLACE.index()];
+            let rc = cand_of[RETURN_PLACE];
             if rc != u16::MAX {
                 defs.set(usize::from(rc));
             }
@@ -2445,7 +2434,7 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
                     mir::InlineAsmOperand::Out { place: Some(place), .. } => {
                         add_place_reads(*place, cand_of, &mut reads);
                         if !place_is_deref(*place) {
-                            let c = cand_of[place.local.index()];
+                            let c = cand_of[place.local];
                             if c != u16::MAX {
                                 defs.set(usize::from(c));
                             }
@@ -2456,7 +2445,7 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
                         if let Some(place) = out_place {
                             add_place_reads(*place, cand_of, &mut reads);
                             if !place_is_deref(*place) {
-                                let c = cand_of[place.local.index()];
+                                let c = cand_of[place.local];
                                 if c != u16::MAX {
                                     defs.set(usize::from(c));
                                 }
@@ -2471,7 +2460,7 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
             add_operand_reads(value, cand_of, &mut reads);
             add_place_reads(*resume_arg, cand_of, &mut reads);
             if !place_is_deref(*resume_arg) {
-                let c = cand_of[resume_arg.local.index()];
+                let c = cand_of[resume_arg.local];
                 if c != u16::MAX {
                     defs.set(usize::from(c));
                 }
@@ -2487,12 +2476,15 @@ fn term_effects(term: &Terminator<'_>, cand_of: &[u16]) -> TermEffects {
     }
 }
 
-fn stmt_effects(stmt: &Statement<'_>, cand_of: &[u16]) -> (BitSet256, BitSet256, Option<usize>, Option<(usize, usize)>, bool) {
+fn stmt_effects(
+    stmt: &Statement<'_>,
+    cand_of: &IndexSlice<Local, u16>,
+) -> (BitSet256, BitSet256, Option<usize>, Option<(usize, usize)>, bool) {
     let mut reads = BitSet256::default();
     let mut defs = BitSet256::default();
     match &stmt.kind {
         StatementKind::StorageLive(l) | StatementKind::StorageDead(l) => {
-            let c = cand_of[l.index()];
+            let c = cand_of[*l];
             let kill = if c != u16::MAX { Some(usize::from(c)) } else { None };
             (reads, defs, kill, None, true)
         }
@@ -2514,7 +2506,7 @@ fn stmt_effects(stmt: &Statement<'_>, cand_of: &[u16]) -> (BitSet256, BitSet256,
             add_place_index_reads(*place, cand_of, &mut reads);
             let mut full_def = None;
             if place.projection.is_empty() {
-                let dc = cand_of[place.local.index()];
+                let dc = cand_of[place.local];
                 if dc != u16::MAX {
                     let d = usize::from(dc);
                     defs.set(d);
@@ -2524,7 +2516,7 @@ fn stmt_effects(stmt: &Statement<'_>, cand_of: &[u16]) -> (BitSet256, BitSet256,
                 add_place_reads(*place, cand_of, &mut reads);
             } else {
                 add_place_reads(*place, cand_of, &mut reads);
-                let dc = cand_of[place.local.index()];
+                let dc = cand_of[place.local];
                 if dc != u16::MAX {
                     defs.set(usize::from(dc));
                 }
@@ -2534,7 +2526,7 @@ fn stmt_effects(stmt: &Statement<'_>, cand_of: &[u16]) -> (BitSet256, BitSet256,
         StatementKind::SetDiscriminant { place, .. } => {
             add_place_reads(**place, cand_of, &mut reads);
             if !place_is_deref(**place) {
-                let c = cand_of[place.local.index()];
+                let c = cand_of[place.local];
                 if c != u16::MAX {
                     defs.set(usize::from(c));
                 }
@@ -2552,11 +2544,15 @@ fn stmt_effects(stmt: &Statement<'_>, cand_of: &[u16]) -> (BitSet256, BitSet256,
     }
 }
 
-fn stmt_borrow_change(stmt: &Statement<'_>, cand_of: &[u16], has_storage_live: &[bool]) -> (Option<usize>, Option<usize>) {
+fn stmt_borrow_change(
+    stmt: &Statement<'_>,
+    cand_of: &IndexSlice<Local, u16>,
+    has_storage_live: &DenseBitSet<usize>,
+) -> (Option<usize>, Option<usize>) {
     match &stmt.kind {
         StatementKind::StorageDead(l) => {
-            let c = cand_of[l.index()];
-            if c != u16::MAX && has_storage_live[usize::from(c)] {
+            let c = cand_of[*l];
+            if c != u16::MAX && has_storage_live.contains(usize::from(c)) {
                 (None, Some(usize::from(c)))
             } else {
                 (None, None)
@@ -2564,7 +2560,7 @@ fn stmt_borrow_change(stmt: &Statement<'_>, cand_of: &[u16], has_storage_live: &
         }
         StatementKind::Assign(assign) => match &assign.1 {
             Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) | Rvalue::Reborrow(_, _, p) if !place_is_deref(*p) => {
-                let c = cand_of[p.local.index()];
+                let c = cand_of[p.local];
                 if c != u16::MAX {
                     (Some(usize::from(c)), None)
                 } else {
@@ -2597,13 +2593,13 @@ fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
 fn plan_stack_slots<'tcx>(
     fx: &FunctionCx<'_, 'tcx>,
     layouts: &IndexVec<Local, TyAndLayout<'tcx>>,
-    needs_addr: &IndexVec<Local, bool>,
-    local_used: &[bool],
-    reachable: &[bool],
+    needs_addr: &GrowableBitSet<Local>,
+    local_used: &GrowableBitSet<Local>,
+    reachable: &GrowableBitSet<BasicBlock>,
 ) -> StackSlotPlan {
     let local_count = fx.mir.local_decls.len();
     let empty = StackSlotPlan {
-        locals: Vec::new(),
+        locals: IndexVec::new(),
         shared: Vec::new(),
     };
     let mut cands: Vec<Local> = Vec::new();
@@ -2616,10 +2612,10 @@ fn plan_stack_slots<'tcx>(
         }
     }
     for local in fx.mir.vars_and_temps_iter() {
-        if !local_used[local.index()] || !needs_addr[local] {
+        if !local_used.contains(local) || !needs_addr.contains(local) {
             continue;
         }
-        if fx.const_locals.get(local.index()).copied().flatten().is_some() {
+        if fx.const_locals.get(local).copied().flatten().is_some() {
             continue;
         }
         let layout = layouts[local];
@@ -2644,32 +2640,29 @@ fn plan_stack_slots<'tcx>(
         cands.sort_by_key(|l| l.index());
     }
     let n = cands.len();
-    let mut cand_of = vec![u16::MAX; local_count];
+    let mut cand_of = IndexVec::from_elem_n(u16::MAX, local_count);
     for (idx, &local) in cands.iter().enumerate() {
-        cand_of[local.index()] = idx as u16;
+        cand_of[local] = idx as u16;
     }
     let block_count = fx.mir.basic_blocks.len();
-    let mut bb_uses: Vec<BitSet256> = vec![BitSet256::default(); block_count];
-    let mut has_storage_live = vec![false; n];
+    let mut bb_uses: IndexVec<BasicBlock, BitSet256> = IndexVec::from_elem_n(BitSet256::default(), block_count);
+    let mut has_storage_live = DenseBitSet::new_empty(n);
     let mut copies: Vec<(usize, usize)> = Vec::new();
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); block_count];
-    for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
-        let bi = bb.index();
-        if !reachable[bi] {
-            continue;
-        }
+    let mut succs: IndexVec<BasicBlock, Vec<BasicBlock>> = IndexVec::from_elem_n(Vec::new(), block_count);
+    for bb in reachable.iter() {
+        let data = &fx.mir.basic_blocks[bb];
         for stmt in &data.statements {
             if let StatementKind::StorageLive(local) = stmt.kind {
-                let c = cand_of[local.index()];
+                let c = cand_of[local];
                 if c != u16::MAX {
-                    has_storage_live[usize::from(c)] = true;
+                    has_storage_live.insert(usize::from(c));
                 }
                 continue;
             }
             let (reads, defs, _, copy_pair, is_noop) = stmt_effects(stmt, &cand_of);
             if !is_noop {
-                bb_uses[bi].or_assign(reads);
-                bb_uses[bi].or_assign(defs);
+                bb_uses[bb].or_assign(reads);
+                bb_uses[bb].or_assign(defs);
             }
             if let Some((dc, sc)) = copy_pair {
                 copies.push((dc, sc));
@@ -2677,12 +2670,11 @@ fn plan_stack_slots<'tcx>(
         }
         let term = data.terminator();
         let te = term_effects(term, &cand_of);
-        bb_uses[bi].or_assign(te.reads);
-        bb_uses[bi].or_assign(te.defs);
+        bb_uses[bb].or_assign(te.reads);
+        bb_uses[bb].or_assign(te.defs);
         for succ in term.successors() {
-            let si_bb = succ.index();
-            if reachable[si_bb] {
-                succs[bi].push(si_bb);
+            if reachable.contains(succ) {
+                succs[bb].push(succ);
             }
         }
     }
@@ -2690,15 +2682,17 @@ fn plan_stack_slots<'tcx>(
     let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
     let class_size: Vec<u64> = cands.iter().map(|&l| layouts[l].size.bytes()).collect();
     let mut class_align: Vec<u64> = cands.iter().map(|&l| layouts[l].align.bytes()).collect();
-    let class_is_ret: Vec<bool> = cands.iter().map(|&l| l == RETURN_PLACE).collect();
+    let mut class_is_ret = DenseBitSet::new_empty(n);
+    for (i, &l) in cands.iter().enumerate() {
+        if l == RETURN_PLACE {
+            class_is_ret.insert(i);
+        }
+    }
     if !copies.is_empty() {
-        let mut borrow_gen = vec![BitSet256::default(); block_count];
-        let mut borrow_kill = vec![BitSet256::default(); block_count];
-        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
-            let bi = bb.index();
-            if !reachable[bi] {
-                continue;
-            }
+        let mut borrow_gen = IndexVec::from_elem_n(BitSet256::default(), block_count);
+        let mut borrow_kill = IndexVec::from_elem_n(BitSet256::default(), block_count);
+        for bb in reachable.iter() {
+            let data = &fx.mir.basic_blocks[bb];
             let mut bgen = BitSet256::default();
             let mut bkill = BitSet256::default();
             for stmt in &data.statements {
@@ -2723,7 +2717,7 @@ fn plan_stack_slots<'tcx>(
                     if let Some(p) = place
                         && !place_is_deref(p)
                     {
-                        let c = cand_of[p.local.index()];
+                        let c = cand_of[p.local];
                         if c != u16::MAX {
                             bgen.set(usize::from(c));
                             bkill.clear(usize::from(c));
@@ -2731,30 +2725,27 @@ fn plan_stack_slots<'tcx>(
                     }
                 }
             }
-            borrow_gen[bi] = bgen;
-            borrow_kill[bi] = bkill;
+            borrow_gen[bb] = bgen;
+            borrow_kill[bb] = bkill;
         }
-        let mut borrow_in = vec![BitSet256::default(); block_count];
-        let mut borrow_out = vec![BitSet256::default(); block_count];
+        let mut borrow_in = IndexVec::from_elem_n(BitSet256::default(), block_count);
+        let mut borrow_out = IndexVec::from_elem_n(BitSet256::default(), block_count);
         let mut changed = true;
         while changed {
             changed = false;
-            for bi in 0..block_count {
-                if !reachable[bi] {
-                    continue;
-                }
-                let bin = borrow_in[bi];
-                let bgen = borrow_gen[bi];
-                let bkill = borrow_kill[bi];
+            for bb in reachable.iter() {
+                let bin = borrow_in[bb];
+                let bgen = borrow_gen[bb];
+                let bkill = borrow_kill[bb];
                 let cur = BitSet256([
                     (bin.0[0] & !bkill.0[0]) | bgen.0[0],
                     (bin.0[1] & !bkill.0[1]) | bgen.0[1],
                     (bin.0[2] & !bkill.0[2]) | bgen.0[2],
                     (bin.0[3] & !bkill.0[3]) | bgen.0[3],
                 ]);
-                if cur != borrow_out[bi] {
-                    borrow_out[bi] = cur;
-                    for &s in &succs[bi] {
+                if cur != borrow_out[bb] {
+                    borrow_out[bb] = cur;
+                    for &s in &succs[bb] {
                         if borrow_in[s].or_assign(cur) {
                             changed = true;
                         }
@@ -2762,36 +2753,36 @@ fn plan_stack_slots<'tcx>(
                 }
             }
         }
-        let mut val_live_in = vec![BitSet256::default(); block_count];
-        let mut val_live_out = vec![BitSet256::default(); block_count];
+        let mut val_live_in = IndexVec::from_elem_n(BitSet256::default(), block_count);
+        let mut val_live_out = IndexVec::from_elem_n(BitSet256::default(), block_count);
         let mut val_changed = true;
         while val_changed {
             val_changed = false;
-            for bi in (0..block_count).rev() {
-                if !reachable[bi] {
+            for bb in fx.mir.basic_blocks.indices().rev() {
+                if !reachable.contains(bb) {
                     continue;
                 }
-                let data = &fx.mir.basic_blocks[BasicBlock::from_usize(bi)];
+                let data = &fx.mir.basic_blocks[bb];
                 let term = data.terminator();
                 let te = term_effects(term, &cand_of);
                 let mut out = BitSet256::default();
-                for &s in &succs[bi] {
+                for &s in &succs[bb] {
                     out.or_assign(val_live_in[s]);
                 }
-                val_live_out[bi] = out;
+                val_live_out[bb] = out;
                 let mut cur = if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
                     let mut live_before = BitSet256::default();
                     if let Some(nb) = target
-                        && reachable[nb.index()]
+                        && reachable.contains(*nb)
                     {
-                        let mut norm = val_live_in[nb.index()];
+                        let mut norm = val_live_in[*nb];
                         norm.clear(kill_d);
                         live_before.or_assign(norm);
                     }
                     if let UnwindAction::Cleanup(cb) = unwind
-                        && reachable[cb.index()]
+                        && reachable.contains(*cb)
                     {
-                        live_before.or_assign(val_live_in[cb.index()]);
+                        live_before.or_assign(val_live_in[*cb]);
                     }
                     live_before
                 } else {
@@ -2805,8 +2796,8 @@ fn plan_stack_slots<'tcx>(
                     }
                     cur.or_assign(reads);
                 }
-                if cur != val_live_in[bi] {
-                    val_live_in[bi] = cur;
+                if cur != val_live_in[bb] {
+                    val_live_in[bb] = cur;
                     val_changed = true;
                 }
             }
@@ -2814,17 +2805,14 @@ fn plan_stack_slots<'tcx>(
         let mut copy_interfere = vec![BitSet256::default(); n];
         let mut borrow_before: Vec<BitSet256> = Vec::new();
         let mut borrow_after: Vec<BitSet256> = Vec::new();
-        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
-            let bi = bb.index();
-            if !reachable[bi] {
-                continue;
-            }
+        for bb in reachable.iter() {
+            let data = &fx.mir.basic_blocks[bb];
             let stmt_count = data.statements.len();
             borrow_before.clear();
             borrow_after.clear();
             borrow_before.reserve(stmt_count);
             borrow_after.reserve(stmt_count);
-            let mut cur_borrow = borrow_in[bi];
+            let mut cur_borrow = borrow_in[bb];
             for stmt in &data.statements {
                 borrow_before.push(cur_borrow);
                 let (gen_c, kill_c) = stmt_borrow_change(stmt, &cand_of, &has_storage_live);
@@ -2839,7 +2827,7 @@ fn plan_stack_slots<'tcx>(
             let borrow_at_term = cur_borrow;
             let term = data.terminator();
             let te = term_effects(term, &cand_of);
-            let out = val_live_out[bi];
+            let out = val_live_out[bb];
             if !te.is_noop_cfg {
                 let all_live = out.union(te.reads).union(te.defs).union(borrow_at_term);
                 te.defs.for_each_bit(|d| add_interference_edges(&mut copy_interfere, d, all_live));
@@ -2848,16 +2836,16 @@ fn plan_stack_slots<'tcx>(
             let mut cur_val = if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
                 let mut live_before = BitSet256::default();
                 if let Some(nb) = target
-                    && reachable[nb.index()]
+                    && reachable.contains(*nb)
                 {
-                    let mut norm = val_live_in[nb.index()];
+                    let mut norm = val_live_in[*nb];
                     norm.clear(kill_d);
                     live_before.or_assign(norm);
                 }
                 if let UnwindAction::Cleanup(cb) = unwind
-                    && reachable[cb.index()]
+                    && reachable.contains(*cb)
                 {
-                    live_before.or_assign(val_live_in[cb.index()]);
+                    live_before.or_assign(val_live_in[*cb]);
                 }
                 live_before
             } else {
@@ -2899,7 +2887,7 @@ fn plan_stack_slots<'tcx>(
             if rd == rs || class_size[rd] != class_size[rs] {
                 continue;
             }
-            if class_is_ret[rs] || (class_is_ret[rd] && class_align[rs] > class_align[rd]) {
+            if class_is_ret.contains(rs) || (class_is_ret.contains(rd) && class_align[rs] > class_align[rd]) {
                 continue;
             }
             if class_interfere[rd].intersects(class_members_bits[rs]) {
@@ -2916,24 +2904,21 @@ fn plan_stack_slots<'tcx>(
         }
     }
     let mut always_live = BitSet256::default();
-    for (i, &has_live) in has_storage_live.iter().enumerate() {
-        if !has_live {
+    for i in 0..n {
+        if !has_storage_live.contains(i) {
             always_live.set(i);
         }
     }
-    let mut block_gen = vec![BitSet256::default(); block_count];
-    let mut block_kill = vec![BitSet256::default(); block_count];
-    for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
-        let bi = bb.index();
-        if !reachable[bi] {
-            continue;
-        }
+    let mut block_gen = IndexVec::from_elem_n(BitSet256::default(), block_count);
+    let mut block_kill = IndexVec::from_elem_n(BitSet256::default(), block_count);
+    for bb in reachable.iter() {
+        let data = &fx.mir.basic_blocks[bb];
         let mut bgen = BitSet256::default();
         let mut kill = BitSet256::default();
         for stmt in &data.statements {
             match stmt.kind {
                 StatementKind::StorageLive(l) => {
-                    let c = cand_of[l.index()];
+                    let c = cand_of[l];
                     if c != u16::MAX {
                         let ci = usize::from(c);
                         bgen.set(ci);
@@ -2941,7 +2926,7 @@ fn plan_stack_slots<'tcx>(
                     }
                 }
                 StatementKind::StorageDead(l) => {
-                    let c = cand_of[l.index()];
+                    let c = cand_of[l];
                     if c != u16::MAX && !always_live.get(usize::from(c)) {
                         let ci = usize::from(c);
                         bgen.clear(ci);
@@ -2951,31 +2936,28 @@ fn plan_stack_slots<'tcx>(
                 _ => {}
             }
         }
-        block_gen[bi] = bgen;
-        block_kill[bi] = kill;
+        block_gen[bb] = bgen;
+        block_kill[bb] = kill;
     }
-    let mut live_in = vec![BitSet256::default(); block_count];
-    let mut live_out = vec![BitSet256::default(); block_count];
-    live_in[START_BLOCK.index()] = always_live;
+    let mut live_in = IndexVec::from_elem_n(BitSet256::default(), block_count);
+    let mut live_out = IndexVec::from_elem_n(BitSet256::default(), block_count);
+    live_in[START_BLOCK] = always_live;
     let mut changed = true;
     while changed {
         changed = false;
-        for bi in 0..block_count {
-            if !reachable[bi] {
-                continue;
-            }
-            let lin = live_in[bi];
-            let bgen = block_gen[bi];
-            let kill = block_kill[bi];
+        for bb in reachable.iter() {
+            let lin = live_in[bb];
+            let bgen = block_gen[bb];
+            let kill = block_kill[bb];
             let cur = BitSet256([
                 ((lin.0[0] | always_live.0[0]) & !kill.0[0]) | bgen.0[0],
                 ((lin.0[1] | always_live.0[1]) & !kill.0[1]) | bgen.0[1],
                 ((lin.0[2] | always_live.0[2]) & !kill.0[2]) | bgen.0[2],
                 ((lin.0[3] | always_live.0[3]) & !kill.0[3]) | bgen.0[3],
             ]);
-            if cur != live_out[bi] {
-                live_out[bi] = cur;
-                for &s in &succs[bi] {
+            if cur != live_out[bb] {
+                live_out[bb] = cur;
+                for &s in &succs[bb] {
                     if live_in[s].or_assign(cur) {
                         changed = true;
                     }
@@ -2989,7 +2971,7 @@ fn plan_stack_slots<'tcx>(
     }
     let mut colorable: Vec<usize> = Vec::new();
     for root in 0..n {
-        if cand_root[root] != root || class_is_ret[root] || class_size[root] < SLOT_COLOR_MIN_BYTES {
+        if cand_root[root] != root || class_is_ret.contains(root) || class_size[root] < SLOT_COLOR_MIN_BYTES {
             continue;
         }
         if members[root].iter().any(|&m| always_live.get(m)) {
@@ -3003,7 +2985,7 @@ fn plan_stack_slots<'tcx>(
         if cand_root[root] != root {
             continue;
         }
-        if class_is_ret[root] {
+        if class_is_ret.contains(root) {
             if members[root].len() >= 2 {
                 root_slot[root] = SlotKind::AliasReturn;
             }
@@ -3046,25 +3028,22 @@ fn plan_stack_slots<'tcx>(
                 }
             }
         };
-        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
-            let bi = bb.index();
-            if !reachable[bi] {
-                continue;
-            }
-            let mut cur = live_in[bi];
+        for bb in reachable.iter() {
+            let data = &fx.mir.basic_blocks[bb];
+            let mut cur = live_in[bb];
             cur.or_assign(always_live);
             add_clique(cur);
             for stmt in &data.statements {
                 match stmt.kind {
                     StatementKind::StorageLive(l) => {
-                        let c = cand_of[l.index()];
+                        let c = cand_of[l];
                         if c != u16::MAX {
                             cur.set(usize::from(c));
                             add_clique(cur);
                         }
                     }
                     StatementKind::StorageDead(l) => {
-                        let c = cand_of[l.index()];
+                        let c = cand_of[l];
                         if c != u16::MAX && !always_live.get(usize::from(c)) {
                             cur.clear(usize::from(c));
                         }
@@ -3073,7 +3052,7 @@ fn plan_stack_slots<'tcx>(
                 }
             }
             let mut with_uses = cur;
-            with_uses.or_assign(bb_uses[bi]);
+            with_uses.or_assign(bb_uses[bb]);
             add_clique(with_uses);
         }
         let mut order: Vec<usize> = (0..k).collect();
@@ -3119,11 +3098,11 @@ fn plan_stack_slots<'tcx>(
             root_slot[root] = SlotKind::Shared(group);
         }
     }
-    let mut locals = vec![SlotKind::Default; local_count];
+    let mut locals = IndexVec::from_elem_n(SlotKind::Default, local_count);
     for (idx, &local) in cands.iter().enumerate() {
         let kind = root_slot[cand_root[idx]];
         if kind != SlotKind::Default && local != RETURN_PLACE {
-            locals[local.index()] = kind;
+            locals[local] = kind;
         }
     }
     StackSlotPlan { locals, shared }

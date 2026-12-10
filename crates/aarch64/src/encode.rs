@@ -3,6 +3,7 @@ use crate::inst::{
     MemOp, MovOp, MulOp, Op1, Op2, PairClass, PairMode, PairOp, RmwOp, Shift, SysReg,
 };
 use crate::regs::{Fp, Reg, Size};
+use nanorust_index::{Idx, IndexVec};
 use nanorust_object::RelocKind;
 use std::fmt;
 
@@ -12,8 +13,32 @@ pub const LABEL_COUNT_MAX: u32 = 1 << 24;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Label(pub u32);
 
+impl Idx for Label {
+    #[inline]
+    fn new(index: usize) -> Label {
+        Label(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Sym(pub u32);
+
+impl Idx for Sym {
+    #[inline]
+    fn new(index: usize) -> Sym {
+        Sym(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CodeReloc {
@@ -905,7 +930,7 @@ struct Fixup {
 pub struct Encoder {
     pub bytes: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
-    labels: Vec<Option<u32>>,
+    labels: IndexVec<Label, Option<u32>>,
     fixups: Vec<Fixup>,
     relax_work: Vec<(usize, u32, Inst)>,
     relax_pos: Vec<u32>,
@@ -941,20 +966,19 @@ impl Encoder {
     #[inline(always)]
     pub fn label(&mut self) -> Label {
         assert!(self.labels.len() < LABEL_COUNT_MAX as usize);
-        self.labels.push(None);
-        Label(self.labels.len() as u32 - 1)
+        self.labels.push(None)
     }
 
     #[inline(always)]
     pub fn bind(&mut self, label: Label) {
-        let slot = &mut self.labels[label.0 as usize];
+        let slot = &mut self.labels[label];
         assert!(slot.is_none());
         *slot = Some(self.bytes.len() as u32);
     }
 
     #[inline(always)]
     pub fn label_offset(&self, label: Label) -> Option<u32> {
-        self.labels[label.0 as usize]
+        self.labels[label]
     }
 
     #[inline(always)]
@@ -1020,7 +1044,7 @@ impl Encoder {
         loop {
             self.relax_work.clear();
             for (idx, fixup) in self.fixups.iter().enumerate() {
-                let Some(target) = self.labels[fixup.label.0 as usize] else {
+                let Some(target) = self.labels[fixup.label] else {
                     return Err(EncodeError::UnboundLabel { label: fixup.label });
                 };
                 let distance = i64::from(target) - i64::from(fixup.offset);
@@ -1099,7 +1123,7 @@ impl Encoder {
             }
         }
         for fixup in &self.fixups {
-            let Some(target) = self.labels[fixup.label.0 as usize] else {
+            let Some(target) = self.labels[fixup.label] else {
                 return Err(EncodeError::UnboundLabel { label: fixup.label });
             };
             let distance = i64::from(target) - i64::from(fixup.offset);

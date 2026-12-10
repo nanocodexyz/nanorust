@@ -1,0 +1,16 @@
+; RUN: %nanorust-ir opt --pass gvn "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK: [[SUM:v[0-9]+]] = iadd.i64 v0, v1
+; CHECK-NOT: iadd.i64 v1, v0
+; CHECK: isub.i64 v1, v0
+; CHECK: bxor.i64 [[SUM]], [[SUM]]
+func f0 "f" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iadd.i64 v0, v1
+    v3 = iadd.i64 v1, v0
+    v4 = isub.i64 v1, v0
+    v5 = bxor.i64 v2, v3
+    v6 = iadd.i64 v5, v4
+    return v6
+}

@@ -1,5 +1,6 @@
 use crate::mem::{Arena, MappedFile};
 use crate::runtime::{self, SharedLib};
+use nanorust_sys::{SA_NODEFER, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SigAction, sigaction, siglongjmp, sigsetjmp};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -7,12 +8,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::{Mutex, Once, OnceLock};
 
-const SIGILL: i32 = 4;
-const SIGBUS: i32 = 7;
-const SIGFPE: i32 = 8;
-const SIGSEGV: i32 = 11;
 const TRAP_SIGNALS: [i32; 4] = [SIGILL, SIGBUS, SIGFPE, SIGSEGV];
-const SA_NODEFER: i32 = 0x4000_0000;
 const PANIC_MESSAGE_BYTES_MAX: usize = 4096;
 const EH_TERMINATOR_BYTES: usize = 4;
 const RUST_EXCEPTION_CLASS: u64 = 0x5453_5552_005a_4f4d;
@@ -47,31 +43,12 @@ struct DlInfo {
     dli_saddr: *mut c_void,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SigAction {
-    handler: usize,
-    mask: [u64; 16],
-    flags: i32,
-    restorer: usize,
-}
-
-const SIG_ACTION_DEFAULT: SigAction = SigAction {
-    handler: 0,
-    mask: [0; 16],
-    flags: 0,
-    restorer: 0,
-};
-
 #[repr(C, align(16))]
 struct JmpBuf {
     words: [u64; 32],
 }
 
 unsafe extern "C" {
-    fn __sigsetjmp(env: *mut u8, savemask: i32) -> i32;
-    fn siglongjmp(env: *mut u8, val: i32) -> !;
-    fn sigaction(signum: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
     fn _Unwind_SetGR(context: *mut c_void, index: i32, value: usize);
     fn _Unwind_SetIP(context: *mut c_void, value: usize);
     fn dladdr(addr: *const c_void, info: *mut DlInfo) -> i32;
@@ -126,7 +103,7 @@ extern "C" fn jit_signal_handler(sig: i32) {
     let previous = PREVIOUS_ACTIONS
         .get()
         .and_then(|actions| TRAP_SIGNALS.iter().position(|&s| s == sig).map(|at| actions[at]))
-        .unwrap_or(SIG_ACTION_DEFAULT);
+        .unwrap_or(SigAction::DEFAULT);
     unsafe {
         sigaction(sig, &previous, std::ptr::null_mut());
     }
@@ -134,19 +111,14 @@ extern "C" fn jit_signal_handler(sig: i32) {
 
 fn ensure_signal_handlers() {
     INSTALL_SIGNAL_ONCE.call_once(|| {
-        let mut previous = [SIG_ACTION_DEFAULT; TRAP_SIGNALS.len()];
+        let mut previous = [SigAction::DEFAULT; TRAP_SIGNALS.len()];
         for (slot, &sig) in previous.iter_mut().zip(&TRAP_SIGNALS) {
             unsafe {
                 sigaction(sig, std::ptr::null(), slot);
             }
         }
         let _ = PREVIOUS_ACTIONS.set(previous);
-        let act = SigAction {
-            handler: jit_signal_handler as *const () as usize,
-            mask: [0; 16],
-            flags: SA_NODEFER,
-            restorer: 0,
-        };
+        let act = SigAction::new(jit_signal_handler as *const () as usize, SA_NODEFER);
         for &sig in &TRAP_SIGNALS {
             unsafe {
                 sigaction(sig, &act, std::ptr::null_mut());
@@ -203,7 +175,7 @@ impl Drop for ActiveTrapGuard {
 #[inline(never)]
 fn guarded(body: &mut dyn FnMut()) -> i32 {
     let buf = TRAP_STATE.with(|state| state.buf.get() as *mut u8);
-    let jumped = unsafe { __sigsetjmp(buf, 1) };
+    let jumped = unsafe { sigsetjmp(buf, 1) };
     if jumped == 0 {
         TRAP_STATE.with(|state| state.active.set(true));
         let _guard = ActiveTrapGuard;

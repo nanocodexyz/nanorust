@@ -18,9 +18,13 @@ mod unroll;
 mod util;
 mod vecopt;
 
-use nanorust_ir::{Body, FuncId, Module, ParamKind};
+use nanorust_index::{DenseBitSet, GrowableBitSet, IndexSlice, IndexVec};
+use nanorust_ir::{Block, Body, FuncId, Module, ParamKind};
+use nanorust_sim_core::{Canary, armed};
 
 pub const LATE_ROUNDS_MAX: u32 = 2;
+pub const SIMPLIFY_INSTS_MAX: usize = 256;
+pub const SIMPLIFY_ROUNDS: usize = 2;
 
 pub fn preopt_name_flags(name: &str) -> u8 {
     let mut flags = 0u8;
@@ -129,7 +133,7 @@ fn sret_param_of(module: &Module, func: FuncId, body: &Body) -> Option<nanorust_
         .params
         .iter()
         .position(|p| matches!(p.kind, ParamKind::Sret))?;
-    body.blocks.get(body.entry().index()).and_then(|b| b.params.get(idx).copied())
+    body.blocks.get(body.entry()).and_then(|b| b.params.get(idx).copied())
 }
 
 pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: &[Option<u32>]) -> bool {
@@ -156,13 +160,13 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
         inline::run(module, &mut |_, _, _, _| {});
         return;
     }
-    for index in 0..module.funcs.len() {
-        let Some(mut body) = module.funcs[index].body.take() else {
+    for func in module.funcs.indices() {
+        let Some(mut body) = module.funcs[func].body.take() else {
             continue;
         };
-        let noalias = noalias_params(module, FuncId::new(index));
+        let noalias = noalias_params(module, func);
         run_function_pass(module, &mut body, pass, &noalias);
-        module.funcs[index].body = Some(body);
+        module.funcs[func].body = Some(body);
     }
 }
 
@@ -234,8 +238,8 @@ fn step_facts(
     pass: Pass,
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
-    readonly: &[bool],
-    nocapture: &[u64],
+    readonly: &DenseBitSet<FuncId>,
+    nocapture: &IndexSlice<FuncId, u64>,
 ) -> bool {
     if !gate_allows(pass) {
         return false;
@@ -250,16 +254,59 @@ fn step_facts(
     changed
 }
 
-fn step_ro(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
-    step_facts(module, body, pass, observer, noalias, readonly, &[])
+fn step_ro(
+    module: &Module,
+    body: &mut Body,
+    pass: Pass,
+    observer: &mut dyn Observer,
+    noalias: &[Option<u32>],
+    readonly: &DenseBitSet<FuncId>,
+) -> bool {
+    step_facts(module, body, pass, observer, noalias, readonly, IndexSlice::from_raw(&[]))
 }
 
 fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
-    step_ro(module, body, pass, observer, noalias, &[])
+    step_ro(module, body, pass, observer, noalias, &DenseBitSet::new())
 }
 
 fn branchy(body: &Body) -> bool {
     body.layout.len() > 1
+}
+
+fn simplify(
+    module: &Module,
+    func: FuncId,
+    body: &mut Body,
+    observer: &mut dyn Observer,
+    noalias: &[Option<u32>],
+    resume: Option<FuncId>,
+    nounwind: &GrowableBitSet<FuncId>,
+) {
+    early(module, func, body, observer, noalias, resume, nounwind);
+    if module.func(func).cold || crate::util::placed_insts(body) > SIMPLIFY_INSTS_MAX {
+        return;
+    }
+    if !armed(Canary::SimplifySkipsUnroll) && has_cycle(body) && gate_allows(Pass::Unroll) {
+        observer.before(Pass::Unroll);
+        let unrolled = unroll::run_full(body, unroll::EARLY_UNROLLED_INSTS_MAX);
+        observer.after(Pass::Unroll, unrolled);
+        if unrolled {
+            early(module, func, body, observer, noalias, resume, nounwind);
+        }
+    }
+    if !branchy(body) {
+        return;
+    }
+    for _ in 0..SIMPLIFY_ROUNDS {
+        let changed = step(module, body, Pass::Cfg, observer, noalias)
+            | step(module, body, Pass::Cond, observer, noalias)
+            | step(module, body, Pass::Thread, observer, noalias)
+            | step(module, body, Pass::Fold, observer, noalias)
+            | step(module, body, Pass::Dce, observer, noalias);
+        if !changed {
+            break;
+        }
+    }
 }
 
 fn early(
@@ -269,7 +316,7 @@ fn early(
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
-    nounwind: &[bool],
+    nounwind: &GrowableBitSet<FuncId>,
 ) {
     if inline::is_stub(body) {
         return;
@@ -282,7 +329,7 @@ fn early(
     let mut dirty = cfgopt::tco(module, func, body);
     dirty |= step(module, body, Pass::Fold, observer, noalias);
     let sret = sret_param_of(module, func, body);
-    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, &[]) {
+    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, IndexSlice::from_raw(&[])) {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
@@ -301,7 +348,7 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, &[]) {
+    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, IndexSlice::from_raw(&[])) {
         dirty = true;
         step(module, body, Pass::Gvn, observer, noalias);
         step(module, body, Pass::Fold, observer, noalias);
@@ -319,7 +366,9 @@ fn early(
     }
     if dirty && branchy(body) && (!module.func(func).cold || body.blocks.len() <= 64) {
         cfgopt::mark_cold(module, body);
-        step(module, body, Pass::Cfg, observer, noalias);
+        if step(module, body, Pass::Cfg, observer, noalias) && !armed(Canary::EarlyCfgSkipsFold) {
+            step(module, body, Pass::Fold, observer, noalias);
+        }
     }
     if branchy(body) && cfgopt::sink_to_cold(body) {
         dirty = true;
@@ -331,20 +380,20 @@ fn early(
 }
 
 struct CycleScratch {
-    state: Vec<u8>,
-    stack: Vec<(nanorust_ir::Block, u32)>,
-    succ_start: Vec<u32>,
-    succ_end: Vec<u32>,
-    succs: Vec<nanorust_ir::Block>,
+    state: IndexVec<Block, u8>,
+    stack: Vec<(Block, u32)>,
+    succ_start: IndexVec<Block, u32>,
+    succ_end: IndexVec<Block, u32>,
+    succs: Vec<Block>,
 }
 
 impl CycleScratch {
     const fn new() -> Self {
         Self {
-            state: Vec::new(),
+            state: IndexVec::new(),
             stack: Vec::new(),
-            succ_start: Vec::new(),
-            succ_end: Vec::new(),
+            succ_start: IndexVec::new(),
+            succ_end: IndexVec::new(),
             succs: Vec::new(),
         }
     }
@@ -369,34 +418,33 @@ fn has_cycle(body: &Body) -> bool {
         sc.succ_end.resize(n, 0);
         sc.succs.clear();
         for &b in &body.layout {
-            let bi = b.index();
-            sc.succ_start[bi] = sc.succs.len() as u32;
+            sc.succ_start[b] = sc.succs.len() as u32;
             cfg::for_each_successor_block(body, b, |succ| sc.succs.push(succ));
-            sc.succ_end[bi] = sc.succs.len() as u32;
+            sc.succ_end[b] = sc.succs.len() as u32;
         }
         sc.stack.clear();
         let entry = body.entry();
-        sc.state[entry.index()] = 1;
+        sc.state[entry] = 1;
         sc.stack.push((entry, 0));
         while let Some(&(block, next)) = sc.stack.last() {
-            let s = sc.succ_start[block.index()] as usize;
-            let e = sc.succ_end[block.index()] as usize;
+            let s = sc.succ_start[block] as usize;
+            let e = sc.succ_end[block] as usize;
             let idx = next as usize;
             if s + idx < e {
                 let succ = sc.succs[s + idx];
                 if let Some(top) = sc.stack.last_mut() {
                     top.1 = next + 1;
                 }
-                match sc.state[succ.index()] {
+                match sc.state[succ] {
                     0 => {
-                        sc.state[succ.index()] = 1;
+                        sc.state[succ] = 1;
                         sc.stack.push((succ, 0));
                     }
                     1 => return true,
                     _ => {}
                 }
             } else {
-                sc.state[block.index()] = 2;
+                sc.state[block] = 2;
                 sc.stack.pop();
             }
         }
@@ -412,9 +460,9 @@ fn late(
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
-    nounwind: &[bool],
-    readonly: &[bool],
-    nocapture: &[u64],
+    nounwind: &GrowableBitSet<FuncId>,
+    readonly: &DenseBitSet<FuncId>,
+    nocapture: &IndexSlice<FuncId, u64>,
 ) {
     if inline::is_stub(body) {
         return;
@@ -441,6 +489,9 @@ fn late(
     let mut cyc = has_cycle(body);
     let mut ran_thread_cleanup = false;
     let mut loop_changed = false;
+    if is_cold && cyc {
+        changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
+    }
     if !is_cold {
         if cyc {
             changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
@@ -605,14 +656,15 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run_parallel(module, threads, &|module: &Module,
-                                            func: FuncId,
-                                            body: &mut Body,
-                                            nounwind: &[bool]| {
-        let noalias = noalias_params(module, func);
-        enter(&module.func(func).name);
-        early(module, func, body, &mut Quiet, &noalias, resume, nounwind);
-    });
+    inline::run_parallel(
+        module,
+        threads,
+        &|module: &Module, func: FuncId, body: &mut Body, nounwind: &GrowableBitSet<FuncId>| {
+            let noalias = noalias_params(module, func);
+            enter(&module.func(func).name);
+            simplify(module, func, body, &mut Quiet, &noalias, resume, nounwind);
+        },
+    );
     ipcp::run(module);
     inline::strip_noop_calls(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
@@ -625,26 +677,26 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         (ro, nc)
     });
     after_inline();
-    let mut work: Vec<(u32, u32)> = Vec::new();
-    let mut cells: Vec<std::cell::UnsafeCell<Option<Body>>> = Vec::with_capacity(module.funcs.len());
-    for (index, function) in module.funcs.iter_mut().enumerate() {
+    let mut work: Vec<(FuncId, u32)> = Vec::new();
+    let mut cells: IndexVec<FuncId, std::cell::UnsafeCell<Option<Body>>> = IndexVec::with_capacity(module.funcs.len());
+    for (func, function) in module.funcs.iter_enumerated_mut() {
         let body = function.body.take();
         if let Some(ref b) = body {
             let weight = (b.insts.len() + b.blocks.len()).max(1) as u32;
-            work.push((index as u32, weight));
+            work.push((func, weight));
         }
         cells.push(std::cell::UnsafeCell::new(body));
     }
     work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    struct SyncCells(Vec<std::cell::UnsafeCell<Option<Body>>>);
+    struct SyncCells(IndexVec<FuncId, std::cell::UnsafeCell<Option<Body>>>);
     unsafe impl Sync for SyncCells {}
     let sync_cells = SyncCells(cells);
     {
         let shared: &Module = module;
-        let nounwind_ref: &[bool] = &late_nounwind;
-        let readonly_ref: &[bool] = &late_readonly;
-        let nocapture_ref: &[u64] = &late_nocapture;
-        let work_slice: &[(u32, u32)] = &work;
+        let nounwind_ref: &GrowableBitSet<FuncId> = &late_nounwind;
+        let readonly_ref: &DenseBitSet<FuncId> = &late_readonly;
+        let nocapture_ref: &IndexSlice<FuncId, u64> = &late_nocapture;
+        let work_slice: &[(FuncId, u32)] = &work;
         let heavy_end = work_slice.partition_point(|&(_, w)| w >= 64);
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
         let next_light = std::sync::atomic::AtomicUsize::new(heavy_end);
@@ -658,9 +710,8 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                         if pos >= heavy_end {
                             break;
                         }
-                        let idx = work_slice[pos].0 as usize;
-                        let body = unsafe { (&mut *cells_ref.0[idx].get()).as_mut().expect("defined body") };
-                        let func = FuncId::new(idx);
+                        let func = work_slice[pos].0;
+                        let body = unsafe { (&mut *cells_ref.0[func].get()).as_mut().expect("defined body") };
                         let noalias = noalias_params(shared, func);
                         enter(&shared.func(func).name);
                         late(
@@ -681,10 +732,8 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             break;
                         }
                         let end = (pos + PARALLEL_CHUNK_FUNCTIONS).min(work_slice.len());
-                        for &(idx_u32, _) in &work_slice[pos..end] {
-                            let idx = idx_u32 as usize;
-                            let body = unsafe { (&mut *cells_ref.0[idx].get()).as_mut().expect("defined body") };
-                            let func = FuncId::new(idx);
+                        for &(func, _) in &work_slice[pos..end] {
+                            let body = unsafe { (&mut *cells_ref.0[func].get()).as_mut().expect("defined body") };
                             let noalias = noalias_params(shared, func);
                             enter(&shared.func(func).name);
                             late(
@@ -718,10 +767,13 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
+    inline::run(module, &mut |module: &Module,
+                              func: FuncId,
+                              body: &mut Body,
+                              nounwind: &GrowableBitSet<FuncId>| {
         let noalias = noalias_params(module, func);
         enter(&module.func(func).name);
-        early(module, func, body, observer, &noalias, resume, nounwind);
+        simplify(module, func, body, observer, &noalias, resume, nounwind);
     });
     ipcp::run(module);
     inline::strip_noop_calls(module);
@@ -729,15 +781,15 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     inline::strip_dead_locals(module);
     let late_readonly = alias::compute_readonly(module);
     let late_nocapture = alias::compute_nocapture(module);
-    for index in 0..module.funcs.len() {
-        let Some(mut body) = module.funcs[index].body.take() else {
+    for func in module.funcs.indices() {
+        let Some(mut body) = module.funcs[func].body.take() else {
             continue;
         };
-        let noalias = noalias_params(module, FuncId::new(index));
-        enter(&module.funcs[index].name);
+        let noalias = noalias_params(module, func);
+        enter(&module.funcs[func].name);
         late(
             module,
-            FuncId::new(index),
+            func,
             &mut body,
             observer,
             &noalias,
@@ -746,7 +798,7 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
             &late_readonly,
             &late_nocapture,
         );
-        module.funcs[index].body = Some(body);
+        module.funcs[func].body = Some(body);
     }
     inline::strip_noop_calls(module);
     inline::lower_nounwind_invokes(module);

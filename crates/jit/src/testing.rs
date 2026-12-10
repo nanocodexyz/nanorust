@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use nanorust_backend::{OptLevel, Target};
 use nanorust_fncache::{Key, KeyContext, Keyer, SALT_BYTES, StreamDigest, digest};
+use nanorust_index::DenseBitSet;
 use nanorust_ir::{DataInit, FuncId, Module, SymbolRef, Type};
 use std::hash::Hasher;
 
@@ -544,11 +545,11 @@ impl IrTestSuite {
         let mut tests = Vec::new();
         let mut funcs = Vec::new();
         let mut returns = Vec::new();
-        for (idx, func) in module.funcs.iter().enumerate() {
+        for (idx, func) in module.funcs.iter_enumerated() {
             if func.body.is_none() || !is_test_name(&func.name) || !func.sig.params.is_empty() {
                 continue;
             }
-            let root = SymbolRef::Func(FuncId::new(idx));
+            let root = SymbolRef::Func(idx);
             let mut seen: BTreeSet<SymbolRef> = BTreeSet::new();
             let mut queue = VecDeque::from([root]);
             let mut keys = Vec::new();
@@ -578,7 +579,7 @@ impl IrTestSuite {
                 reach: combine(&func.name, keys, leaves),
                 reached: seen.len(),
             });
-            funcs.push(FuncId::new(idx));
+            funcs.push(idx);
             returns.push(func.sig.returns.first().map(|param| param.ty));
         }
         IrTestSuite { tests, funcs, returns }
@@ -2252,17 +2253,15 @@ impl<'a> ElfTestSuite<'a> {
         if let Some(all) = self.reached_inputs.get() {
             return all[idx].clone();
         }
-        let mut unit_seen = vec![false; self.units.len()];
+        let mut unit_seen = DenseBitSet::new_empty(self.units.len());
         let mut scratch: Vec<&str> = Vec::new();
         for &(u, _) in self.reached_slice(idx) {
             let u = u as usize;
-            if !unit_seen[u] {
-                unit_seen[u] = true;
-                if let Some(label) = self.unit_labels.get(u)
-                    && !label.is_empty()
-                {
-                    scratch.push(label.as_str());
-                }
+            if unit_seen.insert(u)
+                && let Some(label) = self.unit_labels.get(u)
+                && !label.is_empty()
+            {
+                scratch.push(label.as_str());
             }
         }
         scratch.sort_unstable();
@@ -3121,7 +3120,7 @@ pub struct ElfTestSession<'a> {
     module: ElfModule,
     symbol_to_tests: crate::table::OwnedSymTable<(u32, u32)>,
     symbol_test_pool: Vec<usize>,
-    last_passed: Vec<bool>,
+    last_passed: DenseBitSet<usize>,
     unpassed_count: usize,
     affected_gen: Vec<u32>,
     cur_gen: u32,
@@ -3183,7 +3182,7 @@ impl<'a> ElfTestSession<'a> {
             symbol_test_pool.extend_from_slice(list);
             symbol_to_tests.insert(name, (start, list.len() as u32));
         }
-        let last_passed = vec![false; total_tests];
+        let last_passed = DenseBitSet::new_empty(total_tests);
         Ok(ElfTestSession {
             suite,
             module,
@@ -3213,9 +3212,9 @@ impl<'a> ElfTestSession<'a> {
                 continue;
             }
             let outcome = self.suite.run(&self.module, idx);
-            let prev = self.last_passed[idx];
+            let prev = self.last_passed.contains(idx);
             if prev != outcome.passed {
-                self.last_passed[idx] = outcome.passed;
+                self.last_passed.set(idx, outcome.passed);
                 if outcome.passed {
                     self.unpassed_count -= 1;
                 } else {
@@ -3278,7 +3277,7 @@ impl<'a> ElfTestSession<'a> {
                     continue;
                 }
                 matching += 1;
-                if self.affected_gen[idx] == agen || !self.last_passed[idx] {
+                if self.affected_gen[idx] == agen || !self.last_passed.contains(idx) {
                     self.selected_buf.push(idx);
                 }
             }
@@ -3288,9 +3287,9 @@ impl<'a> ElfTestSession<'a> {
         let mut outcomes = Vec::with_capacity(self.selected_buf.len());
         for &idx in &self.selected_buf {
             let outcome = self.suite.run(&self.module, idx);
-            let prev = self.last_passed[idx];
+            let prev = self.last_passed.contains(idx);
             if prev != outcome.passed {
-                self.last_passed[idx] = outcome.passed;
+                self.last_passed.set(idx, outcome.passed);
                 if outcome.passed {
                     self.unpassed_count -= 1;
                 } else {

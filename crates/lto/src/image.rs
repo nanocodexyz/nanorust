@@ -3,6 +3,7 @@ use crate::codec::{Reader, Writer};
 use crate::thin::{ThinSummary, extract_summaries};
 use nanorust_backend::{OptLevel, Precompiled, Target};
 use nanorust_fncache::{Key, KeyContext, Keyer, SALT_BYTES};
+use nanorust_index::{DenseBitSet, GrowableBitSet};
 use nanorust_ir::{Data, FuncId, InlineHint, Linkage, Module, Signature, SymbolRef, Visibility};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -123,11 +124,11 @@ pub struct Image {
     pub sigs: Vec<Signature>,
     pub funcs: Vec<ShellFunc>,
     pub refs: Vec<SymbolRef>,
-    pub ref_addr_taken: Vec<bool>,
+    pub ref_addr_taken: DenseBitSet<usize>,
     pub datas: Vec<Data>,
     pub precompiled: BTreeMap<String, Precompiled>,
-    pub func_kept: Vec<bool>,
-    pub data_kept: Vec<bool>,
+    pub func_kept: DenseBitSet<usize>,
+    pub data_kept: DenseBitSet<usize>,
     pub names: Vec<u32>,
     pub(crate) inline_sigs: Vec<Signature>,
     pub(crate) inline_bodies: Vec<ThinSummary>,
@@ -150,18 +151,13 @@ impl Image {
         let function = &self.funcs[func];
         &self.refs[function.refs_start as usize..function.refs_end as usize]
     }
-
-    pub fn ref_addr_taken_of(&self, func: usize) -> &[bool] {
-        let function = &self.funcs[func];
-        &self.ref_addr_taken[function.refs_start as usize..function.refs_end as usize]
-    }
 }
 
 struct ChunkHashed {
     hashes: Vec<Key>,
     ref_lens: Vec<u32>,
     refs: Vec<SymbolRef>,
-    addr_taken: Vec<bool>,
+    addr_taken: GrowableBitSet<usize>,
 }
 
 pub fn summarize(
@@ -207,18 +203,21 @@ pub fn summarize(
 
     let total_refs: usize = chunks.iter().filter_map(|c| c.as_ref()).map(|c| c.refs.len()).sum();
     let mut refs = Vec::with_capacity(total_refs);
-    let mut ref_addr_taken = Vec::with_capacity(total_refs);
+    let mut ref_addr_taken = DenseBitSet::new_empty(total_refs);
     let mut funcs = Vec::with_capacity(func_count);
-    let mut func_kept = Vec::with_capacity(func_count);
+    let mut func_kept = DenseBitSet::new_empty(func_count);
     let mut sigs: Vec<Signature> = Vec::with_capacity(func_count.min(256));
     let mut sig_intern: HashMap<&Signature, u32, FxBuild> = HashMap::with_capacity_and_hasher(func_count.min(256), FxBuild);
 
     for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
         let Some(chunk) = chunk else { continue };
         let base = chunk_idx * SUMMARIZE_CHUNK_FUNCS;
+        for index in chunk.addr_taken.iter() {
+            ref_addr_taken.insert(refs.len() + index);
+        }
         let mut ref_cursor = 0usize;
         for (offset, (&hash, &len)) in chunk.hashes.iter().zip(&chunk.ref_lens).enumerate() {
-            let function = &upstream.funcs[base + offset];
+            let function = &upstream.funcs.raw[base + offset];
             let sig = if let Some(&id) = sig_intern.get(&function.sig) {
                 id
             } else {
@@ -230,10 +229,9 @@ pub fn summarize(
             let start = refs.len() as u32;
             let count = len as usize;
             refs.extend_from_slice(&chunk.refs[ref_cursor..ref_cursor + count]);
-            ref_addr_taken.extend_from_slice(&chunk.addr_taken[ref_cursor..ref_cursor + count]);
             ref_cursor += count;
             let end = refs.len() as u32;
-            func_kept.push(always_kept(&function.name));
+            func_kept.set(funcs.len(), always_kept(&function.name));
             funcs.push(ShellFunc {
                 name: function.name.clone(),
                 sig,
@@ -254,8 +252,11 @@ pub fn summarize(
         }
     }
 
-    let datas = upstream.datas.clone();
-    let data_kept: Vec<bool> = datas.iter().map(|data| always_kept(&data.name)).collect();
+    let datas = upstream.datas.raw.clone();
+    let mut data_kept = DenseBitSet::new_empty(datas.len());
+    for (index, data) in datas.iter().enumerate() {
+        data_kept.set(index, always_kept(&data.name));
+    }
     let names = build_name_table(&funcs, &datas);
     let (inline_sigs, inline_bodies, inline_body_bytes) = if context.opt == OptLevel::Speed {
         extract_summaries(upstream, threads)
@@ -289,8 +290,8 @@ fn summarize_chunk(upstream: &Module, context: &KeyContext, chunk_idx: usize, ke
     let mut hashes = Vec::with_capacity(len);
     let mut ref_lens = Vec::with_capacity(len);
     let mut refs = Vec::with_capacity(len * 4);
-    let mut addr_taken = Vec::with_capacity(len * 4);
-    for (offset, function) in upstream.funcs[start..end].iter().enumerate() {
+    let mut addr_taken = GrowableBitSet::with_capacity(len * 4);
+    for (offset, function) in upstream.funcs.raw[start..end].iter().enumerate() {
         if function.body.is_none() {
             hashes.push(Key::from_bytes([0; 16]));
             ref_lens.push(0);
@@ -299,8 +300,10 @@ fn summarize_chunk(upstream: &Module, context: &KeyContext, chunk_idx: usize, ke
             let slice = keyer.refs();
             hashes.push(hash);
             ref_lens.push(slice.len() as u32);
+            for index in keyer.addr_taken().iter() {
+                addr_taken.insert(refs.len() + index);
+            }
             refs.extend_from_slice(slice);
-            addr_taken.extend_from_slice(keyer.addr_taken());
         }
     }
     ChunkHashed {
@@ -363,10 +366,9 @@ pub fn encode_image(image: &Image, chunk_items: usize, threads: usize) -> Vec<u8
             writer.uv32(u32::from(func.body_insts));
             writer.key(func.body_hash);
             let refs = image.refs_of(index);
-            let taken = image.ref_addr_taken_of(index);
             writer.uv32(refs.len() as u32);
-            for (target, &addr) in refs.iter().zip(taken) {
-                writer.symbol_with_flag(*target, addr);
+            for (offset, target) in refs.iter().enumerate() {
+                writer.symbol_with_flag(*target, image.ref_addr_taken.contains(func.refs_start as usize + offset));
             }
         }
     });
@@ -433,7 +435,7 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
     let func_chunks = read_chunked(&mut reader, threads, |chunk, count| {
         let mut funcs = Vec::with_capacity(count);
         let mut refs = Vec::with_capacity(count * 4);
-        let mut taken = Vec::with_capacity(count * 4);
+        let mut taken = GrowableBitSet::with_capacity(count * 4);
         for _ in 0..count {
             let name = chunk.string()?;
             let sig = chunk.uv32()?;
@@ -449,8 +451,10 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
             let refs_len = chunk.uv32()?;
             for _ in 0..refs_len {
                 let (sym, addr) = chunk.symbol_with_flag()?;
+                if addr {
+                    taken.insert(refs.len());
+                }
                 refs.push(sym);
-                taken.push(addr);
             }
             funcs.push(ShellFunc {
                 name,
@@ -472,11 +476,16 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
 
     let mut funcs = Vec::with_capacity(func_count);
     let mut refs = Vec::with_capacity(ref_count);
-    let mut ref_addr_taken = Vec::with_capacity(ref_count);
+    let mut ref_addr_taken = DenseBitSet::new_empty(ref_count);
     for (part_funcs, part_refs, part_taken) in func_chunks {
         let mut offset = refs.len() as u32;
         refs.extend(part_refs);
-        ref_addr_taken.extend(part_taken);
+        if refs.len() > ref_count {
+            return Err("LTO image function count mismatch".to_string());
+        }
+        for index in part_taken.iter() {
+            ref_addr_taken.insert(offset as usize + index);
+        }
         for mut func in part_funcs {
             let len = func.refs_end;
             func.refs_start = offset;
@@ -523,7 +532,7 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
 
     let func_kept = reader.bitset_bools()?;
     let data_kept = reader.bitset_bools()?;
-    if func_kept.len() != func_count || data_kept.len() != data_count {
+    if func_kept.domain_size() != func_count || data_kept.domain_size() != data_count {
         return Err("LTO image kept flag count mismatch".to_string());
     }
 

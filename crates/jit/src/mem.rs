@@ -6,55 +6,32 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
 use crate::JitError;
+use nanorust_sys::{
+    MAP_ANONYMOUS, MAP_FIXED, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, close, ftruncate, mmap,
+    mprotect, munmap,
+};
 
 pub const ARENA_BYTES_DEFAULT: usize = 256 * 1024 * 1024;
 pub const PAGE_BYTES_FALLBACK: usize = 4096;
 
 static CACHED_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-const PROT_NONE: i32 = 0x0;
-const PROT_READ: i32 = 0x1;
-const PROT_WRITE: i32 = 0x2;
-const PROT_EXEC: i32 = 0x4;
-const MAP_SHARED: i32 = 0x01;
-const MAP_PRIVATE: i32 = 0x02;
-const MAP_FIXED: i32 = 0x10;
-const MAP_ANONYMOUS: i32 = 0x20;
-const MAP_POPULATE: i32 = 0x08000;
 const RECYCLE_POOL_MAX: usize = 4;
 const RECYCLE_ARENA_MAX_BYTES: usize = 4 * 1024 * 1024;
 const RECYCLE_SLAB_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 static RECYCLED_ARENAS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static RECYCLED_SLABS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
-const SC_PAGESIZE: i32 = 30;
-const SYS_MEMFD_CREATE: i64 = 319;
-const MFD_CLOEXEC: u32 = 1;
 const INITIAL_CODE_SLAB_BYTES: usize = 64 * 1024;
 const CODE_SLAB_BYTES: usize = 256 * 1024;
 const RW_BUMP_CHUNK_BYTES: usize = 64 * 1024;
-
-unsafe extern "C" {
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
-    fn munmap(addr: *mut u8, len: usize) -> i32;
-    fn ftruncate(fd: i32, length: i64) -> i32;
-    fn close(fd: i32) -> i32;
-    fn syscall(num: i64, ...) -> i64;
-    fn sysconf(name: i32) -> isize;
-}
 
 pub fn page_bytes() -> usize {
     let cached = CACHED_PAGE_BYTES.load(Ordering::Relaxed);
     if cached != 0 {
         return cached;
     }
-    let raw = unsafe { sysconf(SC_PAGESIZE) };
-    let val = if raw > 0 && (raw as usize).is_power_of_two() {
-        raw as usize
-    } else {
-        PAGE_BYTES_FALLBACK
-    };
+    let val = nanorust_sys::page_bytes().unwrap_or(PAGE_BYTES_FALLBACK);
     CACHED_PAGE_BYTES.store(val, Ordering::Relaxed);
     val
 }
@@ -137,6 +114,9 @@ unsafe impl Send for Arena {}
 
 impl Arena {
     pub fn reserve(capacity_bytes: usize) -> Result<Arena, JitError> {
+        if !cfg!(target_arch = "x86_64") {
+            return Err(JitError::UnsupportedHost);
+        }
         let page = page_bytes();
         let capacity = capacity_bytes.max(page).next_multiple_of(page);
         let base = unsafe { mmap(null_mut(), capacity, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
@@ -203,6 +183,9 @@ impl Arena {
     }
 
     pub fn from_dual_slab(bytes: usize) -> Result<(Arena, *mut u8, usize), JitError> {
+        if !cfg!(target_arch = "x86_64") {
+            return Err(JitError::UnsupportedHost);
+        }
         let page = page_bytes();
         let slab_len = bytes.max(CODE_SLAB_BYTES).next_multiple_of(page);
         if slab_len <= RECYCLE_SLAB_MAX_BYTES
@@ -231,10 +214,9 @@ impl Arena {
             };
             return Ok((arena, rw_addr as *mut u8, rx_addr));
         }
-        let fd = unsafe { syscall(SYS_MEMFD_CREATE, c"nanorust-elf".as_ptr(), MFD_CLOEXEC) as i32 };
-        if fd < 0 {
+        let Some(fd) = nanorust_sys::memfd(c"nanorust-elf") else {
             return Err(JitError::MmapFailed { bytes: slab_len });
-        }
+        };
         if unsafe { ftruncate(fd, slab_len as i64) } != 0 {
             unsafe { close(fd) };
             return Err(JitError::MmapFailed { bytes: slab_len });
@@ -367,12 +349,10 @@ impl Arena {
                 available: self.capacity_bytes.saturating_sub(start),
             });
         }
-        let fd = unsafe { syscall(SYS_MEMFD_CREATE, c"jit-code".as_ptr(), MFD_CLOEXEC) };
-        if fd < 0 {
+        let Some(fd) = nanorust_sys::memfd(c"jit-code") else {
             self.dual_disabled = true;
             return Ok(false);
-        }
-        let fd = fd as i32;
+        };
         if unsafe { ftruncate(fd, slab_len as i64) } != 0 {
             unsafe { close(fd) };
             self.dual_disabled = true;

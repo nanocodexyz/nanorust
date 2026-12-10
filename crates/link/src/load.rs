@@ -5,6 +5,7 @@ use crate::image::{
 };
 use crate::input::Object;
 use crate::{FastMap, FastSet, LinkError};
+use nanorust_index::DenseBitSet;
 use std::collections::BTreeMap;
 
 const STUB_BYTES: u64 = 16;
@@ -106,14 +107,14 @@ impl<'a> Loader<'a> {
         }
     }
 
-    fn define(&mut self, discarded: &[Vec<bool>]) -> Result<(), LinkError> {
+    fn define(&mut self, discarded: &[DenseBitSet<usize>]) -> Result<(), LinkError> {
         for (object_index, object) in self.objects.iter().enumerate() {
             for index in object.first_global..object.symbol_count() {
                 let sym = object.symbol(index);
                 if sym.binding() == elf::STB_LOCAL || sym.shndx == elf::SHN_UNDEF || sym.shndx == elf::SHN_COMMON {
                     continue;
                 }
-                if sym.regular() && discarded[object_index][sym.shndx as usize] {
+                if sym.regular() && discarded[object_index].contains(sym.shndx as usize) {
                     continue;
                 }
                 let name = object.symbol_name(&sym);
@@ -135,9 +136,13 @@ impl<'a> Loader<'a> {
         Ok(())
     }
 
-    fn discard_groups(&self) -> Vec<Vec<bool>> {
+    fn discard_groups(&self) -> Vec<DenseBitSet<usize>> {
         let mut winners: FastSet<&'a [u8]> = FastSet::default();
-        let mut discarded: Vec<Vec<bool>> = self.objects.iter().map(|object| vec![false; object.sections.len()]).collect();
+        let mut discarded: Vec<DenseBitSet<usize>> = self
+            .objects
+            .iter()
+            .map(|object| DenseBitSet::new_empty(object.sections.len()))
+            .collect();
         for (object_index, object) in self.objects.iter().enumerate() {
             for section in 0..object.sections.len() as u32 {
                 let header = object.sections[section as usize];
@@ -153,8 +158,9 @@ impl<'a> Loader<'a> {
                     continue;
                 }
                 for at in (4..data.len() - data.len() % 4).step_by(4) {
-                    if let Some(member) = discarded[object_index].get_mut(elf::u32_at(data, at) as usize) {
-                        *member = true;
+                    let member = elf::u32_at(data, at) as usize;
+                    if member < discarded[object_index].domain_size() {
+                        discarded[object_index].insert(member);
                     }
                 }
             }
@@ -165,7 +171,7 @@ impl<'a> Loader<'a> {
     fn scan(
         &mut self,
         resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
-        discarded: &[Vec<bool>],
+        discarded: &[DenseBitSet<usize>],
     ) -> Result<(Vec<Place>, Vec<u64>), LinkError> {
         let mut slot_targets = Vec::new();
         let mut stub_targets = Vec::new();
@@ -174,7 +180,7 @@ impl<'a> Loader<'a> {
         for object_index in 0..self.objects.len() {
             for section in 0..self.objects[object_index].sections.len() as u32 {
                 let header = self.objects[object_index].sections[section as usize];
-                if header.flags & elf::SHF_ALLOC == 0 || discarded[object_index][section as usize] {
+                if header.flags & elf::SHF_ALLOC == 0 || discarded[object_index].contains(section as usize) {
                     continue;
                 }
                 let file = &self.objects[object_index];
@@ -370,7 +376,7 @@ fn load_objects_inner<'a>(
         for (object_index, object) in loader.objects.iter().enumerate() {
             for (section, header) in object.sections.iter().enumerate() {
                 if header.flags & elf::SHF_ALLOC == 0
-                    || discarded[object_index][section]
+                    || discarded[object_index].contains(section)
                     || class_of(header.flags) != class
                     || header.flags & elf::SHF_TLS != 0
                 {

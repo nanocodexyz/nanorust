@@ -1,6 +1,7 @@
 mod dedup;
 
-use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
+use nanorust_index::{DenseBitSet, Idx, IndexSlice, IndexVec};
+use nanorust_ir::{DataId, DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
 use std::any::Any;
@@ -722,15 +723,15 @@ pub fn compile_module_precompiled(
     Ok(bytes)
 }
 
-fn compile_all_local(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
-    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
+fn compile_all_local(module: &Module, target: Target, opt: OptLevel) -> Result<IndexVec<FuncId, Option<CompiledFunction>>, BackendError> {
+    let mut compiled: IndexVec<FuncId, Option<CompiledFunction>> = IndexVec::with_capacity(module.funcs.len());
     with_local_generator(target, |generator| {
-        for (index, function) in module.funcs.iter().enumerate() {
+        for (func, function) in module.funcs.iter_enumerated() {
             if function.body.is_none() {
                 compiled.push(None);
                 continue;
             }
-            let code = generator.compile_function(module, FuncId::new(index), opt)?;
+            let code = generator.compile_function(module, func, opt)?;
             check_code(&function.name, &code)?;
             compiled.push(Some(code));
         }
@@ -948,23 +949,23 @@ pub fn generate_functions_threads(
     target: Target,
     opt: OptLevel,
     threads: usize,
-) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
+) -> Result<IndexVec<FuncId, Option<CompiledFunction>>, BackendError> {
     assert!(threads >= 1);
     let count = module.funcs.len();
     if threads == 1 || count <= 1 {
         return compile_all_local(module, target, opt);
     }
-    let mut defined: Vec<(u32, u32)> = Vec::with_capacity(count);
+    let mut defined: Vec<(FuncId, u32)> = Vec::with_capacity(count);
     let mut total_weight = 0u64;
-    for (index, function) in module.funcs.iter().enumerate() {
+    for (func, function) in module.funcs.iter_enumerated() {
         if let Some(body) = &function.body {
             let weight = (body.insts.len() + body.blocks.len()).max(1) as u32;
             total_weight += u64::from(weight);
-            defined.push((index as u32, weight));
+            defined.push((func, weight));
         }
     }
     if defined.is_empty() {
-        return Ok(vec![None; count]);
+        return Ok(IndexVec::from_elem_n(None, count));
     }
     let planted_order = threads > 1 && defined.len() >= 2 && nanorust_sim_core::armed(nanorust_sim_core::Canary::BackendParallelOrder);
     let planted_skip = threads > 1 && defined.len() >= 2 && nanorust_sim_core::armed(nanorust_sim_core::Canary::BackendShardStealSkip);
@@ -1003,13 +1004,13 @@ pub fn generate_functions_threads(
     let run_worker = |worker_id: usize, keep_local: bool| {
         with_worker_generator(target, worker_id, keep_local, |generator| {
             let compile_range = |generator: &mut Generator, start: usize, stop: usize| {
-                for &(index_u32, _) in &defined_slice[start..stop] {
-                    let index = index_u32 as usize;
+                for &(func, _) in &defined_slice[start..stop] {
+                    let index = func.index();
                     if index > first_err_idx.load(Ordering::Relaxed) {
                         continue;
                     }
-                    match generator.compile_function(module, FuncId::new(index), opt).and_then(|code| {
-                        check_code(&module.funcs[index].name, &code)?;
+                    match generator.compile_function(module, func, opt).and_then(|code| {
+                        check_code(&module.funcs[func].name, &code)?;
                         Ok(code)
                     }) {
                         Ok(code) => slots.write(index, code),
@@ -1082,14 +1083,14 @@ pub fn generate_functions_threads(
     if let Some((_, error)) = first_error.into_inner().expect("backend error lock") {
         return Err(error);
     }
-    let mut compiled = slots.into_vec();
+    let mut compiled = IndexVec::from_raw(slots.into_vec());
     if planted_order {
-        let a = defined[0].0 as usize;
-        let b = defined[1].0 as usize;
+        let a = defined[0].0;
+        let b = defined[1].0;
         compiled.swap(a, b);
     }
     if planted_skip {
-        let victim = defined[defined.len() - 1].0 as usize;
+        let victim = defined[defined.len() - 1].0;
         if let Some(code) = compiled[victim].as_mut()
             && !code.code.is_empty()
         {
@@ -1144,27 +1145,31 @@ fn compile_module_inner(
     } else {
         module
     };
-    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
-    for (index, function) in module.funcs.iter().enumerate() {
+    let mut compiled: IndexVec<FuncId, Option<CompiledFunction>> = IndexVec::with_capacity(module.funcs.len());
+    for (func, function) in module.funcs.iter_enumerated() {
         if function.body.is_none() {
             compiled.push(None);
             continue;
         }
-        let code = generator.compile_function(module, FuncId::new(index), opt)?;
+        let code = generator.compile_function(module, func, opt)?;
         check_code(&function.name, &code)?;
         compiled.push(Some(code));
     }
     write_object_owned_with(module, target, compiled, precompiled)
 }
 
-pub fn write_object(module: &Module, target: Target, compiled: &[Option<CompiledFunction>]) -> Result<Vec<u8>, BackendError> {
+pub fn write_object(
+    module: &Module,
+    target: Target,
+    compiled: &IndexSlice<FuncId, Option<CompiledFunction>>,
+) -> Result<Vec<u8>, BackendError> {
     write_object_with(module, target, compiled, &BTreeMap::new())
 }
 
 pub fn write_object_with(
     module: &Module,
     target: Target,
-    compiled: &[Option<CompiledFunction>],
+    compiled: &IndexSlice<FuncId, Option<CompiledFunction>>,
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
     write_object_sections(module, target, compiled, precompiled, false)
@@ -1173,18 +1178,16 @@ pub fn write_object_with(
 fn resolve(
     object: &mut Object,
     module: &Module,
-    func_symbols: &mut [Option<SymbolId>],
-    data_symbols: &mut [Option<SymbolId>],
+    func_symbols: &mut IndexSlice<FuncId, Option<SymbolId>>,
+    data_symbols: &mut IndexSlice<DataId, Option<SymbolId>>,
     target: SymbolRef,
 ) -> SymbolId {
     match target {
-        SymbolRef::Func(func) => {
-            *func_symbols[func.index()].get_or_insert_with(|| object.import(&module.funcs[func.index()].name, SymbolKind::Func))
-        }
+        SymbolRef::Func(func) => *func_symbols[func].get_or_insert_with(|| object.import(&module.funcs[func].name, SymbolKind::Func)),
         SymbolRef::Data(data) => {
-            let declared = &module.datas[data.index()];
+            let declared = &module.datas[data];
             let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
-            *data_symbols[data.index()].get_or_insert_with(|| object.import(&declared.name, kind))
+            *data_symbols[data].get_or_insert_with(|| object.import(&declared.name, kind))
         }
     }
 }
@@ -1325,13 +1328,13 @@ impl<'a> ExternTable<'a> {
 }
 
 enum CompiledSlice<'a> {
-    Owned(Vec<Option<CompiledFunction>>),
-    Borrowed(&'a [Option<CompiledFunction>]),
+    Owned(IndexVec<FuncId, Option<CompiledFunction>>),
+    Borrowed(&'a IndexSlice<FuncId, Option<CompiledFunction>>),
 }
 
 impl CompiledSlice<'_> {
     #[inline]
-    fn slice(&self) -> &[Option<CompiledFunction>] {
+    fn slice(&self) -> &IndexSlice<FuncId, Option<CompiledFunction>> {
         match self {
             CompiledSlice::Owned(vec) => vec.as_slice(),
             CompiledSlice::Borrowed(slice) => slice,
@@ -1344,7 +1347,7 @@ impl CompiledSlice<'_> {
     }
 
     #[inline]
-    fn take_code(&mut self, index: usize) -> Vec<u8> {
+    fn take_code(&mut self, index: FuncId) -> Vec<u8> {
         match self {
             CompiledSlice::Owned(vec) => std::mem::take(&mut vec[index].as_mut().expect("compiled function").code),
             CompiledSlice::Borrowed(slice) => slice[index].as_ref().expect("compiled function").code.clone(),
@@ -1352,7 +1355,7 @@ impl CompiledSlice<'_> {
     }
 
     #[inline]
-    fn take_cfi(&mut self, index: usize) -> Vec<(u32, Cfi)> {
+    fn take_cfi(&mut self, index: FuncId) -> Vec<(u32, Cfi)> {
         match self {
             CompiledSlice::Owned(vec) => std::mem::take(&mut vec[index].as_mut().expect("compiled function").cfi),
             CompiledSlice::Borrowed(slice) => slice[index].as_ref().expect("compiled function").cfi.clone(),
@@ -1363,7 +1366,7 @@ impl CompiledSlice<'_> {
 pub fn write_object_sections(
     module: &Module,
     target: Target,
-    compiled: &[Option<CompiledFunction>],
+    compiled: &IndexSlice<FuncId, Option<CompiledFunction>>,
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
 ) -> Result<Vec<u8>, BackendError> {
@@ -1373,7 +1376,7 @@ pub fn write_object_sections(
 pub fn write_object_owned_with(
     module: &Module,
     target: Target,
-    compiled: Vec<Option<CompiledFunction>>,
+    compiled: IndexVec<FuncId, Option<CompiledFunction>>,
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
     write_object_owned_extra(module, target, compiled, precompiled, false, &[])
@@ -1382,7 +1385,7 @@ pub fn write_object_owned_with(
 pub fn write_object_owned_sections(
     module: &Module,
     target: Target,
-    compiled: Vec<Option<CompiledFunction>>,
+    compiled: IndexVec<FuncId, Option<CompiledFunction>>,
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
 ) -> Result<Vec<u8>, BackendError> {
@@ -1392,7 +1395,7 @@ pub fn write_object_owned_sections(
 pub fn write_object_owned_extra(
     module: &Module,
     target: Target,
-    compiled: Vec<Option<CompiledFunction>>,
+    compiled: IndexVec<FuncId, Option<CompiledFunction>>,
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
     extra: &[(&str, &[u8])],
@@ -1403,7 +1406,7 @@ pub fn write_object_owned_extra(
 pub fn write_object_extra(
     module: &Module,
     target: Target,
-    compiled: &[Option<CompiledFunction>],
+    compiled: &IndexSlice<FuncId, Option<CompiledFunction>>,
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
     extra: &[(&str, &[u8])],
@@ -1491,9 +1494,9 @@ fn is_self_branch_reloc(kind: RelocKind) -> bool {
 }
 
 #[inline(always)]
-fn resolve_alias(aliases: &[u32], mut idx: usize) -> usize {
-    while aliases[idx] as usize != idx {
-        idx = aliases[idx] as usize;
+fn resolve_alias<I: Idx>(aliases: &IndexSlice<I, I>, mut idx: I) -> I {
+    while aliases[idx] != idx {
+        idx = aliases[idx];
     }
     idx
 }
@@ -1563,30 +1566,30 @@ impl FlatIcfTable {
 }
 
 struct IcfScratch {
-    data_alias: Vec<u32>,
-    func_alias: Vec<u32>,
-    func_stub: Vec<u32>,
-    func_addr_taken: Vec<bool>,
-    data_extern_ref: Vec<bool>,
-    local_aliases: Vec<Option<SymbolId>>,
+    data_alias: IndexVec<DataId, DataId>,
+    func_alias: IndexVec<FuncId, FuncId>,
+    func_stub: IndexVec<FuncId, u32>,
+    func_addr_taken: DenseBitSet<FuncId>,
+    data_extern_ref: DenseBitSet<DataId>,
+    local_aliases: IndexVec<FuncId, Option<SymbolId>>,
     table: FlatIcfTable,
 }
 
 impl IcfScratch {
     const fn new() -> Self {
         Self {
-            data_alias: Vec::new(),
-            func_alias: Vec::new(),
-            func_stub: Vec::new(),
-            func_addr_taken: Vec::new(),
-            data_extern_ref: Vec::new(),
-            local_aliases: Vec::new(),
+            data_alias: IndexVec::new(),
+            func_alias: IndexVec::new(),
+            func_stub: IndexVec::new(),
+            func_addr_taken: DenseBitSet::new(),
+            data_extern_ref: DenseBitSet::new(),
+            local_aliases: IndexVec::new(),
             table: FlatIcfTable::new(),
         }
     }
 }
 
-fn icf_hash_data(module: &Module, index: usize, func_alias: &[u32], data_alias: &[u32]) -> u64 {
+fn icf_hash_data(module: &Module, index: DataId, func_alias: &IndexSlice<FuncId, FuncId>, data_alias: &IndexSlice<DataId, DataId>) -> u64 {
     let data = &module.datas[index];
     let mut h = icf_mix(0x9e37_79b9_7f4a_7c15, u64::from(data.align));
     if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
@@ -1597,10 +1600,10 @@ fn icf_hash_data(module: &Module, index: usize, func_alias: &[u32], data_alias: 
             h = icf_mix(h, reloc.addend as u64);
             match reloc.target {
                 SymbolRef::Func(f) => {
-                    h = icf_mix(h, (resolve_alias(func_alias, f.index()) as u64) << 1);
+                    h = icf_mix(h, (resolve_alias(func_alias, f).index() as u64) << 1);
                 }
                 SymbolRef::Data(d) => {
-                    h = icf_mix(h, ((resolve_alias(data_alias, d.index()) as u64) << 1) | 1);
+                    h = icf_mix(h, ((resolve_alias(data_alias, d).index() as u64) << 1) | 1);
                 }
             }
         }
@@ -1608,7 +1611,13 @@ fn icf_hash_data(module: &Module, index: usize, func_alias: &[u32], data_alias: 
     h
 }
 
-fn icf_datas_equal(module: &Module, a_idx: usize, b_idx: usize, func_alias: &[u32], data_alias: &[u32]) -> bool {
+fn icf_datas_equal(
+    module: &Module,
+    a_idx: DataId,
+    b_idx: DataId,
+    func_alias: &IndexSlice<FuncId, FuncId>,
+    data_alias: &IndexSlice<DataId, DataId>,
+) -> bool {
     let a = &module.datas[a_idx];
     let b = &module.datas[b_idx];
     if a.align != b.align {
@@ -1625,8 +1634,8 @@ fn icf_datas_equal(module: &Module, a_idx: usize, b_idx: usize, func_alias: &[u3
             return false;
         }
         let same = match (x.target, y.target) {
-            (SymbolRef::Func(fx), SymbolRef::Func(fy)) => resolve_alias(func_alias, fx.index()) == resolve_alias(func_alias, fy.index()),
-            (SymbolRef::Data(dx), SymbolRef::Data(dy)) => resolve_alias(data_alias, dx.index()) == resolve_alias(data_alias, dy.index()),
+            (SymbolRef::Func(fx), SymbolRef::Func(fy)) => resolve_alias(func_alias, fx) == resolve_alias(func_alias, fy),
+            (SymbolRef::Data(dx), SymbolRef::Data(dy)) => resolve_alias(data_alias, dx) == resolve_alias(data_alias, dy),
             _ => false,
         };
         if !same {
@@ -1636,7 +1645,13 @@ fn icf_datas_equal(module: &Module, a_idx: usize, b_idx: usize, func_alias: &[u3
     true
 }
 
-fn icf_hash_func(module: &Module, compiled: &[Option<CompiledFunction>], index: usize, func_alias: &[u32], data_alias: &[u32]) -> u64 {
+fn icf_hash_func(
+    module: &Module,
+    compiled: &IndexSlice<FuncId, Option<CompiledFunction>>,
+    index: FuncId,
+    func_alias: &IndexSlice<FuncId, FuncId>,
+    data_alias: &IndexSlice<DataId, DataId>,
+) -> u64 {
     let code = compiled[index].as_ref().expect("compiled function");
     let mut h = icf_mix(0x517c_c1b7_2722_0a95, code.align);
     h = icf_mix(h, u64::from(module.funcs[index].cold));
@@ -1648,14 +1663,14 @@ fn icf_hash_func(module: &Module, compiled: &[Option<CompiledFunction>], index: 
         h = icf_mix(h, reloc.addend as u64);
         match &reloc.target {
             CodeTarget::Symbol(SymbolRef::Func(f)) => {
-                if f.index() == index && is_self_branch_reloc(reloc.kind) {
+                if *f == index && is_self_branch_reloc(reloc.kind) {
                     h = icf_mix(h, u64::MAX - 3);
                 } else {
-                    h = icf_mix(h, (resolve_alias(func_alias, f.index()) as u64) << 2);
+                    h = icf_mix(h, (resolve_alias(func_alias, *f).index() as u64) << 2);
                 }
             }
             CodeTarget::Symbol(SymbolRef::Data(d)) => {
-                h = icf_mix(h, ((resolve_alias(data_alias, d.index()) as u64) << 2) | 1);
+                h = icf_mix(h, ((resolve_alias(data_alias, *d).index() as u64) << 2) | 1);
             }
             CodeTarget::Extern(name) => {
                 h = icf_hash_bytes(icf_mix(h, 2), name.as_bytes());
@@ -1667,10 +1682,10 @@ fn icf_hash_func(module: &Module, compiled: &[Option<CompiledFunction>], index: 
     if let Some(personality) = &code.personality {
         match personality {
             CodeTarget::Symbol(SymbolRef::Func(f)) => {
-                h = icf_mix(h, ((resolve_alias(func_alias, f.index()) as u64) << 2) | 3);
+                h = icf_mix(h, ((resolve_alias(func_alias, *f).index() as u64) << 2) | 3);
             }
             CodeTarget::Symbol(SymbolRef::Data(d)) => {
-                h = icf_mix(h, ((resolve_alias(data_alias, d.index()) as u64) << 2) | 1);
+                h = icf_mix(h, ((resolve_alias(data_alias, *d).index() as u64) << 2) | 1);
             }
             CodeTarget::Extern(name) => {
                 h = icf_hash_bytes(icf_mix(h, 5), name.as_bytes());
@@ -1682,11 +1697,11 @@ fn icf_hash_func(module: &Module, compiled: &[Option<CompiledFunction>], index: 
 
 fn icf_funcs_equal(
     module: &Module,
-    compiled: &[Option<CompiledFunction>],
-    a_idx: usize,
-    b_idx: usize,
-    func_alias: &[u32],
-    data_alias: &[u32],
+    compiled: &IndexSlice<FuncId, Option<CompiledFunction>>,
+    a_idx: FuncId,
+    b_idx: FuncId,
+    func_alias: &IndexSlice<FuncId, FuncId>,
+    data_alias: &IndexSlice<DataId, DataId>,
 ) -> bool {
     if module.funcs[a_idx].cold != module.funcs[b_idx].cold {
         return false;
@@ -1700,10 +1715,10 @@ fn icf_funcs_equal(
         (None, None) => true,
         (Some(CodeTarget::Extern(x)), Some(CodeTarget::Extern(y))) => x == y,
         (Some(CodeTarget::Symbol(SymbolRef::Func(fx))), Some(CodeTarget::Symbol(SymbolRef::Func(fy)))) => {
-            resolve_alias(func_alias, fx.index()) == resolve_alias(func_alias, fy.index())
+            resolve_alias(func_alias, *fx) == resolve_alias(func_alias, *fy)
         }
         (Some(CodeTarget::Symbol(SymbolRef::Data(dx))), Some(CodeTarget::Symbol(SymbolRef::Data(dy)))) => {
-            resolve_alias(data_alias, dx.index()) == resolve_alias(data_alias, dy.index())
+            resolve_alias(data_alias, *dx) == resolve_alias(data_alias, *dy)
         }
         _ => false,
     };
@@ -1717,15 +1732,15 @@ fn icf_funcs_equal(
         let same = match (&x.target, &y.target) {
             (CodeTarget::Extern(nx), CodeTarget::Extern(ny)) => nx == ny,
             (CodeTarget::Symbol(SymbolRef::Data(dx)), CodeTarget::Symbol(SymbolRef::Data(dy))) => {
-                resolve_alias(data_alias, dx.index()) == resolve_alias(data_alias, dy.index())
+                resolve_alias(data_alias, *dx) == resolve_alias(data_alias, *dy)
             }
             (CodeTarget::Symbol(SymbolRef::Func(fx)), CodeTarget::Symbol(SymbolRef::Func(fy))) => {
-                let x_self = fx.index() == a_idx && is_self_branch_reloc(x.kind);
-                let y_self = fy.index() == b_idx && is_self_branch_reloc(y.kind);
+                let x_self = *fx == a_idx && is_self_branch_reloc(x.kind);
+                let y_self = *fy == b_idx && is_self_branch_reloc(y.kind);
                 if x_self || y_self {
                     x_self && y_self
                 } else {
-                    resolve_alias(func_alias, fx.index()) == resolve_alias(func_alias, fy.index())
+                    resolve_alias(func_alias, *fx) == resolve_alias(func_alias, *fy)
                 }
             }
             _ => false,
@@ -1741,31 +1756,23 @@ fn run_object_icf(
     icf: &mut IcfScratch,
     module: &Module,
     target: Target,
-    compiled: &[Option<CompiledFunction>],
+    compiled: &IndexSlice<FuncId, Option<CompiledFunction>>,
     precompiled: &BTreeMap<String, Precompiled>,
 ) {
     let n_funcs = module.funcs.len();
     let n_datas = module.datas.len();
     icf.func_alias.clear();
-    icf.func_alias.reserve(n_funcs);
-    for i in 0..n_funcs {
-        icf.func_alias.push(i as u32);
-    }
+    icf.func_alias.extend(module.funcs.indices());
     icf.data_alias.clear();
-    icf.data_alias.reserve(n_datas);
-    for i in 0..n_datas {
-        icf.data_alias.push(i as u32);
-    }
+    icf.data_alias.extend(module.datas.indices());
     icf.func_stub.clear();
     icf.func_stub.resize(n_funcs, ICF_EMPTY);
     if n_funcs < 2 && n_datas < 2 {
         return;
     }
 
-    icf.func_addr_taken.clear();
-    icf.func_addr_taken.resize(n_funcs, false);
-    icf.data_extern_ref.clear();
-    icf.data_extern_ref.resize(n_datas, false);
+    icf.func_addr_taken.clear_to(n_funcs);
+    icf.data_extern_ref.clear_to(n_datas);
 
     let mut externs = ExternTable::new();
     for code in compiled.iter().flatten() {
@@ -1773,7 +1780,7 @@ fn run_object_icf(
             match &reloc.target {
                 CodeTarget::Symbol(SymbolRef::Func(f)) => {
                     if !is_direct_branch_reloc(reloc.kind) {
-                        icf.func_addr_taken[f.index()] = true;
+                        icf.func_addr_taken.insert(*f);
                     }
                 }
                 CodeTarget::Extern(name) => externs.insert(name.as_str()),
@@ -1782,7 +1789,9 @@ fn run_object_icf(
         }
         if let Some(personality) = &code.personality {
             match personality {
-                CodeTarget::Symbol(SymbolRef::Func(f)) => icf.func_addr_taken[f.index()] = true,
+                CodeTarget::Symbol(SymbolRef::Func(f)) => {
+                    icf.func_addr_taken.insert(*f);
+                }
                 CodeTarget::Extern(name) => externs.insert(name.as_str()),
                 _ => {}
             }
@@ -1799,33 +1808,33 @@ fn run_object_icf(
             Some(DataInit::Bytes { relocs, .. }) => {
                 for reloc in relocs {
                     if let SymbolRef::Func(f) = reloc.target {
-                        icf.func_addr_taken[f.index()] = true;
+                        icf.func_addr_taken.insert(f);
                     }
                 }
             }
             Some(DataInit::Alias(target)) => {
                 let resolved = module.resolve_data_alias(*target);
                 if resolved.index() < n_datas {
-                    icf.data_extern_ref[resolved.index()] = true;
+                    icf.data_extern_ref.insert(resolved);
                 }
             }
             _ => {}
         }
     }
     if !externs.names.is_empty() {
-        for (i, func) in module.funcs.iter().enumerate() {
+        for (i, func) in module.funcs.iter_enumerated() {
             if externs.get(&func.name).is_some() {
-                icf.func_addr_taken[i] = true;
+                icf.func_addr_taken.insert(i);
             }
         }
-        for (i, data) in module.datas.iter().enumerate() {
+        for (i, data) in module.datas.iter_enumerated() {
             if externs.get(&data.name).is_some() {
-                icf.data_extern_ref[i] = true;
+                icf.data_extern_ref.insert(i);
             }
         }
     }
 
-    let can_elim_data = |d: usize, ext_ref: bool| -> bool {
+    let can_elim_data = |d: DataId, ext_ref: bool| -> bool {
         let data = &module.datas[d];
         !ext_ref
             && data.linkage == Linkage::Local
@@ -1841,8 +1850,8 @@ fn run_object_icf(
 
         if n_datas >= 2 {
             icf.table.reset(n_datas);
-            for d in 0..n_datas {
-                if icf.data_alias[d] as usize != d {
+            for d in module.datas.indices() {
+                if icf.data_alias[d] != d {
                     continue;
                 }
                 let data = &module.datas[d];
@@ -1852,37 +1861,36 @@ fn run_object_icf(
                 if !matches!(data.init, Some(DataInit::Bytes { .. })) {
                     continue;
                 }
-                let elim = can_elim_data(d, icf.data_extern_ref[d]);
+                let elim = can_elim_data(d, icf.data_extern_ref.contains(d));
                 let hash = icf_hash_data(module, d, &icf.func_alias, &icf.data_alias);
                 let mut matched = ICF_EMPTY;
                 let mut cur = icf.table.bucket_head(hash);
                 while cur != ICF_EMPTY {
-                    if icf.table.hashes[cur as usize] == hash && icf_datas_equal(module, cur as usize, d, &icf.func_alias, &icf.data_alias)
-                    {
+                    if icf.table.hashes[cur as usize] == hash && icf_datas_equal(module, DataId(cur), d, &icf.func_alias, &icf.data_alias) {
                         matched = cur;
                         break;
                     }
                     cur = icf.table.next[cur as usize];
                 }
                 if matched != ICF_EMPTY {
-                    let rep = matched as usize;
+                    let rep = DataId(matched);
                     if elim && module.datas[rep].linkage != Linkage::Weak {
-                        icf.data_alias[d] = rep as u32;
+                        icf.data_alias[d] = rep;
                         merged += 1;
                         continue;
                     }
-                    if can_elim_data(rep, icf.data_extern_ref[rep]) && data.linkage != Linkage::Weak {
-                        icf.data_alias[rep] = d as u32;
+                    if can_elim_data(rep, icf.data_extern_ref.contains(rep)) && data.linkage != Linkage::Weak {
+                        icf.data_alias[rep] = d;
                         merged += 1;
                     }
                 }
                 if data.linkage != Linkage::Weak {
-                    icf.table.insert(d as u32, hash);
+                    icf.table.insert(d.0, hash);
                 }
             }
             if merged > 0 {
-                for d in 0..n_datas {
-                    icf.data_alias[d] = resolve_alias(&icf.data_alias, d) as u32;
+                for d in module.datas.indices() {
+                    icf.data_alias[d] = resolve_alias(&icf.data_alias, d);
                 }
             }
         }
@@ -1890,8 +1898,8 @@ fn run_object_icf(
         if n_funcs >= 2 {
             let mut func_merged = 0usize;
             icf.table.reset(n_funcs);
-            for f in 0..n_funcs {
-                if icf.func_alias[f] as usize != f {
+            for f in module.funcs.indices() {
+                if icf.func_alias[f] != f {
                     continue;
                 }
                 let Some(code) = compiled[f].as_ref() else {
@@ -1901,41 +1909,41 @@ fn run_object_icf(
                     continue;
                 }
                 let func = &module.funcs[f];
-                let elim = func.linkage == Linkage::Local && !icf.func_addr_taken[f];
+                let elim = func.linkage == Linkage::Local && !icf.func_addr_taken.contains(f);
                 let hash = icf_hash_func(module, compiled, f, &icf.func_alias, &icf.data_alias);
                 let mut matched = ICF_EMPTY;
                 let mut cur = icf.table.bucket_head(hash);
                 while cur != ICF_EMPTY {
-                    let r = cur as usize;
-                    if icf.func_alias[r] as usize == r
-                        && icf.table.hashes[r] == hash
+                    let r = FuncId(cur);
+                    if icf.func_alias[r] == r
+                        && icf.table.hashes[cur as usize] == hash
                         && icf_funcs_equal(module, compiled, r, f, &icf.func_alias, &icf.data_alias)
                     {
                         matched = cur;
                         break;
                     }
-                    cur = icf.table.next[r];
+                    cur = icf.table.next[cur as usize];
                 }
                 if matched != ICF_EMPTY {
-                    let rep = matched as usize;
+                    let rep = FuncId(matched);
                     if elim && module.funcs[rep].linkage != Linkage::Weak {
-                        icf.func_alias[f] = rep as u32;
+                        icf.func_alias[f] = rep;
                         func_merged += 1;
                         continue;
                     }
-                    if module.funcs[rep].linkage == Linkage::Local && !icf.func_addr_taken[rep] && func.linkage != Linkage::Weak {
-                        icf.func_alias[rep] = f as u32;
+                    if module.funcs[rep].linkage == Linkage::Local && !icf.func_addr_taken.contains(rep) && func.linkage != Linkage::Weak {
+                        icf.func_alias[rep] = f;
                         func_merged += 1;
                     }
                 }
                 if func.linkage != Linkage::Weak {
-                    icf.table.insert(f as u32, hash);
+                    icf.table.insert(f.0, hash);
                 }
             }
             if func_merged > 0 {
                 merged += func_merged;
-                for f in 0..n_funcs {
-                    icf.func_alias[f] = resolve_alias(&icf.func_alias, f) as u32;
+                for f in module.funcs.indices() {
+                    icf.func_alias[f] = resolve_alias(&icf.func_alias, f);
                 }
             }
         }
@@ -1948,8 +1956,8 @@ fn run_object_icf(
     if n_funcs >= 2 {
         let is_elf = target.format() == nanorust_object::Format::Elf;
         icf.table.reset(n_funcs);
-        for f in 0..n_funcs {
-            if icf.func_alias[f] as usize != f {
+        for f in module.funcs.indices() {
+            if icf.func_alias[f] != f {
                 continue;
             }
             let Some(code) = compiled[f].as_ref() else {
@@ -1964,27 +1972,27 @@ fn run_object_icf(
             let mut matched = ICF_EMPTY;
             let mut cur = icf.table.bucket_head(hash);
             while cur != ICF_EMPTY {
-                let r = cur as usize;
-                if icf.table.hashes[r] == hash && icf_funcs_equal(module, compiled, r, f, &icf.func_alias, &icf.data_alias) {
+                if icf.table.hashes[cur as usize] == hash
+                    && icf_funcs_equal(module, compiled, FuncId(cur), f, &icf.func_alias, &icf.data_alias)
+                {
                     matched = cur;
                     break;
                 }
-                cur = icf.table.next[r];
+                cur = icf.table.next[cur as usize];
             }
             if matched != ICF_EMPTY {
-                let rep = matched as usize;
-                let rep_fn = &module.funcs[rep];
+                let rep_fn = &module.funcs[FuncId(matched)];
                 let rep_ok = rep_fn.linkage != Linkage::Weak
                     && (is_elf || rep_fn.linkage == Linkage::Local || rep_fn.visibility == Visibility::Hidden);
                 if rep_ok {
-                    icf.func_stub[f] = rep as u32;
+                    icf.func_stub[f] = matched;
                     continue;
                 }
             }
             let can_be_rep =
                 func.linkage != Linkage::Weak && (is_elf || func.linkage == Linkage::Local || func.visibility == Visibility::Hidden);
             if can_be_rep {
-                icf.table.insert(f as u32, hash);
+                icf.table.insert(f.0, hash);
             }
         }
     }
@@ -1992,14 +2000,14 @@ fn run_object_icf(
 
 struct ObjectScratch {
     object: Option<Object>,
-    func_symbols: Vec<Option<SymbolId>>,
-    func_sections: Vec<Option<(SectionId, u64, u64)>>,
-    copy_jobs: Vec<(usize, u32, usize)>,
-    data_symbols: Vec<Option<SymbolId>>,
-    data_sections: Vec<Option<(SectionId, u64)>>,
+    func_symbols: IndexVec<FuncId, Option<SymbolId>>,
+    func_sections: IndexVec<FuncId, Option<(SectionId, u64, u64)>>,
+    copy_jobs: Vec<(FuncId, u32, usize)>,
+    data_symbols: IndexVec<DataId, Option<SymbolId>>,
+    data_sections: IndexVec<DataId, Option<(SectionId, u64)>>,
     matched: Vec<Option<SymbolId>>,
     extern_symbols: Vec<SymbolId>,
-    personalities: Vec<Option<SymbolId>>,
+    personalities: IndexVec<FuncId, Option<SymbolId>>,
     icf: IcfScratch,
 }
 
@@ -2007,14 +2015,14 @@ impl ObjectScratch {
     const fn new() -> Self {
         Self {
             object: None,
-            func_symbols: Vec::new(),
-            func_sections: Vec::new(),
+            func_symbols: IndexVec::new(),
+            func_sections: IndexVec::new(),
             copy_jobs: Vec::new(),
-            data_symbols: Vec::new(),
-            data_sections: Vec::new(),
+            data_symbols: IndexVec::new(),
+            data_sections: IndexVec::new(),
             matched: Vec::new(),
             extern_symbols: Vec::new(),
-            personalities: Vec::new(),
+            personalities: IndexVec::new(),
             icf: IcfScratch::new(),
         }
     }
@@ -2097,8 +2105,8 @@ fn write_object_with_scratch(
         let mut total_relocs = 0usize;
         scratch.copy_jobs.clear();
         scratch.copy_jobs.reserve(module.funcs.len());
-        for (index, function) in module.funcs.iter().enumerate() {
-            if scratch.icf.func_alias[index] as usize != index {
+        for (index, function) in module.funcs.iter_enumerated() {
+            if scratch.icf.func_alias[index] != index {
                 scratch.func_symbols.push(None);
                 scratch.func_sections.push(None);
                 continue;
@@ -2288,8 +2296,8 @@ fn write_object_with_scratch(
             }
         }
     } else {
-        for (index, function) in module.funcs.iter().enumerate() {
-            if scratch.icf.func_alias[index] as usize != index {
+        for (index, function) in module.funcs.iter_enumerated() {
+            if scratch.icf.func_alias[index] != index {
                 scratch.func_symbols.push(None);
                 scratch.func_sections.push(None);
                 continue;
@@ -2405,7 +2413,7 @@ fn write_object_with_scratch(
         }
     }
     if !precompiled_symbols.is_empty() {
-        for (index, function) in module.funcs.iter().enumerate() {
+        for (index, function) in module.funcs.iter_enumerated() {
             if scratch.func_symbols[index].is_none()
                 && let Some(&symbol) = precompiled_symbols.get(function.name.as_str())
             {
@@ -2419,8 +2427,8 @@ fn write_object_with_scratch(
     scratch.data_sections.clear();
     scratch.data_sections.reserve(module.datas.len());
     let mut has_data_aliases = false;
-    for (index, data) in module.datas.iter().enumerate() {
-        if scratch.icf.data_alias[index] as usize != index {
+    for (index, data) in module.datas.iter_enumerated() {
+        if scratch.icf.data_alias[index] != index {
             scratch.data_symbols.push(None);
             scratch.data_sections.push(None);
             continue;
@@ -2482,12 +2490,12 @@ fn write_object_with_scratch(
         scratch.data_sections.push(Some((section, offset)));
     }
     if has_data_aliases {
-        for (index, data) in module.datas.iter().enumerate() {
+        for (index, data) in module.datas.iter_enumerated() {
             if !matches!(data.init, Some(DataInit::Alias(_))) {
                 continue;
             }
-            let target = module.resolve_data_alias(nanorust_ir::DataId::new(index));
-            let canon = scratch.icf.data_alias[target.index()] as usize;
+            let target = module.resolve_data_alias(index);
+            let canon = scratch.icf.data_alias[target];
             let Some((section, offset)) = scratch.data_sections[canon] else {
                 continue;
             };
@@ -2502,8 +2510,8 @@ fn write_object_with_scratch(
 
     let mut externs = ExternTable::new();
     if any_relocs || any_cfi {
-        for (index, code) in compiled.slice().iter().enumerate() {
-            if scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY {
+        for (index, code) in compiled.slice().iter_enumerated() {
+            if scratch.icf.func_alias[index] != index || scratch.icf.func_stub[index] != ICF_EMPTY {
                 continue;
             }
             let Some(code) = code.as_ref() else {
@@ -2590,10 +2598,10 @@ fn write_object_with_scratch(
         }
     }
 
-    let remap_symbol = |target: SymbolRef, func_alias: &[u32], data_alias: &[u32]| -> SymbolRef {
+    let remap_symbol = |target: SymbolRef, func_alias: &IndexSlice<FuncId, FuncId>, data_alias: &IndexSlice<DataId, DataId>| -> SymbolRef {
         match target {
-            SymbolRef::Func(f) => SymbolRef::Func(FuncId(func_alias[f.index()])),
-            SymbolRef::Data(d) => SymbolRef::Data(nanorust_ir::DataId(data_alias[d.index()])),
+            SymbolRef::Func(f) => SymbolRef::Func(func_alias[f]),
+            SymbolRef::Data(d) => SymbolRef::Data(data_alias[d]),
         }
     };
 
@@ -2601,13 +2609,13 @@ fn write_object_with_scratch(
 
     scratch.icf.local_aliases.clear();
     if any_relocs {
-        for (index, code) in compiled.slice().iter().enumerate() {
+        for (index, code) in compiled.slice().iter_enumerated() {
             let Some((section, base, _)) = scratch.func_sections[index] else {
                 continue;
             };
             let stub_rep = scratch.icf.func_stub[index];
             if stub_rep != ICF_EMPTY {
-                let rep = stub_rep as usize;
+                let rep = FuncId(stub_rep);
                 if local_branches {
                     if merged
                         && let Some((callee_section, callee_base, _)) = scratch.func_sections[rep]
@@ -2628,7 +2636,14 @@ fn write_object_with_scratch(
                             }
                             *scratch.icf.local_aliases[rep].get_or_insert_with(|| {
                                 let (rep_sec, rep_off, _) = scratch.func_sections[rep].expect("stub target section");
-                                object.define_owned(indexed_name(".L__icf.", rep), Binding::Local, SymbolKind::Func, rep_sec, rep_off, 0)
+                                object.define_owned(
+                                    indexed_name(".L__icf.", rep.index()),
+                                    Binding::Local,
+                                    SymbolKind::Func,
+                                    rep_sec,
+                                    rep_off,
+                                    0,
+                                )
                             })
                         };
                         (sym, RelocKind::Pc32)
@@ -2651,7 +2666,14 @@ fn write_object_with_scratch(
                         }
                         *scratch.icf.local_aliases[rep].get_or_insert_with(|| {
                             let (rep_sec, rep_off, _) = scratch.func_sections[rep].expect("stub target section");
-                            object.define_owned(indexed_name(".L__icf.", rep), Binding::Local, SymbolKind::Func, rep_sec, rep_off, 0)
+                            object.define_owned(
+                                indexed_name(".L__icf.", rep.index()),
+                                Binding::Local,
+                                SymbolKind::Func,
+                                rep_sec,
+                                rep_off,
+                                0,
+                            )
                         })
                     } else {
                         scratch.func_symbols[rep].expect("stub target defined")
@@ -2681,10 +2703,10 @@ fn write_object_with_scratch(
                 if matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::A64Call26 | RelocKind::A64Jump26)
                     && let CodeTarget::Symbol(SymbolRef::Func(raw_callee)) = reloc.target
                 {
-                    let alias = scratch.icf.func_alias[raw_callee.index()] as usize;
+                    let alias = scratch.icf.func_alias[raw_callee];
                     let stub_rep = scratch.icf.func_stub[alias];
                     if stub_rep != ICF_EMPTY && module.funcs[alias].linkage != Linkage::Weak {
-                        let rep = stub_rep as usize;
+                        let rep = FuncId(stub_rep);
                         if merged
                             && local_branches
                             && reloc.kind == RelocKind::X86Plt32
@@ -2703,7 +2725,14 @@ fn write_object_with_scratch(
                             }
                             *scratch.icf.local_aliases[rep].get_or_insert_with(|| {
                                 let (rep_sec, rep_off, _) = scratch.func_sections[rep].expect("stub target section");
-                                object.define_owned(indexed_name(".L__icf.", rep), Binding::Local, SymbolKind::Func, rep_sec, rep_off, 0)
+                                object.define_owned(
+                                    indexed_name(".L__icf.", rep.index()),
+                                    Binding::Local,
+                                    SymbolKind::Func,
+                                    rep_sec,
+                                    rep_off,
+                                    0,
+                                )
                             })
                         } else {
                             scratch.func_symbols[rep].expect("stub target defined")
@@ -2729,9 +2758,9 @@ fn write_object_with_scratch(
                     && local_branches
                     && matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::Pc32)
                     && let CodeTarget::Symbol(SymbolRef::Func(callee)) = reloc.target
-                    && let callee = FuncId(scratch.icf.func_alias[callee.index()])
-                    && module.funcs[callee.index()].linkage == Linkage::Local
-                    && let Some((callee_section, callee_base, _)) = scratch.func_sections[callee.index()]
+                    && let callee = scratch.icf.func_alias[callee]
+                    && module.funcs[callee].linkage == Linkage::Local
+                    && let Some((callee_section, callee_base, _)) = scratch.func_sections[callee]
                     && callee_section == section
                     && let Ok(value) = i32::try_from(callee_base as i64 + reloc.addend - (base + reloc.offset) as i64)
                 {
@@ -2761,8 +2790,8 @@ fn write_object_with_scratch(
     if any_cfi {
         scratch.personalities.clear();
         scratch.personalities.reserve(compiled.slice().len());
-        for (index, code) in compiled.slice().iter().enumerate() {
-            if scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY {
+        for (index, code) in compiled.slice().iter_enumerated() {
+            if scratch.icf.func_alias[index] != index || scratch.icf.func_stub[index] != ICF_EMPTY {
                 scratch.personalities.push(None);
                 continue;
             }
@@ -2781,8 +2810,8 @@ fn write_object_with_scratch(
             scratch.personalities.push(personality);
         }
         drop(externs);
-        for index in 0..compiled.slice().len() {
-            if scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY {
+        for index in compiled.slice().indices() {
+            if scratch.icf.func_alias[index] != index || scratch.icf.func_stub[index] != ICF_EMPTY {
                 continue;
             }
             let Some((_, _, code_len)) = scratch.func_sections[index] else {
@@ -2813,7 +2842,7 @@ fn write_object_with_scratch(
                 nanorust_object::unwind::lsda_into(&compiled.slice()[index].as_ref().expect("compiled").call_sites, bytes);
                 let size_bytes = bytes.len() as u64 - offset;
                 Some(object.define_owned(
-                    indexed_name("__nanorust_lsda.", index),
+                    indexed_name("__nanorust_lsda.", index.index()),
                     Binding::Local,
                     SymbolKind::Data,
                     section,
@@ -2837,7 +2866,7 @@ fn write_object_with_scratch(
         }
     }
 
-    for (index, data) in module.datas.iter().enumerate() {
+    for (index, data) in module.datas.iter_enumerated() {
         let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, scratch.data_sections[index]) else {
             continue;
         };

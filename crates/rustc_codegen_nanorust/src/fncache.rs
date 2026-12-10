@@ -3,6 +3,7 @@ use nanorust_fncache::{
     CHUNK_FUNCTIONS, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, SALT_BYTES, Stats, StreamDigest, decode, encode,
     encode_fnids, link_id,
 };
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{Callee, DataId, DataInit, FuncId, InlineHint, InstData, Linkage, Module, SymbolRef, Visibility};
 use rustc_data_structures::fx::FxHashMap;
 use std::collections::{BTreeMap, VecDeque};
@@ -223,7 +224,7 @@ fn append_bucket(root: &Path, disk_present: &[AtomicBool; SHARD_COUNT], bucket: 
 
 type PutEntry = (usize, Key, Arc<[u8]>);
 type BucketItems = Vec<(Key, Arc<[u8]>)>;
-type GeneratedPart = (Vec<(usize, Result<CompiledFunction, BackendError>)>, Stats);
+type GeneratedPart = (Vec<(FuncId, Result<CompiledFunction, BackendError>)>, Stats);
 
 struct WriterState {
     queue: VecDeque<Vec<PutEntry>>,
@@ -734,7 +735,7 @@ pub fn compile_owned_with_mono(
     let cpu = if timing_on { thread_cpu_nanos() } else { 0 };
     let context = KeyContext { target, opt, salt };
     let mut stats = Stats::default();
-    let mut preopt_pending: Vec<Option<(Key, Vec<SymbolRef>, bool)>> = Vec::new();
+    let mut preopt_pending: IndexVec<FuncId, Option<(Key, Vec<SymbolRef>, bool)>> = IndexVec::new();
     let mut preopt_hits: Vec<crate::monoprelower::MonoHit> = Vec::new();
     if opt == OptLevel::Speed {
         let pre_pinned = prepare_prelowered_hits_for_opt(module, &mono_hits);
@@ -749,10 +750,10 @@ pub fn compile_owned_with_mono(
             preopt_hits = plan.hits;
             let pinned = plan.pinned_locals;
             if !plan.pending.is_empty() && !store.null {
-                preopt_pending.resize_with(module.funcs.len(), || None);
+                preopt_pending.resize(module.funcs.len(), None);
                 for item in plan.pending {
-                    if item.func < preopt_pending.len() {
-                        preopt_pending[item.func] = Some((item.key, item.refs, item.mono_eligible));
+                    if let Some(slot) = preopt_pending.get_mut(item.func) {
+                        *slot = Some((item.key, item.refs, item.mono_eligible));
                     }
                 }
             }
@@ -768,36 +769,36 @@ pub fn compile_owned_with_mono(
     }
     let with_ids = identities();
     let count = module.funcs.len();
-    let mut pre_hit: Vec<Option<crate::monoprelower::MonoHit>> = if mono_hits.is_empty() && preopt_hits.is_empty() {
-        Vec::new()
+    let mut pre_hit: IndexVec<FuncId, Option<crate::monoprelower::MonoHit>> = if mono_hits.is_empty() && preopt_hits.is_empty() {
+        IndexVec::new()
     } else {
-        let mut map: Vec<Option<crate::monoprelower::MonoHit>> = (0..count).map(|_| None).collect();
+        let mut map: IndexVec<FuncId, Option<crate::monoprelower::MonoHit>> = IndexVec::from_fn_n(|_| None, count);
         for hit in mono_hits {
-            let idx = hit.func.index();
-            if idx < count {
+            let idx = hit.func;
+            if idx.index() < count {
                 map[idx] = Some(hit);
             }
         }
         for hit in preopt_hits {
-            let idx = hit.func.index();
-            if idx < count && map[idx].is_none() {
+            let idx = hit.func;
+            if idx.index() < count && map[idx].is_none() {
                 map[idx] = Some(hit);
             }
         }
         map
     };
-    let miss_keys: Vec<Option<Key>> = if mono_misses.is_empty() || store.null {
-        Vec::new()
+    let miss_keys: IndexVec<FuncId, Option<Key>> = if mono_misses.is_empty() || store.null {
+        IndexVec::new()
     } else {
-        let mut map = vec![None; count];
+        let mut map = IndexVec::from_elem_n(None, count);
         for (id, key) in mono_misses {
             if id.index() < count {
-                map[id.index()] = Some(key);
+                map[id] = Some(key);
             }
         }
         map
     };
-    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(count);
+    let mut compiled: IndexVec<FuncId, Option<CompiledFunction>> = IndexVec::with_capacity(count);
     let mut ids: Vec<FnId> = Vec::new();
     if threads <= 1 {
         let mut generator = nanorust_backend::code_generator(target);
@@ -807,12 +808,12 @@ pub fn compile_owned_with_mono(
         let mut mono_scratch = crate::monoprelower::MonoEncodeScratch::default();
         let mut pending_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
         let mut recorded_mono = false;
-        for (index, function) in module.funcs.iter().enumerate() {
-            if let Some(hit) = pre_hit.get_mut(index).and_then(Option::take) {
+        for (func, function) in module.funcs.iter_enumerated() {
+            if let Some(hit) = pre_hit.get_mut(func).and_then(Option::take) {
                 check_code(&function.name, &hit.code)?;
                 if with_ids {
                     ids.push(FnId {
-                        func: index,
+                        func,
                         code: hit.code_key,
                         link: hit.link_key,
                     });
@@ -827,18 +828,13 @@ pub fn compile_owned_with_mono(
                 continue;
             }
             stats.functions += 1;
-            let func = FuncId::new(index);
             let key = keyer.key(module, func, &context);
-            let pentry = preopt_pending.get(index).and_then(Option::as_ref);
+            let pentry = preopt_pending.get(func).and_then(Option::as_ref);
             let allow_mono = opt != OptLevel::Speed || pentry.is_some_and(|(_, _, eligible)| *eligible);
-            let mkey = if allow_mono {
-                miss_keys.get(index).copied().flatten()
-            } else {
-                None
-            };
+            let mkey = if allow_mono { miss_keys.get(func).copied().flatten() } else { None };
             if with_ids {
                 ids.push(FnId {
-                    func: index,
+                    func,
                     code: key,
                     link: link_id(module, key, keyer.refs(), &mut scratch),
                 });
@@ -944,32 +940,28 @@ pub fn compile_owned_with_mono(
                         let mut local_stats = Stats::default();
                         let mut pending_puts: Vec<PutEntry> = Vec::new();
                         let mut recorded_mono = false;
-                        let mut done: Vec<(usize, Result<CompiledFunction, BackendError>, Option<FnId>)> = Vec::new();
+                        let mut done: Vec<(FuncId, Result<CompiledFunction, BackendError>, Option<FnId>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
                             if start >= count {
                                 break;
                             }
                             for index in start..(start + CHUNK_FUNCTIONS).min(count) {
-                                if pre_hit.get(index).is_some_and(Option::is_some) {
+                                let func = FuncId::new(index);
+                                if pre_hit.get(func).is_some_and(Option::is_some) {
                                     continue;
                                 }
-                                let function = &shared_module.funcs[index];
+                                let function = &shared_module.funcs[func];
                                 if function.body.is_none() {
                                     continue;
                                 }
                                 local_stats.functions += 1;
-                                let func = FuncId::new(index);
                                 let key = keyer.key(shared_module, func, &context);
-                                let pentry = preopt_pending.get(index).and_then(Option::as_ref);
+                                let pentry = preopt_pending.get(func).and_then(Option::as_ref);
                                 let allow_mono = opt != OptLevel::Speed || pentry.is_some_and(|(_, _, eligible)| *eligible);
-                                let mkey = if allow_mono {
-                                    miss_keys.get(index).copied().flatten()
-                                } else {
-                                    None
-                                };
+                                let mkey = if allow_mono { miss_keys.get(func).copied().flatten() } else { None };
                                 let fnid = with_ids.then(|| FnId {
-                                    func: index,
+                                    func,
                                     code: key,
                                     link: link_id(shared_module, key, keyer.refs(), &mut scratch),
                                 });
@@ -977,7 +969,7 @@ pub fn compile_owned_with_mono(
                                     match decoded {
                                         Ok(code) => {
                                             if let Err(err) = check_code(&function.name, &code) {
-                                                done.push((index, Err(err), fnid));
+                                                done.push((func, Err(err), fnid));
                                                 continue;
                                             }
                                             if let Some((pkey, prefs, _)) = pentry
@@ -1006,7 +998,7 @@ pub fn compile_owned_with_mono(
                                             }
 
                                             local_stats.hits += 1;
-                                            done.push((index, Ok(code), fnid));
+                                            done.push((func, Ok(code), fnid));
                                             continue;
                                         }
                                         Err(_) => {
@@ -1020,13 +1012,13 @@ pub fn compile_owned_with_mono(
                                     && opt != OptLevel::Speed
                                     && let Err(err) = nanorust_ir::verify_function(shared_module, func)
                                 {
-                                    done.push((index, Err(BackendError::Verify(err)), fnid));
+                                    done.push((func, Err(BackendError::Verify(err)), fnid));
                                     continue;
                                 }
                                 match generator.compile_function(shared_module, func, opt) {
                                     Ok(code) => {
                                         if let Err(err) = check_code(&function.name, &code) {
-                                            done.push((index, Err(err), fnid));
+                                            done.push((func, Err(err), fnid));
                                             continue;
                                         }
                                         if !store.null {
@@ -1061,9 +1053,9 @@ pub fn compile_owned_with_mono(
                                                 pending_puts.push(entry);
                                             }
                                         }
-                                        done.push((index, Ok(code), fnid));
+                                        done.push((func, Ok(code), fnid));
                                     }
-                                    Err(err) => done.push((index, Err(err), fnid)),
+                                    Err(err) => done.push((func, Err(err), fnid)),
                                 }
                             }
                             if pending_puts.len() >= 16
@@ -1086,9 +1078,9 @@ pub fn compile_owned_with_mono(
                 parts.push(worker.join().expect("fncache codegen worker panicked"));
             }
         });
-        compiled.resize_with(count, || None);
-        let mut first_error: Option<(usize, BackendError)> = None;
-        for (index, slot) in pre_hit.into_iter().enumerate() {
+        compiled.resize(count, None);
+        let mut first_error: Option<(FuncId, BackendError)> = None;
+        for (index, slot) in pre_hit.into_iter_enumerated() {
             if let Some(hit) = slot {
                 if let Err(err) = check_code(&module.funcs[index].name, &hit.code) {
                     if first_error.as_ref().is_none_or(|(at, _)| index < *at) {
@@ -1163,7 +1155,7 @@ const PREOPT_DATA_MAX: usize = 256;
 const PREOPT_DATA_BYTES_MAX: usize = 64 * 1024;
 
 pub struct PreoptPending {
-    pub func: usize,
+    pub func: FuncId,
     pub key: Key,
     pub refs: Vec<SymbolRef>,
     pub mono_eligible: bool,
@@ -1172,26 +1164,25 @@ pub struct PreoptPending {
 pub struct PreoptPlan {
     pub hits: Vec<crate::monoprelower::MonoHit>,
     pub pending: Vec<PreoptPending>,
-    pub pinned_locals: Vec<usize>,
+    pub pinned_locals: Vec<FuncId>,
     pub candidates: usize,
     pub eligible: usize,
 }
 
-pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monoprelower::MonoHit]) -> Vec<usize> {
+pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monoprelower::MonoHit]) -> Vec<FuncId> {
     if hits.is_empty() {
         return Vec::new();
     }
     let count = module.funcs.len();
     let data_count = module.datas.len();
     for hit in hits {
-        let idx = hit.func.index();
-        if idx < count {
-            module.funcs[idx].body = None;
+        if let Some(function) = module.funcs.get_mut(hit.func) {
+            function.body = None;
         }
     }
     let mut pinned = Vec::new();
-    let mut seen = vec![false; count];
-    let mut visited_data = vec![false; data_count];
+    let mut seen = DenseBitSet::new_empty(count);
+    let mut visited_data = DenseBitSet::new_empty(data_count);
     let mut queue: VecDeque<SymbolRef> = VecDeque::new();
     for hit in hits {
         if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
@@ -1206,17 +1197,14 @@ pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monop
     while let Some(sym) = queue.pop_front() {
         match sym {
             SymbolRef::Func(g) => {
-                let gi = g.index();
-                if gi < count && !seen[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
-                    seen[gi] = true;
-                    pinned.push(gi);
+                if g.index() < count && !seen.contains(g) && module.funcs[g].linkage == Linkage::Local && module.funcs[g].body.is_some() {
+                    seen.insert(g);
+                    pinned.push(g);
                 }
             }
             SymbolRef::Data(d) => {
-                let di = d.index();
-                if di < data_count && !visited_data[di] {
-                    visited_data[di] = true;
-                    match &module.datas[di].init {
+                if d.index() < data_count && visited_data.insert(d) {
+                    match &module.datas[d].init {
                         Some(DataInit::Bytes { relocs, .. }) => {
                             for reloc in relocs {
                                 queue.push_back(reloc.target);
@@ -1235,18 +1223,18 @@ pub fn prepare_prelowered_hits_for_opt(module: &mut Module, hits: &[crate::monop
     pinned
 }
 
-pub fn pin_locals(module: &mut Module, pinned: &[usize]) {
+pub fn pin_locals(module: &mut Module, pinned: &[FuncId]) {
     for &idx in pinned {
-        if idx < module.funcs.len() {
-            module.funcs[idx].linkage = Linkage::Export;
+        if let Some(function) = module.funcs.get_mut(idx) {
+            function.linkage = Linkage::Export;
         }
     }
 }
 
-pub fn restore_pinned_locals(module: &mut Module, pinned: &[usize]) {
+pub fn restore_pinned_locals(module: &mut Module, pinned: &[FuncId]) {
     for &idx in pinned {
-        if idx < module.funcs.len() {
-            module.funcs[idx].linkage = Linkage::Local;
+        if let Some(function) = module.funcs.get_mut(idx) {
+            function.linkage = Linkage::Local;
         }
     }
 }
@@ -1308,7 +1296,7 @@ fn hash_preopt_symbol_ref(
     digest.u32(ridx);
     match sym {
         SymbolRef::Func(g) => {
-            let gfn = &module.funcs[g.index()];
+            let gfn = module.func(g);
             digest.u8(1);
             digest.u8(linkage_tag(gfn.linkage));
             digest.u8(visibility_tag(gfn.visibility));
@@ -1327,7 +1315,7 @@ fn hash_preopt_symbol_ref(
             }
         }
         SymbolRef::Data(d) => {
-            let data = &module.datas[d.index()];
+            let data = module.data(d);
             digest.u8(2);
             digest.u8(linkage_tag(data.linkage));
             digest.u8(visibility_tag(data.visibility));
@@ -1352,7 +1340,7 @@ pub fn preopt_prepare(
     target: Target,
     opt: OptLevel,
     module: &mut Module,
-    pre_pinned: &[usize],
+    pre_pinned: &[FuncId],
     threads: usize,
 ) -> PreoptPlan {
     if opt != OptLevel::Speed || !preopt_enabled() || store.null || module.funcs.is_empty() {
@@ -1366,29 +1354,28 @@ pub fn preopt_prepare(
     }
     let count = module.funcs.len();
     let data_count = module.datas.len();
-    let mut pre_pinned_flag = vec![false; count];
+    let mut pre_pinned_flag = DenseBitSet::new_empty(count);
     for &idx in pre_pinned {
-        if idx < count {
-            pre_pinned_flag[idx] = true;
+        if idx.index() < count {
+            pre_pinned_flag.insert(idx);
         }
     }
-    let mut direct_callers = vec![0u32; count];
-    let mut address_taken = vec![false; count];
-    let mut data_referenced = vec![false; count];
-    let mut data_hashes: Vec<Option<Key>> = vec![None; data_count];
+    let mut direct_callers = IndexVec::from_elem_n(0u32, count);
+    let mut address_taken = DenseBitSet::new_empty(count);
+    let mut data_referenced = DenseBitSet::new_empty(count);
+    let mut data_hashes: IndexVec<DataId, Option<Key>> = IndexVec::from_elem_n(None, data_count);
     let mut resume_present = false;
-    for (di, data) in module.datas.iter().enumerate() {
+    for (di, data) in module.datas.iter_enumerated() {
         if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
             if !data.mutable && !data.tls && bytes.len() <= PREOPT_DATA_BYTES_MAX {
                 data_hashes[di] = Some(nanorust_fncache::digest(bytes));
             }
             for r in relocs {
-                if let SymbolRef::Func(f) = r.target {
-                    let fi = f.index();
-                    if fi < count {
-                        address_taken[fi] = true;
-                        data_referenced[fi] = true;
-                    }
+                if let SymbolRef::Func(f) = r.target
+                    && f.index() < count
+                {
+                    address_taken.insert(f);
+                    data_referenced.insert(f);
                 }
             }
         }
@@ -1401,8 +1388,8 @@ pub fn preopt_prepare(
             continue;
         };
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                match body.insts[inst] {
                     InstData::Call {
                         callee: Callee::Direct(callee),
                         ..
@@ -1415,25 +1402,27 @@ pub fn preopt_prepare(
                         callee: Callee::Direct(callee),
                         ..
                     } => {
-                        direct_callers[callee.index()] = direct_callers[callee.index()].saturating_add(1);
+                        direct_callers[callee] = direct_callers[callee].saturating_add(1);
                     }
                     InstData::FuncAddr { func } => {
-                        address_taken[func.index()] = true;
+                        address_taken.insert(func);
                     }
                     _ => {}
                 }
             }
         }
     }
-    let mut candidates: Vec<usize> = Vec::with_capacity(count);
-    for (index, function) in module.funcs.iter().enumerate() {
+    let mut candidates: Vec<FuncId> = Vec::with_capacity(count);
+    for (index, function) in module.funcs.iter_enumerated() {
         let Some(body) = &function.body else {
             continue;
         };
         if body.blocks.is_empty() || function.linkage == Linkage::Import {
             continue;
         }
-        if pre_pinned_flag[index] || (function.linkage == Linkage::Local && !(data_referenced[index] && direct_callers[index] == 0)) {
+        if pre_pinned_flag.contains(index)
+            || (function.linkage == Linkage::Local && !(data_referenced.contains(index) && direct_callers[index] == 0))
+        {
             continue;
         }
         candidates.push(index);
@@ -1449,17 +1438,17 @@ pub fn preopt_prepare(
     }
     let context = KeyContext { target, opt, salt };
     let key_workers = threads.clamp(1, 16).min(count);
-    let mut func_keys: Vec<Option<(Key, Vec<SymbolRef>)>> = (0..count).map(|_| None).collect();
+    let mut func_keys: IndexVec<FuncId, Option<(Key, Vec<SymbolRef>)>> = IndexVec::from_fn_n(|_| None, count);
     {
         let shared_module: &Module = module;
         let next = AtomicUsize::new(0);
-        let mut parts: Vec<Vec<(usize, Key, Vec<SymbolRef>)>> = Vec::with_capacity(key_workers);
+        let mut parts: Vec<Vec<(FuncId, Key, Vec<SymbolRef>)>> = Vec::with_capacity(key_workers);
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..key_workers)
                 .map(|_| {
                     scope.spawn(|| {
                         let mut keyer = Keyer::new();
-                        let mut out: Vec<(usize, Key, Vec<SymbolRef>)> = Vec::new();
+                        let mut out: Vec<(FuncId, Key, Vec<SymbolRef>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
                             if start >= count {
@@ -1467,9 +1456,10 @@ pub fn preopt_prepare(
                             }
                             let end = (start + CHUNK_FUNCTIONS).min(count);
                             for idx in start..end {
-                                if shared_module.funcs[idx].body.is_some() {
-                                    let k = keyer.key(shared_module, FuncId::new(idx), &context);
-                                    out.push((idx, k, keyer.refs().to_vec()));
+                                let func = FuncId::new(idx);
+                                if shared_module.funcs[func].body.is_some() {
+                                    let k = keyer.key(shared_module, func, &context);
+                                    out.push((func, k, keyer.refs().to_vec()));
                                 }
                             }
                         }
@@ -1490,11 +1480,11 @@ pub fn preopt_prepare(
     let worker_count = threads.clamp(1, 16).min(candidates.len());
     let next = AtomicUsize::new(0);
     let shared_module: &Module = module;
-    let func_keys_ref: &[Option<(Key, Vec<SymbolRef>)>] = &func_keys;
-    let data_hashes_ref: &[Option<Key>] = &data_hashes;
-    let direct_callers_ref: &[u32] = &direct_callers;
-    let address_taken_ref: &[bool] = &address_taken;
-    let candidates_ref: &[usize] = &candidates;
+    let func_keys_ref: &IndexSlice<FuncId, Option<(Key, Vec<SymbolRef>)>> = &func_keys;
+    let data_hashes_ref: &IndexSlice<DataId, Option<Key>> = &data_hashes;
+    let direct_callers_ref: &IndexSlice<FuncId, u32> = &direct_callers;
+    let address_taken_ref = &address_taken;
+    let candidates_ref: &[FuncId] = &candidates;
     let mut hit_parts: Vec<Vec<crate::monoprelower::MonoHit>> = Vec::with_capacity(worker_count);
     let mut pending_parts: Vec<Vec<PreoptPending>> = Vec::with_capacity(worker_count);
     let mut eligible_total = 0usize;
@@ -1515,9 +1505,8 @@ pub fn preopt_prepare(
                             break;
                         }
                         let end = (start + CHUNK_FUNCTIONS).min(candidates_ref.len());
-                        for &index in &candidates_ref[start..end] {
-                            let root = FuncId::new(index);
-                            let function = &shared_module.funcs[index];
+                        for &root in &candidates_ref[start..end] {
+                            let function = &shared_module.funcs[root];
                             let mut digest = StreamDigest::new();
                             for &b in PREOPT_KEY_DOMAIN {
                                 digest.u8(b);
@@ -1542,9 +1531,8 @@ pub fn preopt_prepare(
                                 while ok && func_cursor < seen_funcs.len() {
                                     let f = seen_funcs[func_cursor];
                                     func_cursor += 1;
-                                    let fi = f.index();
-                                    let ffn = &shared_module.funcs[fi];
-                                    let Some((fkey, frefs)) = &func_keys_ref[fi] else {
+                                    let ffn = &shared_module.funcs[f];
+                                    let Some((fkey, frefs)) = &func_keys_ref[f] else {
                                         ok = false;
                                         break;
                                     };
@@ -1555,8 +1543,10 @@ pub fn preopt_prepare(
                                     digest.u8(u8::from(ffn.cold));
                                     digest.u8(linkage_tag(ffn.linkage));
                                     digest.u8(visibility_tag(ffn.visibility));
-                                    let single_local =
-                                        f != root && ffn.linkage == Linkage::Local && direct_callers_ref[fi] == 1 && !address_taken_ref[fi];
+                                    let single_local = f != root
+                                        && ffn.linkage == Linkage::Local
+                                        && direct_callers_ref[f] == 1
+                                        && !address_taken_ref.contains(f);
                                     digest.u8(u8::from(single_local));
                                     digest.u8(nanorust_opt::preopt_name_flags(&ffn.name));
                                     digest.u32(frefs.len() as u32);
@@ -1578,7 +1568,6 @@ pub fn preopt_prepare(
                                 while ok && data_cursor < seen_datas.len() {
                                     let d = seen_datas[data_cursor];
                                     data_cursor += 1;
-                                    let di = d.index();
                                     let data = shared_module.data(d);
                                     digest.u8(2);
                                     digest.u8(u8::from(data.mutable));
@@ -1616,7 +1605,7 @@ pub fn preopt_prepare(
                                                 }
                                             }
                                             Some(DataInit::Bytes { bytes, relocs }) => {
-                                                let Some(bh) = data_hashes_ref[di] else {
+                                                let Some(bh) = data_hashes_ref[d] else {
                                                     ok = false;
                                                     break;
                                                 };
@@ -1666,7 +1655,7 @@ pub fn preopt_prepare(
                                     || function.cold
                                     || function.body.as_ref().is_some_and(|b| b.insts.len() > 760);
                                 local_pending.push(PreoptPending {
-                                    func: index,
+                                    func: root,
                                     key: preopt_key,
                                     refs: unique_refs.clone(),
                                     mono_eligible: seen_funcs.len() == 1 && never_inlinable,
@@ -1687,11 +1676,11 @@ pub fn preopt_prepare(
     });
     let mut pending: Vec<PreoptPending> = pending_parts.into_iter().flatten().collect();
     pending.sort_unstable_by_key(|p| p.func);
-    let mut raw_hits: Vec<Option<crate::monoprelower::MonoHit>> = (0..count).map(|_| None).collect();
+    let mut raw_hits: IndexVec<FuncId, Option<crate::monoprelower::MonoHit>> = IndexVec::from_fn_n(|_| None, count);
     let mut raw_hit_count = 0usize;
     for part in hit_parts {
         for hit in part {
-            let idx = hit.func.index();
+            let idx = hit.func;
             raw_hits[idx] = Some(hit);
             raw_hit_count += 1;
         }
@@ -1705,27 +1694,27 @@ pub fn preopt_prepare(
             eligible: eligible_total,
         };
     }
-    let mut needs_body = vec![false; count];
-    let mut needs_queue: VecDeque<usize> = VecDeque::new();
-    let mut visited_needs_data = vec![false; data_count];
-    let mut needs_data_queue: VecDeque<usize> = VecDeque::new();
-    for (idx, function) in module.funcs.iter().enumerate() {
+    let mut needs_body = DenseBitSet::new_empty(count);
+    let mut needs_queue: VecDeque<FuncId> = VecDeque::new();
+    let mut visited_needs_data = DenseBitSet::new_empty(data_count);
+    let mut needs_data_queue: VecDeque<DataId> = VecDeque::new();
+    for (idx, function) in module.funcs.iter_enumerated() {
         if function.body.is_none() || function.linkage == Linkage::Import {
             continue;
         }
-        let is_live_root = pre_pinned_flag[idx]
+        let is_live_root = pre_pinned_flag.contains(idx)
             || if function.linkage == Linkage::Local {
-                data_referenced[idx] && raw_hits[idx].is_none()
+                data_referenced.contains(idx) && raw_hits[idx].is_none()
             } else {
                 raw_hits[idx].is_none()
             };
         if is_live_root {
-            needs_body[idx] = true;
+            needs_body.insert(idx);
             needs_queue.push_back(idx);
         }
     }
-    let mut hit_traced = vec![false; count];
-    let mut visited_hit_data = vec![false; data_count];
+    let mut hit_traced = DenseBitSet::new_empty(count);
+    let mut visited_hit_data = DenseBitSet::new_empty(data_count);
     let mut hit_sym_queue: VecDeque<SymbolRef> = VecDeque::new();
     loop {
         while !needs_queue.is_empty() || !needs_data_queue.is_empty() {
@@ -1734,17 +1723,13 @@ pub fn preopt_prepare(
                     for &sym in frefs {
                         match sym {
                             SymbolRef::Func(v) => {
-                                let vi = v.index();
-                                if vi < count && module.funcs[vi].body.is_some() && !needs_body[vi] {
-                                    needs_body[vi] = true;
-                                    needs_queue.push_back(vi);
+                                if v.index() < count && module.funcs[v].body.is_some() && needs_body.insert(v) {
+                                    needs_queue.push_back(v);
                                 }
                             }
                             SymbolRef::Data(d) => {
-                                let di = d.index();
-                                if di < data_count && !visited_needs_data[di] {
-                                    visited_needs_data[di] = true;
-                                    needs_data_queue.push_back(di);
+                                if d.index() < data_count && visited_needs_data.insert(d) {
+                                    needs_data_queue.push_back(d);
                                 }
                             }
                         }
@@ -1757,26 +1742,21 @@ pub fn preopt_prepare(
                         for reloc in relocs {
                             match reloc.target {
                                 SymbolRef::Func(v) => {
-                                    let vi = v.index();
-                                    if vi < count && module.funcs[vi].body.is_some() && !needs_body[vi] {
-                                        needs_body[vi] = true;
-                                        needs_queue.push_back(vi);
+                                    if v.index() < count && module.funcs[v].body.is_some() && needs_body.insert(v) {
+                                        needs_queue.push_back(v);
                                     }
                                 }
                                 SymbolRef::Data(d) => {
-                                    let ndi = d.index();
-                                    if ndi < data_count && !visited_needs_data[ndi] {
-                                        visited_needs_data[ndi] = true;
-                                        needs_data_queue.push_back(ndi);
+                                    if d.index() < data_count && visited_needs_data.insert(d) {
+                                        needs_data_queue.push_back(d);
                                     }
                                 }
                             }
                         }
                     }
                     Some(DataInit::Alias(d)) => {
-                        let ndi = d.index();
-                        if ndi < data_count && !visited_needs_data[ndi] {
-                            visited_needs_data[ndi] = true;
+                        let ndi = *d;
+                        if ndi.index() < data_count && visited_needs_data.insert(ndi) {
                             needs_data_queue.push_back(ndi);
                         }
                     }
@@ -1785,17 +1765,17 @@ pub fn preopt_prepare(
             }
         }
         let mut grew = false;
-        for idx in 0..count {
-            if raw_hits[idx].is_some() && !needs_body[idx] && !hit_traced[idx] {
-                hit_traced[idx] = true;
-                if let Some(hit) = &raw_hits[idx] {
-                    if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+        for (idx, raw_hit) in raw_hits.iter_enumerated() {
+            if let Some(hit) = raw_hit
+                && !needs_body.contains(idx)
+                && hit_traced.insert(idx)
+            {
+                if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+                    hit_sym_queue.push_back(sym);
+                }
+                for reloc in &hit.code.relocs {
+                    if let CodeTarget::Symbol(sym) = reloc.target {
                         hit_sym_queue.push_back(sym);
-                    }
-                    for reloc in &hit.code.relocs {
-                        if let CodeTarget::Symbol(sym) = reloc.target {
-                            hit_sym_queue.push_back(sym);
-                        }
                     }
                 }
             }
@@ -1803,18 +1783,18 @@ pub fn preopt_prepare(
         while let Some(sym) = hit_sym_queue.pop_front() {
             match sym {
                 SymbolRef::Func(g) => {
-                    let gi = g.index();
-                    if gi < count && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() && !needs_body[gi] {
-                        needs_body[gi] = true;
-                        needs_queue.push_back(gi);
+                    if g.index() < count
+                        && module.funcs[g].linkage == Linkage::Local
+                        && module.funcs[g].body.is_some()
+                        && needs_body.insert(g)
+                    {
+                        needs_queue.push_back(g);
                         grew = true;
                     }
                 }
                 SymbolRef::Data(d) => {
-                    let di = d.index();
-                    if di < data_count && !visited_hit_data[di] {
-                        visited_hit_data[di] = true;
-                        match &module.datas[di].init {
+                    if d.index() < data_count && visited_hit_data.insert(d) {
+                        match &module.datas[d].init {
                             Some(DataInit::Bytes { relocs, .. }) => {
                                 for reloc in relocs {
                                     hit_sym_queue.push_back(reloc.target);
@@ -1833,20 +1813,17 @@ pub fn preopt_prepare(
             break;
         }
     }
-    let mut stripped = vec![false; count];
-    for idx in 0..count {
-        if raw_hits[idx].is_some() && !needs_body[idx] {
-            stripped[idx] = true;
+    let mut stripped = DenseBitSet::new_empty(count);
+    for (idx, raw_hit) in raw_hits.iter_enumerated() {
+        if raw_hit.is_some() && !needs_body.contains(idx) {
+            stripped.insert(idx);
         }
     }
-    let mut pinned_locals: Vec<usize> = Vec::new();
+    let mut pinned_locals: Vec<FuncId> = Vec::new();
     let mut pinned_flag = pre_pinned_flag;
-    let mut visited_data = vec![false; data_count];
+    let mut visited_data = DenseBitSet::new_empty(data_count);
     let mut pin_queue: VecDeque<SymbolRef> = VecDeque::new();
-    for idx in 0..count {
-        if !stripped[idx] {
-            continue;
-        }
+    for idx in stripped.iter() {
         if let Some(hit) = &raw_hits[idx] {
             if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
                 pin_queue.push_back(sym);
@@ -1861,18 +1838,19 @@ pub fn preopt_prepare(
     while let Some(sym) = pin_queue.pop_front() {
         match sym {
             SymbolRef::Func(g) => {
-                let gi = g.index();
-                if gi < count && !pinned_flag[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
-                    pinned_flag[gi] = true;
-                    pinned_locals.push(gi);
-                    module.funcs[gi].linkage = Linkage::Export;
+                if g.index() < count
+                    && !pinned_flag.contains(g)
+                    && module.funcs[g].linkage == Linkage::Local
+                    && module.funcs[g].body.is_some()
+                {
+                    pinned_flag.insert(g);
+                    pinned_locals.push(g);
+                    module.funcs[g].linkage = Linkage::Export;
                 }
             }
             SymbolRef::Data(d) => {
-                let di = d.index();
-                if di < data_count && !visited_data[di] {
-                    visited_data[di] = true;
-                    match &module.datas[di].init {
+                if d.index() < data_count && visited_data.insert(d) {
+                    match &module.datas[d].init {
                         Some(DataInit::Bytes { relocs, .. }) => {
                             for reloc in relocs {
                                 pin_queue.push_back(reloc.target);
@@ -1887,37 +1865,30 @@ pub fn preopt_prepare(
             }
         }
     }
-    for (idx, is_stripped) in stripped.iter().enumerate() {
-        if !*is_stripped {
-            continue;
-        }
+    for idx in stripped.iter() {
         if let Some((_, frefs)) = &func_keys[idx] {
             for &sym in frefs {
-                if let SymbolRef::Func(g) = sym {
-                    let gi = g.index();
-                    if gi < count
-                        && needs_body[gi]
-                        && direct_callers[gi] >= 2
-                        && !pinned_flag[gi]
-                        && module.funcs[gi].linkage == Linkage::Local
-                        && module.funcs[gi].body.is_some()
-                    {
-                        pinned_flag[gi] = true;
-                        pinned_locals.push(gi);
-                        module.funcs[gi].linkage = Linkage::Export;
-                    }
+                if let SymbolRef::Func(g) = sym
+                    && g.index() < count
+                    && needs_body.contains(g)
+                    && direct_callers[g] >= 2
+                    && !pinned_flag.contains(g)
+                    && module.funcs[g].linkage == Linkage::Local
+                    && module.funcs[g].body.is_some()
+                {
+                    pinned_flag.insert(g);
+                    pinned_locals.push(g);
+                    module.funcs[g].linkage = Linkage::Export;
                 }
             }
         }
     }
     pinned_locals.sort_unstable();
     let mut hits: Vec<crate::monoprelower::MonoHit> = Vec::with_capacity(raw_hit_count);
-    for idx in 0..count {
-        if stripped[idx] {
-            module.funcs[idx].body = None;
-            if let Some(hit) = raw_hits[idx].take() {
-                hits.push(hit);
-            }
+    for idx in stripped.iter() {
+        module.funcs[idx].body = None;
+        if let Some(hit) = raw_hits[idx].take() {
+            hits.push(hit);
         }
     }
     PreoptPlan {
@@ -1941,15 +1912,15 @@ pub fn generate_with_preopt(
     preopt_hits: Vec<crate::monoprelower::MonoHit>,
     preopt_pending_in: Vec<PreoptPending>,
     mono_misses: Vec<(FuncId, Key)>,
-) -> Result<Vec<Option<nanorust_backend::CompiledFunction>>, BackendError> {
+) -> Result<IndexVec<FuncId, Option<nanorust_backend::CompiledFunction>>, BackendError> {
     let Some((store, salt)) = open() else {
         if preopt_hits.is_empty() {
             return nanorust_backend::generate_functions_threads(module, target, opt, threads);
         }
         let mut compiled = nanorust_backend::generate_functions_threads(module, target, opt, threads)?;
         for hit in preopt_hits {
-            if hit.func.index() < compiled.len() {
-                compiled[hit.func.index()] = Some(hit.code);
+            if let Some(slot) = compiled.get_mut(hit.func) {
+                *slot = Some(hit.code);
             }
         }
         return Ok(compiled);
@@ -1962,42 +1933,42 @@ pub fn generate_with_preopt(
     let mut stats = Stats::default();
     let count = module.funcs.len();
 
-    let mut pre_hit: Vec<Option<crate::monoprelower::MonoHit>> = if preopt_hits.is_empty() {
-        Vec::new()
+    let mut pre_hit: IndexVec<FuncId, Option<crate::monoprelower::MonoHit>> = if preopt_hits.is_empty() {
+        IndexVec::new()
     } else {
-        let mut map: Vec<Option<crate::monoprelower::MonoHit>> = (0..count).map(|_| None).collect();
+        let mut map: IndexVec<FuncId, Option<crate::monoprelower::MonoHit>> = IndexVec::from_fn_n(|_| None, count);
         for hit in preopt_hits {
-            let idx = hit.func.index();
-            if idx < count {
+            let idx = hit.func;
+            if idx.index() < count {
                 map[idx] = Some(hit);
             }
         }
         map
     };
-    let preopt_pending: Vec<Option<(Key, Vec<SymbolRef>, bool)>> = if preopt_pending_in.is_empty() || store.null {
-        Vec::new()
+    let preopt_pending: IndexVec<FuncId, Option<(Key, Vec<SymbolRef>, bool)>> = if preopt_pending_in.is_empty() || store.null {
+        IndexVec::new()
     } else {
-        let mut map: Vec<Option<(Key, Vec<SymbolRef>, bool)>> = (0..count).map(|_| None).collect();
+        let mut map: IndexVec<FuncId, Option<(Key, Vec<SymbolRef>, bool)>> = IndexVec::from_fn_n(|_| None, count);
         for item in preopt_pending_in {
-            if item.func < count {
+            if item.func.index() < count {
                 map[item.func] = Some((item.key, item.refs, item.mono_eligible));
             }
         }
         map
     };
-    let miss_keys: Vec<Option<Key>> = if mono_misses.is_empty() || store.null {
-        Vec::new()
+    let miss_keys: IndexVec<FuncId, Option<Key>> = if mono_misses.is_empty() || store.null {
+        IndexVec::new()
     } else {
-        let mut map = vec![None; count];
+        let mut map = IndexVec::from_elem_n(None, count);
         for (id, key) in mono_misses {
             if id.index() < count {
-                map[id.index()] = Some(key);
+                map[id] = Some(key);
             }
         }
         map
     };
-    let mut compiled: Vec<Option<CompiledFunction>> = Vec::new();
-    let result: Result<Vec<Option<CompiledFunction>>, BackendError> = if threads <= 1 || count <= CHUNK_FUNCTIONS {
+    let mut compiled: IndexVec<FuncId, Option<CompiledFunction>> = IndexVec::new();
+    let result: Result<IndexVec<FuncId, Option<CompiledFunction>>, BackendError> = if threads <= 1 || count <= CHUNK_FUNCTIONS {
         compiled.reserve(count);
         let mut generator = nanorust_backend::code_generator(target);
         let mut keyer = Keyer::new();
@@ -2006,8 +1977,8 @@ pub fn generate_with_preopt(
         let mut local_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
         let mut recorded_mono = false;
         let mut failure: Option<BackendError> = None;
-        for (index, function) in module.funcs.iter().enumerate() {
-            if let Some(hit) = pre_hit.get_mut(index).and_then(Option::take) {
+        for (func, function) in module.funcs.iter_enumerated() {
+            if let Some(hit) = pre_hit.get_mut(func).and_then(Option::take) {
                 stats.functions += 1;
                 stats.hits += 1;
                 compiled.push(Some(hit.code));
@@ -2018,11 +1989,10 @@ pub fn generate_with_preopt(
                 continue;
             }
             stats.functions += 1;
-            let func = FuncId::new(index);
             let key = keyer.key(module, func, &context);
-            let pentry = preopt_pending.get(index).and_then(Option::as_ref);
+            let pentry = preopt_pending.get(func).and_then(Option::as_ref);
             let mkey = if pentry.is_some_and(|(_, _, eligible)| *eligible) {
-                miss_keys.get(index).copied().flatten()
+                miss_keys.get(func).copied().flatten()
             } else {
                 None
             };
@@ -2156,26 +2126,26 @@ pub fn generate_with_preopt(
                         let mut local_stats = Stats::default();
                         let mut local_raw: Vec<(Key, Arc<[u8]>)> = Vec::new();
                         let mut recorded_mono = false;
-                        let mut done: Vec<(usize, Result<CompiledFunction, BackendError>)> = Vec::new();
+                        let mut done: Vec<(FuncId, Result<CompiledFunction, BackendError>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
                             if start >= count {
                                 break;
                             }
                             for index in start..(start + CHUNK_FUNCTIONS).min(count) {
-                                if pre_hit.get(index).is_some_and(Option::is_some) {
+                                let func = FuncId::new(index);
+                                if pre_hit.get(func).is_some_and(Option::is_some) {
                                     continue;
                                 }
-                                let function = &module.funcs[index];
+                                let function = &module.funcs[func];
                                 if function.body.is_none() {
                                     continue;
                                 }
                                 local_stats.functions += 1;
-                                let func = FuncId::new(index);
                                 let key = keyer.key(module, func, &context);
-                                let pentry = preopt_pending.get(index).and_then(Option::as_ref);
+                                let pentry = preopt_pending.get(func).and_then(Option::as_ref);
                                 let mkey = if pentry.is_some_and(|(_, _, eligible)| *eligible) {
-                                    miss_keys.get(index).copied().flatten()
+                                    miss_keys.get(func).copied().flatten()
                                 } else {
                                     None
                                 };
@@ -2183,7 +2153,7 @@ pub fn generate_with_preopt(
                                     match decoded {
                                         Ok(code) => {
                                             if let Err(err) = check_code(&function.name, &code) {
-                                                done.push((index, Err(err)));
+                                                done.push((func, Err(err)));
                                                 continue;
                                             }
                                             if let Some((pkey, prefs, _)) = pentry
@@ -2210,7 +2180,7 @@ pub fn generate_with_preopt(
                                                 local_raw.push((mkey, Arc::from(bytes.as_slice())));
                                             }
                                             local_stats.hits += 1;
-                                            done.push((index, Ok(code)));
+                                            done.push((func, Ok(code)));
                                             continue;
                                         }
                                         Err(_) => {
@@ -2224,13 +2194,13 @@ pub fn generate_with_preopt(
                                     && opt != OptLevel::Speed
                                     && let Err(err) = nanorust_ir::verify_function(module, func)
                                 {
-                                    done.push((index, Err(BackendError::Verify(err))));
+                                    done.push((func, Err(BackendError::Verify(err))));
                                     continue;
                                 }
                                 match generator.compile_function(module, func, opt) {
                                     Ok(code) => {
                                         if let Err(err) = check_code(&function.name, &code) {
-                                            done.push((index, Err(err)));
+                                            done.push((func, Err(err)));
                                             continue;
                                         }
                                         if !store.null {
@@ -2261,9 +2231,9 @@ pub fn generate_with_preopt(
                                                 local_raw.push((mkey, Arc::from(bytes.as_slice())));
                                             }
                                         }
-                                        done.push((index, Ok(code)));
+                                        done.push((func, Ok(code)));
                                     }
-                                    Err(err) => done.push((index, Err(err))),
+                                    Err(err) => done.push((func, Err(err))),
                                 }
                             }
                         }
@@ -2292,9 +2262,9 @@ pub fn generate_with_preopt(
                 parts.push(worker.join().expect("fncache codegen worker panicked"));
             }
         });
-        compiled.resize_with(count, || None);
-        let mut first_error: Option<(usize, BackendError)> = None;
-        for (index, slot) in pre_hit.into_iter().enumerate() {
+        compiled.resize(count, None);
+        let mut first_error: Option<(FuncId, BackendError)> = None;
+        for (index, slot) in pre_hit.into_iter_enumerated() {
             if let Some(hit) = slot {
                 stats.functions += 1;
                 stats.hits += 1;

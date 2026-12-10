@@ -2,6 +2,7 @@ use crate::{
     Arch, Binding, Definition, Format, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, Symbol, SymbolId, SymbolKind,
     Visibility,
 };
+use nanorust_index::{IndexSlice, IndexVec};
 use std::cell::RefCell;
 
 pub const X86_64_RSP: u16 = 7;
@@ -508,7 +509,10 @@ pub fn compact_encoding(frame: &Frame) -> u32 {
             UNWIND_ARM64_MODE_DWARF
         }
     };
-    if encoding != UNWIND_ARM64_MODE_DWARF && frame.lsda.is_some() {
+    if encoding != UNWIND_ARM64_MODE_DWARF
+        && frame.lsda.is_some()
+        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::DarwinCompactLsdaBit)
+    {
         encoding | UNWIND_HAS_LSDA
     } else {
         encoding
@@ -709,7 +713,11 @@ fn personality_pointer(sink: &mut UnwindSink<'_>, personality: SymbolId, refs: &
     symbol
 }
 
-fn local_alias(sink: &mut UnwindSink<'_>, symbol: SymbolId, section_aliases: &mut [Option<SymbolId>]) -> (SymbolId, i64) {
+fn local_alias(
+    sink: &mut UnwindSink<'_>,
+    symbol: SymbolId,
+    section_aliases: &mut IndexSlice<SectionId, Option<SymbolId>>,
+) -> (SymbolId, i64) {
     let original = sink.symbol(symbol);
     let Definition::Defined { section, offset_bytes, .. } = original.definition else {
         return (symbol, 0);
@@ -718,7 +726,7 @@ fn local_alias(sink: &mut UnwindSink<'_>, symbol: SymbolId, section_aliases: &mu
         return (symbol, 0);
     }
     let addend = offset_bytes as i64;
-    if let Some(alias) = section_aliases[section.index()] {
+    if let Some(alias) = section_aliases[section] {
         return (alias, addend);
     }
     let alias = sink.add_symbol(Symbol {
@@ -732,7 +740,7 @@ fn local_alias(sink: &mut UnwindSink<'_>, symbol: SymbolId, section_aliases: &mu
             size_bytes: 0,
         },
     });
-    section_aliases[section.index()] = Some(alias);
+    section_aliases[section] = Some(alias);
     (alias, addend)
 }
 
@@ -830,7 +838,7 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
     struct UnwindScratch {
         dwarf_idx: Vec<usize>,
         refs: Vec<(SymbolId, SymbolId)>,
-        aliases: Vec<Option<SymbolId>>,
+        aliases: IndexVec<SectionId, Option<SymbolId>>,
         cies: Vec<(CieKey, u64)>,
         ops: Vec<(u32, Cfi)>,
         saved_states: Vec<(CfiState, usize)>,
@@ -841,7 +849,7 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
             RefCell::new(UnwindScratch {
                 dwarf_idx: Vec::new(),
                 refs: Vec::new(),
-                aliases: Vec::new(),
+                aliases: IndexVec::new(),
                 cies: Vec::new(),
                 ops: Vec::new(),
                 saved_states: Vec::new(),

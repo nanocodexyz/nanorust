@@ -1,4 +1,5 @@
 use crate::reg::{PRegSet, Reg, RegClass, VReg};
+use nanorust_index::{DenseBitSet, IndexVec};
 
 pub const BLOCKS_MAX: usize = 1 << 24;
 pub const INSTS_MAX: usize = 1 << 28;
@@ -72,11 +73,11 @@ pub struct Edge {
 pub struct MachFunction<I> {
     pub insts: Vec<I>,
     pub blocks: Vec<MachBlock>,
-    pub cold: Vec<bool>,
+    pub cold: DenseBitSet<usize>,
     pub params: Vec<VReg>,
     pub edges: Vec<Edge>,
     pub edge_args: Vec<VReg>,
-    pub vreg_classes: Vec<RegClass>,
+    pub vreg_classes: IndexVec<VReg, RegClass>,
     open_block: bool,
 }
 
@@ -85,11 +86,11 @@ impl<I> Default for MachFunction<I> {
         MachFunction {
             insts: Vec::new(),
             blocks: Vec::new(),
-            cold: Vec::new(),
+            cold: DenseBitSet::new_empty(0),
             params: Vec::new(),
             edges: Vec::new(),
             edge_args: Vec::new(),
-            vreg_classes: Vec::new(),
+            vreg_classes: IndexVec::new(),
             open_block: false,
         }
     }
@@ -103,7 +104,7 @@ impl<I: MachInst> MachFunction<I> {
     pub fn clear(&mut self) {
         self.insts.clear();
         self.blocks.clear();
-        self.cold.clear();
+        self.cold.clear_to(0);
         self.params.clear();
         self.edges.clear();
         self.edge_args.clear();
@@ -113,12 +114,11 @@ impl<I: MachInst> MachFunction<I> {
 
     pub fn vreg(&mut self, class: RegClass) -> VReg {
         assert!(self.vreg_classes.len() < VREGS_MAX);
-        self.vreg_classes.push(class);
-        VReg(self.vreg_classes.len() as u32 - 1)
+        self.vreg_classes.push(class)
     }
 
     pub fn vreg_class(&self, vreg: VReg) -> RegClass {
-        self.vreg_classes[vreg.index()]
+        self.vreg_classes[vreg]
     }
 
     pub fn block_count(&self) -> usize {
@@ -141,7 +141,7 @@ impl<I: MachInst> MachFunction<I> {
             edges_start,
             edges_end: edges_start,
         });
-        self.cold.push(false);
+        self.cold.resize(self.blocks.len());
         self.blocks.len() as u32 - 1
     }
 

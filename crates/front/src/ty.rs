@@ -1,3 +1,4 @@
+use nanorust_index::{Idx, IndexVec};
 use nanorust_ir::FastSet;
 
 pub const FN_PTR_VARIADIC: u32 = 4;
@@ -10,6 +11,18 @@ impl Ty {
 
     pub fn is_none(self) -> bool {
         self.0 == u32::MAX
+    }
+}
+
+impl Idx for Ty {
+    #[inline]
+    fn new(index: usize) -> Ty {
+        Ty(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
     }
 }
 
@@ -160,13 +173,13 @@ const FLAG_ERROR: u8 = 16;
 const FLAG_DYN: u8 = 32;
 
 pub struct Tys {
-    pub kind: Vec<K>,
-    pub a: Vec<u32>,
-    pub b: Vec<u32>,
+    pub kind: IndexVec<Ty, K>,
+    pub a: IndexVec<Ty, u32>,
+    pub b: IndexVec<Ty, u32>,
     pub args_start: Vec<u32>,
     pub args: Vec<Ty>,
-    flags: Vec<u8>,
-    hashes: Vec<u64>,
+    flags: IndexVec<Ty, u8>,
+    hashes: IndexVec<Ty, u64>,
     buckets: Vec<u32>,
     pub opaque_defs: FastSet<u32>,
 }
@@ -179,17 +192,17 @@ fn mix(hash: u64, value: u64) -> u64 {
 impl Default for Tys {
     fn default() -> Tys {
         let mut tys = Tys {
-            kind: Vec::with_capacity(1024),
-            a: Vec::with_capacity(1024),
-            b: Vec::with_capacity(1024),
+            kind: IndexVec::with_capacity(1024),
+            a: IndexVec::with_capacity(1024),
+            b: IndexVec::with_capacity(1024),
             args_start: {
                 let mut v = Vec::with_capacity(1025);
                 v.push(0);
                 v
             },
             args: Vec::with_capacity(2048),
-            flags: Vec::with_capacity(1024),
-            hashes: Vec::with_capacity(1024),
+            flags: IndexVec::with_capacity(1024),
+            hashes: IndexVec::with_capacity(1024),
             buckets: vec![u32::MAX; 4096],
             opaque_defs: FastSet::default(),
         };
@@ -258,12 +271,12 @@ impl Tys {
         let new_len = self.buckets.len() * 2;
         let mask = new_len - 1;
         let mut new_buckets = vec![u32::MAX; new_len];
-        for (id, &h) in self.hashes.iter().enumerate() {
+        for (id, &h) in self.hashes.iter_enumerated() {
             let mut slot = (h as usize) & mask;
             while new_buckets[slot] != u32::MAX {
                 slot = (slot + 1) & mask;
             }
-            new_buckets[slot] = id as u32;
+            new_buckets[slot] = id.0;
         }
         self.buckets = new_buckets;
     }
@@ -282,14 +295,9 @@ impl Tys {
             if entry == u32::MAX {
                 break;
             }
-            let index = entry as usize;
-            if self.hashes[index] == hash
-                && self.kind[index] == kind
-                && self.a[index] == a
-                && self.b[index] == b
-                && self.args_of(Ty(entry)) == args
-            {
-                return Ty(entry);
+            let ty = Ty(entry);
+            if self.hashes[ty] == hash && self.kind[ty] == kind && self.a[ty] == a && self.b[ty] == b && self.args_of(ty) == args {
+                return ty;
             }
             slot = (slot + 1) & mask;
         }
@@ -307,13 +315,13 @@ impl Tys {
                     0
                 }
             }
-            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags[a as usize],
-            K::ArrayConst => self.flags[a as usize] | self.flags[b as usize],
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags[Ty(a)],
+            K::ArrayConst => self.flags[Ty(a)] | self.flags[Ty(b)],
             K::Dyn => FLAG_DYN,
             _ => 0,
         };
         for arg in args {
-            flag |= self.flags[arg.0 as usize];
+            flag |= self.flags[*arg];
         }
         let id = self.kind.len() as u32;
         self.kind.push(kind);
@@ -332,19 +340,19 @@ impl Tys {
     }
 
     pub fn kind(&self, ty: Ty) -> K {
-        self.kind[ty.0 as usize]
+        self.kind[ty]
     }
 
     pub fn a(&self, ty: Ty) -> u32 {
-        self.a[ty.0 as usize]
+        self.a[ty]
     }
 
     pub fn b(&self, ty: Ty) -> u32 {
-        self.b[ty.0 as usize]
+        self.b[ty]
     }
 
     pub fn inner(&self, ty: Ty) -> Ty {
-        Ty(self.a[ty.0 as usize])
+        Ty(self.a[ty])
     }
 
     pub fn args_of(&self, ty: Ty) -> &[Ty] {
@@ -414,47 +422,47 @@ impl Tys {
 
     #[inline]
     pub fn has_param(&self, ty: Ty) -> bool {
-        self.flags[ty.0 as usize] & FLAG_PARAM != 0
+        self.flags[ty] & FLAG_PARAM != 0
     }
 
     #[inline]
     pub fn has_infer(&self, ty: Ty) -> bool {
-        self.flags[ty.0 as usize] & FLAG_INFER != 0
+        self.flags[ty] & FLAG_INFER != 0
     }
 
     #[inline]
     pub fn has_alias(&self, ty: Ty) -> bool {
-        self.flags[ty.0 as usize] & FLAG_ALIAS != 0
+        self.flags[ty] & FLAG_ALIAS != 0
     }
 
     #[inline]
     pub fn has_infer_or_alias(&self, ty: Ty) -> bool {
-        self.flags[ty.0 as usize] & (FLAG_INFER | FLAG_ALIAS) != 0
+        self.flags[ty] & (FLAG_INFER | FLAG_ALIAS) != 0
     }
 
     #[inline]
     pub fn has_alias_or_opaque(&self, ty: Ty) -> bool {
-        self.flags[ty.0 as usize] & (FLAG_ALIAS | FLAG_OPAQUE) != 0
+        self.flags[ty] & (FLAG_ALIAS | FLAG_OPAQUE) != 0
     }
 
     #[inline]
     pub fn has_infer_or_error(&self, ty: Ty) -> bool {
-        self.flags[ty.0 as usize] & (FLAG_INFER | FLAG_ERROR) != 0
+        self.flags[ty] & (FLAG_INFER | FLAG_ERROR) != 0
     }
 
     #[inline]
     pub fn has_dyn(&self, ty: Ty) -> bool {
-        self.flags[ty.0 as usize] & FLAG_DYN != 0
+        self.flags[ty] & FLAG_DYN != 0
     }
 
     #[inline]
     pub fn flags_of(&self, ty: Ty) -> u8 {
-        self.flags[ty.0 as usize]
+        self.flags[ty]
     }
 
     pub fn dyn_ty(&mut self, dyn_id: u32, extra_flags: u8) -> Ty {
         let ty = self.intern(K::Dyn, dyn_id, 0, &[]);
-        self.flags[ty.0 as usize] |= extra_flags | FLAG_DYN;
+        self.flags[ty] |= extra_flags | FLAG_DYN;
         ty
     }
 

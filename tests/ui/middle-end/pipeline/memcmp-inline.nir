@@ -46,3 +46,22 @@ block0(v0: ptr, v1: ptr):
     v3 = call f0(v0, v1, v2)
     return v3
 }
+
+; CHECK-LABEL: func f4 "ne32_branch"
+; CHECK-NOT: call f0
+; CHECK: load.i64
+; CHECK: bxor.i64
+; CHECK: bor.i64
+; CHECK: brif
+func f4 "ne32_branch" export default c (ptr, ptr) -> (i64) {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.ptr 32
+    v3 = call f0(v0, v1, v2)
+    brif v3, block1, block2
+block1:
+    v4 = iconst.i64 1
+    return v4
+block2:
+    v5 = iconst.i64 0
+    return v5
+}

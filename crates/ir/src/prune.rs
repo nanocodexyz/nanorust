@@ -2,6 +2,7 @@ use crate::entity::{DataId, FuncId};
 use crate::hash::FastSet;
 use crate::inst::{Callee, InstData};
 use crate::module::{Linkage, Module, SymbolRef};
+use nanorust_index::{DenseBitSet, IndexVec};
 use std::cell::RefCell;
 
 thread_local! {
@@ -16,11 +17,11 @@ pub struct PruneStats {
 
 #[derive(Default)]
 pub struct PruneScratch {
-    live_funcs: Vec<bool>,
-    live_datas: Vec<bool>,
+    live_funcs: DenseBitSet<FuncId>,
+    live_datas: DenseBitSet<DataId>,
     work: Vec<SymbolRef>,
-    func_map: Vec<u32>,
-    data_map: Vec<u32>,
+    func_map: IndexVec<FuncId, u32>,
+    data_map: IndexVec<DataId, u32>,
 }
 
 pub fn internalize_and_prune(module: &mut Module, keep: &dyn Fn(&str) -> bool, extra_roots: &[String]) -> PruneStats {
@@ -56,25 +57,23 @@ pub fn internalize_and_prune_with(
     }
     let func_count = module.funcs.len();
     let data_count = module.datas.len();
-    scratch.live_funcs.clear();
-    scratch.live_funcs.resize(func_count, false);
-    scratch.live_datas.clear();
-    scratch.live_datas.resize(data_count, false);
+    scratch.live_funcs.clear_to(func_count);
+    scratch.live_datas.clear_to(data_count);
     scratch.work.clear();
     let mut live_func_count = 0usize;
     let mut live_data_count = 0usize;
-    for (index, function) in module.funcs.iter().enumerate() {
+    for (id, function) in module.funcs.iter_enumerated() {
         if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
-            scratch.live_funcs[index] = true;
+            scratch.live_funcs.insert(id);
             live_func_count += 1;
-            scratch.work.push(SymbolRef::Func(FuncId::new(index)));
+            scratch.work.push(SymbolRef::Func(id));
         }
     }
-    for (index, data) in module.datas.iter().enumerate() {
+    for (id, data) in module.datas.iter_enumerated() {
         if (data.linkage != Linkage::Local && data.linkage != Linkage::Import) || data.section.is_some() {
-            scratch.live_datas[index] = true;
+            scratch.live_datas.insert(id);
             live_data_count += 1;
-            scratch.work.push(SymbolRef::Data(DataId::new(index)));
+            scratch.work.push(SymbolRef::Data(id));
         }
     }
     if !extra_roots.is_empty() {
@@ -82,75 +81,65 @@ pub fn internalize_and_prune_with(
         for root in extra_roots {
             wanted.insert(root.as_str());
         }
-        for (index, function) in module.funcs.iter().enumerate() {
-            if !scratch.live_funcs[index] && wanted.contains(function.name.as_str()) {
-                scratch.live_funcs[index] = true;
+        for (id, function) in module.funcs.iter_enumerated() {
+            if !scratch.live_funcs.contains(id) && wanted.contains(function.name.as_str()) {
+                scratch.live_funcs.insert(id);
                 live_func_count += 1;
-                scratch.work.push(SymbolRef::Func(FuncId::new(index)));
+                scratch.work.push(SymbolRef::Func(id));
             }
         }
-        for (index, data) in module.datas.iter().enumerate() {
-            if !scratch.live_datas[index] && wanted.contains(data.name.as_str()) {
-                scratch.live_datas[index] = true;
+        for (id, data) in module.datas.iter_enumerated() {
+            if !scratch.live_datas.contains(id) && wanted.contains(data.name.as_str()) {
+                scratch.live_datas.insert(id);
                 live_data_count += 1;
-                scratch.work.push(SymbolRef::Data(DataId::new(index)));
+                scratch.work.push(SymbolRef::Data(id));
             }
         }
     }
     while let Some(item) = scratch.work.pop() {
         match item {
             SymbolRef::Func(func) => {
-                let Some(body) = &module.funcs[func.index()].body else {
+                let Some(body) = &module.funcs[func].body else {
                     continue;
                 };
                 for inst in body.insts.iter() {
                     match inst {
                         InstData::FuncAddr { func } => {
-                            let idx = func.index();
-                            if !scratch.live_funcs[idx] {
-                                scratch.live_funcs[idx] = true;
+                            if scratch.live_funcs.insert(*func) {
                                 live_func_count += 1;
                                 scratch.work.push(SymbolRef::Func(*func));
                             }
                         }
                         InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                            let idx = data.index();
-                            if !scratch.live_datas[idx] {
-                                scratch.live_datas[idx] = true;
+                            if scratch.live_datas.insert(*data) {
                                 live_data_count += 1;
                                 scratch.work.push(SymbolRef::Data(*data));
                             }
                         }
                         InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
-                            if let Callee::Direct(func) = callee {
-                                let idx = func.index();
-                                if !scratch.live_funcs[idx] {
-                                    scratch.live_funcs[idx] = true;
-                                    live_func_count += 1;
-                                    scratch.work.push(SymbolRef::Func(*func));
-                                }
+                            if let Callee::Direct(func) = callee
+                                && scratch.live_funcs.insert(*func)
+                            {
+                                live_func_count += 1;
+                                scratch.work.push(SymbolRef::Func(*func));
                             }
                         }
                         _ => {}
                     }
                 }
             }
-            SymbolRef::Data(data) => match &module.datas[data.index()].init {
+            SymbolRef::Data(data) => match &module.datas[data].init {
                 Some(crate::module::DataInit::Bytes { relocs, .. }) => {
                     for reloc in relocs {
                         match reloc.target {
                             SymbolRef::Func(target) => {
-                                let idx = target.index();
-                                if !scratch.live_funcs[idx] {
-                                    scratch.live_funcs[idx] = true;
+                                if scratch.live_funcs.insert(target) {
                                     live_func_count += 1;
                                     scratch.work.push(SymbolRef::Func(target));
                                 }
                             }
                             SymbolRef::Data(target) => {
-                                let idx = target.index();
-                                if !scratch.live_datas[idx] {
-                                    scratch.live_datas[idx] = true;
+                                if scratch.live_datas.insert(target) {
                                     live_data_count += 1;
                                     scratch.work.push(SymbolRef::Data(target));
                                 }
@@ -159,9 +148,7 @@ pub fn internalize_and_prune_with(
                     }
                 }
                 Some(crate::module::DataInit::Alias(target)) => {
-                    let idx = target.index();
-                    if !scratch.live_datas[idx] {
-                        scratch.live_datas[idx] = true;
+                    if scratch.live_datas.insert(*target) {
                         live_data_count += 1;
                         scratch.work.push(SymbolRef::Data(*target));
                     }
@@ -178,40 +165,36 @@ pub fn internalize_and_prune_with(
     scratch.data_map.clear();
     scratch.data_map.resize(data_count, u32::MAX);
     let mut write_func = 0usize;
-    for read in 0..func_count {
-        if !scratch.live_funcs[read] {
-            stats.removed_funcs += 1;
-            continue;
-        }
+    for read in scratch.live_funcs.iter() {
         scratch.func_map[read] = write_func as u32;
+        let read = read.index();
         if write_func != read {
-            module.funcs.swap(write_func, read);
+            module.funcs.raw.swap(write_func, read);
         }
         write_func += 1;
     }
+    stats.removed_funcs = func_count - write_func;
     module.funcs.truncate(write_func);
     let mut write_data = 0usize;
-    for read in 0..data_count {
-        if !scratch.live_datas[read] {
-            stats.removed_datas += 1;
-            continue;
-        }
+    for read in scratch.live_datas.iter() {
         scratch.data_map[read] = write_data as u32;
+        let read = read.index();
         if write_data != read {
-            module.datas.swap(write_data, read);
+            module.datas.raw.swap(write_data, read);
         }
         write_data += 1;
     }
+    stats.removed_datas = data_count - write_data;
     module.datas.truncate(write_data);
     let func_map = &scratch.func_map;
     let data_map = &scratch.data_map;
     let map_func = |id: FuncId| {
-        let mapped = func_map[id.index()];
+        let mapped = func_map[id];
         assert!(mapped != u32::MAX, "live code refers only to live functions");
         FuncId(mapped)
     };
     let map_data = |id: DataId| {
-        let mapped = data_map[id.index()];
+        let mapped = data_map[id];
         assert!(mapped != u32::MAX, "live code refers only to live data");
         DataId(mapped)
     };

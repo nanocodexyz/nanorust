@@ -560,12 +560,12 @@ impl Lower<'_> {
         let dst = self.result(inst, 0).one();
         if lanes == Lanes::I64x2 && lane == 1 {
             let vec_val = self.body.resolve(args[0]);
-            if let nanorust_ir::ValueDef::Result(splat_inst, 0) = self.body.values[vec_val.index()].def
+            if let nanorust_ir::ValueDef::Result(splat_inst, 0) = self.body.values[vec_val].def
                 && self.is_absorbed(splat_inst)
                 && let nanorust_ir::InstData::Splat {
                     lanes: Lanes::I64x2,
                     arg: lo_val,
-                } = self.body.insts[splat_inst.index()]
+                } = self.body.insts[splat_inst]
             {
                 let lo = self.get_one(lo_val)?;
                 let hi = self.get_one(args[1])?;

@@ -208,8 +208,12 @@ fn check_asm_a64(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Vio
 "
         )
     );
-    let (stdout, stderr, success) = with_input(llvm_mc, &["-triple=aarch64", "-mattr=+neon,+sha3,+aes", "-show-encoding"], &input)
-        .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
+    let (stdout, stderr, success) = with_input(
+        llvm_mc,
+        &["-triple=aarch64", "-mattr=+neon,+sha3,+aes,+fullfp16", "-show-encoding"],
+        &input,
+    )
+    .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
     if !success || stderr.contains("error") {
         return Err(violation(
             Check::Encodings,
@@ -351,7 +355,7 @@ block0(v0: i64):
     let compiled = nanorust_backend::generate_functions_threads(&module, Target::Aarch64Linux, nanorust_backend::OptLevel::None, 1)
         .map_err(|error| violation(Check::Objects, "Aarch64Codegen", seed, format!("{error}")))?;
 
-    let alias_code = &compiled[1]
+    let alias_code = &compiled[nanorust_ir::FuncId(1)]
         .as_ref()
         .ok_or_else(|| violation(Check::Objects, "Aarch64MissingAliasFn", seed, "missing a64_pair_alias".to_string()))?
         .code;
@@ -373,7 +377,7 @@ block0(v0: i64):
         }
     }
 
-    let cold_code = &compiled[2]
+    let cold_code = &compiled[nanorust_ir::FuncId(2)]
         .as_ref()
         .ok_or_else(|| violation(Check::Objects, "Aarch64MissingColdFn", seed, "missing a64_cold_outline".to_string()))?
         .code;
@@ -427,7 +431,7 @@ block3(v8: i64):
     let diamond_compiled =
         nanorust_backend::generate_functions_threads(&diamond, Target::Aarch64Linux, nanorust_backend::OptLevel::None, 1)
             .map_err(|error| violation(Check::Objects, "Aarch64DiamondCodegen", seed, format!("{error}")))?;
-    let diamond_code = &diamond_compiled[0]
+    let diamond_code = &diamond_compiled[nanorust_ir::FuncId(0)]
         .as_ref()
         .ok_or_else(|| violation(Check::Objects, "Aarch64MissingDiamondFn", seed, "missing diamond".to_string()))?
         .code;
@@ -555,7 +559,7 @@ block3:
         for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
             let compiled = nanorust_backend::generate_functions_threads(&module, target, opt, 1)
                 .map_err(|error| violation(Check::Objects, "Aarch64V128CycleCodegen", seed, format!("{error}")))?;
-            let code = &compiled[1]
+            let code = &compiled[nanorust_ir::FuncId(1)]
                 .as_ref()
                 .ok_or_else(|| {
                     violation(
@@ -619,11 +623,11 @@ fn check_macho_fnid_roundtrip(seed: u64, tools: &Tools, dir: &Path, module: &nan
     let compiled = nanorust_backend::generate_functions_threads(module, Target::Aarch64Darwin, nanorust_backend::OptLevel::Speed, 1)
         .map_err(|error| violation(Check::Objects, "MachoFnidCodegen", seed, format!("{error}")))?;
     let mut fnids: Vec<nanorust_fncache::FnId> = Vec::new();
-    for (index, function) in module.funcs.iter().enumerate() {
+    for (index, function) in module.funcs.iter_enumerated() {
         if function.body.is_none() {
             continue;
         }
-        let tag = seed.wrapping_add(index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let tag = seed.wrapping_add(index.index() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let code = nanorust_fncache::Key([tag, tag.rotate_left(7)]);
         let link = nanorust_fncache::Key([tag.rotate_left(13), tag.rotate_left(29)]);
         fnids.push(nanorust_fncache::FnId { func: index, code, link });

@@ -18,6 +18,18 @@ macro_rules! entity {
             }
         }
 
+        impl nanorust_index::Idx for $name {
+            #[inline]
+            fn new(index: usize) -> $name {
+                $name::new(index)
+            }
+
+            #[inline]
+            fn index(self) -> usize {
+                self.0 as usize
+            }
+        }
+
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{}{}", $prefix, self.0)

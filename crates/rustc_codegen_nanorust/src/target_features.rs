@@ -714,6 +714,9 @@ pub fn target_config(sess: &EarlySession) -> TargetConfig {
         if sess.opts.unstable_opts.fixed_x18 && sess.target.arch == Arch::AArch64 {
             base.insert("reserve-x18");
         }
+        if nanorust_sim_core::armed(nanorust_sim_core::Canary::TargetConfigDropsFeatures) {
+            base.remove("fp-armv8");
+        }
         if sess.opts.unstable_opts.retpoline && !sess.opts.unstable_opts.retpoline_external_thunk {
             base.insert("retpoline-indirect-branches");
             base.insert("retpoline-indirect-calls");

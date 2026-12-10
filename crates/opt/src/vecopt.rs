@@ -1,5 +1,7 @@
+use crate::cfg::NO_BLOCK;
 use crate::util::{def_data, iconst_of, new_value};
-use nanorust_ir::{BinaryOp, Block, Body, Inst, InstData, Lanes, Type, Value, VectorOp, VectorShiftOp};
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
+use nanorust_ir::{BinaryOp, Block, Body, Inst, InstData, Lanes, StackSlot, Type, Value, VectorOp, VectorShiftOp};
 
 const SLOT_TRACK_BYTES_MAX: usize = 256;
 
@@ -101,8 +103,8 @@ impl SlotState {
 
 fn has_v128_mem(body: &Body) -> bool {
     for block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[*block].insts {
+            match body.insts[inst] {
                 InstData::Load { ty: Type::V128, .. } => return true,
                 InstData::Store { args, .. } if body.value_type(args[0]) == Type::V128 => return true,
                 _ => {}
@@ -112,14 +114,14 @@ fn has_v128_mem(body: &Body) -> bool {
     false
 }
 
-fn resolve_slot_addr(body: &Body, addr: Value, offset: i32) -> Option<(usize, usize)> {
+fn resolve_slot_addr(body: &Body, addr: Value, offset: i32) -> Option<(StackSlot, usize)> {
     let mut cur = body.resolve(addr);
     let mut total = i64::from(offset);
     for _ in 0..8 {
         match def_data(body, cur) {
             Some(InstData::StackAddr { slot, offset: base }) => {
                 total = total.checked_add(i64::from(base))?;
-                return usize::try_from(total).ok().map(|off| (slot.0 as usize, off));
+                return usize::try_from(total).ok().map(|off| (slot, off));
             }
             Some(InstData::Binary { op: BinaryOp::Iadd, args }) => {
                 if let Some(k) = iconst_of(body, args[1]) {
@@ -143,12 +145,12 @@ enum ShiftAmt {
     Val(Value),
 }
 
-fn resolve_amt(body: &Body, sources: &[Option<LaneSource>], val: Value) -> ShiftAmt {
+fn resolve_amt(body: &Body, sources: &IndexSlice<Value, Option<LaneSource>>, val: Value) -> ShiftAmt {
     let val = body.resolve(val);
     if let Some(k) = iconst_of(body, val) {
         return ShiftAmt::Const(k);
     }
-    if let Some(source) = sources.get(val.index()).copied().flatten() {
+    if let Some(source) = sources.get(val).copied().flatten() {
         match source {
             LaneSource::Const(k) => return ShiftAmt::Const(k),
             LaneSource::Scalar(v) => {
@@ -168,7 +170,7 @@ fn match_vector_shift(
     body: &Body,
     state: &SlotState,
     off: usize,
-    sources: &[Option<LaneSource>],
+    sources: &IndexSlice<Value, Option<LaneSource>>,
 ) -> Option<(VectorShiftOp, Lanes, Value, ShiftAmt)> {
     for lanes in [Lanes::I32x4, Lanes::I16x8, Lanes::I64x2] {
         let count = lanes.count() as usize;
@@ -201,7 +203,7 @@ fn match_vector_shift(
                 break;
             }
             let x = body.resolve(args[0]);
-            let Some(LaneSource::VecLane { vec, ty, lane: src_lane }) = sources.get(x.index()).copied().flatten() else {
+            let Some(LaneSource::VecLane { vec, ty, lane: src_lane }) = sources.get(x).copied().flatten() else {
                 ok = false;
                 break;
             };
@@ -246,7 +248,7 @@ fn match_vector_binop(
     body: &Body,
     state: &SlotState,
     off: usize,
-    sources: &[Option<LaneSource>],
+    sources: &IndexSlice<Value, Option<LaneSource>>,
 ) -> Option<(VectorOp, Lanes, Value, Value)> {
     for lanes in [Lanes::I32x4, Lanes::I16x8, Lanes::I64x2, Lanes::I8x16] {
         let count = lanes.count() as usize;
@@ -283,7 +285,7 @@ fn match_vector_binop(
             let x = body.resolve(args[0]);
             let y = body.resolve(args[1]);
             let (Some(LaneSource::VecLane { vec: va, ty: ta, lane: la }), Some(LaneSource::VecLane { vec: vb, ty: tb, lane: lb })) =
-                (sources.get(x.index()).copied().flatten(), sources.get(y.index()).copied().flatten())
+                (sources.get(x).copied().flatten(), sources.get(y).copied().flatten())
             else {
                 ok = false;
                 break;
@@ -333,28 +335,28 @@ pub fn run(body: &mut Body) -> bool {
         return false;
     }
     let mut changed = false;
-    let slot_sizes: Vec<usize> = body
+    let slot_sizes: IndexVec<StackSlot, usize> = body
         .slots
         .iter()
         .map(|slot| (slot.size as usize).min(SLOT_TRACK_BYTES_MAX))
         .collect();
-    let mut states: Vec<SlotState> = slot_sizes.iter().map(|&sz| SlotState::new(sz)).collect();
-    let mut sources: Vec<Option<LaneSource>> = vec![None; body.values.len()];
+    let mut states: IndexVec<StackSlot, SlotState> = slot_sizes.iter().map(|&sz| SlotState::new(sz)).collect();
+    let mut sources: IndexVec<Value, Option<LaneSource>> = IndexVec::from_elem_n(None, body.values.len());
 
     for block in body.layout.clone() {
         for state in &mut states {
             state.clear();
         }
-        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
+        let insts = std::mem::take(&mut body.blocks[block].insts);
         let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
         for inst in insts {
-            let data = body.insts[inst.index()];
+            let data = body.insts[inst];
             match data {
                 InstData::Store { flags, offset, args } if !flags.volatile => {
                     let val = body.resolve(args[0]);
                     let ty = body.value_type(val);
                     if let Some((slot, off)) = resolve_slot_addr(body, args[1], offset)
-                        && slot < states.len()
+                        && slot.index() < states.len()
                         && off < slot_sizes[slot]
                     {
                         let state = &mut states[slot];
@@ -394,7 +396,7 @@ pub fn run(body: &mut Body) -> bool {
                 InstData::Memset { args } => {
                     if let Some((slot, off)) = resolve_slot_addr(body, args[0], 0)
                         && let (Some(byte), Some(len)) = (iconst_of(body, args[1]), iconst_of(body, args[2]))
-                        && slot < states.len()
+                        && slot.index() < states.len()
                         && len <= SLOT_TRACK_BYTES_MAX as u128
                         && off + len as usize <= slot_sizes[slot]
                     {
@@ -409,16 +411,14 @@ pub fn run(body: &mut Body) -> bool {
                 }
                 InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                     let result = body.inst_results(inst)[0];
-                    if result.index() >= sources.len() {
-                        sources.resize(result.index() + 1, None);
-                    }
+                    sources.ensure_contains_elem(result, || None);
                     let mut rewritten = false;
                     if let Some((slot, off)) = resolve_slot_addr(body, addr, offset)
-                        && slot < states.len()
+                        && slot.index() < states.len()
                     {
                         if ty == Type::V128 {
                             if let Some(bits) = states[slot].read_const_v128(off) {
-                                body.insts[inst.index()] = InstData::Iconst { ty: Type::V128, imm: bits };
+                                body.insts[inst] = InstData::Iconst { ty: Type::V128, imm: bits };
                                 changed = true;
                                 rewritten = true;
                             } else if let Some((op, lanes, vec, amt)) = match_vector_shift(body, &states[slot], off, &sources) {
@@ -458,7 +458,7 @@ pub fn run(body: &mut Body) -> bool {
                                         )
                                     }
                                 };
-                                body.insts[inst.index()] = InstData::VectorShift {
+                                body.insts[inst] = InstData::VectorShift {
                                     op,
                                     lanes,
                                     args: [vec, amt_val],
@@ -466,21 +466,21 @@ pub fn run(body: &mut Body) -> bool {
                                 changed = true;
                                 rewritten = true;
                             } else if let Some((op, lanes, va, vb)) = match_vector_binop(body, &states[slot], off, &sources) {
-                                body.insts[inst.index()] = InstData::Vector { op, lanes, args: [va, vb] };
+                                body.insts[inst] = InstData::Vector { op, lanes, args: [va, vb] };
                                 changed = true;
                                 rewritten = true;
                             }
                         } else if ty.is_int() && ty != Type::Ptr {
                             let size = ty.bytes() as usize;
                             if let Some(k) = states[slot].read_const_int(off, size) {
-                                sources[result.index()] = Some(LaneSource::Const(k & ty.mask()));
+                                sources[result] = Some(LaneSource::Const(k & ty.mask()));
                             } else if let Some((vec, lane)) = states[slot].find_vec_at(off, size) {
                                 if let Some(InstData::Splat { lanes, arg }) = def_data(body, vec)
                                     && lanes.lane() == ty
                                 {
-                                    sources[result.index()] = Some(LaneSource::Scalar(arg));
+                                    sources[result] = Some(LaneSource::Scalar(arg));
                                 } else {
-                                    sources[result.index()] = Some(LaneSource::VecLane { vec, ty, lane });
+                                    sources[result] = Some(LaneSource::VecLane { vec, ty, lane });
                                 }
                             }
                         }
@@ -507,7 +507,7 @@ pub fn run(body: &mut Body) -> bool {
                 _ => out.push(inst),
             }
         }
-        body.blocks[block.index()].insts = out;
+        body.blocks[block].insts = out;
     }
     changed
 }
@@ -659,7 +659,7 @@ fn match_scaled_iv(body: &Body, val: Value, iv: Value, elem_bytes: u32) -> bool 
 fn match_vec_addr(
     body: &Body,
     cfg: &crate::cfg::Cfg,
-    defined_in: &[u32],
+    defined_in: &IndexSlice<Value, Block>,
     header: Block,
     latch: Block,
     addr: Value,
@@ -685,11 +685,11 @@ fn match_vec_addr(
         if body.value_type(base) != Type::Ptr {
             return None;
         }
-        let def_b = defined_in.get(base.index()).copied().unwrap_or(u32::MAX);
-        if def_b == header.0 || def_b == latch.0 {
+        let def_b = defined_in.get(base).copied().unwrap_or(NO_BLOCK);
+        if def_b == header || def_b == latch {
             return None;
         }
-        if def_b != u32::MAX && !cfg.dominates(Block(def_b), header) {
+        if def_b != NO_BLOCK && !cfg.dominates(def_b, header) {
             return None;
         }
         if match_scaled_iv(body, off, iv, elem_bytes) {
@@ -705,7 +705,7 @@ fn match_vec_addr(
 fn match_byte_count(
     body: &Body,
     cfg: &crate::cfg::Cfg,
-    defined_in: &[u32],
+    defined_in: &IndexSlice<Value, Block>,
     header: Block,
     latch: Block,
     acc: Value,
@@ -734,11 +734,11 @@ fn match_byte_count(
         if body.value_type(needle) != Type::I8 {
             return None;
         }
-        let def_b = defined_in.get(needle.index()).copied().unwrap_or(u32::MAX);
-        if def_b == header.0 || def_b == latch.0 {
+        let def_b = defined_in.get(needle).copied().unwrap_or(NO_BLOCK);
+        if def_b == header || def_b == latch {
             return None;
         }
-        if def_b != u32::MAX && !cfg.dominates(Block(def_b), header) {
+        if def_b != NO_BLOCK && !cfg.dominates(def_b, header) {
             return None;
         }
         Some(needle)
@@ -848,7 +848,7 @@ fn emit_vec_addr(body: &mut Body, blk: Block, addr: &VecAddr, iv: Value, iv_ty: 
 
 fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
     use nanorust_ir::{BinaryOp, IntCC, MemFlags, UnaryOp};
-    let hdr_params = body.blocks[plan.header.index()].params.clone();
+    let hdr_params = body.blocks[plan.header].params.clone();
     let param_types: Vec<Type> = hdr_params.iter().map(|&p| body.value_type(p)).collect();
     let init_args = body.block_call_args(plan.entry_call).to_vec();
     let exit_block = body.block_call(plan.exit_call).block;
@@ -1290,27 +1290,27 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
+    let mut defined_in = IndexVec::from_elem_n(NO_BLOCK, body.values.len());
     for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
-            defined_in[param.index()] = block.0;
+        for &param in &body.blocks[block].params {
+            defined_in[param] = block;
         }
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             for &v in body.inst_results(inst) {
-                defined_in[v.index()] = block.0;
+                defined_in[v] = block;
             }
         }
     }
     let mut plans: Vec<VecLoopPlan> = Vec::new();
-    let mut touched = vec![false; body.blocks.len()];
+    let mut touched = DenseBitSet::new_empty(body.blocks.len());
     for &header in &cfg.rpo {
-        if plans.len() >= VEC_LOOPS_MAX || touched[header.index()] {
+        if plans.len() >= VEC_LOOPS_MAX || touched.contains(header) {
             break;
         }
-        if body.blocks[header.index()].catch || body.blocks[header.index()].cold {
+        if body.blocks[header].catch || body.blocks[header].cold {
             continue;
         }
-        let hdr_params = &body.blocks[header.index()].params;
+        let hdr_params = &body.blocks[header].params;
         if hdr_params.len() != 2 {
             continue;
         }
@@ -1335,7 +1335,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         let Some(pre_term) = body.terminator(pre) else {
             continue;
         };
-        if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
+        if matches!(body.insts[pre_term], InstData::Invoke { .. }) {
             continue;
         }
         let mut entry_call = None;
@@ -1356,7 +1356,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             cond,
             then_dest,
             else_dest,
-        } = body.insts[hdr_term.index()]
+        } = body.insts[hdr_term]
         else {
             continue;
         };
@@ -1372,7 +1372,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             let Some(latch_term) = body.terminator(latch) else {
                 continue;
             };
-            let InstData::Jump { dest: back } = body.insts[latch_term.index()] else {
+            let InstData::Jump { dest: back } = body.insts[latch_term] else {
                 continue;
             };
             if body.block_call(back).block != header {
@@ -1395,10 +1395,10 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             continue;
         }
         if !post_test {
-            let hdr_insts = &body.blocks[header.index()].insts;
+            let hdr_insts = &body.blocks[header].insts;
             if !hdr_insts[..hdr_insts.len() - 1]
                 .iter()
-                .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
+                .all(|&i| crate::util::is_pure(&body.insts[i]))
             {
                 continue;
             }
@@ -1453,11 +1453,11 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         if !matches!(iv_ty, Type::I32 | Type::I64 | Type::Ptr) {
             continue;
         }
-        let limit_blk = defined_in.get(limit.index()).copied().unwrap_or(u32::MAX);
-        if limit_blk == header.0 || limit_blk == latch.0 {
+        let limit_blk = defined_in.get(limit).copied().unwrap_or(NO_BLOCK);
+        if limit_blk == header || limit_blk == latch {
             continue;
         }
-        if limit_blk != u32::MAX && !cfg.dominates(Block(limit_blk), header) {
+        if limit_blk != NO_BLOCK && !cfg.dominates(limit_blk, header) {
             continue;
         }
         let iv_next = latch_args[iv_index];
@@ -1480,14 +1480,14 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         let Some(step) = step else {
             continue;
         };
-        let latch_insts = &body.blocks[latch.index()].insts;
+        let latch_insts = &body.blocks[latch].insts;
         if latch_insts.len() < 2 || latch_insts.len() > 16 {
             continue;
         }
         let mut load_info: Option<(Inst, Type, i32, Value)> = None;
         let mut body_ok = true;
         for &inst in &latch_insts[..latch_insts.len() - 1] {
-            let data = body.insts[inst.index()];
+            let data = body.insts[inst];
             match data {
                 InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                     if load_info.is_some() {
@@ -1512,7 +1512,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         if post_test {
             let mut bad_exit_arg = false;
             for &v in body.block_call_args(exit_call) {
-                if defined_in.get(v.index()).copied() == Some(header.0) && v != acc_next && v != iv_next {
+                if defined_in.get(v).copied() == Some(header) && v != acc_next && v != iv_next {
                     bad_exit_arg = true;
                 }
             }
@@ -1523,13 +1523,13 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             let mut hdr_inst_res_used = false;
             for &inst in latch_insts {
                 body.for_each_arg(inst, |v| {
-                    if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
+                    if defined_in.get(v).copied() == Some(header) && !hdr_params.contains(&v) {
                         hdr_inst_res_used = true;
                     }
                 });
             }
             for &v in body.block_call_args(exit_call) {
-                if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
+                if defined_in.get(v).copied() == Some(header) && !hdr_params.contains(&v) {
                     hdr_inst_res_used = true;
                 }
             }
@@ -1542,10 +1542,10 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
             if other == header || other == latch {
                 continue;
             }
-            for &inst in &body.blocks[other.index()].insts {
+            for &inst in &body.blocks[other].insts {
                 body.for_each_arg(inst, |v| {
-                    let d = defined_in.get(v.index()).copied().unwrap_or(u32::MAX);
-                    if d == header.0 || d == latch.0 {
+                    let d = defined_in.get(v).copied().unwrap_or(NO_BLOCK);
+                    if d == header || d == latch {
                         escapes = true;
                     }
                 });
@@ -1586,7 +1586,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         } else {
             continue;
         };
-        touched[header.index()] = true;
+        touched.insert(header);
         plans.push(VecLoopPlan {
             header,
             entry_call,

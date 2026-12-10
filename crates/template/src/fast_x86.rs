@@ -414,17 +414,17 @@ fn shift_ext(op: BinaryOp) -> u8 {
 
 #[inline(always)]
 fn try_compile_chain_single_pass(state: &mut FastLeafState, code: &mut Vec<u8>, body: &Body, sig: &Signature) -> bool {
-    let entry_block = &body.blocks[body.layout[0].0 as usize];
+    let entry_block = &body.blocks[body.layout[0]];
     let params = entry_block.params.as_slice();
     let param_count = params.len();
     if param_count > 3 || param_count != sig.params.len() {
         return false;
     }
     let insts = entry_block.insts.as_slice();
-    let inst_data = body.insts.as_slice();
-    let results_table = body.results.as_slice();
+    let inst_data = body.insts.raw.as_slice();
+    let results_table = body.results.raw.as_slice();
     let pool = body.pool.as_slice();
-    let values = body.values.as_slice();
+    let values = body.values.raw.as_slice();
     let val_count = values.len();
 
     let mut param_vals = [u32::MAX; 3];
@@ -1021,7 +1021,7 @@ pub(crate) fn try_compile_fast_leaf(state: &mut FastLeafState, code: &mut Vec<u8
     if try_compile_chain_single_pass(state, code, body, sig) {
         return true;
     }
-    let entry_block = &body.blocks[body.layout[0].0 as usize];
+    let entry_block = &body.blocks[body.layout[0]];
     let params = entry_block.params.as_slice();
     if params.len() != sig.params.len() {
         return false;
@@ -1030,13 +1030,13 @@ pub(crate) fn try_compile_fast_leaf(state: &mut FastLeafState, code: &mut Vec<u8
     let Some(&last_inst) = insts.last() else {
         return false;
     };
-    let inst_data = body.insts.as_slice();
+    let inst_data = body.insts.raw.as_slice();
     if !matches!(inst_data[last_inst.0 as usize], InstData::Return { .. }) {
         return false;
     }
-    let results_table = body.results.as_slice();
+    let results_table = body.results.raw.as_slice();
     let pool = body.pool.as_slice();
-    let values = body.values.as_slice();
+    let values = body.values.raw.as_slice();
     let val_count = values.len();
 
     if state.uses.len() < val_count {

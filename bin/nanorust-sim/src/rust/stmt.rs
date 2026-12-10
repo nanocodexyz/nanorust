@@ -32,6 +32,12 @@ impl Gen {
         if self.simd {
             items.push(Item::Text(super::simd::SIMD_ITEMS.to_string()));
         }
+        if self.tail {
+            if let Some(Item::Text(header)) = items.first_mut() {
+                header.insert_str(0, super::tail::TAIL_FEATURES);
+            }
+            items.push(Item::Text(super::tail::TAIL_ITEMS.to_string()));
+        }
         let structs = self.between(0, STRUCTS_MAX);
         let enums = self.between(0, ENUMS_MAX);
         for _ in 0..structs.max(enums) {
@@ -61,12 +67,10 @@ impl Gen {
             }
         }
         items.push(Item::Function(self.main()));
-        let codegen_units = *self.prng.pick(&[1, 1, 4, 16]);
-        let debuginfo = *self.prng.pick(&[0, 0, 1, 2]);
         Program {
             overflow_checks: self.overflow_checks,
-            codegen_units,
-            debuginfo,
+            codegen_units: self.codegen_units,
+            debuginfo: self.debuginfo,
             items,
         }
     }
@@ -84,7 +88,9 @@ impl Gen {
             .iter()
             .all(|field| matches!(field, Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char));
         let packed = scalar && self.chance(250);
-        self.packed.push(packed);
+        if packed {
+            self.packed.insert(index);
+        }
         let repr = if packed {
             self.prng
                 .pick(&[
@@ -397,6 +403,9 @@ impl Gen {
             Stmt::line(format!("let mut hv: u64 = {};", self.prng.next_u64()), Vec::new()),
             Stmt::line("let h = &mut hv;", Vec::new()),
         ];
+        if self.tail {
+            self.tail_probe(&mut body);
+        }
         let statements = self.between(4, 24 * self.scale);
         for _ in 0..statements {
             if self.budget < 4 {
@@ -514,6 +523,7 @@ impl Gen {
             4,
             if self.corpus { 6 } else { 0 },
             if self.simd { 5 } else { 0 },
+            if self.tail { 4 } else { 0 },
         ];
         for _ in 0..8 {
             let before = out.len();
@@ -544,6 +554,7 @@ impl Gen {
                 19 => self.library_stmt(out),
                 20 => self.corpus_stmt(out),
                 21 => self.simd_stmt(out),
+                22 => self.tail_stmt(out),
                 _ => self.loop_stmt(depth, out),
             }
             if out.len() > before {

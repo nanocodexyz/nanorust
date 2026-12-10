@@ -112,6 +112,7 @@ pub fn prepare(options: &Options, repo: &Repo) -> Result<Prepared, String> {
         target: &scratch.join("fetch-target"),
         store: &scratch,
         cache: &scratch.join("cache"),
+        env: &repo.env,
     };
     measure::quiet(&mut compiler::fetch(&options.tools, &dirs, &repo.build))?;
     for need in &repo.needs {
@@ -296,6 +297,7 @@ fn sequence(
         target: &paths.target,
         store: &paths.store,
         cache: &paths.cache,
+        env: &repo.env,
     };
     let build = |dirs: &Dirs| compiler::command(&options.tools, config.compiler, config.profile, Verb::Build, dirs, &repo.build);
     let wants = |scenario| match config.profile {
@@ -358,6 +360,7 @@ fn sequence(
                 target: &paths.worktree_target,
                 store: &paths.store,
                 cache: &paths.cache,
+                env: &repo.env,
             };
             let sample = measure::run(build(&dirs), &worktree_log, options.timeout)?;
             record(results, key(Scenario::Worktree), sample, round, &worktree_log, &paths.cache);

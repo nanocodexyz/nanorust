@@ -1,20 +1,21 @@
-use nanorust_ir::{Block, BlockCallData, Body, Inst, InstData, StackSlot, StackSlotData, Value, ValueData, ValueDef, ValueList};
+use nanorust_index::DenseBitSet;
+use nanorust_ir::{Block, BlockCallData, Body, IndexVec, Inst, InstData, StackSlot, StackSlotData, Value, ValueData, ValueDef, ValueList};
 use std::cell::RefCell;
 
 struct CompactScratch {
-    slot_used: Vec<bool>,
-    values: Vec<Value>,
-    blocks: Vec<Block>,
-    slots: Vec<StackSlot>,
+    slot_used: DenseBitSet<StackSlot>,
+    values: IndexVec<Value, Value>,
+    blocks: IndexVec<Block, Block>,
+    slots: IndexVec<StackSlot, StackSlot>,
 }
 
 impl CompactScratch {
     fn new() -> Self {
         Self {
-            slot_used: Vec::new(),
-            values: Vec::new(),
-            blocks: Vec::new(),
-            slots: Vec::new(),
+            slot_used: DenseBitSet::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::new(),
+            slots: IndexVec::new(),
         }
     }
 }
@@ -28,18 +29,16 @@ pub fn run(body: &mut Body) -> bool {
         let mut sc = cell.borrow_mut();
         if body.layout.len() == body.blocks.len() {
             let mut placed = 0usize;
-            sc.slot_used.clear();
-            sc.slot_used.resize(body.slots.len(), false);
+            sc.slot_used.clear_to(body.slots.len());
             let mut used_slots = 0usize;
             for block in &body.layout {
-                let insts = &body.blocks[block.index()].insts;
+                let insts = &body.blocks[*block].insts;
                 placed += insts.len();
                 if used_slots < body.slots.len() {
                     for &inst in insts {
-                        if let InstData::StackAddr { slot, .. } = body.insts[inst.index()]
-                            && !sc.slot_used[slot.index()]
+                        if let InstData::StackAddr { slot, .. } = body.insts[inst]
+                            && sc.slot_used.insert(slot)
                         {
-                            sc.slot_used[slot.index()] = true;
                             used_slots += 1;
                         }
                     }
@@ -57,55 +56,52 @@ pub fn run(body: &mut Body) -> bool {
         sc.slots.clear();
         sc.slots.resize(old.slots.len(), StackSlot(u32::MAX));
         let mut out = Body {
-            values: Vec::with_capacity(old.values.len()),
-            insts: Vec::with_capacity(old.insts.len()),
-            results: Vec::with_capacity(old.results.len()),
-            blocks: Vec::with_capacity(old.layout.len()),
+            values: IndexVec::with_capacity(old.values.len()),
+            insts: IndexVec::with_capacity(old.insts.len()),
+            results: IndexVec::with_capacity(old.results.len()),
+            blocks: IndexVec::with_capacity(old.layout.len()),
             layout: Vec::with_capacity(old.layout.len()),
             pool: Vec::with_capacity(old.pool.len()),
-            block_calls: Vec::with_capacity(old.block_calls.len()),
+            block_calls: IndexVec::with_capacity(old.block_calls.len()),
             ..Body::default()
         };
-        for (index, block) in old.layout.iter().enumerate() {
-            sc.blocks[block.index()] = Block::new(index);
-            let bdata = &old.blocks[block.index()];
-            out.blocks.push(nanorust_ir::BlockData {
+        for block in &old.layout {
+            let bdata = &old.blocks[*block];
+            let new_block = out.blocks.push(nanorust_ir::BlockData {
                 params: Vec::with_capacity(bdata.params.len()),
                 insts: Vec::with_capacity(bdata.insts.len()),
                 cold: bdata.cold,
                 catch: bdata.catch,
             });
-            out.layout.push(Block::new(index));
+            sc.blocks[*block] = new_block;
+            out.layout.push(new_block);
         }
         let mut inst_count: usize = 0;
         for block in &old.layout {
-            let new_block = sc.blocks[block.index()];
-            for (index, param) in old.blocks[block.index()].params.iter().enumerate() {
-                let value = Value::new(out.values.len());
-                out.values.push(ValueData {
-                    ty: old.values[param.index()].ty,
+            let new_block = sc.blocks[*block];
+            for (index, param) in old.blocks[*block].params.iter().enumerate() {
+                let value = out.values.push(ValueData {
+                    ty: old.values[*param].ty,
                     def: ValueDef::Param(new_block, index as u32),
                 });
-                sc.values[param.index()] = value;
-                out.blocks[new_block.index()].params.push(value);
+                sc.values[*param] = value;
+                out.blocks[new_block].params.push(value);
             }
-            for inst in &old.blocks[block.index()].insts {
+            for inst in &old.blocks[*block].insts {
                 let new_inst = Inst::new(inst_count);
                 inst_count += 1;
                 for (index, result) in old.inst_results(*inst).iter().enumerate() {
-                    let value = Value::new(out.values.len());
-                    out.values.push(ValueData {
-                        ty: old.values[result.index()].ty,
+                    let value = out.values.push(ValueData {
+                        ty: old.values[*result].ty,
                         def: ValueDef::Result(new_inst, index as u32),
                     });
-                    sc.values[result.index()] = value;
+                    sc.values[*result] = value;
                 }
-                if let InstData::StackAddr { slot, .. } = old.insts[inst.index()]
-                    && sc.slots[slot.index()].0 == u32::MAX
+                if let InstData::StackAddr { slot, .. } = old.insts[*inst]
+                    && sc.slots[slot].0 == u32::MAX
                 {
-                    sc.slots[slot.index()] = StackSlot::new(out.slots.len());
-                    let data = old.slots[slot.index()];
-                    out.slots.push(StackSlotData {
+                    let data = old.slots[slot];
+                    sc.slots[slot] = out.slots.push(StackSlotData {
                         size: data.size,
                         align: data.align,
                     });
@@ -116,31 +112,26 @@ pub fn run(body: &mut Body) -> bool {
         let blocks = &sc.blocks;
         let slots = &sc.slots;
         let map = |value: Value| -> Value {
-            let mapped = values[value.index()];
+            let mapped = values[value];
             assert!(mapped.0 != u32::MAX, "compaction of an undefined value");
             mapped
         };
         for block in &old.layout {
-            let new_block = blocks[block.index()];
-            for inst in &old.blocks[block.index()].insts {
-                let mut data = old.insts[inst.index()];
+            let new_block = blocks[*block];
+            for inst in &old.blocks[*block].insts {
+                let mut data = old.insts[*inst];
                 Body::map_direct_args(&mut data, map);
                 let list = |out: &mut Body, list: ValueList| -> ValueList { mapped_list(out, old.list(list), map) };
                 let call = |out: &mut Body, call: nanorust_ir::BlockCall| -> nanorust_ir::BlockCall {
                     let data: BlockCallData = old.block_call(call);
                     let args = mapped_list(out, old.list(data.args), map);
-                    let call = nanorust_ir::BlockCall::new(out.block_calls.len());
                     out.block_calls.push(BlockCallData {
-                        block: blocks[data.block.index()],
+                        block: blocks[data.block],
                         args,
-                    });
-                    call
+                    })
                 };
                 data = match data {
-                    InstData::StackAddr { slot, offset } => InstData::StackAddr {
-                        slot: slots[slot.index()],
-                        offset,
-                    },
+                    InstData::StackAddr { slot, offset } => InstData::StackAddr { slot: slots[slot], offset },
                     InstData::Call { callee, args } => InstData::Call {
                         callee,
                         args: list(&mut out, args),
@@ -194,7 +185,7 @@ pub fn run(body: &mut Body) -> bool {
                         }
                     }
                     InstData::Switch { arg, table } => {
-                        let table_data = &old.jump_tables[table.index()];
+                        let table_data = &old.jump_tables[table];
                         let cases = table_data
                             .cases
                             .iter()
@@ -209,10 +200,9 @@ pub fn run(body: &mut Body) -> bool {
                     other => other,
                 };
                 let results = mapped_list(&mut out, old.inst_results(*inst), map);
-                let new_inst = Inst::new(out.insts.len());
-                out.insts.push(data);
+                let new_inst = out.insts.push(data);
                 out.results.push(results);
-                out.blocks[new_block.index()].insts.push(new_inst);
+                out.blocks[new_block].insts.push(new_inst);
             }
         }
         out.shuffles = old.shuffles;

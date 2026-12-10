@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ $# -lt 1 ]; then
+  echo "usage: scripts/measure OUT_DIR [nanorust-bench flags...]" >&2
+  echo "env: MEASURE_REPOS (evm2-packed,evm2-tco,alloy-payload; all for the whole corpus) MEASURE_RUNS (2) MEASURE_BASE (a previous OUT_DIR to gate against)" >&2
+  exit 2
+fi
+out=$1
+shift
+repos=${MEASURE_REPOS:-evm2-packed,evm2-tco,alloy-payload}
+runs=${MEASURE_RUNS:-2}
+case "$(uname -s)" in
+  Darwin) backend=target/release/librustc_codegen_nanorust.dylib ;;
+  *) backend=target/release/librustc_codegen_nanorust.so ;;
+esac
+cargo build --release -p nanorust -p nanorust-bench -p rustc_codegen_nanorust
+mkdir -p "$out"
+{
+  echo "head $(git rev-parse HEAD)"
+  echo "dirty $(git status --porcelain | wc -l | tr -d ' ')"
+  echo "host $(uname -srm)"
+  echo "repos $repos"
+  echo "runs $runs"
+  echo "args $*"
+} > "$out/meta.txt"
+bench=(target/release/nanorust-bench)
+common=(--compilers llvm,nanorust --nanorust target/release/nanorust --nanorust-backend "$backend")
+if [ "$repos" != all ]; then
+  common+=(--repos "$repos")
+fi
+"${bench[@]}" build "${common[@]}" --profiles debug,release --scenarios cold --release-scenarios cold --runs "$runs" "$@" > "$out/build.out" 2> "$out/build.err" || true
+"${bench[@]}" runtime "${common[@]}" --runs "$runs" "$@" > "$out/runtime.out" 2> "$out/runtime.err" || true
+cat "$out/build.out" "$out/runtime.out" > "$out/all.out"
+grep -E '^(result|bench_build|bench_geomean|runtime|fallback|skip)' "$out/all.out" > "$out/summary.txt" || true
+if [ -n "${MEASURE_BASE:-}" ]; then
+  "${bench[@]}" compare "$MEASURE_BASE/all.out" "$out/all.out" | tee "$out/gate.out"
+fi

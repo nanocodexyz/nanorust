@@ -1,6 +1,6 @@
 use crate::key::{Key, StreamDigest};
 use crate::record::RecordError;
-use nanorust_ir::{Module, SymbolRef};
+use nanorust_ir::{FuncId, Module, SymbolRef};
 use nanorust_sim_core::{Canary, armed};
 use std::hash::Hasher;
 
@@ -11,7 +11,7 @@ pub const FNID_ENTRY_FIXED_BYTES: usize = 16 + 16 + 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FnId {
-    pub func: usize,
+    pub func: FuncId,
     pub code: Key,
     pub link: Key,
 }

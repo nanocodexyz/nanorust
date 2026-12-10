@@ -5,6 +5,7 @@ use crate::input::STATE_LIVE;
 use crate::merge::MergeTable;
 use crate::resolve::{EXPORT, Linker, State};
 use crate::{FastHasher, FastMap};
+use nanorust_index::DenseBitSet;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -71,7 +72,7 @@ fn quick_lsda_sig(data: &[u8], relas: &[u8]) -> u64 {
 pub struct IcfMap {
     pub sec_base: Vec<usize>,
     pub folded: Vec<u64>,
-    pub shared: Vec<bool>,
+    pub shared: DenseBitSet<usize>,
     pub folded_list: Vec<(u32, u32, u32, u32)>,
     pub align: FastMap<(u32, u32), u64>,
 }
@@ -85,7 +86,7 @@ impl IcfMap {
         if self.folded.is_empty() {
             self.sec_base = sec_base.to_vec();
             self.folded = vec![0u64; total_sections];
-            self.shared = vec![false; total_sections];
+            self.shared = DenseBitSet::new_empty(total_sections);
         }
         let slot = self.sec_base[obj as usize] + sec as usize;
         let rep_slot = self.sec_base[rep_obj as usize] + rep_sec as usize;
@@ -93,8 +94,8 @@ impl IcfMap {
             self.folded_list.push((obj, sec, rep_obj, rep_sec));
         }
         self.folded[slot] = ((rep_obj as u64) << 32) | (rep_sec as u64 + 1);
-        self.shared[slot] = true;
-        self.shared[rep_slot] = true;
+        self.shared.insert(slot);
+        self.shared.insert(rep_slot);
     }
 
     fn raise_align(&mut self, obj: u32, sec: u32, default: u64, align: u64) {
@@ -114,10 +115,10 @@ impl IcfMap {
 
     #[inline]
     pub fn is_shared(&self, object: u32, section: u32) -> bool {
-        if self.shared.is_empty() {
+        if self.shared.domain_size() == 0 {
             return false;
         }
-        self.shared[self.sec_base[object as usize] + section as usize]
+        self.shared.contains(self.sec_base[object as usize] + section as usize)
     }
 
     pub fn section_align(&self, object: u32, section: u32, default: u64) -> u64 {
@@ -268,17 +269,17 @@ fn indirect_got_branch(data: &[u8], offset: u64) -> bool {
 struct MergeHint {
     any: bool,
     any_global: bool,
-    object_has: Vec<bool>,
+    object_has: DenseBitSet<usize>,
 }
 
 impl MergeHint {
     fn build(global_defs: &[GlobalDef], merge: &MergeTable) -> MergeHint {
-        let object_has: Vec<bool> = merge.object_has.clone();
-        let any = object_has.iter().any(|&has| has);
+        let object_has = merge.object_has.clone();
+        let any = !object_has.is_empty();
         let any_global = any
             && global_defs
                 .iter()
-                .any(|def| def.tag == DEF_SECTION && object_has[def.object as usize] && merge.is_merged(def.object, def.section));
+                .any(|def| def.tag == DEF_SECTION && object_has.contains(def.object as usize) && merge.is_merged(def.object, def.section));
         MergeHint {
             any,
             any_global,
@@ -309,7 +310,7 @@ fn merged_reloc(
         }
         let def = global_defs[id as usize];
         if def.tag == DEF_SECTION
-            && hint.object_has[def.object as usize]
+            && hint.object_has.contains(def.object as usize)
             && merge.is_merged(def.object, def.section)
             && let State::Defined { index: def_sym, .. } = linker.symbols[id as usize].state
         {
@@ -323,7 +324,7 @@ fn merged_reloc(
         }
         return None;
     }
-    if !hint.object_has[object_index as usize] {
+    if !hint.object_has.contains(object_index as usize) {
         return None;
     }
     let (shndx, value) = object.symbol_shndx_value(rela.symbol);
@@ -960,7 +961,7 @@ fn fold_lsdas(
         let object = &linker.objects[object_index];
         let base = sec_base[object_index];
         let flags = sec_flags.map(|sf| &sf[base..base + object.sections.len()]);
-        let mut has_global: Vec<bool> = Vec::new();
+        let mut has_global = DenseBitSet::new_empty(0);
         let mut found: Vec<(u32, u32, u64)> = Vec::new();
         for (section_index, header) in object.sections.iter().enumerate() {
             if let Some(sf) = flags {
@@ -991,16 +992,16 @@ fn fold_lsdas(
                 if !object.name_starts(section_index as u32, b".gcc_except_table.") {
                     continue;
                 }
-                if has_global.is_empty() {
-                    has_global = vec![false; object.sections.len()];
+                if has_global.domain_size() == 0 {
+                    has_global = DenseBitSet::new_empty(object.sections.len());
                     for sym_index in object.first_global..object.symbol_count() {
                         let shndx = object.symbol_shndx(sym_index);
                         if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
-                            has_global[shndx as usize] = true;
+                            has_global.insert(shndx as usize);
                         }
                     }
                 }
-                if has_global[section_index] || result.is_folded(object_index as u32, section_index as u32) {
+                if has_global.contains(section_index) || result.is_folded(object_index as u32, section_index as u32) {
                     continue;
                 }
             }

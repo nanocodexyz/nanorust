@@ -410,7 +410,7 @@ fn settings(options: &Options) -> Result<programs::Settings, String> {
     Ok(programs::Settings {
         tools,
         toolchain,
-        work: std::env::temp_dir().join(format!("nanorust-sim-{}", std::process::id())),
+        work: temp_dir().join(format!("nanorust-sim-{}", std::process::id())),
         keep: options.keep,
         reduce: options.reduce,
         reduce_budget: options.reduce_budget,
@@ -733,7 +733,18 @@ fn canary_weight(check: Check) -> u8 {
 fn run_canaries(options: &Options) -> ExitCode {
     let jobs = options.jobs;
     let executable = std::env::current_exe().expect("current executable");
-    let mut specs: Vec<(&'static str, Check)> = Canary::PLANTED.iter().map(|canary| (canary.name(), canary.check())).collect();
+    for canary in Canary::PLANTED.iter().filter(|canary| canary.needs_host().is_some()) {
+        println!(
+            "canary {} skipped: needs an {} host",
+            canary.name(),
+            canary.needs_host().unwrap_or_default()
+        );
+    }
+    let mut specs: Vec<(&'static str, Check)> = Canary::PLANTED
+        .iter()
+        .filter(|canary| canary.needs_host().is_none())
+        .map(|canary| (canary.name(), canary.check()))
+        .collect();
     specs.push((ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME, Check::Opt));
     specs.push((ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY, Check::FunctionCache));
     specs.push((ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY, Check::FunctionCache));
@@ -766,7 +777,7 @@ fn run_canaries(options: &Options) -> ExitCode {
                         Check::RustPrograms | Check::RustCrates => 3,
                         Check::Incremental => 2,
                         Check::Native => CANARY_NATIVE_SEEDS_MAX,
-                        Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
+                        Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
                         _ => CANARY_CHEAP_SEEDS_MAX,
                     };
                     let mut command = Command::new(&executable);
@@ -890,10 +901,7 @@ fn main() -> ExitCode {
         return emit(&options, dir);
     }
     if let Some(corpus) = &options.export_corpus {
-        let plugin = options
-            .backend
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("target/release/librustc_codegen_nanorust.so"));
+        let plugin = options.backend.clone().unwrap_or_else(toolchain::default_plugin);
         let rustc = options.rustc.clone().unwrap_or_else(|| PathBuf::from("rustc"));
         return export::corpus(corpus, &options.corpus_root, &options.repos, &plugin, &rustc);
     }
@@ -917,7 +925,7 @@ fn main() -> ExitCode {
     }
     if let Some((path, machine)) = &options.nir {
         CURRENT.with(|current| current.set((u64::MAX, Check::Native)));
-        let work = std::env::temp_dir().join(format!("nanorust-sim-{}", std::process::id()));
+        let work = temp_dir().join(format!("nanorust-sim-{}", std::process::id()));
         let passed = ir::check::run_nir_file(path, &work, *machine);
         let _ = std::fs::remove_dir_all(&work);
         return if passed || *machine { ExitCode::SUCCESS } else { ExitCode::FAILURE };
@@ -926,4 +934,9 @@ fn main() -> ExitCode {
         return run_inline(&options);
     }
     orchestrate(&options)
+}
+
+fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir();
+    std::fs::canonicalize(&dir).unwrap_or(dir)
 }

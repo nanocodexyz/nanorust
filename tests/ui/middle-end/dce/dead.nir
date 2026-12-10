@@ -1,0 +1,12 @@
+; RUN: %nanorust-ir opt --pass dce "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: block0(v0: i64):
+; CHECK-NEXT: return v0
+func f0 "f" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 7
+    v2 = imul.i64 v0, v1
+    v3 = bxor.i64 v2, v0
+    return v0
+}

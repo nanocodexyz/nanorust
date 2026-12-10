@@ -4,6 +4,7 @@ use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, I
 use crate::module::{AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility};
 use crate::types::Type;
 use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
+use nanorust_index::DenseBitSet;
 use std::fmt;
 
 pub const PARSE_TOKENS_MAX: usize = 1 << 28;
@@ -236,7 +237,7 @@ pub fn parse_module_threads(text: &str, threads: usize) -> Result<Module, ParseE
             "func" => {
                 let (function, body_start) = parser.parse_func_header(module.funcs.len())?;
                 if let Some(start) = body_start {
-                    bodies.push((FuncId::new(module.funcs.len()), start));
+                    bodies.push((module.funcs.next_index(), start));
                 }
                 module.funcs.push(function);
             }
@@ -258,7 +259,7 @@ pub fn parse_module_threads(text: &str, threads: usize) -> Result<Module, ParseE
         for (func, start) in bodies {
             parser.at = start;
             let body = parser.parse_body(&module)?;
-            module.funcs[func.index()].body = Some(body);
+            module.funcs[func].body = Some(body);
         }
         return Ok(module);
     }
@@ -296,7 +297,7 @@ pub fn parse_module_threads(text: &str, threads: usize) -> Result<Module, ParseE
     let mut first_error: Option<(usize, ParseError)> = None;
     for (index, result) in results.into_iter().flatten().enumerate() {
         match result {
-            Ok((func, body)) => module.funcs[func.index()].body = Some(body),
+            Ok((func, body)) => module.funcs[func].body = Some(body),
             Err(error) => {
                 let _ = index;
                 let position = error.line as usize;
@@ -323,9 +324,9 @@ fn split_index(text: &str, prefix: &str) -> Option<u32> {
 
 struct BodyState {
     body: Body,
-    defined_values: Vec<bool>,
+    defined_values: DenseBitSet<Value>,
     used_values: Vec<(Value, u32)>,
-    defined_blocks: Vec<bool>,
+    defined_blocks: DenseBitSet<Block>,
     used_blocks: Vec<(Block, u32)>,
 }
 
@@ -336,15 +337,15 @@ impl BodyState {
                 ty: Type::I8,
                 def: ValueDef::Unused,
             });
-            self.defined_values.push(false);
         }
+        self.defined_values.resize(self.body.values.len());
     }
 
     fn block_slot(&mut self, block: Block) {
         while self.body.blocks.len() <= block.index() {
             self.body.blocks.push(Default::default());
-            self.defined_blocks.push(false);
         }
+        self.defined_blocks.resize(self.body.blocks.len());
     }
 }
 
@@ -807,7 +808,7 @@ impl Parser<'_> {
         let text = self.ident()?;
         if let Some(index) = split_index(&text, "f") {
             let func = FuncId(index);
-            let Some(function) = module.funcs.get(func.index()) else {
+            let Some(function) = module.funcs.get(func) else {
                 return self.error(ParseReason::Undefined { name: text });
             };
             let returns = function.sig.return_types();
@@ -818,7 +819,7 @@ impl Parser<'_> {
         }
         if let Some(index) = split_index(&text, "sig") {
             let sig = SigId(index);
-            let Some(signature) = module.sigs.get(sig.index()) else {
+            let Some(signature) = module.sigs.get(sig) else {
                 return self.error(ParseReason::Undefined { name: text });
             };
             let returns = signature.return_types();
@@ -855,9 +856,9 @@ impl Parser<'_> {
         self.punct('{')?;
         let mut state = BodyState {
             body: Body::default(),
-            defined_values: Vec::new(),
+            defined_values: DenseBitSet::new_empty(0),
             used_values: Vec::new(),
-            defined_blocks: Vec::new(),
+            defined_blocks: DenseBitSet::new_empty(0),
             used_blocks: Vec::new(),
         };
         while let Some(Token::Ident(text)) = self.peek() {
@@ -887,34 +888,33 @@ impl Parser<'_> {
                 let index = self.entity("block")?;
                 let block = Block(index);
                 state.block_slot(block);
-                if state.defined_blocks[block.index()] {
+                if !state.defined_blocks.insert(block) {
                     return self.error(ParseReason::Redefined { name: block.to_string() });
                 }
-                state.defined_blocks[block.index()] = true;
                 state.body.layout.push(block);
                 if self.is_punct('(') {
                     self.at += 1;
                     while !self.is_punct(')') {
-                        if !state.body.blocks[block.index()].params.is_empty() {
+                        if !state.body.blocks[block].params.is_empty() {
                             self.punct(',')?;
                         }
                         let index = self.entity("v")?;
                         self.punct(':')?;
                         let ty = self.parse_type()?;
                         let value = Value(index);
-                        let position = state.body.blocks[block.index()].params.len() as u32;
+                        let position = state.body.blocks[block].params.len() as u32;
                         self.define_value(&mut state, value, ty, ValueDef::Param(block, position))?;
-                        state.body.blocks[block.index()].params.push(value);
+                        state.body.blocks[block].params.push(value);
                     }
                     self.punct(')')?;
                 }
                 if self.is_keyword("cold") {
                     self.at += 1;
-                    state.body.blocks[block.index()].cold = true;
+                    state.body.blocks[block].cold = true;
                 }
                 if self.is_keyword("catch") {
                     self.at += 1;
-                    state.body.blocks[block.index()].catch = true;
+                    state.body.blocks[block].catch = true;
                 }
                 self.punct(':')?;
                 current = Some(block);
@@ -927,10 +927,10 @@ impl Parser<'_> {
                 });
             };
             let inst = self.parse_inst(&mut state, module)?;
-            state.body.blocks[block.index()].insts.push(inst);
+            state.body.blocks[block].insts.push(inst);
         }
         for (value, line) in &state.used_values {
-            if !state.defined_values[value.index()] {
+            if !state.defined_values.contains(*value) {
                 return Err(ParseError {
                     line: *line,
                     reason: ParseReason::Undefined { name: value.to_string() },
@@ -938,7 +938,7 @@ impl Parser<'_> {
             }
         }
         for (block, line) in &state.used_blocks {
-            if !state.defined_blocks[block.index()] {
+            if !state.defined_blocks.contains(*block) {
                 return Err(ParseError {
                     line: *line,
                     reason: ParseReason::Undefined { name: block.to_string() },
@@ -950,11 +950,10 @@ impl Parser<'_> {
 
     fn define_value(&self, state: &mut BodyState, value: Value, ty: Type, def: ValueDef) -> Result<(), ParseError> {
         state.value_slot(value);
-        if state.defined_values[value.index()] {
+        if !state.defined_values.insert(value) {
             return self.error(ParseReason::Redefined { name: value.to_string() });
         }
-        state.defined_values[value.index()] = true;
-        state.body.values[value.index()] = ValueData { ty, def };
+        state.body.values[value] = ValueData { ty, def };
         Ok(())
     }
 

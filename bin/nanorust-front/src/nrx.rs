@@ -130,7 +130,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
             let vrow = def_map[vidx];
             let vname = b.str(world.name(vdef));
             let discr = if vidx < world.def_discr.len() { world.def_discr[vidx] } else { 0 };
-            let ctor = if vidx < world.def_ctor_fn.len() && world.def_ctor_fn[vidx] {
+            let ctor = if vidx < world.def_ctor_fn.domain_size() && world.def_ctor_fn.contains(vdef) {
                 schema::CTOR_FN
             } else {
                 schema::CTOR_NONE
@@ -187,7 +187,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         let arow = b.rows(S::AssocDef);
         let aname = b.str(world.name(def_u32));
         let mut aflags = 0u8;
-        if def < world.def_has_self.len() && world.def_has_self[def] {
+        if def < world.def_has_self.domain_size() && world.def_has_self.contains(def_u32) {
             aflags |= schema::ASSOC_HAS_SELF;
         }
         b.push_u32(S::AssocDef, def_map[def]);
@@ -307,13 +307,10 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
     }
 
     let mut layout_memo: FastMap<u32, u32> = FastMap::default();
-    let num_tys = world.layout_of.len();
-    for ty_idx in 0..num_tys {
-        let lid = world.layout_of[ty_idx];
+    for (ty, &lid) in world.layout_of.iter_enumerated() {
         if lid == NONE || (lid as usize) >= world.layouts.len() {
             continue;
         }
-        let ty = Ty(ty_idx as u32);
         if world.tys.has_param(ty) || world.tys.has_infer(ty) {
             continue;
         }

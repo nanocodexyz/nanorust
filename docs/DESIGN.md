@@ -39,6 +39,8 @@ Hundreds of agents building in parallel share one cache through `nanorust store 
 
 The simulator checks the frame codec (round trip, truncation, bounds, trailing bytes, unknown tags), the packing plan, routing (determinism, order independence, spread, minimal movement) and the tier's coalescing (one fetch in flight per object, nothing unchecked stored, answers equal the good bytes) under `--check keys`, with a canary for each. The node tier runs there too: up to 24 racing starters with spawn failures, slow and exiting daemons, crashes, wedges, hung lock holders, binary upgrades and slow forwards, checking one daemon per binary at a time, no client ever routed to a silent or stale daemon, a dead or stale daemon replaced, every start bounded and no exit with a forward pending.
 
+The LLVM fallback reruns the same rustc command with the plugin in delegate mode (`NANORUST_DELEGATE_LLVM=1`), so cargo may already have started the crate's dependents against the metadata of the first attempt. That works only if the crate hash does not depend on the backend. rustc records ABI target features in the metadata, and the crate hash covers them, so `target_config` must report the same features as LLVM (on aarch64 macOS the Apple M1 defaults and `fp-armv8`). The simulator's crates check compares the crate hash of its generated library under both, built in the same directory (the hash covers source paths) with the incremental directory removed between them (otherwise the second run reuses the features the first one recorded and hides the difference) (canary `target-config-drops-features`). On x86_64 rustc records no default feature, so today only aarch64 can hit this; the check also runs for the aarch64 cross target when the simulator has it.
+
 ## Simulator
 
 `bin/nanorust-sim` turns a seed into IR modules and Rust programs and runs each every way it can: interpreter, our code, LLVM debug and release, Forge. Any disagreement in output, exit status or panic message is a failure that replays from its seed. Canaries plant a bug next to the code they guard and prove the simulator catches it.
@@ -46,6 +48,8 @@ The simulator checks the frame codec (round trip, truncation, bounds, trailing b
 ## Bench
 
 `bin/nanorust-bench` builds the nanocodexyz repositories with LLVM, Forge and nanorust, cold and warm, and reports wall time, CPU time and binary size as interleaved medians.
+
+`runtime` mode also runs criterion benches (evm2 in both dispatch modes, alloy), and `compare` gates a change on two saved outputs: no new fallback, runtime geomean within 1% and compile CPU against LLVM within 2%. `scripts/measure OUT_DIR` runs all of it in one go.
 
 ## Single flight
 

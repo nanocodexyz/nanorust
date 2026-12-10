@@ -735,7 +735,7 @@ pub fn encode_module_threads_into(module: &Module, threads: usize, out: &mut Vec
                         if start >= count {
                             break;
                         }
-                        for (offset, function) in module.funcs[start..(start + chunk).min(count)].iter().enumerate() {
+                        for (offset, function) in module.funcs.raw[start..(start + chunk).min(count)].iter().enumerate() {
                             let Some(body) = &function.body else {
                                 continue;
                             };

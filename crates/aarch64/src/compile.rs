@@ -161,7 +161,7 @@ impl Compiler {
             lowered.has_calls,
             false,
             lowered.vector,
-            lowered.preserve_none,
+            lowered.call_conv,
         );
         if !laid_out {
             if self.local {
@@ -180,7 +180,7 @@ impl Compiler {
                 lowered.has_calls,
                 true,
                 lowered.vector,
-                lowered.preserve_none,
+                lowered.call_conv,
             );
         }
         observe(Phase::Allocated);
@@ -234,7 +234,7 @@ impl Compiler {
             .map(|reloc| CodeReloc {
                 offset: reloc.offset,
                 kind: reloc.kind,
-                target: lowered.scratch.symbols[reloc.symbol.0 as usize],
+                target: lowered.scratch.symbols[reloc.symbol],
                 addend: reloc.addend,
             })
             .collect();

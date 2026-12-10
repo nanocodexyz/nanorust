@@ -3,6 +3,7 @@ use nanorust_export::{Record, S};
 use rustc_abi::{FieldsShape, Variants};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::layout::{LayoutCx, LayoutOf};
+use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, GenericArgKind, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_span::def_id::DefPathHash;
 use std::fmt::Write;
@@ -855,7 +856,7 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
                 }
             }
         }
-        let sig = crate::abi::signature(tcx, fn_abi)
+        let sig = with_no_trimmed_paths!(crate::abi::signature(tcx, fn_abi))
             .map(|sig| crate::export::sig_text(&sig))
             .unwrap_or_default();
         let _ = write!(from_rustc, "| {sig}");

@@ -1803,7 +1803,7 @@ fn const_imm<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> Op
 
 fn function_features(fx: &FunctionCx<'_, '_>) -> u64 {
     match fx.mcx.instances.get(&fx.instance) {
-        Some(id) => fx.mcx.module.funcs[id.index()].target_features,
+        Some(id) => fx.mcx.module.func(*id).target_features,
         None => 0,
     }
 }

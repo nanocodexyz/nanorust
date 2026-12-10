@@ -1,10 +1,14 @@
 use super::ast::{Expr, Int, Ty};
+use nanorust_index::GrowableBitSet;
 use nanorust_sim_core::Prng;
 
 pub const ARRAY_LENGTH_MAX: u64 = 6;
 pub const PLACE_DEPTH_MAX: u32 = 3;
 pub const CONTAINER_LENGTH_MAX: u64 = 64;
 pub const TRIES_MAX: u32 = 12;
+pub const TAIL_SALT: u64 = 0x7a11_ca11_5eed_0001;
+pub const TAIL_PER_MILLE: u64 = 400;
+pub const BUILD_SALT: u64 = 0xb011_d5e7_7135_0001;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -73,7 +77,7 @@ enum Step {
 pub struct Gen {
     pub prng: Prng,
     pub structs: Vec<Vec<Ty>>,
-    pub packed: Vec<bool>,
+    pub packed: GrowableBitSet<usize>,
     pub enums: Vec<Vec<Variant>>,
     pub traits: Vec<Vec<Ty>>,
     pub sigs: Vec<Sig>,
@@ -90,6 +94,9 @@ pub struct Gen {
     pub scale: u64,
     pub corpus: bool,
     pub simd: bool,
+    pub tail: bool,
+    pub codegen_units: u32,
+    pub debuginfo: u32,
 }
 
 impl Gen {
@@ -108,10 +115,14 @@ impl Gen {
             int_weights[10] = 30;
         }
         let simd = prng.chance(250);
+        let tail = Prng::new(seed ^ TAIL_SALT).chance(TAIL_PER_MILLE);
+        let mut build = Prng::new(seed ^ BUILD_SALT);
+        let codegen_units = *build.pick(&[1, 1, 4, 16]);
+        let debuginfo = *build.pick(&[0, 0, 1, 2]);
         Gen {
             prng,
             structs: Vec::new(),
-            packed: Vec::new(),
+            packed: GrowableBitSet::new_empty(),
             enums: Vec::new(),
             traits: Vec::new(),
             sigs: Vec::new(),
@@ -128,6 +139,9 @@ impl Gen {
             scale,
             corpus,
             simd,
+            tail,
+            codegen_units,
+            debuginfo,
         }
     }
 
@@ -463,7 +477,7 @@ impl Gen {
                 }
             }
             Ty::Struct(index) => {
-                if writable && self.packed[*index] {
+                if writable && self.packed.contains(*index) {
                     return;
                 }
                 for (field, item) in self.structs[*index].iter().enumerate() {
@@ -513,7 +527,7 @@ impl Gen {
         for step in path {
             match (&current, step) {
                 (Ty::Struct(index), Step::Field(field)) => {
-                    crossed_packed |= self.packed[*index];
+                    crossed_packed |= self.packed.contains(*index);
                     current = self.structs[*index][field].clone();
                 }
                 (Ty::Tuple(items), Step::TupleField(field)) => current = items[field].clone(),

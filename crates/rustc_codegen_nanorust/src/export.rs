@@ -7,6 +7,7 @@ use rustc_hir::def::{CtorKind, DefKind};
 use rustc_hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::layout::{LayoutCx, LayoutOf};
+use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, GenericArgKind, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_target::callconv::PassMode;
 use std::path::{Path, PathBuf};
@@ -2497,7 +2498,9 @@ fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool, timing: 
                 };
             };
             let after_abi = clock.map(|c| c.elapsed());
-            let sig = abi::signature(tcx, fn_abi).map(|sig| sig_text(&sig)).unwrap_or_default();
+            let sig = with_no_trimmed_paths!(abi::signature(tcx, fn_abi))
+                .map(|sig| sig_text(&sig))
+                .unwrap_or_default();
             let after_sig = clock.map(|c| c.elapsed());
             if let (Some(s), Some(a), Some(g)) = (after_symbol, after_abi, after_sig) {
                 PREPARE_NANOS[0].fetch_add(s.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);

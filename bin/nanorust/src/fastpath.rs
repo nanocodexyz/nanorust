@@ -3,6 +3,7 @@ use nanorust_front::collect::SourceFile;
 use nanorust_front::import::map_file;
 use nanorust_front::patch;
 use nanorust_front::splice::{DiskSources, Target, compile_bodies, compile_bodies_with_upstream, splice_crate_with_upstream};
+use nanorust_index::DenseBitSet;
 use nanorust_ir::Signature;
 use nanorust_syntax::Edition;
 use nanorust_syntax::crate_table;
@@ -1710,7 +1711,7 @@ fn query_shard_index_v9(
     }
     let names_blob = &data[36..pairs_start];
     let pairs = &data[pairs_start..];
-    let mut selected = vec![false; count];
+    let mut selected = DenseBitSet::new_empty(count);
     let mut only_hit = false;
     for &key in only_hashes {
         let (lo, end) = shard_idx_lookup(pairs, pairs_n, key);
@@ -1720,7 +1721,7 @@ fn query_shard_index_v9(
                 let off = pos * 10;
                 let idx = u16::from_le_bytes([pairs[off + 8], pairs[off + 9]]) as usize;
                 if idx < count {
-                    selected[idx] = true;
+                    selected.insert(idx);
                 }
             }
         }
@@ -1739,7 +1740,7 @@ fn query_shard_index_v9(
                 let off = pos * 10;
                 let idx = u16::from_le_bytes([pairs[off + 8], pairs[off + 9]]) as usize;
                 if idx < count {
-                    selected[idx] = true;
+                    selected.insert(idx);
                 }
             }
         } else {
@@ -1760,12 +1761,12 @@ fn query_shard_index_v9(
         let mut ranked: Vec<(u16, usize)> = high_fanout_hits
             .iter()
             .enumerate()
-            .filter_map(|(idx, &hits)| (hits >= 2 && !selected[idx]).then_some((hits, idx)))
+            .filter_map(|(idx, &hits)| (hits >= 2 && !selected.contains(idx)).then_some((hits, idx)))
             .collect();
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let multi_budget = (tag_cap.saturating_mul(2)).max(4);
         for &(_, idx) in ranked.iter().take(multi_budget) {
-            selected[idx] = true;
+            selected.insert(idx);
         }
         for (lo, end) in high_fanout_ranges {
             let limit = (lo + tag_cap).min(end);
@@ -1773,7 +1774,7 @@ fn query_shard_index_v9(
                 let off = pos * 10;
                 let idx = u16::from_le_bytes([pairs[off + 8], pairs[off + 9]]) as usize;
                 if idx < count {
-                    selected[idx] = true;
+                    selected.insert(idx);
                 }
             }
         }
@@ -1793,7 +1794,7 @@ fn query_shard_index_v9(
             let off = pos * 10;
             let idx = u16::from_le_bytes([pairs[off + 8], pairs[off + 9]]) as usize;
             if idx < count {
-                selected[idx] = true;
+                selected.insert(idx);
             }
         }
     }
@@ -1802,7 +1803,7 @@ fn query_shard_index_v9(
     let mut idx = 0usize;
     while idx < count && cur < names_blob.len() {
         let rel = names_blob[cur..].iter().position(|&b| b == 0)?;
-        if selected[idx]
+        if selected.contains(idx)
             && let Ok(name) = std::str::from_utf8(&names_blob[cur..cur + rel])
         {
             paths.push(session_dir.join(name));
@@ -2122,9 +2123,9 @@ fn unit_incremental(args: &[String]) -> Option<&str> {
 }
 
 fn collect_reachable(units: &Units, deps: &[Vec<usize>], root_idx: usize) -> (HashSet<String>, Vec<(PathBuf, String)>) {
-    let mut visited = vec![false; units.units.len()];
-    if root_idx < visited.len() {
-        visited[root_idx] = true;
+    let mut visited = DenseBitSet::new_empty(units.units.len());
+    if root_idx < visited.domain_size() {
+        visited.insert(root_idx);
     }
     let mut queue = std::collections::VecDeque::with_capacity(deps.len().min(64));
     let mut names = HashSet::with_capacity(64);
@@ -2145,8 +2146,7 @@ fn collect_reachable(units: &Units, deps: &[Vec<usize>], root_idx: usize) -> (Ha
     let mut scratch: Vec<usize> = deps[root_idx].clone();
     scratch.sort_unstable();
     for dep in scratch.drain(..) {
-        if dep < visited.len() && !visited[dep] {
-            visited[dep] = true;
+        if dep < visited.domain_size() && visited.insert(dep) {
             queue.push_back(dep);
         }
     }
@@ -2177,8 +2177,7 @@ fn collect_reachable(units: &Units, deps: &[Vec<usize>], root_idx: usize) -> (Ha
         scratch.extend_from_slice(&deps[idx]);
         scratch.sort_unstable();
         for dep in scratch.drain(..) {
-            if dep < visited.len() && !visited[dep] {
-                visited[dep] = true;
+            if dep < visited.domain_size() && visited.insert(dep) {
                 queue.push_back(dep);
             }
         }
@@ -2407,13 +2406,13 @@ fn resolve_upstream_bounded(
     }
     let (missing_crates, missing_hashes) = extract_missing_callee_hints(missing_msgs);
     let mut prioritized: Vec<(PathBuf, String)> = Vec::with_capacity(pending_lookups.len().min(MAX_UPSTREAM_SHARD_CRATES));
-    let mut used = vec![false; pending_lookups.len()];
+    let mut used = DenseBitSet::new_empty(pending_lookups.len());
     for (idx, item) in pending_lookups.iter().enumerate() {
         if prioritized.len() >= MAX_UPSTREAM_SHARD_CRATES {
             break;
         }
         if missing_crates.contains(&item.1) {
-            used[idx] = true;
+            used.insert(idx);
             prioritized.push(item.clone());
         }
     }
@@ -2421,8 +2420,8 @@ fn resolve_upstream_bounded(
         if prioritized.len() >= MAX_UPSTREAM_SHARD_CRATES {
             break;
         }
-        if !used[idx] && direct_externs.contains(&item.1) {
-            used[idx] = true;
+        if !used.contains(idx) && direct_externs.contains(&item.1) {
+            used.insert(idx);
             prioritized.push(item.clone());
         }
     }
@@ -2430,8 +2429,8 @@ fn resolve_upstream_bounded(
         if prioritized.len() >= MAX_UPSTREAM_SHARD_CRATES {
             break;
         }
-        if !used[idx] && file_idents.contains(&item.1) {
-            used[idx] = true;
+        if !used.contains(idx) && file_idents.contains(&item.1) {
+            used.insert(idx);
             prioritized.push(item.clone());
         }
     }
@@ -2439,8 +2438,7 @@ fn resolve_upstream_bounded(
         if prioritized.len() >= MAX_UPSTREAM_SHARD_CRATES {
             break;
         }
-        if !used[idx] {
-            used[idx] = true;
+        if used.insert(idx) {
             prioritized.push(item.clone());
         }
     }
@@ -2687,10 +2685,10 @@ fn is_no_instances_refusal(err: &nanorust_front::Error) -> bool {
 }
 
 fn transitive_dirty_deps(deps: &[Vec<usize>], start: usize, root_idx: usize, all_dirty: &BTreeSet<usize>) -> Vec<usize> {
-    let mut visited = vec![false; deps.len()];
+    let mut visited = DenseBitSet::new_empty(deps.len());
     let mut stack = Vec::with_capacity(16);
-    if start < visited.len() {
-        visited[start] = true;
+    if start < visited.domain_size() {
+        visited.insert(start);
         stack.push(start);
     }
     let mut out = Vec::new();
@@ -2699,8 +2697,7 @@ fn transitive_dirty_deps(deps: &[Vec<usize>], start: usize, root_idx: usize, all
             out.push(idx);
         }
         for &dep in &deps[idx] {
-            if dep < visited.len() && !visited[dep] {
-                visited[dep] = true;
+            if dep < visited.domain_size() && visited.insert(dep) {
                 stack.push(dep);
             }
         }
@@ -3814,21 +3811,20 @@ pub fn try_live_patch(
     let mut total_bytes = 0usize;
     let mut any_lib = false;
     let mut patched_paths: Vec<PathBuf> = Vec::new();
-    let mut visited = vec![false; deps.len()];
+    let mut visited = DenseBitSet::new_empty(deps.len());
     let mut stack = Vec::with_capacity(32);
     for &root_idx in root_dirty {
-        visited.fill(false);
+        visited.clear();
         stack.clear();
         let mut sub_dirty = BTreeSet::new();
-        if root_idx < visited.len() {
-            visited[root_idx] = true;
+        if root_idx < visited.domain_size() {
+            visited.insert(root_idx);
             stack.push(root_idx);
             sub_dirty.insert(root_idx);
         }
         while let Some(node) = stack.pop() {
             for &next in &dependents[node] {
-                if !visited[next] {
-                    visited[next] = true;
+                if visited.insert(next) {
                     sub_dirty.insert(next);
                     stack.push(next);
                 }
@@ -4251,13 +4247,13 @@ fn try_live_patch_root(
                 return FastDiff::NotBodyOnly;
             }
             let mut changed_item_indices: Vec<usize> = Vec::new();
-            let mut anchor_moved = vec![false; items.len()];
+            let mut anchor_moved = DenseBitSet::new_empty(items.len());
             for ((ei, old_e), (key, kind, anchor, interface, body, layout, item_idx)) in old_entries.iter().zip(new_entries) {
                 if old_e.key != key || old_e.kind != kind || old_e.interface != interface {
                     return FastDiff::NotBodyOnly;
                 }
                 if old_e.anchor != anchor {
-                    anchor_moved[item_idx] = true;
+                    anchor_moved.insert(item_idx);
                 }
                 if old_e.body != body {
                     if old_e.key.ends_with(crate_table::FILE_KEY) {
@@ -4300,22 +4296,21 @@ fn try_live_patch_root(
             };
             if all_cfg_off && !changed_item_indices.is_empty() {
                 let src = sf.src();
-                let mut disabled = vec![false; items.len()];
+                let mut disabled = DenseBitSet::new_empty(items.len());
                 for (i, item) in items.iter().enumerate() {
-                    let parent_off = item.parent != nanorust_syntax::identity::ROOT && disabled[item.parent as usize];
+                    let parent_off = item.parent != nanorust_syntax::identity::ROOT && disabled.contains(item.parent as usize);
                     let self_off = !item.key.is_empty() && item_cfg_off(&src, &cfg, item.node);
-                    disabled[i] = parent_off || self_off;
+                    disabled.set(i, parent_off || self_off);
                 }
                 let min_changed_tok = changed_item_indices
                     .iter()
                     .map(|&idx| items[idx].token_lo)
                     .min()
                     .unwrap_or(u32::MAX);
-                let all_changed_disabled = changed_item_indices.iter().all(|&idx| disabled[idx]);
-                let no_active_shifted = items
-                    .iter()
-                    .enumerate()
-                    .all(|(j, item)| item.key.is_empty() || disabled[j] || item.token_lo <= min_changed_tok || !anchor_moved[j]);
+                let all_changed_disabled = changed_item_indices.iter().all(|&idx| disabled.contains(idx));
+                let no_active_shifted = items.iter().enumerate().all(|(j, item)| {
+                    item.key.is_empty() || disabled.contains(j) || item.token_lo <= min_changed_tok || !anchor_moved.contains(j)
+                });
                 if !all_changed_disabled || !no_active_shifted {
                     all_cfg_off = false;
                 }
@@ -8290,6 +8285,7 @@ pub fn dry_run(session: &Path, export_dir: &Path, root_file: &str, changed: &[St
 
 mod elf_patch {
     use nanorust_front::patch::{PatchReport, find_state_for_binary};
+    use nanorust_index::{DenseBitSet, GrowableBitSet};
     use std::collections::{HashMap, HashSet};
     use std::fs::{File, OpenOptions};
     use std::hash::Hasher;
@@ -9391,18 +9387,23 @@ mod elf_patch {
         h
     }
 
-    fn hash_section_fingerprint(obj: &ElfObj<'_>, rela_for_sec: &[Vec<usize>], sec_idx: usize, visited: &mut Vec<bool>, h: &mut u64) {
+    fn hash_section_fingerprint(
+        obj: &ElfObj<'_>,
+        rela_for_sec: &[Vec<usize>],
+        sec_idx: usize,
+        visited: &mut DenseBitSet<usize>,
+        h: &mut u64,
+    ) {
         let mix = |acc: &mut u64, bytes: &[u8]| {
             for &b in bytes {
                 *acc ^= b as u64;
                 *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        if sec_idx >= obj.sections.len() || visited[sec_idx] {
+        if sec_idx >= obj.sections.len() || !visited.insert(sec_idx) {
             mix(h, &sec_idx.to_le_bytes());
             return;
         }
-        visited[sec_idx] = true;
         let sec = &obj.sections[sec_idx];
         mix(h, &sec.kind.to_le_bytes());
         mix(h, &sec.flags.to_le_bytes());
@@ -9452,7 +9453,7 @@ mod elf_patch {
         }
         let mut funcs: HashMap<&'a [u8], u64> = HashMap::new();
         let mut datas: HashMap<&'a [u8], u64> = HashMap::new();
-        let mut visited = vec![false; obj.sections.len()];
+        let mut visited = DenseBitSet::new_empty(obj.sections.len());
         for sym in &obj.symbols {
             if sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS || sym.name.is_empty() {
                 continue;
@@ -9472,7 +9473,7 @@ mod elf_patch {
             {
                 continue;
             }
-            visited.fill(false);
+            visited.clear();
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             for &b in &sym.value.to_le_bytes() {
                 h ^= b as u64;
@@ -9515,20 +9516,19 @@ mod elf_patch {
         Some((changed_funcs, data_changed))
     }
 
-    fn reachable_sections_from(obj: &ElfObj<'_>, filter: &HashSet<Vec<u8>>) -> Vec<bool> {
+    fn reachable_sections_from(obj: &ElfObj<'_>, filter: &HashSet<Vec<u8>>) -> DenseBitSet<usize> {
         let mut rela_for_sec: Vec<Vec<usize>> = vec![Vec::new(); obj.sections.len()];
         for (ridx, sec) in obj.sections.iter().enumerate() {
             if sec.kind == SHT_RELA && (sec.info as usize) < obj.sections.len() {
                 rela_for_sec[sec.info as usize].push(ridx);
             }
         }
-        let mut live = vec![false; obj.sections.len()];
+        let mut live = DenseBitSet::new_empty(obj.sections.len());
         let mut queue: Vec<usize> = Vec::new();
         for sym in &obj.symbols {
             if sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS && filter.contains(sym.name) {
                 let sidx = sym.shndx as usize;
-                if sidx < live.len() && !live[sidx] {
-                    live[sidx] = true;
+                if sidx < live.domain_size() && live.insert(sidx) {
                     queue.push(sidx);
                 }
             }
@@ -9551,8 +9551,7 @@ mod elf_patch {
                         && sym.shndx != SHN_ABS
                     {
                         let ts = sym.shndx as usize;
-                        if ts < live.len() && !live[ts] {
-                            live[ts] = true;
+                        if ts < live.domain_size() && live.insert(ts) {
                             queue.push(ts);
                         }
                     }
@@ -9605,7 +9604,7 @@ mod elf_patch {
                     continue;
                 }
                 if let Some(live) = &live_filter
-                    && !live[shndx]
+                    && !live.contains(shndx)
                 {
                     continue;
                 }
@@ -9704,11 +9703,12 @@ mod elf_patch {
         let mut header = state.header;
         let obj = ElfObj::parse(delta_object)?;
 
-        let allocatable: Vec<bool> = obj
-            .sections
-            .iter()
-            .map(|sec| sec.flags & SHF_ALLOC != 0 && sec.size != 0 && sec.name != b".eh_frame" && !sec.name.starts_with(b".debug"))
-            .collect();
+        let mut allocatable = GrowableBitSet::with_capacity(obj.sections.len());
+        for (idx, sec) in obj.sections.iter().enumerate() {
+            if sec.flags & SHF_ALLOC != 0 && sec.size != 0 && sec.name != b".eh_frame" && !sec.name.starts_with(b".debug") {
+                allocatable.insert(idx);
+            }
+        }
 
         let mut symtab = LocalSymtab::new();
         let mut matched_syms: Vec<(usize, Vec<u64>)> = Vec::new();
@@ -9726,7 +9726,7 @@ mod elf_patch {
                 continue;
             }
             let sec_idx = sym.shndx as usize;
-            if !allocatable.get(sec_idx).copied().unwrap_or(false) {
+            if !allocatable.contains(sec_idx) {
                 continue;
             }
             if sym.bind == STB_LOCAL {
@@ -9815,14 +9815,14 @@ mod elf_patch {
             });
         }
 
-        let live_sec: Vec<bool> = if require_all_symbols && only_symbols.is_none() {
+        let live_sec = if require_all_symbols && only_symbols.is_none() {
             allocatable.clone()
         } else {
             let mut def_sec_by_name: HashMap<&[u8], usize> = HashMap::new();
             for sym in &obj.symbols {
                 if sym.bind != STB_LOCAL && sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS {
                     let sidx = sym.shndx as usize;
-                    if allocatable.get(sidx).copied().unwrap_or(false) {
+                    if allocatable.contains(sidx) {
                         def_sec_by_name.insert(sym.name, sidx);
                     }
                 }
@@ -9833,12 +9833,11 @@ mod elf_patch {
                     rela_for_sec[sec.info as usize].push(ridx);
                 }
             }
-            let mut live = vec![false; obj.sections.len()];
+            let mut live = GrowableBitSet::with_capacity(obj.sections.len());
             let mut queue: Vec<usize> = Vec::new();
             for &(sym_idx, _) in &matched_syms {
                 let sidx = obj.symbols[sym_idx].shndx as usize;
-                if !live[sidx] {
-                    live[sidx] = true;
+                if live.insert(sidx) {
                     queue.push(sidx);
                 }
             }
@@ -9886,10 +9885,9 @@ mod elf_patch {
                             None
                         };
                         if let Some(ts) = target_sidx
-                            && allocatable.get(ts).copied().unwrap_or(false)
-                            && !live[ts]
+                            && allocatable.contains(ts)
+                            && live.insert(ts)
                         {
-                            live[ts] = true;
                             queue.push(ts);
                         }
                     }
@@ -9900,11 +9898,9 @@ mod elf_patch {
 
         let mut sec_addrs: Vec<Option<u64>> = vec![None; obj.sections.len()];
         let mut grow_writes: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut writable_sec = vec![false; obj.sections.len()];
-        for (idx, sec) in obj.sections.iter().enumerate() {
-            if !live_sec[idx] {
-                continue;
-            }
+        let mut writable_sec = DenseBitSet::new_empty(obj.sections.len());
+        for idx in live_sec.iter() {
+            let sec = &obj.sections[idx];
             let class = if sec.flags & SHF_EXECINSTR != 0 {
                 0usize
             } else if sec.flags & SHF_WRITE == 0 {
@@ -9912,7 +9908,7 @@ mod elf_patch {
             } else {
                 2usize
             };
-            writable_sec[idx] = class == 2;
+            writable_sec.set(idx, class == 2);
             let region = match class {
                 0 => &mut header.grow_text,
                 1 => &mut header.grow_rodata,
@@ -10069,7 +10065,7 @@ mod elf_patch {
         };
 
         let mut sym_resolve_cache: Vec<Option<(Resolved, Option<SymbolRecord>)>> = vec![None; obj.symbols.len()];
-        let mut sym_seen = vec![false; obj.symbols.len()];
+        let mut sym_seen = DenseBitSet::new_empty(obj.symbols.len());
         let mut reloc_misses: Vec<(usize, &[u8])> = Vec::new();
         for rela_sec in &obj.sections {
             if rela_sec.kind != SHT_RELA {
@@ -10092,10 +10088,9 @@ mod elf_patch {
                 if r_sym >= obj.symbols.len() {
                     return Err("reloc sym out of bounds".to_string());
                 }
-                if sym_seen[r_sym] {
+                if !sym_seen.insert(r_sym) {
                     continue;
                 }
-                sym_seen[r_sym] = true;
                 let sym = &obj.symbols[r_sym];
                 let resolved = if sym.kind == STT_SECTION || (sym.bind == STB_LOCAL && sym.shndx != SHN_UNDEF) {
                     if sym.shndx == SHN_ABS {
@@ -10196,7 +10191,7 @@ mod elf_patch {
                 continue;
             };
             let target_base = sec_addrs[target_idx].unwrap();
-            let writable = writable_sec[target_idx];
+            let writable = writable_sec.contains(target_idx);
             let es = (rela_sec.entsize as usize).max(24);
             let count = rela_sec.data.len() / es;
 

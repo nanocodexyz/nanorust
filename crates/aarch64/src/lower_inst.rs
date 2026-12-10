@@ -654,12 +654,12 @@ impl Lower<'_> {
 
     fn deferred_condition(&mut self, cond: Value) -> Lowered<Option<Cond>> {
         let resolved = self.resolve(cond);
-        if let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[resolved.index()].def
+        if let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[resolved].def
             && let Some(Fused::CondCmp { is_or, cc1, a1, cc2, a2 }) = self.fused_of(def_inst)
         {
             return Ok(Some(self.emit_cond_cmp(is_or, cc1, a1, cc2, a2)?));
         }
-        if let Some(flag) = self.flag_conds[resolved.index()].take() {
+        if let Some(flag) = self.flag_conds[resolved].take() {
             return Ok(Some(flag));
         }
         if let Some((value, test, index)) = self.recent_compare
@@ -672,10 +672,8 @@ impl Lower<'_> {
             return Ok(None);
         }
         match self.defining(cond).copied() {
-            Some(InstData::Icmp { cond: cc, args }) if std::mem::take(&mut self.deferred[resolved.index()]) => {
-                Ok(Some(self.compare(cc, args[0], args[1])?))
-            }
-            Some(InstData::Fcmp { cond: cc, args }) if std::mem::take(&mut self.deferred[resolved.index()]) => {
+            Some(InstData::Icmp { cond: cc, args }) if self.deferred.remove(resolved) => Ok(Some(self.compare(cc, args[0], args[1])?)),
+            Some(InstData::Fcmp { cond: cc, args }) if self.deferred.remove(resolved) => {
                 let FloatTest::One(test) = float_cond(cc) else {
                     unreachable!("two-condition float compares are never deferred");
                 };
@@ -691,14 +689,14 @@ impl Lower<'_> {
         if self.use_count(result) != 1 {
             return false;
         }
-        if let InstData::Fcmp { cond, .. } = self.body.insts[inst.index()]
+        if let InstData::Fcmp { cond, .. } = self.body.insts[inst]
             && matches!(float_cond(cond), FloatTest::Either(..))
         {
             return false;
         }
         let later = self.block_insts;
         for next in &later[self.inst_index + 1..] {
-            let consumer = match self.body.insts[next.index()] {
+            let consumer = match self.body.insts[*next] {
                 InstData::Brif { cond, .. } => Some(cond),
                 InstData::Select { args } => Some(args[0]),
                 _ => None,
@@ -706,7 +704,7 @@ impl Lower<'_> {
             if let Some(consumer) = consumer
                 && self.resolve(consumer) == result
             {
-                self.deferred[result.index()] = true;
+                self.deferred.insert(result);
                 return true;
             }
         }
@@ -721,7 +719,7 @@ impl Lower<'_> {
         let Some(next) = self.next_inst() else {
             return false;
         };
-        let consumer = match self.body.insts[next.index()] {
+        let consumer = match self.body.insts[next] {
             InstData::Brif { cond, .. } => cond,
             InstData::Select { args } => args[0],
             _ => return false,
@@ -730,10 +728,10 @@ impl Lower<'_> {
     }
 
     pub fn lower_inst(&mut self, inst: IrInst) -> Lowered<()> {
-        if self.absorbed[inst.index()] {
+        if self.absorbed.contains(inst) {
             return Ok(());
         }
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         match data {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
@@ -741,8 +739,16 @@ impl Lower<'_> {
             | InstData::FuncAddr { .. }
             | InstData::DataAddr { .. } => Ok(()),
             InstData::Unary { op, arg } => self.lower_unary(inst, op, arg),
-            InstData::Binary { op, args } => self.lower_binary(inst, op, args),
+            InstData::Binary { op, args } => {
+                if let Some(fused @ Fused::AddCarry { .. }) = self.fused_of(inst) {
+                    return self.lower_add_carry(inst, fused);
+                }
+                self.lower_binary(inst, op, args)
+            }
             InstData::Overflow { op, args } => {
+                if let Some(fused @ Fused::AddCarry { .. }) = self.fused_of(inst) {
+                    return self.lower_add_carry(inst, fused);
+                }
                 if !self.overflow_fuses(inst) {
                     return self.lower_overflow(inst, op, args);
                 }
@@ -753,7 +759,7 @@ impl Lower<'_> {
                 self.capture_flag = None;
                 let cond = self.captured.take().expect("overflow lowering sets its flag with cset");
                 let value = self.resolve(self.body.inst_results(inst)[1]);
-                self.flag_conds[value.index()] = Some(cond);
+                self.flag_conds[value] = Some(cond);
                 Ok(())
             }
             InstData::Icmp { cond, args } => {
@@ -1015,9 +1021,9 @@ impl Lower<'_> {
             } => {
                 let ty = self.value_type(cond);
                 let resolved = self.resolve(cond);
-                if self.flag_conds[resolved.index()].is_none()
+                if self.flag_conds[resolved].is_none()
                     && self.use_count(cond) == 1
-                    && self.deferred[resolved.index()]
+                    && self.deferred.contains(resolved)
                     && let Some(InstData::Icmp { cond: cc, args }) = self.defining(cond).copied()
                 {
                     let cmp_ty = self.value_type(args[0]);
@@ -1050,7 +1056,7 @@ impl Lower<'_> {
                                         }
                                     });
                                     if let Some((src, bit)) = bit_src {
-                                        self.deferred[resolved.index()] = false;
+                                        self.deferred.remove(resolved);
                                         let rt = self.get_one(src)?;
                                         let taken = self.block_target(then_dest, false)?;
                                         let not_taken = self.block_target(else_dest, false)?;
@@ -1066,7 +1072,7 @@ impl Lower<'_> {
                                     }
                                 }
                                 if wide && !self.is_absorbed_value(other) {
-                                    self.deferred[resolved.index()] = false;
+                                    self.deferred.remove(resolved);
                                     let rt = self.get_one(other)?;
                                     let taken = self.block_target(then_dest, false)?;
                                     let not_taken = self.block_target(else_dest, false)?;
@@ -1110,7 +1116,7 @@ impl Lower<'_> {
                                 })
                             });
                             if let Some((src, bit)) = bit_eq {
-                                self.deferred[resolved.index()] = false;
+                                self.deferred.remove(resolved);
                                 let rt = self.get_one(src)?;
                                 let taken = self.block_target(then_dest, false)?;
                                 let not_taken = self.block_target(else_dest, false)?;
@@ -1129,7 +1135,7 @@ impl Lower<'_> {
                             && cmp_ty != Type::Ptr
                             && self.const_of(args[1]).is_some_and(|imm| imm & zero_mask == 0)
                         {
-                            self.deferred[resolved.index()] = false;
+                            self.deferred.remove(resolved);
                             let rt = self.get_one(args[0])?;
                             let taken = self.block_target(then_dest, false)?;
                             let not_taken = self.block_target(else_dest, false)?;
@@ -1147,7 +1153,7 @@ impl Lower<'_> {
                             && cmp_ty != Type::Ptr
                             && self.const_of(args[0]).is_some_and(|imm| imm & zero_mask == 0)
                         {
-                            self.deferred[resolved.index()] = false;
+                            self.deferred.remove(resolved);
                             let rt = self.get_one(args[1])?;
                             let taken = self.block_target(then_dest, false)?;
                             let not_taken = self.block_target(else_dest, false)?;
@@ -1871,7 +1877,8 @@ impl Lower<'_> {
                 | Fused::Ld1r { .. }
                 | Fused::CombineLanes64 { .. }
                 | Fused::InsertLaneFromVec { .. }
-                | Fused::DupLane { .. } => unreachable!("handled outside scalar lower_binary"),
+                | Fused::DupLane { .. }
+                | Fused::AddCarry { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(
@@ -1951,7 +1958,7 @@ impl Lower<'_> {
                         );
                         return Ok(());
                     }
-                    let rhs_uses = self.use_counts[self.resolve(args[1]).index()];
+                    let rhs_uses = self.use_counts[self.resolve(args[1])];
                     if magnitude < (1 << 24) && (rhs_uses == 1 || (magnitude >= 65536 && rhs_uses <= 2)) {
                         let hi = (magnitude >> 12) as u16;
                         let lo = (magnitude & 0xfff) as u16;
@@ -3540,7 +3547,7 @@ impl Lower<'_> {
 
     fn lower_switch(&mut self, arg: Value, table: nanorust_ir::JumpTable) -> Lowered<()> {
         let body = self.body;
-        let data = &body.jump_tables[table.index()];
+        let data = &body.jump_tables[table];
         let ty = self.value_type(arg);
         if ty == Type::I128 {
             return self.lower_wide_switch(arg, data);
@@ -3886,6 +3893,56 @@ impl Lower<'_> {
             let target = self.block_target(data.default, true)?;
             self.push(MInst::Jump { target });
             self.end();
+        }
+        Ok(())
+    }
+
+    fn lower_add_carry(&mut self, inst: IrInst, fused: Fused) -> Lowered<()> {
+        let Fused::AddCarry {
+            op,
+            a,
+            b,
+            carry,
+            carry_out,
+            carry_in_flags,
+            carry_out_in_flags,
+        } = fused
+        else {
+            unreachable!("lower_add_carry takes an AddCarry fusion");
+        };
+        let dst = self.result(inst, 0).one();
+        let a = self.get_one(a)?;
+        let b = self.get_one(b)?;
+        let flags = carry_out.is_some();
+        match carry {
+            None => self.add3(op, flags, Size::X, dst, a, b),
+            Some(carry) => {
+                if !carry_in_flags {
+                    let carry = self.get_one(carry)?;
+                    if op == AddOp::Add || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CarryBorrowNotInverted) {
+                        self.cmp_imm(Size::W, carry, 1);
+                    } else {
+                        let inst = Inst::AddShifted {
+                            op: AddOp::Sub,
+                            flags: true,
+                            size: Size::W,
+                            rd: Hw::ZR,
+                            rn: Hw::ZR,
+                            rm: x(0),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        };
+                        self.op(inst, &[use_(carry)]);
+                    }
+                }
+                self.carry3(op, flags, dst, a, b);
+            }
+        }
+        if let Some(out) = carry_out
+            && !carry_out_in_flags
+        {
+            let out = self.result_vals(out).one();
+            self.cset(out, if op == AddOp::Add { Cond::Hs } else { Cond::Lo });
         }
         Ok(())
     }

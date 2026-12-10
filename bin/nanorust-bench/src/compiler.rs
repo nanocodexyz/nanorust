@@ -334,6 +334,7 @@ pub struct Dirs<'a> {
     pub target: &'a Path,
     pub store: &'a Path,
     pub cache: &'a Path,
+    pub env: &'a [(String, String)],
 }
 
 pub fn clean(command: &mut Command, tools: &Tools, dirs: &Dirs) {
@@ -350,7 +351,7 @@ pub fn clean(command: &mut Command, tools: &Tools, dirs: &Dirs) {
         .env("CARGO_TARGET_DIR", dirs.target)
         .env("CARGO_TERM_COLOR", "never")
         .env("XDG_CACHE_HOME", dirs.cache);
-    for (name, value) in &tools.env {
+    for (name, value) in dirs.env.iter().chain(&tools.env) {
         command.env(name, value);
     }
     if let Some(jobs) = tools.jobs {

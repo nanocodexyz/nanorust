@@ -5,9 +5,11 @@ mod stencil_vec;
 
 pub use stencil::{Shape, Table};
 
+use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     AbiParam, AtomicOrdering, BinaryOp, Block, BlockCall, Body, Callee, CastOp, FloatCC, FuncId, Inst, InstData, IntCC, Lanes, Linkage,
-    Module, OverflowOp, ParamKind, RmwOp, Signature, SymbolRef, Type, UnaryOp, Value, ValueDef, VectorOp, VectorShiftOp, Visibility, X86Op,
+    Module, OverflowOp, ParamKind, RmwOp, Signature, StackSlot, SymbolRef, Type, UnaryOp, Value, ValueDef, VectorOp, VectorShiftOp,
+    Visibility, X86Op,
 };
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 use nanorust_x86_64::compile::PERSONALITY;
@@ -406,11 +408,11 @@ fn rmw_op_index(op: RmwOp) -> usize {
 
 struct Frame {
     scratch: i64,
-    slots: Vec<(i32, u32)>,
+    slots: IndexVec<StackSlot, (i32, u32)>,
     bytes: u64,
 }
 
-fn layout(body: &Body, values: u64, mut slots: Vec<(i32, u32)>) -> Result<Frame> {
+fn layout(body: &Body, values: u64, mut slots: IndexVec<StackSlot, (i32, u32)>) -> Result<Frame> {
     let mut cursor = values;
     slots.clear();
     slots.reserve(body.slots.len());
@@ -431,7 +433,7 @@ fn layout(body: &Body, values: u64, mut slots: Vec<(i32, u32)>) -> Result<Frame>
         .layout
         .iter()
         .map(|block| {
-            body.blocks[block.index()]
+            body.blocks[*block]
                 .params
                 .iter()
                 .map(|param| if is_wide(body.value_type(*param)) { 2u64 } else { 1u64 })
@@ -454,7 +456,7 @@ struct Emitter {
     debug_mode: bool,
     code: Vec<u8>,
     relocs: Vec<CodeReloc>,
-    block_offsets: Vec<u32>,
+    block_offsets: IndexVec<Block, u32>,
     fixups: Vec<(u32, Block)>,
     calls: Vec<(u32, u32, u32)>,
     pads: Vec<(u32, BlockCall)>,
@@ -464,32 +466,32 @@ struct Emitter {
     rax: Option<i32>,
     pending: Option<i32>,
     keep: Option<i32>,
-    uses: Vec<u32>,
-    defs: Vec<Def>,
-    def_stamps: Vec<u32>,
-    stored: Vec<u32>,
+    uses: IndexVec<Value, u32>,
+    defs: IndexVec<Value, Def>,
+    def_stamps: IndexVec<Value, u32>,
+    stored: IndexVec<Value, u32>,
     epoch: u32,
     serial: u32,
     fuse: Option<i32>,
     lone: bool,
     flags: Option<u8>,
-    slots: Vec<i32>,
+    slots: IndexVec<Value, i32>,
     order: Vec<Value>,
     starts: Vec<(u32, u32)>,
-    stacks: Vec<(Value, usize, i32)>,
-    home: Vec<u32>,
-    shared: Vec<u32>,
-    born: Vec<u32>,
-    last: Vec<u32>,
+    stacks: Vec<(Value, StackSlot, i32)>,
+    home: IndexVec<Value, u32>,
+    shared: IndexVec<Value, u32>,
+    born: IndexVec<Value, u32>,
+    last: IndexVec<Value, u32>,
     dies: Vec<i32>,
     link: Vec<i32>,
     free: Vec<i32>,
-    stack_slots: Vec<(i32, u32)>,
+    stack_slots: IndexVec<StackSlot, (i32, u32)>,
     switch_pending: Vec<(u32, BlockCall)>,
     const_canary: i64,
     careless: bool,
     block_serial: u32,
-    forwarded_stamps: Vec<u32>,
+    forwarded_stamps: IndexVec<Value, u32>,
     reg_cache: [Option<i32>; 4],
     reg_cache_mask: u8,
     reg_cache_dirty: u8,
@@ -499,54 +501,54 @@ struct Emitter {
     pinned_params_mask: u8,
     home_count: usize,
     home_save_disps: [i32; 5],
-    hoisted_stamps: Vec<u32>,
-    block_pos: Vec<u32>,
+    hoisted_stamps: IndexVec<Inst, u32>,
+    block_pos: IndexVec<Block, u32>,
     in_loop_stamps: Vec<u32>,
-    inv_ready_stamps: Vec<u32>,
-    slot_home: Vec<u8>,
-    slot_home_ok: Vec<bool>,
-    slot_accesses: Vec<u32>,
-    value_home_read_bad_stamps: Vec<u32>,
-    value_home_write_ok_stamps: Vec<u32>,
+    inv_ready_stamps: IndexVec<Value, u32>,
+    slot_home: IndexVec<StackSlot, u8>,
+    slot_home_ok: DenseBitSet<StackSlot>,
+    slot_accesses: IndexVec<StackSlot, u32>,
+    value_home_read_bad_stamps: IndexVec<Value, u32>,
+    value_home_write_ok_stamps: IndexVec<Value, u32>,
     slot_store_blocks: Vec<(u32, u32, u32)>,
-    slot_sblk_head: Vec<u32>,
+    slot_sblk_head: IndexVec<StackSlot, u32>,
     slot_sblk_next: Vec<u32>,
-    block_has_pred_stamps: Vec<u32>,
+    block_has_pred_stamps: IndexVec<Block, u32>,
     block_succ: Vec<u32>,
-    slot_escaped: Vec<bool>,
+    slot_escaped: DenseBitSet<StackSlot>,
     slot_store_pairs: Vec<(u32, u32)>,
-    slot_store_head: Vec<u32>,
+    slot_store_head: IndexVec<StackSlot, u32>,
     slot_store_next: Vec<u32>,
     slot_load_pairs: Vec<(u32, u32)>,
-    slot_load_head: Vec<u32>,
+    slot_load_head: IndexVec<StackSlot, u32>,
     slot_load_next: Vec<u32>,
     slot_fwd_ranges: Vec<(u32, u32, u32)>,
-    slot_fwd_head: Vec<u32>,
+    slot_fwd_head: IndexVec<StackSlot, u32>,
     slot_fwd_next: Vec<u32>,
     slot_aliased_stores: Vec<(u32, u32, u32)>,
-    slot_alias_head: Vec<u32>,
+    slot_alias_head: IndexVec<StackSlot, u32>,
     slot_alias_next: Vec<u32>,
-    stack_addr_stamps: Vec<u32>,
-    stack_addr_vals: Vec<(usize, i32)>,
-    load_candidates: Vec<(Value, usize, i32, u32, u32, bool)>,
-    store_candidates: Vec<(Inst, Value, usize, i32, u32, u32)>,
-    alias_ok_stamps: Vec<u32>,
-    no_keep_stamps: Vec<u32>,
-    elided_store_stamps: Vec<u32>,
+    stack_addr_stamps: IndexVec<Value, u32>,
+    stack_addr_vals: IndexVec<Value, (StackSlot, i32)>,
+    load_candidates: Vec<(Value, StackSlot, i32, u32, u32, bool)>,
+    store_candidates: Vec<(Inst, Value, StackSlot, i32, u32, u32)>,
+    alias_ok_stamps: IndexVec<Value, u32>,
+    no_keep_stamps: IndexVec<Value, u32>,
+    elided_store_stamps: IndexVec<Inst, u32>,
     add_cands: Vec<(Value, Value, i32)>,
-    scale_cand_stamps: Vec<u32>,
-    scale_cand_vals: Vec<(Value, u8)>,
+    scale_cand_stamps: IndexVec<Value, u32>,
+    scale_cand_vals: IndexVec<Value, (Value, u8)>,
     idx_cands: Vec<(Value, Value, Value)>,
-    add_useful: Vec<u32>,
-    edge_arg_stamps: Vec<u32>,
+    add_useful: IndexVec<Value, u32>,
+    edge_arg_stamps: IndexVec<Value, u32>,
     edge_arg_param: Vec<(Value, Value)>,
     zf_slot: Option<(i32, u8)>,
     rcx_imm: Option<u64>,
-    may_mat: Vec<u32>,
-    def_pos: Vec<u32>,
-    def_block: Vec<u32>,
-    last_use_blk: Vec<u32>,
-    cross_uses: Vec<(u32, u32)>,
+    may_mat: IndexVec<Value, u32>,
+    def_pos: IndexVec<Value, u32>,
+    def_block: IndexVec<Value, u32>,
+    last_use_blk: IndexVec<Value, u32>,
+    cross_uses: Vec<(Value, u32)>,
     pred_off: Vec<u32>,
     pred_cursor: Vec<u32>,
     preds: Vec<u32>,
@@ -554,8 +556,8 @@ struct Emitter {
     visit_serial: u32,
     dfs_stack: Vec<u32>,
     back_edges: Vec<(u32, u32)>,
-    block_start: Vec<u32>,
-    block_end: Vec<u32>,
+    block_start: IndexVec<Block, u32>,
+    block_end: IndexVec<Block, u32>,
     live_list: Vec<(u32, Value)>,
     fast_leaf: fast_x86::FastLeafState,
 }
@@ -591,7 +593,7 @@ impl Emitter {
             debug_mode: false,
             code: Vec::new(),
             relocs: Vec::new(),
-            block_offsets: Vec::new(),
+            block_offsets: IndexVec::new(),
             fixups: Vec::new(),
             calls: Vec::new(),
             pads: Vec::new(),
@@ -601,32 +603,32 @@ impl Emitter {
             rax: None,
             pending: None,
             keep: None,
-            uses: Vec::new(),
-            defs: Vec::new(),
-            def_stamps: Vec::new(),
-            stored: Vec::new(),
+            uses: IndexVec::new(),
+            defs: IndexVec::new(),
+            def_stamps: IndexVec::new(),
+            stored: IndexVec::new(),
             epoch: 0,
             serial: 0,
             fuse: None,
             lone: false,
             flags: None,
-            slots: Vec::new(),
+            slots: IndexVec::new(),
             order: Vec::new(),
             starts: Vec::new(),
             stacks: Vec::new(),
-            home: Vec::new(),
-            shared: Vec::new(),
-            born: Vec::new(),
-            last: Vec::new(),
+            home: IndexVec::new(),
+            shared: IndexVec::new(),
+            born: IndexVec::new(),
+            last: IndexVec::new(),
             dies: Vec::new(),
             link: Vec::new(),
             free: Vec::new(),
-            stack_slots: Vec::new(),
+            stack_slots: IndexVec::new(),
             switch_pending: Vec::new(),
             const_canary: 0,
             careless: false,
             block_serial: 0,
-            forwarded_stamps: Vec::new(),
+            forwarded_stamps: IndexVec::new(),
             reg_cache: [None; 4],
             reg_cache_mask: 0,
             reg_cache_dirty: 0,
@@ -636,53 +638,53 @@ impl Emitter {
             pinned_params_mask: 0,
             home_count: 0,
             home_save_disps: [0; 5],
-            hoisted_stamps: Vec::new(),
-            block_pos: Vec::new(),
+            hoisted_stamps: IndexVec::new(),
+            block_pos: IndexVec::new(),
             in_loop_stamps: Vec::new(),
-            inv_ready_stamps: Vec::new(),
-            slot_home: Vec::new(),
-            slot_home_ok: Vec::new(),
-            slot_accesses: Vec::new(),
-            value_home_read_bad_stamps: Vec::new(),
-            value_home_write_ok_stamps: Vec::new(),
+            inv_ready_stamps: IndexVec::new(),
+            slot_home: IndexVec::new(),
+            slot_home_ok: DenseBitSet::new_empty(0),
+            slot_accesses: IndexVec::new(),
+            value_home_read_bad_stamps: IndexVec::new(),
+            value_home_write_ok_stamps: IndexVec::new(),
             slot_store_blocks: Vec::new(),
-            slot_sblk_head: Vec::new(),
+            slot_sblk_head: IndexVec::new(),
             slot_sblk_next: Vec::new(),
-            block_has_pred_stamps: Vec::new(),
+            block_has_pred_stamps: IndexVec::new(),
             block_succ: Vec::new(),
-            slot_escaped: Vec::new(),
+            slot_escaped: DenseBitSet::new_empty(0),
             slot_store_pairs: Vec::new(),
-            slot_store_head: Vec::new(),
+            slot_store_head: IndexVec::new(),
             slot_store_next: Vec::new(),
             slot_load_pairs: Vec::new(),
-            slot_load_head: Vec::new(),
+            slot_load_head: IndexVec::new(),
             slot_load_next: Vec::new(),
             slot_fwd_ranges: Vec::new(),
-            slot_fwd_head: Vec::new(),
+            slot_fwd_head: IndexVec::new(),
             slot_fwd_next: Vec::new(),
             slot_aliased_stores: Vec::new(),
-            slot_alias_head: Vec::new(),
+            slot_alias_head: IndexVec::new(),
             slot_alias_next: Vec::new(),
-            stack_addr_stamps: Vec::new(),
-            stack_addr_vals: Vec::new(),
+            stack_addr_stamps: IndexVec::new(),
+            stack_addr_vals: IndexVec::new(),
             load_candidates: Vec::new(),
             store_candidates: Vec::new(),
-            alias_ok_stamps: Vec::new(),
-            no_keep_stamps: Vec::new(),
-            elided_store_stamps: Vec::new(),
+            alias_ok_stamps: IndexVec::new(),
+            no_keep_stamps: IndexVec::new(),
+            elided_store_stamps: IndexVec::new(),
             add_cands: Vec::new(),
-            scale_cand_stamps: Vec::new(),
-            scale_cand_vals: Vec::new(),
+            scale_cand_stamps: IndexVec::new(),
+            scale_cand_vals: IndexVec::new(),
             idx_cands: Vec::new(),
-            add_useful: Vec::new(),
-            edge_arg_stamps: Vec::new(),
+            add_useful: IndexVec::new(),
+            edge_arg_stamps: IndexVec::new(),
             edge_arg_param: Vec::new(),
             zf_slot: None,
             rcx_imm: None,
-            may_mat: Vec::new(),
-            def_pos: Vec::new(),
-            def_block: Vec::new(),
-            last_use_blk: Vec::new(),
+            may_mat: IndexVec::new(),
+            def_pos: IndexVec::new(),
+            def_block: IndexVec::new(),
+            last_use_blk: IndexVec::new(),
             cross_uses: Vec::new(),
             pred_off: Vec::new(),
             pred_cursor: Vec::new(),
@@ -691,8 +693,8 @@ impl Emitter {
             visit_serial: 0,
             dfs_stack: Vec::new(),
             back_edges: Vec::new(),
-            block_start: Vec::new(),
-            block_end: Vec::new(),
+            block_start: IndexVec::new(),
+            block_end: IndexVec::new(),
             live_list: Vec::new(),
             fast_leaf: fast_x86::FastLeafState::new(),
         }
@@ -1471,8 +1473,8 @@ impl Emitter {
     }
 
     fn def_of(&self, value: Value) -> Def {
-        if self.def_stamps[value.index()] == self.serial {
-            self.defs[value.index()]
+        if self.def_stamps[value] == self.serial {
+            self.defs[value]
         } else {
             Def::None
         }
@@ -1532,7 +1534,7 @@ struct Function<'a> {
     sret: Option<Value>,
     next: Option<Block>,
     has_alias: bool,
-    slots: Vec<i32>,
+    slots: IndexVec<Value, i32>,
 }
 
 impl Function<'_> {
@@ -1543,7 +1545,7 @@ impl Function<'_> {
 
     #[inline]
     fn slot(&self, value: Value) -> i32 {
-        self.slots[value.index()]
+        self.slots[value]
     }
 
     #[inline]
@@ -1558,7 +1560,7 @@ impl Function<'_> {
 
     fn edge(&self, e: &mut Emitter, call: BlockCall, skip: usize, fall: bool) {
         let data = self.body.block_call(call);
-        let params = &self.body.blocks[data.block.index()].params[skip..];
+        let params = &self.body.blocks[data.block].params[skip..];
         let args = self.body.list(data.args);
         let cyclic = args.iter().any(|arg| params.contains(&self.resolve(*arg)));
         if cyclic {
@@ -1598,7 +1600,7 @@ impl Function<'_> {
             }
         }
         if !fall || Some(data.block) != self.next {
-            let target_off = e.block_offsets[data.block.index()];
+            let target_off = e.block_offsets[data.block];
             if target_off != u32::MAX {
                 e.settle();
                 let delta = i64::from(target_off) - (e.code.len() as i64 + 2);
@@ -1623,7 +1625,7 @@ impl Function<'_> {
 
     fn materialize(&self, e: &mut Emitter, value: Value) {
         let value = self.resolve(value);
-        if e.stored[value.index()] == e.epoch {
+        if e.stored[value] == e.epoch {
             return;
         }
         match e.def_of(value) {
@@ -1634,7 +1636,7 @@ impl Function<'_> {
                 self.put_def(e, def, to);
             }
         }
-        e.stored[value.index()] = e.epoch;
+        e.stored[value] = e.epoch;
     }
 
     fn put_def(&self, e: &mut Emitter, def: Def, to: i32) {
@@ -1710,7 +1712,7 @@ impl Function<'_> {
 
     #[inline]
     fn try_fuse_load_bin(&self, e: &mut Emitter, load_inst: Inst, bin_inst: Inst, serial: u32) -> bool {
-        let InstData::Load { ty, offset, addr, .. } = self.body.insts[load_inst.index()] else {
+        let InstData::Load { ty, offset, addr, .. } = self.body.insts[load_inst] else {
             return false;
         };
         if !matches!(ty, Type::I64 | Type::Ptr) {
@@ -1720,14 +1722,10 @@ impl Function<'_> {
             return false;
         };
         let lv = *lv;
-        if e.uses[lv.index()] != 1
-            || e.shared[lv.index()] == serial
-            || e.def_stamps[lv.index()] == serial
-            || e.forwarded_stamps.get(lv.index()).copied() == Some(serial)
-        {
+        if e.uses[lv] != 1 || e.shared[lv] == serial || e.def_stamps[lv] == serial || e.forwarded_stamps.get(lv).copied() == Some(serial) {
             return false;
         }
-        let InstData::Binary { op, args } = self.body.insts[bin_inst.index()] else {
+        let InstData::Binary { op, args } = self.body.insts[bin_inst] else {
             return false;
         };
         let Some(op_idx) = (match op {
@@ -1748,7 +1746,7 @@ impl Function<'_> {
             return false;
         };
         let bv = *bv;
-        if e.def_stamps[bv.index()] == serial {
+        if e.def_stamps[bv] == serial {
             return false;
         }
         let bin_slot = self.slot(bv);
@@ -1973,10 +1971,10 @@ impl Function<'_> {
     }
 
     fn prepare(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
-        if !e.debug_mode && e.elided_store_stamps.get(inst.index()).copied() == Some(e.serial) {
+        if !e.debug_mode && e.elided_store_stamps.get(inst).copied() == Some(e.serial) {
             return Ok(());
         }
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         let immediate = match data {
             InstData::Binary {
                 op: BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr,
@@ -2061,7 +2059,7 @@ impl Function<'_> {
     fn branch(&self, e: &mut Emitter, cond: u8, call: BlockCall) -> Option<(u32, BlockCall)> {
         if !self.has_args(call) {
             let target = self.body.block_call(call).block;
-            let target_off = e.block_offsets[target.index()];
+            let target_off = e.block_offsets[target];
             if target_off != u32::MAX {
                 e.settle();
                 let delta = i64::from(target_off) - (e.code.len() as i64 + 2);
@@ -2336,7 +2334,7 @@ impl Function<'_> {
     }
 
     fn inst(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         let results = self.body.inst_results(inst);
         let result = results.first().map_or(0, |value| self.slot(*value));
         match data {
@@ -2789,7 +2787,7 @@ impl Function<'_> {
                     } else {
                         let rhs_val = if a == self.v(args[0]) { args[1] } else { args[0] };
                         let rhs_r = self.resolve(rhs_val);
-                        if !e.debug_mode && e.uses[rhs_r.index()] >= 3 && e.pending != Some(b) && e.rax != Some(b) {
+                        if !e.debug_mode && e.uses[rhs_r] >= 3 && e.pending != Some(b) && e.rax != Some(b) {
                             e.load_into_cache(b)
                         } else {
                             None
@@ -3161,7 +3159,7 @@ impl Function<'_> {
                 }
             },
             InstData::Load { ty, offset, addr, .. } => {
-                if !e.debug_mode && e.forwarded_stamps.get(results[0].index()).copied() == Some(e.serial) {
+                if !e.debug_mode && e.forwarded_stamps.get(results[0]).copied() == Some(e.serial) {
                     return Ok(());
                 }
                 let w = width(ty)?;
@@ -3252,7 +3250,7 @@ impl Function<'_> {
                 }
             }
             InstData::Store { offset, args, .. } => {
-                if !e.debug_mode && e.elided_store_stamps.get(inst.index()).copied() == Some(e.serial) {
+                if !e.debug_mode && e.elided_store_stamps.get(inst).copied() == Some(e.serial) {
                     return Ok(());
                 }
                 let w = width(self.ty(args[0]))?;
@@ -3419,7 +3417,7 @@ impl Function<'_> {
                 }
             }
             InstData::StackAddr { slot: stack, offset } => {
-                let (disp, over) = self.frame.slots[stack.index()];
+                let (disp, over) = self.frame.slots[stack];
                 if over == 0 && e.def_of(results[0]) != Def::None {
                 } else if over == 0 {
                     e.put(Shape::StackAddr, 0, 0, [disp + offset, 0, result, 0], 0, None);
@@ -3523,7 +3521,7 @@ impl Function<'_> {
                 } else {
                     e.put(Shape::LoadRax, 0, w, [slot, 0, 0, 0], 0, None);
                 }
-                let data = &self.body.jump_tables[table.index()];
+                let data = &self.body.jump_tables[table];
                 let mut pending = std::mem::take(&mut e.switch_pending);
                 pending.clear();
                 for (key, call) in &data.cases {
@@ -3998,7 +3996,7 @@ fn finish_metadata(e: &Emitter, module: &Module, func: FuncId) -> (Vec<(u32, Cfi
                     (None, Action::Cleanup)
                 } else {
                     let (offset, call) = e.pads[pad as usize];
-                    let catch = body.blocks[body.block_call(call).block.index()].catch;
+                    let catch = body.blocks[body.block_call(call).block].catch;
                     (Some(offset), if catch { Action::CatchAll } else { Action::Cleanup })
                 };
                 CallSite {
@@ -4063,9 +4061,9 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     e.careless = false;
     e.serial = e.serial.wrapping_add(1);
     if e.serial == 0 {
-        e.def_stamps.fill(0);
-        e.shared.fill(0);
-        e.may_mat.fill(0);
+        e.def_stamps.raw.fill(0);
+        e.shared.raw.fill(0);
+        e.may_mat.raw.fill(0);
         e.serial = 1;
     }
     let serial = e.serial;
@@ -4092,18 +4090,18 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     if e.may_mat.len() < value_count {
         e.may_mat.resize(value_count, 0);
     }
-    e.born[..value_count].fill(u32::MAX);
-    e.last[..value_count].fill(0);
-    e.def_pos[..value_count].fill(u32::MAX);
-    e.def_block[..value_count].fill(u32::MAX);
-    e.last_use_blk[..value_count].fill(u32::MAX);
+    e.born.raw[..value_count].fill(u32::MAX);
+    e.last.raw[..value_count].fill(0);
+    e.def_pos.raw[..value_count].fill(u32::MAX);
+    e.def_block.raw[..value_count].fill(u32::MAX);
+    e.last_use_blk.raw[..value_count].fill(u32::MAX);
     e.cross_uses.clear();
     let block_count = body.blocks.len();
     if e.block_start.len() < block_count {
         e.block_start.resize(block_count, u32::MAX);
         e.block_end.resize(block_count, 0);
     }
-    e.block_start[..block_count].fill(u32::MAX);
+    e.block_start.raw[..block_count].fill(u32::MAX);
     if e.pred_off.len() < block_count + 1 {
         e.pred_off.resize(block_count + 1, 0);
     }
@@ -4128,18 +4126,17 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         let bi = block.index();
         let bi_u32 = bi as u32;
         let b_start = pos;
-        e.block_start[bi] = b_start;
-        for &param in &body.blocks[bi].params {
-            let pi = param.index();
-            e.def_block[pi] = bi_u32;
-            e.def_pos[pi] = b_start;
-            e.born[pi] = e.born[pi].min(b_start);
-            e.last[pi] = e.last[pi].max(b_start);
+        e.block_start[*block] = b_start;
+        for &param in &body.blocks[*block].params {
+            e.def_block[param] = bi_u32;
+            e.def_pos[param] = b_start;
+            e.born[param] = e.born[param].min(b_start);
+            e.last[param] = e.last[param].max(b_start);
             e.order.push(param);
         }
         pos += 1;
-        for &inst in &body.blocks[bi].insts {
-            let inst_data = body.insts[inst.index()];
+        for &inst in &body.blocks[*block].insts {
+            let inst_data = body.insts[inst];
             if let InstData::Call { callee, .. } | InstData::Invoke { callee, .. } = inst_data {
                 let sig = match callee {
                     Callee::Direct(target) => &module.func(target).sig,
@@ -4159,9 +4156,9 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             let def = match inst_data {
                 InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
                     let idx = e.stacks.len() as i32;
-                    e.stacks.push((results[0], stack.index(), offset));
+                    e.stacks.push((results[0], stack, offset));
                     Def::Stack(idx)
                 }
                 InstData::Binary {
@@ -4170,16 +4167,8 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                 } if matches!(body.value_type(results[0]), Type::Ptr | Type::I64) => {
                     let ra = if has_alias { body.resolve(a) } else { a };
                     let rb = if has_alias { body.resolve(b) } else { b };
-                    let da = if e.def_stamps[ra.index()] == serial {
-                        e.defs[ra.index()]
-                    } else {
-                        Def::None
-                    };
-                    let db = if e.def_stamps[rb.index()] == serial {
-                        e.defs[rb.index()]
-                    } else {
-                        Def::None
-                    };
+                    let da = if e.def_stamps[ra] == serial { e.defs[ra] } else { Def::None };
+                    let db = if e.def_stamps[rb] == serial { e.defs[rb] } else { Def::None };
                     let folded = match (da, db) {
                         (Def::Stack(idx), Def::Const(c)) | (Def::Const(c), Def::Stack(idx))
                             if (-0x1000_0000..=0x1000_0000).contains(&c) =>
@@ -4200,39 +4189,32 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                 _ => Def::None,
             };
             if def != Def::None {
-                let ri = results[0].index();
-                e.defs[ri] = def;
-                e.def_stamps[ri] = serial;
-                e.def_block[ri] = bi_u32;
-                e.def_pos[ri] = pos;
+                e.defs[results[0]] = def;
+                e.def_stamps[results[0]] = serial;
+                e.def_block[results[0]] = bi_u32;
+                e.def_pos[results[0]] = pos;
                 e.order.push(results[0]);
             } else {
                 body.for_each_arg(inst, |value| {
                     let value = if has_alias { body.resolve(value) } else { value };
-                    let vi = value.index();
-                    if e.def_stamps[vi] != serial {
-                        e.born[vi] = e.born[vi].min(pos);
-                        e.last[vi] = e.last[vi].max(pos);
-                        if e.def_block[vi] != bi_u32 && e.last_use_blk[vi] != bi_u32 {
-                            e.last_use_blk[vi] = bi_u32;
-                            e.cross_uses.push((vi as u32, bi_u32));
+                    if e.def_stamps[value] != serial {
+                        e.born[value] = e.born[value].min(pos);
+                        e.last[value] = e.last[value].max(pos);
+                        if e.def_block[value] != bi_u32 && e.last_use_blk[value] != bi_u32 {
+                            e.last_use_blk[value] = bi_u32;
+                            e.cross_uses.push((value, bi_u32));
                         }
                     }
                 });
                 let mut mark_mat = |value: Value| {
                     let value = if has_alias { body.resolve(value) } else { value };
-                    let vi = value.index();
-                    e.may_mat[vi] = serial;
-                    e.born[vi] = e.born[vi].min(pos);
-                    e.last[vi] = e.last[vi].max(pos);
+                    e.may_mat[value] = serial;
+                    e.born[value] = e.born[value].min(pos);
+                    e.last[value] = e.last[value].max(pos);
                 };
-                let def_of = |value: Value, def_stamps: &[u32], defs: &[Def]| -> Def {
+                let def_of = |value: Value, def_stamps: &IndexSlice<Value, u32>, defs: &IndexSlice<Value, Def>| -> Def {
                     let value = if has_alias { body.resolve(value) } else { value };
-                    if def_stamps[value.index()] == serial {
-                        defs[value.index()]
-                    } else {
-                        Def::None
-                    }
+                    if def_stamps[value] == serial { defs[value] } else { Def::None }
                 };
                 match inst_data {
                     InstData::Load { offset, addr, .. } => {
@@ -4357,7 +4339,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                     }
                     InstData::Switch { arg, table } => {
                         mark_mat(arg);
-                        let sw = &body.jump_tables[table.index()];
+                        let sw = &body.jump_tables[table];
                         for &a in body.block_call_args(sw.default) {
                             if is_wide(body.value_type(a)) {
                                 mark_mat(a);
@@ -4386,61 +4368,56 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                     }
                 }
                 for &result in results {
-                    let ri = result.index();
-                    e.def_block[ri] = bi_u32;
-                    e.def_pos[ri] = pos;
-                    e.born[ri] = e.born[ri].min(pos);
-                    e.last[ri] = e.last[ri].max(pos);
+                    e.def_block[result] = bi_u32;
+                    e.def_pos[result] = pos;
+                    e.born[result] = e.born[result].min(pos);
+                    e.last[result] = e.last[result].max(pos);
                     e.order.push(result);
                 }
             }
             pos += 1;
         }
-        e.block_end[bi] = (pos - 1).max(b_start);
+        e.block_end[*block] = (pos - 1).max(b_start);
     }
     let max_pos = pos;
     let entry_block = body.entry();
-    let entry_params = &body.blocks[entry_block.index()].params;
+    let entry_params = &body.blocks[entry_block].params;
     if function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret) {
-        let si = entry_params[0].index();
-        e.born[si] = 0;
-        e.last[si] = max_pos;
+        e.born[entry_params[0]] = 0;
+        e.last[entry_params[0]] = max_pos;
     }
     for &param in entry_params {
-        let pi = param.index();
-        e.born[pi] = 0;
-        e.def_pos[pi] = 0;
+        e.born[param] = 0;
+        e.def_pos[param] = 0;
     }
     for block in &body.layout {
-        let bi = block.index();
-        let Some(&term_inst) = body.blocks[bi].insts.last() else {
+        let Some(&term_inst) = body.blocks[*block].insts.last() else {
             continue;
         };
-        let term_pos = e.block_end[bi];
+        let term_pos = e.block_end[*block];
         let mut handle_edge = |call: BlockCall| {
             let target = body.block_call(call).block;
             let ti = target.index();
-            let dst_start = e.block_start[ti];
+            let dst_start = e.block_start[target];
             if dst_start != u32::MAX {
                 if dst_start <= term_pos {
                     e.back_edges.push((term_pos, dst_start));
                 }
                 e.pred_off[ti + 1] += 1;
-                for &param in &body.blocks[ti].params {
-                    let pi = param.index();
-                    e.born[pi] = e.born[pi].min(term_pos);
-                    e.last[pi] = e.last[pi].max(term_pos);
+                for &param in &body.blocks[target].params {
+                    e.born[param] = e.born[param].min(term_pos);
+                    e.last[param] = e.last[param].max(term_pos);
                 }
             }
         };
-        match body.insts[term_inst.index()] {
+        match body.insts[term_inst] {
             InstData::Jump { dest } => handle_edge(dest),
             InstData::Brif { then_dest, else_dest, .. } => {
                 handle_edge(then_dest);
                 handle_edge(else_dest);
             }
             InstData::Switch { table, .. } => {
-                let sw = &body.jump_tables[table.index()];
+                let sw = &body.jump_tables[table];
                 handle_edge(sw.default);
                 for &(_, call) in &sw.cases {
                     handle_edge(call);
@@ -4464,26 +4441,27 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         e.pred_cursor.extend_from_slice(&e.pred_off[..block_count]);
         for block in &body.layout {
             let bi = block.index();
-            let Some(&term_inst) = body.blocks[bi].insts.last() else {
+            let Some(&term_inst) = body.blocks[*block].insts.last() else {
                 continue;
             };
             let bi_u32 = bi as u32;
             let mut add_pred = |call: BlockCall| {
-                let ti = body.block_call(call).block.index();
-                if e.block_start[ti] != u32::MAX {
+                let target = body.block_call(call).block;
+                let ti = target.index();
+                if e.block_start[target] != u32::MAX {
                     let idx = e.pred_cursor[ti] as usize;
                     e.pred_cursor[ti] = (idx + 1) as u32;
                     e.preds[idx] = bi_u32;
                 }
             };
-            match body.insts[term_inst.index()] {
+            match body.insts[term_inst] {
                 InstData::Jump { dest } => add_pred(dest),
                 InstData::Brif { then_dest, else_dest, .. } => {
                     add_pred(then_dest);
                     add_pred(else_dest);
                 }
                 InstData::Switch { table, .. } => {
-                    let sw = &body.jump_tables[table.index()];
+                    let sw = &body.jump_tables[table];
                     add_pred(sw.default);
                     for &(_, call) in &sw.cases {
                         add_pred(call);
@@ -4504,16 +4482,16 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         let mut steps = 0usize;
         let mut idx = 0usize;
         while idx < e.cross_uses.len() {
-            let vi = e.cross_uses[idx].0 as usize;
+            let v = e.cross_uses[idx].0;
             let mut end = idx + 1;
-            while end < e.cross_uses.len() && e.cross_uses[end].0 as usize == vi {
+            while end < e.cross_uses.len() && e.cross_uses[end].0 == v {
                 end += 1;
             }
-            if e.def_stamps[vi] != serial && !is_wide(body.values[vi].ty) && !(e.born[vi] == 0 && e.last[vi] == max_pos) {
-                let def_b = e.def_block[vi];
+            if e.def_stamps[v] != serial && !is_wide(body.values[v].ty) && !(e.born[v] == 0 && e.last[v] == max_pos) {
+                let def_b = e.def_block[v];
                 if def_b == u32::MAX || steps >= step_budget {
-                    e.born[vi] = 0;
-                    e.last[vi] = max_pos;
+                    e.born[v] = 0;
+                    e.last[v] = max_pos;
                 } else {
                     e.visit_serial = e.visit_serial.wrapping_add(1);
                     if e.visit_serial == 0 {
@@ -4528,10 +4506,10 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                             e.dfs_stack.push(use_bi);
                         }
                     }
-                    let mut b = e.born[vi];
-                    let mut l = e.last[vi];
+                    let mut b = e.born[v];
+                    let mut l = e.last[v];
                     while let Some(cur) = e.dfs_stack.pop() {
-                        let cs = e.block_start[cur as usize];
+                        let cs = e.block_start[Block::new(cur as usize)];
                         b = b.min(cs);
                         l = l.max(cs);
                         steps += 1;
@@ -4545,7 +4523,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                         let p_end = e.pred_off[cur as usize + 1] as usize;
                         for p_i in p_start..p_end {
                             let pred = e.preds[p_i];
-                            let pe = e.block_end[pred as usize];
+                            let pe = e.block_end[Block::new(pred as usize)];
                             b = b.min(pe);
                             l = l.max(pe);
                             if pred != def_b && e.visit_stamp[pred as usize] != stamp {
@@ -4554,34 +4532,32 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                             }
                         }
                     }
-                    e.born[vi] = b;
-                    e.last[vi] = l;
+                    e.born[v] = b;
+                    e.last[v] = l;
                 }
             }
             idx = end;
         }
     } else if e.back_edges.is_empty() {
         for &value in &e.order {
-            let vi = value.index();
-            if e.def_stamps[vi] != serial && e.born[vi] < e.def_pos[vi] {
-                e.born[vi] = 0;
-                e.last[vi] = max_pos;
+            if e.def_stamps[value] != serial && e.born[value] < e.def_pos[value] {
+                e.born[value] = 0;
+                e.last[value] = max_pos;
             }
         }
     }
     let mut wide_words = 0i32;
     for &value in &e.order {
-        let vi = value.index();
-        if e.def_stamps[vi] == serial && e.may_mat[vi] != serial {
+        if e.def_stamps[value] == serial && e.may_mat[value] != serial {
             continue;
         }
         if is_wide(body.value_type(value)) {
             wide_words += 2;
-            slots[vi] = wide_words;
+            slots[value] = wide_words;
             continue;
         }
-        if e.born[vi] <= e.last[vi] {
-            e.live_list.push((e.born[vi], value));
+        if e.born[value] <= e.last[value] {
+            e.live_list.push((e.born[value], value));
         }
     }
     if back_edge_canary && !e.back_edges.is_empty() && !e.live_list.is_empty() {
@@ -4589,9 +4565,8 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         while changed {
             changed = false;
             for entry in &mut e.live_list {
-                let vi = entry.1.index();
-                let mut b = e.born[vi];
-                let mut l = e.last[vi];
+                let mut b = e.born[entry.1];
+                let mut l = e.last[entry.1];
                 for &(src_end, dst_start) in &e.back_edges {
                     if b <= dst_start && l >= dst_start && l < src_end {
                         l = src_end;
@@ -4602,8 +4577,8 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                         changed = true;
                     }
                 }
-                e.born[vi] = b;
-                e.last[vi] = l;
+                e.born[entry.1] = b;
+                e.last[entry.1] = l;
                 entry.0 = b;
             }
         }
@@ -4635,15 +4610,15 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                 locals
             }
         };
-        let last = e.last[value.index()] as usize;
+        let last = e.last[value] as usize;
         e.link[slot as usize] = e.dies[last];
         e.dies[last] = slot;
-        slots[value.index()] = -8 * slot;
+        slots[value] = -8 * slot;
     }
     e.dies[cursor as usize..=max_pos as usize].fill(0);
     if wide_words > 0 {
         for &value in &e.order {
-            let slot = &mut slots[value.index()];
+            let slot = &mut slots[value];
             if *slot > 0 {
                 *slot = -8 * (locals + *slot);
             }
@@ -4661,11 +4636,11 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     };
     e.frameless = !calls && frame.bytes <= RED_ZONE_BYTES && body.slots.iter().all(|slot| slot.align <= 8);
     for &(value, stack, offset) in &e.stacks {
-        e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
+        e.defs[value] = Def::Stack(frame.slots[stack].0 + offset);
     }
 
     let entry = body.entry();
-    let params = &body.blocks[entry.index()].params;
+    let params = &body.blocks[entry].params;
     let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
         .then(|| params[0]);
     let mut f = Function {
@@ -4748,11 +4723,11 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         e.rax = None;
         e.flags = None;
         e.epoch += 1;
-        e.block_offsets[block.index()] = e.code.len() as u32;
+        e.block_offsets[*block] = e.code.len() as u32;
         f.next = body.layout.get(position + 1).copied();
-        let insts = &body.blocks[block.index()].insts;
+        let insts = &body.blocks[*block].insts;
         for (idx, &inst) in insts.iter().enumerate() {
-            let inst_data = body.insts[inst.index()];
+            let inst_data = body.insts[inst];
             match inst_data {
                 InstData::Iconst { ty, .. } if !is_wide(ty) => continue,
                 InstData::Fconst { .. } => continue,
@@ -4764,7 +4739,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                     let target = body.block_call(dest);
                     if target.args.is_empty() {
                         if f.next != Some(target.block) {
-                            let dest = e.block_offsets[target.block.index()];
+                            let dest = e.block_offsets[target.block];
                             if dest != u32::MAX {
                                 e.code.push(0xe9);
                                 let rel = dest as i64 - (e.code.len() as i64 + 4);
@@ -4782,7 +4757,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                 }
                 InstData::StackAddr { .. } | InstData::Binary { op: BinaryOp::Iadd, .. } => {
                     let res = body.inst_results(inst)[0];
-                    if e.def_stamps[res.index()] == serial {
+                    if e.def_stamps[res] == serial {
                         continue;
                     }
                 }
@@ -4791,7 +4766,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             e.keep = None;
             e.fuse = if matches!(inst_data, InstData::Icmp { .. })
                 && let Some(&next) = insts.get(idx + 1)
-                && let InstData::Brif { cond, .. } = body.insts[next.index()]
+                && let InstData::Brif { cond, .. } = body.insts[next]
                 && f.resolve(cond) == body.inst_results(inst)[0]
             {
                 Some(f.slot(body.inst_results(inst)[0]))
@@ -4810,7 +4785,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         let offset = e.code.len() as u32;
         e.pads[index].0 = offset;
         let target = body.block_call(call).block;
-        let exception = body.blocks[target.index()].params[0];
+        let exception = body.blocks[target].params[0];
         e.rax = None;
         e.epoch += 1;
         e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, f.slot(exception), 0], 0, None);
@@ -4829,7 +4804,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     }
     for index in 0..e.fixups.len() {
         let (at, block) = e.fixups[index];
-        let target = e.block_offsets[block.index()];
+        let target = e.block_offsets[block];
         assert!(target != u32::MAX, "branch to a block outside the layout");
         e.patch(at, target);
     }
@@ -4898,6 +4873,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         return Ok(());
     }
     signature_supported(&function.sig)?;
+    if function.sig.call_conv == nanorust_ir::CallConv::PreserveMost {
+        return unsupported("preserve_most definition");
+    }
     let mut has_alias = false;
     let mut has_wide = false;
     for value in &body.values {
@@ -4934,11 +4912,11 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.starts.clear();
     let value_count = body.values.len();
     let inst_count = body.insts.len();
-    e.uses[..value_count].fill(0);
+    e.uses.raw[..value_count].fill(0);
     if e.forwarded_stamps.len() < value_count {
         e.forwarded_stamps.resize(value_count, 0);
         e.stack_addr_stamps.resize(value_count, 0);
-        e.stack_addr_vals.resize(value_count, (0, 0));
+        e.stack_addr_vals.resize(value_count, (StackSlot::new(0), 0));
         e.alias_ok_stamps.resize(value_count, 0);
         e.no_keep_stamps.resize(value_count, 0);
         e.value_home_read_bad_stamps.resize(value_count, 0);
@@ -4954,12 +4932,11 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     let slot_count = body.slots.len();
     e.stacks.clear();
     if has_slots {
-        e.slot_escaped.clear();
-        e.slot_escaped.resize(slot_count, false);
+        e.slot_escaped.clear_to(slot_count);
         e.slot_home.clear();
         e.slot_home.resize(slot_count, u8::MAX);
-        e.slot_home_ok.clear();
-        e.slot_home_ok.resize(slot_count, true);
+        e.slot_home_ok.clear_to(slot_count);
+        e.slot_home_ok.insert_all();
         e.slot_accesses.clear();
         e.slot_accesses.resize(slot_count, 0);
         e.slot_store_blocks.clear();
@@ -5014,101 +4991,99 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.starts.push((e.order.len() as u32, pos + 1));
         let here = e.block_serial;
         let block_idx = block.index();
-        for param in &body.blocks[block_idx].params {
-            e.shared[param.index()] = serial;
+        for param in &body.blocks[*block].params {
+            e.shared[*param] = serial;
             e.order.push(*param);
         }
-        let block_insts = &body.blocks[block_idx].insts;
+        let block_insts = &body.blocks[*block].insts;
         for (inst_pos_in_block, inst) in block_insts.iter().enumerate() {
             pos += 1;
-            let inst_data = body.insts[inst.index()];
+            let inst_data = body.insts[*inst];
             if let InstData::Iconst { ty, imm } = inst_data
                 && !is_wide(ty)
             {
                 let res = body.inst_results(*inst)[0];
-                let idx = res.index();
-                e.defs[idx] = Def::Const(signed_bits(ty, imm as u64));
-                e.def_stamps[idx] = serial;
-                e.home[idx] = here;
-                e.born[idx] = pos;
-                e.uses[idx] = 0;
-                e.last[idx] = pos;
+                e.defs[res] = Def::Const(signed_bits(ty, imm as u64));
+                e.def_stamps[res] = serial;
+                e.home[res] = here;
+                e.born[res] = pos;
+                e.uses[res] = 0;
+                e.last[res] = pos;
                 e.order.push(res);
                 continue;
             }
             if let InstData::Fconst { ty, bits } = inst_data {
                 let res = body.inst_results(*inst)[0];
-                let idx = res.index();
-                e.defs[idx] = Def::Const(signed_bits(ty, bits));
-                e.def_stamps[idx] = serial;
-                e.home[idx] = here;
-                e.born[idx] = pos;
-                e.uses[idx] = 0;
-                e.last[idx] = pos;
+                e.defs[res] = Def::Const(signed_bits(ty, bits));
+                e.def_stamps[res] = serial;
+                e.home[res] = here;
+                e.born[res] = pos;
+                e.uses[res] = 0;
+                e.last[res] = pos;
                 e.order.push(res);
                 continue;
             }
             match inst_data {
                 InstData::Jump { dest } => {
-                    let dst = body.block_call(dest).block.index();
+                    let dst = body.block_call(dest).block;
                     e.block_has_pred_stamps[dst] = serial;
-                    e.block_succ[block_idx] = dst as u32;
+                    e.block_succ[block_idx] = dst.index() as u32;
                     let args = body.block_call_args(dest);
                     let params = &body.blocks[dst].params;
                     for (arg, param) in args.iter().zip(params.iter()) {
                         let r_arg = if has_alias { body.resolve(*arg) } else { *arg };
-                        e.edge_arg_stamps[r_arg.index()] = serial;
+                        e.edge_arg_stamps[r_arg] = serial;
                         e.edge_arg_param.push((r_arg, *param));
                     }
                 }
                 InstData::Brif { then_dest, else_dest, .. } => {
                     for call in [then_dest, else_dest] {
-                        let dst = body.block_call(call).block.index();
+                        let dst = body.block_call(call).block;
                         e.block_has_pred_stamps[dst] = serial;
                         let args = body.block_call_args(call);
                         let params = &body.blocks[dst].params;
                         for (arg, param) in args.iter().zip(params.iter()) {
                             let r_arg = if has_alias { body.resolve(*arg) } else { *arg };
-                            e.edge_arg_stamps[r_arg.index()] = serial;
+                            e.edge_arg_stamps[r_arg] = serial;
                             e.edge_arg_param.push((r_arg, *param));
                         }
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let sw = &body.jump_tables[table.index()];
-                    e.block_has_pred_stamps[body.block_call(sw.default).block.index()] = serial;
+                    let sw = &body.jump_tables[table];
+                    e.block_has_pred_stamps[body.block_call(sw.default).block] = serial;
                     for &(_, call) in &sw.cases {
-                        e.block_has_pred_stamps[body.block_call(call).block.index()] = serial;
+                        e.block_has_pred_stamps[body.block_call(call).block] = serial;
                     }
                 }
                 InstData::Invoke { normal, cleanup, .. } => {
                     has_invoke = true;
-                    e.block_has_pred_stamps[body.block_call(normal).block.index()] = serial;
-                    e.block_has_pred_stamps[body.block_call(cleanup).block.index()] = serial;
+                    e.block_has_pred_stamps[body.block_call(normal).block] = serial;
+                    e.block_has_pred_stamps[body.block_call(cleanup).block] = serial;
                 }
                 InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
                     let r_addr = if has_alias { body.resolve(addr) } else { addr };
-                    e.add_useful[r_addr.index()] = serial;
+                    e.add_useful[r_addr] = serial;
                 }
                 InstData::Store { args, .. } => {
                     let r_addr = if has_alias { body.resolve(args[1]) } else { args[1] };
-                    e.add_useful[r_addr.index()] = serial;
-                    if e.stack_addr_stamps[r_addr.index()] == serial {
+                    e.add_useful[r_addr] = serial;
+                    if e.stack_addr_stamps[r_addr] == serial {
                         let r_val = if has_alias { body.resolve(args[0]) } else { args[0] };
-                        e.add_useful[r_val.index()] = serial;
+                        e.add_useful[r_val] = serial;
                     }
                 }
                 InstData::AtomicStore { args, .. } => {
                     let r_addr = if has_alias { body.resolve(args[1]) } else { args[1] };
-                    e.add_useful[r_addr.index()] = serial;
+                    e.add_useful[r_addr] = serial;
                 }
                 InstData::AtomicRmw { args, .. } => {
                     let r_addr = if has_alias { body.resolve(args[0]) } else { args[0] };
-                    e.add_useful[r_addr.index()] = serial;
+                    e.add_useful[r_addr] = serial;
                 }
                 InstData::AtomicCas { args, .. } => {
                     let r_addr = if has_alias { body.resolve(args[0]) } else { args[0] };
-                    e.add_useful[r_addr.index()] = serial;
+                    e.add_useful[r_addr] = serial;
                 }
                 _ => {}
             }
@@ -5171,14 +5146,14 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             );
             body.for_each_arg(*inst, |value| {
                 let value = if has_alias { body.resolve(value) } else { value };
-                if e.home[value.index()] != here {
-                    e.shared[value.index()] = serial;
+                if e.home[value] != here {
+                    e.shared[value] = serial;
                 }
-                e.last[value.index()] = pos;
-                e.uses[value.index()] += 1;
+                e.last[value] = pos;
+                e.uses[value] += 1;
                 if has_slots {
-                    if e.stack_addr_stamps[value.index()] == serial {
-                        let (slot_idx, _) = e.stack_addr_vals[value.index()];
+                    if e.stack_addr_stamps[value] == serial {
+                        let (slot_idx, _) = e.stack_addr_vals[value];
                         let ok = match inst_data {
                             InstData::Load { flags, addr, .. } => {
                                 let r = if has_alias { body.resolve(addr) } else { addr };
@@ -5192,10 +5167,10 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             _ => false,
                         };
                         if !ok {
-                            e.slot_escaped[slot_idx] = true;
+                            e.slot_escaped.insert(slot_idx);
                         }
                     }
-                    if e.value_home_read_bad_stamps[value.index()] != serial {
+                    if e.value_home_read_bad_stamps[value] != serial {
                         let read_ok = match inst_data {
                             InstData::Binary {
                                 op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul,
@@ -5215,7 +5190,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                                 let ty_ok = matches!(body.value_type(args[0]), Type::I64 | Type::Ptr);
                                 let fused_next = block_insts
                                     .get(inst_pos_in_block + 1)
-                                    .is_some_and(|next| matches!(body.insts[next.index()], InstData::Brif { .. }));
+                                    .is_some_and(|next| matches!(body.insts[*next], InstData::Brif { .. }));
                                 ty_ok && fused_next
                             }
                             InstData::Load { ty, addr, .. } => {
@@ -5233,7 +5208,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             _ => false,
                         };
                         if !read_ok {
-                            e.value_home_read_bad_stamps[value.index()] = serial;
+                            e.value_home_read_bad_stamps[value] = serial;
                         }
                     }
                 }
@@ -5271,7 +5246,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                         | InstData::Icmp { .. }
                 )
             {
-                e.alias_ok_stamps[res.index()] = serial;
+                e.alias_ok_stamps[*res] = serial;
                 if matches!(body.value_type(*res), Type::I64 | Type::Ptr)
                     && matches!(
                         inst_data,
@@ -5281,21 +5256,21 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                         }
                     )
                 {
-                    e.value_home_write_ok_stamps[res.index()] = serial;
+                    e.value_home_write_ok_stamps[*res] = serial;
                 }
             }
             if has_slots {
                 match inst_data {
                     InstData::Store { flags, offset, args } if !flags.volatile => {
                         let r_addr = if has_alias { body.resolve(args[1]) } else { args[1] };
-                        if e.stack_addr_stamps[r_addr.index()] == serial {
-                            let (slot_idx, base_off) = e.stack_addr_vals[r_addr.index()];
+                        if e.stack_addr_stamps[r_addr] == serial {
+                            let (slot_idx, base_off) = e.stack_addr_vals[r_addr];
                             let sp_idx = e.slot_store_pairs.len() as u32;
-                            e.slot_store_pairs.push((slot_idx as u32, pos));
+                            e.slot_store_pairs.push((slot_idx.index() as u32, pos));
                             e.slot_store_next.push(e.slot_store_head[slot_idx]);
                             e.slot_store_head[slot_idx] = sp_idx;
                             let sb_idx = e.slot_store_blocks.len() as u32;
-                            e.slot_store_blocks.push((slot_idx as u32, pos, block_idx as u32));
+                            e.slot_store_blocks.push((slot_idx.index() as u32, pos, block_idx as u32));
                             e.slot_sblk_next.push(e.slot_sblk_head[slot_idx]);
                             e.slot_sblk_head[slot_idx] = sb_idx;
                             let r_val = if has_alias { body.resolve(args[0]) } else { args[0] };
@@ -5303,7 +5278,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             if matches!(body.value_type(r_val), Type::I64 | Type::Ptr) && total_off_opt == Some(0) {
                                 e.slot_accesses[slot_idx] += 1;
                             } else {
-                                e.slot_home_ok[slot_idx] = false;
+                                e.slot_home_ok.remove(slot_idx);
                             }
                             if matches!(body.value_type(r_val), Type::I64 | Type::Ptr | Type::F64)
                                 && let Some(total_off) = total_off_opt
@@ -5317,17 +5292,17 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     }
                     InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                         let r_addr = if has_alias { body.resolve(addr) } else { addr };
-                        if e.stack_addr_stamps[r_addr.index()] == serial {
-                            let (slot_idx, base_off) = e.stack_addr_vals[r_addr.index()];
+                        if e.stack_addr_stamps[r_addr] == serial {
+                            let (slot_idx, base_off) = e.stack_addr_vals[r_addr];
                             let lp_idx = e.slot_load_pairs.len() as u32;
-                            e.slot_load_pairs.push((slot_idx as u32, pos));
+                            e.slot_load_pairs.push((slot_idx.index() as u32, pos));
                             e.slot_load_next.push(e.slot_load_head[slot_idx]);
                             e.slot_load_head[slot_idx] = lp_idx;
                             let total_off_opt = i32::try_from(i64::from(base_off) + i64::from(offset)).ok();
                             if matches!(ty, Type::I64 | Type::Ptr) && total_off_opt == Some(0) {
                                 e.slot_accesses[slot_idx] += 1;
                             } else {
-                                e.slot_home_ok[slot_idx] = false;
+                                e.slot_home_ok.remove(slot_idx);
                             }
                             if matches!(ty, Type::I64 | Type::Ptr | Type::F64)
                                 && let Some(total_off) = total_off_opt
@@ -5346,10 +5321,10 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             let def = match inst_data {
                 InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
-                    e.stacks.push((results[0], stack.index(), offset));
-                    e.stack_addr_stamps[results[0].index()] = serial;
-                    e.stack_addr_vals[results[0].index()] = (stack.index(), offset);
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
+                    e.stacks.push((results[0], stack, offset));
+                    e.stack_addr_stamps[results[0]] = serial;
+                    e.stack_addr_vals[results[0]] = (stack, offset);
                     Def::Stack(0)
                 }
                 InstData::Binary {
@@ -5372,7 +5347,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     if let Some((base, small)) = pair {
                         let res_val = results[0];
                         if body.value_type(res_val) == Type::Ptr || matches!(e.def_of(base), Def::Stack(_) | Def::Add(_, _)) {
-                            e.shared[base.index()] = serial;
+                            e.shared[base] = serial;
                             Def::Add(base, small)
                         } else {
                             e.add_cands.push((res_val, base, small));
@@ -5398,8 +5373,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                         && (1..=3).contains(&imm)
                         && matches!(e.def_of(r_a), Def::None)
                     {
-                        e.scale_cand_stamps[results[0].index()] = serial;
-                        e.scale_cand_vals[results[0].index()] = (r_a, imm as u8);
+                        e.scale_cand_stamps[results[0]] = serial;
+                        e.scale_cand_vals[results[0]] = (r_a, imm as u8);
                     }
                     Def::None
                 }
@@ -5419,25 +5394,25 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                         _ => None,
                     };
                     if let Some((idx, shift)) = shift_opt {
-                        e.scale_cand_stamps[results[0].index()] = serial;
-                        e.scale_cand_vals[results[0].index()] = (idx, shift);
+                        e.scale_cand_stamps[results[0]] = serial;
+                        e.scale_cand_vals[results[0]] = (idx, shift);
                     }
                     Def::None
                 }
                 _ => Def::None,
             };
             if def != Def::None {
-                e.defs[results[0].index()] = def;
-                e.def_stamps[results[0].index()] = serial;
+                e.defs[results[0]] = def;
+                e.def_stamps[results[0]] = serial;
             }
             for result in results {
-                e.home[result.index()] = here;
+                e.home[*result] = here;
                 if is_wide(body.value_type(*result)) {
-                    e.shared[result.index()] = serial;
+                    e.shared[*result] = serial;
                 }
-                e.born[result.index()] = pos;
-                e.uses[result.index()] = 0;
-                e.last[result.index()] = pos;
+                e.born[*result] = pos;
+                e.uses[*result] = 0;
+                e.last[*result] = pos;
                 e.order.push(*result);
             }
         }
@@ -5445,44 +5420,44 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     for i in (0..e.add_cands.len()).rev() {
         let (res_val, base, small) = e.add_cands[i];
         let self_edge =
-            e.edge_arg_stamps[res_val.index()] == serial && e.edge_arg_param.iter().any(|&(arg, param)| arg == res_val && param == base);
-        if self_edge || e.add_useful[res_val.index()] == serial {
-            e.defs[res_val.index()] = Def::Add(base, small);
-            e.def_stamps[res_val.index()] = serial;
-            e.shared[base.index()] = serial;
-            e.add_useful[base.index()] = serial;
+            e.edge_arg_stamps[res_val] == serial && e.edge_arg_param.iter().any(|&(arg, param)| arg == res_val && param == base);
+        if self_edge || e.add_useful[res_val] == serial {
+            e.defs[res_val] = Def::Add(base, small);
+            e.def_stamps[res_val] = serial;
+            e.shared[base] = serial;
+            e.add_useful[base] = serial;
         }
     }
     for i in 0..e.idx_cands.len() {
         let (res_val, r_a, r_b) = e.idx_cands[i];
-        if e.uses[res_val.index()] != 1 || e.shared[res_val.index()] == serial || e.add_useful[res_val.index()] != serial {
+        if e.uses[res_val] != 1 || e.shared[res_val] == serial || e.add_useful[res_val] != serial {
             continue;
         }
         if !matches!(e.def_of(r_a), Def::None) || !matches!(e.def_of(r_b), Def::None) {
             continue;
         }
         let mut promoted = false;
-        if e.scale_cand_stamps[r_b.index()] == serial && e.uses[r_b.index()] == 1 && e.shared[r_b.index()] != serial {
-            let (s_idx, shift) = e.scale_cand_vals[r_b.index()];
+        if e.scale_cand_stamps[r_b] == serial && e.uses[r_b] == 1 && e.shared[r_b] != serial {
+            let (s_idx, shift) = e.scale_cand_vals[r_b];
             if matches!(e.def_of(s_idx), Def::None) {
-                e.defs[r_b.index()] = Def::Scaled(s_idx, shift);
-                e.def_stamps[r_b.index()] = serial;
-                e.defs[res_val.index()] = Def::Indexed(r_a, s_idx, shift, 0);
-                e.def_stamps[res_val.index()] = serial;
-                e.shared[r_a.index()] = serial;
-                e.shared[s_idx.index()] = serial;
+                e.defs[r_b] = Def::Scaled(s_idx, shift);
+                e.def_stamps[r_b] = serial;
+                e.defs[res_val] = Def::Indexed(r_a, s_idx, shift, 0);
+                e.def_stamps[res_val] = serial;
+                e.shared[r_a] = serial;
+                e.shared[s_idx] = serial;
                 promoted = true;
             }
         }
-        if !promoted && e.scale_cand_stamps[r_a.index()] == serial && e.uses[r_a.index()] == 1 && e.shared[r_a.index()] != serial {
-            let (s_idx, shift) = e.scale_cand_vals[r_a.index()];
+        if !promoted && e.scale_cand_stamps[r_a] == serial && e.uses[r_a] == 1 && e.shared[r_a] != serial {
+            let (s_idx, shift) = e.scale_cand_vals[r_a];
             if matches!(e.def_of(s_idx), Def::None) {
-                e.defs[r_a.index()] = Def::Scaled(s_idx, shift);
-                e.def_stamps[r_a.index()] = serial;
-                e.defs[res_val.index()] = Def::Indexed(r_b, s_idx, shift, 0);
-                e.def_stamps[res_val.index()] = serial;
-                e.shared[r_b.index()] = serial;
-                e.shared[s_idx.index()] = serial;
+                e.defs[r_a] = Def::Scaled(s_idx, shift);
+                e.def_stamps[r_a] = serial;
+                e.defs[res_val] = Def::Indexed(r_b, s_idx, shift, 0);
+                e.def_stamps[res_val] = serial;
+                e.shared[r_b] = serial;
+                e.shared[s_idx] = serial;
                 promoted = true;
             }
         }
@@ -5492,10 +5467,10 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             } else {
                 (r_a, r_b)
             };
-            e.defs[res_val.index()] = Def::Indexed(base, idx, 0, 0);
-            e.def_stamps[res_val.index()] = serial;
-            e.shared[base.index()] = serial;
-            e.shared[idx.index()] = serial;
+            e.defs[res_val] = Def::Indexed(base, idx, 0, 0);
+            e.def_stamps[res_val] = serial;
+            e.shared[base] = serial;
+            e.shared[idx] = serial;
         }
     }
     e.starts.push((e.order.len() as u32, pos + 1));
@@ -5514,7 +5489,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         && !has_sret
         && !careless
         && body.layout.len() >= 2
-        && e.block_has_pred_stamps[entry_block.index()] != serial
+        && e.block_has_pred_stamps[entry_block] != serial
         && !has_wide
     {
         if e.block_pos.len() < body.blocks.len() {
@@ -5531,9 +5506,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         }
         let mut all_safe = true;
         for (bpos, block) in body.layout.iter().enumerate() {
-            e.block_pos[block.index()] = bpos as u32;
-            for &inst in &body.blocks[block.index()].insts {
-                let safe = match body.insts[inst.index()] {
+            e.block_pos[*block] = bpos as u32;
+            for &inst in &body.blocks[*block].insts {
+                let safe = match body.insts[inst] {
                     InstData::Iconst { .. }
                     | InstData::StackAddr { .. }
                     | InstData::Jump { .. }
@@ -5572,16 +5547,16 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         if all_safe {
             let mut has_loop = false;
             for (bpos, block) in body.layout.iter().enumerate() {
-                if let Some(&last_inst) = body.blocks[block.index()].insts.last() {
+                if let Some(&last_inst) = body.blocks[*block].insts.last() {
                     let mut mark_target = |dest: BlockCall| {
                         let target = body.block_call(dest).block;
-                        let tpos = e.block_pos[target.index()] as usize;
+                        let tpos = e.block_pos[target] as usize;
                         if tpos <= bpos && tpos < body.layout.len() {
                             has_loop = true;
                             e.in_loop_stamps[tpos..=bpos].fill(serial);
                         }
                     };
-                    match body.insts[last_inst.index()] {
+                    match body.insts[last_inst] {
                         InstData::Jump { dest } => mark_target(dest),
                         InstData::Brif { then_dest, else_dest, .. } => {
                             mark_target(then_dest);
@@ -5593,32 +5568,29 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
             if has_loop {
                 let inv_limit = if function.sig.returns.len() > 1 { 3 } else { 4 };
-                for &p in &body.blocks[entry_block.index()].params {
+                for &p in &body.blocks[entry_block].params {
                     if matches!(body.value_type(p), Type::I64 | Type::Ptr) {
-                        e.inv_ready_stamps[p.index()] = serial;
+                        e.inv_ready_stamps[p] = serial;
                     }
                 }
                 for (bpos, block) in body.layout.iter().enumerate() {
                     if e.in_loop_stamps[bpos] != serial || hoisted_count >= inv_limit {
                         continue;
                     }
-                    for &inst in &body.blocks[block.index()].insts {
+                    for &inst in &body.blocks[*block].insts {
                         if hoisted_count >= inv_limit {
                             break;
                         }
                         let [val] = body.inst_results(inst) else { continue };
                         let val = *val;
-                        if !matches!(body.value_type(val), Type::I64 | Type::Ptr)
-                            || e.uses[val.index()] == 0
-                            || e.def_stamps[val.index()] == serial
-                        {
+                        if !matches!(body.value_type(val), Type::I64 | Type::Ptr) || e.uses[val] == 0 || e.def_stamps[val] == serial {
                             continue;
                         }
                         let is_inv = |v: Value| {
                             let rv = if has_alias { body.resolve(v) } else { v };
-                            matches!(e.def_of(rv), Def::Const(_)) || e.inv_ready_stamps[rv.index()] == serial
+                            matches!(e.def_of(rv), Def::Const(_)) || e.inv_ready_stamps[rv] == serial
                         };
-                        let hoistable = match body.insts[inst.index()] {
+                        let hoistable = match body.insts[inst] {
                             InstData::Binary {
                                 op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul,
                                 args: [a, b],
@@ -5639,9 +5611,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                         if hoistable {
                             hoisted_insts[hoisted_count] = (inst, val);
                             hoisted_count += 1;
-                            e.inv_ready_stamps[val.index()] = serial;
-                            e.shared[val.index()] = serial;
-                            e.hoisted_stamps[inst.index()] = serial;
+                            e.inv_ready_stamps[val] = serial;
+                            e.shared[val] = serial;
+                            e.hoisted_stamps[inst] = serial;
                         }
                     }
                 }
@@ -5658,15 +5630,15 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         let (end, stop) = e.starts[window + 1];
         for index in first as usize..end as usize {
             let value = e.order[index];
-            if e.shared[value.index()] == serial {
-                if e.def_stamps[value.index()] != serial {
+            if e.shared[value] == serial {
+                if e.def_stamps[value] != serial {
                     let words = if is_wide(body.value_type(value)) { 2 } else { 1 };
                     globals += words;
-                    slots[value.index()] = globals;
+                    slots[value] = globals;
                 }
                 continue;
             }
-            let born = e.born[value.index()];
+            let born = e.born[value];
             while cursor < born {
                 let mut slot = std::mem::take(&mut e.dies[cursor as usize]);
                 while slot != 0 {
@@ -5685,23 +5657,23 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     locals
                 }
             };
-            let last = if early { born } else { e.last[value.index()] } as usize;
+            let last = if early { born } else { e.last[value] } as usize;
             e.link[slot as usize] = e.dies[last];
             e.dies[last] = slot;
-            slots[value.index()] = -8 * slot;
+            slots[value] = -8 * slot;
         }
         e.dies[cursor as usize..stop as usize].fill(0);
         locals_max = locals_max.max(locals);
     }
     for value in &e.order {
-        if e.shared[value.index()] == serial && e.def_stamps[value.index()] == serial {
+        if e.shared[*value] == serial && e.def_stamps[*value] == serial {
             globals += 1;
-            slots[value.index()] = globals;
+            slots[*value] = globals;
         }
     }
     if globals > 0 {
         for value in &e.order {
-            let slot = &mut slots[value.index()];
+            let slot = &mut slots[*value];
             if *slot > 0 {
                 *slot = -8 * (locals_max + *slot);
             }
@@ -5719,13 +5691,13 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.rbp_slots = canary == nanorust_sim_core::Canary::TemplateRedZoneRbpSlots;
     e.frameless = !calls && frame.bytes <= RED_ZONE_BYTES && body.slots.iter().all(|slot| slot.align <= 8);
     for &(value, stack, offset) in &e.stacks {
-        e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
+        e.defs[value] = Def::Stack(frame.slots[stack].0 + offset);
     }
     if !early && !e.rbp_slots && !has_invoke {
-        let mut best: [(u32, usize); 5] = [(0, usize::MAX); 5];
-        for (slot_idx, slot) in body.slots.iter().enumerate() {
-            if e.slot_escaped[slot_idx]
-                || !e.slot_home_ok[slot_idx]
+        let mut best: [(u32, StackSlot); 5] = [(0, StackSlot(u32::MAX)); 5];
+        for (slot_idx, slot) in body.slots.iter_enumerated() {
+            if e.slot_escaped.contains(slot_idx)
+                || !e.slot_home_ok.contains(slot_idx)
                 || slot.size != 8
                 || slot.align > 8
                 || frame.slots[slot_idx].1 != 0
@@ -5745,7 +5717,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
         }
         for &(score, slot_idx) in &best {
-            if score == 0 || slot_idx == usize::MAX {
+            if score == 0 || slot_idx == StackSlot(u32::MAX) {
                 break;
             }
             let h = e.home_count;
@@ -5756,20 +5728,20 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     }
     if !early {
         let entry_idx = body.entry().index() as u32;
-        let entry_no_pred = e.block_has_pred_stamps[entry_idx as usize] != serial;
+        let entry_no_pred = e.block_has_pred_stamps[body.entry()] != serial;
         for i in 0..e.load_candidates.len() {
             let (value, slot_idx, total_off, born_pos, load_block, is_head) = e.load_candidates[i];
-            if e.slot_escaped[slot_idx] || e.uses[value.index()] == 0 || frame.slots[slot_idx].1 != 0 {
+            if e.slot_escaped.contains(slot_idx) || e.uses[value] == 0 || frame.slots[slot_idx].1 != 0 {
                 continue;
             }
             let home_reg = e.slot_home[slot_idx];
             if home_reg < 5 {
-                if e.value_home_read_bad_stamps[value.index()] == serial || total_off != 0 {
+                if e.value_home_read_bad_stamps[value] == serial || total_off != 0 {
                     continue;
                 }
-                let last_pos = e.last[value.index()];
-                let target_slot = slot_idx as u32;
-                let ok = if e.shared[value.index()] != serial {
+                let last_pos = e.last[value];
+                let target_slot = slot_idx.index() as u32;
+                let ok = if e.shared[value] != serial {
                     let mut clobbered = false;
                     let mut cur = e.slot_store_head[slot_idx];
                     while cur != u32::MAX {
@@ -5799,8 +5771,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     false
                 };
                 if ok {
-                    slots[value.index()] = home_disp(home_reg as usize);
-                    e.forwarded_stamps[value.index()] = serial;
+                    slots[value] = home_disp(home_reg as usize);
+                    e.forwarded_stamps[value] = serial;
                     let f_idx = e.slot_fwd_ranges.len() as u32;
                     e.slot_fwd_ranges.push((target_slot, born_pos, last_pos));
                     e.slot_fwd_next.push(e.slot_fwd_head[slot_idx]);
@@ -5808,11 +5780,11 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 }
                 continue;
             }
-            if e.shared[value.index()] == serial {
+            if e.shared[value] == serial {
                 continue;
             }
-            let last_pos = e.last[value.index()];
-            let target_slot = slot_idx as u32;
+            let last_pos = e.last[value];
+            let target_slot = slot_idx.index() as u32;
             let mut clobbered = false;
             let mut cur = e.slot_store_head[slot_idx];
             while cur != u32::MAX {
@@ -5827,8 +5799,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 continue;
             }
             if let Some(disp) = frame.slots[slot_idx].0.checked_add(total_off) {
-                slots[value.index()] = disp;
-                e.forwarded_stamps[value.index()] = serial;
+                slots[value] = disp;
+                e.forwarded_stamps[value] = serial;
                 let f_idx = e.slot_fwd_ranges.len() as u32;
                 e.slot_fwd_ranges.push((target_slot, born_pos, last_pos));
                 e.slot_fwd_next.push(e.slot_fwd_head[slot_idx]);
@@ -5837,26 +5809,26 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         }
         for i in 0..e.store_candidates.len() {
             let (store_inst, val, slot_idx, total_off, store_pos, store_block_serial) = e.store_candidates[i];
-            if e.slot_escaped[slot_idx]
+            if e.slot_escaped.contains(slot_idx)
                 || frame.slots[slot_idx].1 != 0
-                || e.uses[val.index()] != 1
-                || e.shared[val.index()] == serial
-                || e.home[val.index()] != store_block_serial
-                || e.def_stamps[val.index()] == serial
-                || e.forwarded_stamps[val.index()] == serial
-                || e.alias_ok_stamps[val.index()] != serial
+                || e.uses[val] != 1
+                || e.shared[val] == serial
+                || e.home[val] != store_block_serial
+                || e.def_stamps[val] == serial
+                || e.forwarded_stamps[val] == serial
+                || e.alias_ok_stamps[val] != serial
             {
                 continue;
             }
             let home_reg = e.slot_home[slot_idx];
-            if home_reg < 5 && (e.value_home_write_ok_stamps[val.index()] != serial || total_off != 0) {
+            if home_reg < 5 && (e.value_home_write_ok_stamps[val] != serial || total_off != 0) {
                 continue;
             }
-            let def_pos = e.born[val.index()];
+            let def_pos = e.born[val];
             if def_pos >= store_pos {
                 continue;
             }
-            let target_slot = slot_idx as u32;
+            let target_slot = slot_idx.index() as u32;
             let mut conflict = false;
             let mut cur = e.slot_store_head[slot_idx];
             while cur != u32::MAX {
@@ -5908,12 +5880,12 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
             if home_reg < 5 {
                 let hdisp = home_disp(home_reg as usize);
-                slots[val.index()] = hdisp;
-                e.no_keep_stamps[val.index()] = serial;
-                e.elided_store_stamps[store_inst.index()] = serial;
+                slots[val] = hdisp;
+                e.no_keep_stamps[val] = serial;
+                e.elided_store_stamps[store_inst] = serial;
                 let mut chain_start = def_pos;
-                if let ValueDef::Result(val_inst, _) = body.values[val.index()].def
-                    && let InstData::Binary { op, args: [x, y] } = body.insts[val_inst.index()]
+                if let ValueDef::Result(val_inst, _) = body.values[val].def
+                    && let InstData::Binary { op, args: [x, y] } = body.insts[val_inst]
                 {
                     let rx = if has_alias { body.resolve(x) } else { x };
                     let ry = if has_alias { body.resolve(y) } else { y };
@@ -5923,15 +5895,15 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     );
                     let candidates = if comm { [Some(rx), Some(ry)] } else { [Some(rx), None] };
                     for cand in candidates.into_iter().flatten() {
-                        if e.uses[cand.index()] == 1
-                            && e.shared[cand.index()] != serial
-                            && e.home[cand.index()] == store_block_serial
-                            && e.def_stamps[cand.index()] != serial
-                            && e.forwarded_stamps[cand.index()] != serial
-                            && e.value_home_write_ok_stamps[cand.index()] == serial
-                            && e.born[cand.index()] < def_pos
-                            && let ValueDef::Result(c_inst, _) = body.values[cand.index()].def
-                            && let InstData::Binary { op: c_op, args: [ca, cb] } = body.insts[c_inst.index()]
+                        if e.uses[cand] == 1
+                            && e.shared[cand] != serial
+                            && e.home[cand] == store_block_serial
+                            && e.def_stamps[cand] != serial
+                            && e.forwarded_stamps[cand] != serial
+                            && e.value_home_write_ok_stamps[cand] == serial
+                            && e.born[cand] < def_pos
+                            && let ValueDef::Result(c_inst, _) = body.values[cand].def
+                            && let InstData::Binary { op: c_op, args: [ca, cb] } = body.insts[c_inst]
                         {
                             let rca = if has_alias { body.resolve(ca) } else { ca };
                             let rcb = if has_alias { body.resolve(cb) } else { cb };
@@ -5939,9 +5911,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                                 c_op,
                                 BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul
                             );
-                            let reads_home = slots[rca.index()] == hdisp || (c_comm && slots[rcb.index()] == hdisp);
+                            let reads_home = slots[rca] == hdisp || (c_comm && slots[rcb] == hdisp);
                             if reads_home {
-                                let c_pos = e.born[cand.index()];
+                                let c_pos = e.born[cand];
                                 let mut safe_mid = true;
                                 let mut c2 = e.slot_store_head[slot_idx];
                                 while c2 != u32::MAX {
@@ -5986,8 +5958,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                                     }
                                 }
                                 if safe_mid {
-                                    slots[cand.index()] = hdisp;
-                                    e.no_keep_stamps[cand.index()] = serial;
+                                    slots[cand] = hdisp;
+                                    e.no_keep_stamps[cand] = serial;
                                     chain_start = c_pos;
                                     break;
                                 }
@@ -6000,9 +5972,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 e.slot_alias_next.push(e.slot_alias_head[slot_idx]);
                 e.slot_alias_head[slot_idx] = a_idx;
             } else if let Some(disp) = frame.slots[slot_idx].0.checked_add(total_off) {
-                slots[val.index()] = disp;
-                e.no_keep_stamps[val.index()] = serial;
-                e.elided_store_stamps[store_inst.index()] = serial;
+                slots[val] = disp;
+                e.no_keep_stamps[val] = serial;
+                e.elided_store_stamps[store_inst] = serial;
                 let a_idx = e.slot_aliased_stores.len() as u32;
                 e.slot_aliased_stores.push((target_slot, def_pos, store_pos));
                 e.slot_alias_next.push(e.slot_alias_head[slot_idx]);
@@ -6011,7 +5983,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         }
     }
     let entry = body.entry();
-    let params = &body.blocks[entry.index()].params;
+    let params = &body.blocks[entry].params;
     let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
         .then(|| params[0]);
     let mut f = Function {
@@ -6139,24 +6111,24 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.clear_volatile_cache();
         e.reg_lru = 0;
         e.epoch += 1;
-        e.block_offsets[block.index()] = e.code.len() as u32;
+        e.block_offsets[*block] = e.code.len() as u32;
         f.next = body.layout.get(position + 1).copied();
-        let insts = &body.blocks[block.index()].insts;
+        let insts = &body.blocks[*block].insts;
         let mut index = 0usize;
         while index < insts.len() {
             let inst = &insts[index];
-            let inst_data = body.insts[inst.index()];
+            let inst_data = body.insts[*inst];
             if matches!(inst_data, InstData::Iconst { ty, .. } if !is_wide(ty)) || matches!(inst_data, InstData::Fconst { .. }) {
                 index += 1;
                 continue;
             }
-            if hoisted_count > 0 && e.hoisted_stamps[inst.index()] == serial {
+            if hoisted_count > 0 && e.hoisted_stamps[*inst] == serial {
                 index += 1;
                 continue;
             }
             if e.home_count > 0
                 && index + 1 < insts.len()
-                && !(hoisted_count > 0 && e.hoisted_stamps[insts[index + 1].index()] == serial)
+                && !(hoisted_count > 0 && e.hoisted_stamps[insts[index + 1]] == serial)
                 && f.try_fuse_load_bin(e, *inst, insts[index + 1], serial)
             {
                 index += 2;
@@ -6166,9 +6138,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             let single = match results {
                 [result] => {
                     !is_wide(body.value_type(*result))
-                        && (careless || e.uses[result.index()] == 1 && e.shared[result.index()] != serial)
-                        && e.def_stamps[result.index()] != serial
-                        && e.no_keep_stamps[result.index()] != serial
+                        && (careless || e.uses[*result] == 1 && e.shared[*result] != serial)
+                        && e.def_stamps[*result] != serial
+                        && e.no_keep_stamps[*result] != serial
                 }
                 _ => false,
             };
@@ -6177,14 +6149,14 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 && match results {
                     [result] => {
                         matches!(body.value_type(*result), Type::I64 | Type::Ptr)
-                            && e.uses[result.index()] >= 2
-                            && e.shared[result.index()] != serial
-                            && e.def_stamps[result.index()] != serial
-                            && e.no_keep_stamps[result.index()] != serial
-                            && e.forwarded_stamps[result.index()] != serial
+                            && e.uses[*result] >= 2
+                            && e.shared[*result] != serial
+                            && e.def_stamps[*result] != serial
+                            && e.no_keep_stamps[*result] != serial
+                            && e.forwarded_stamps[*result] != serial
                             && !is_home_disp(f.slot(*result))
                             && matches!(
-                                body.insts[inst.index()],
+                                body.insts[*inst],
                                 InstData::Binary {
                                     op: BinaryOp::Iadd
                                         | BinaryOp::Isub
@@ -6205,7 +6177,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 };
             e.keep = (single || cache_dirty).then(|| f.slot(results[0]));
             let mut lone = single;
-            e.fuse = match (body.insts[inst.index()], insts.get(index + 1).map(|next| body.insts[next.index()])) {
+            e.fuse = match (body.insts[*inst], insts.get(index + 1).map(|next| body.insts[*next])) {
                 (InstData::Icmp { args, .. }, Some(InstData::Brif { cond, .. })) if body.value_type(args[0]) != Type::I128 => {
                     let result = results[0];
                     (f.resolve(cond) == result).then_some(f.slot(result))
@@ -6213,7 +6185,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 (InstData::Overflow { args, .. }, Some(InstData::Brif { cond, .. })) if body.value_type(args[0]) != Type::I128 => {
                     let flag = results[1];
                     if f.resolve(cond) == flag {
-                        lone = careless || e.uses[flag.index()] == 1 && e.shared[flag.index()] != serial;
+                        lone = careless || e.uses[flag] == 1 && e.shared[flag] != serial;
                         Some(f.slot(flag))
                     } else {
                         None
@@ -6226,9 +6198,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             f.inst(e, *inst)?;
             if let [result] = results
                 && matches!(body.value_type(*result), Type::I64 | Type::Ptr)
-                && e.uses[result.index()] >= 2
-                && e.def_stamps[result.index()] != serial
-                && e.forwarded_stamps[result.index()] != serial
+                && e.uses[*result] >= 2
+                && e.def_stamps[*result] != serial
+                && e.forwarded_stamps[*result] != serial
             {
                 let dst = f.slot(*result);
                 if cache_dirty && e.rax == Some(dst) && e.pending == Some(dst) {
@@ -6250,7 +6222,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         let offset = e.code.len() as u32;
         e.pads[index].0 = offset;
         let target = body.block_call(call).block;
-        let exception = body.blocks[target.index()].params[0];
+        let exception = body.blocks[target].params[0];
         e.rax = None;
         e.epoch += 1;
         e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, f.slot(exception), 0], 0, None);
@@ -6269,7 +6241,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     }
     for index in 0..e.fixups.len() {
         let (at, block) = e.fixups[index];
-        let target = e.block_offsets[block.index()];
+        let target = e.block_offsets[block];
         assert!(target != u32::MAX, "branch to a block outside the layout");
         e.patch(at, target);
     }

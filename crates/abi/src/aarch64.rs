@@ -1,5 +1,4 @@
-use crate::emit::STACK_ALIGN_BYTES;
-use crate::lower::{Lowered, SLOT_ALIGN_MAX_BYTES, unsupported};
+use crate::{FRAME_ALIGN_MAX_BYTES, Lowered, STACK_ALIGN_BYTES, take_first_free, unsupported};
 use nanorust_ir::{AbiParam, CallConv, ParamKind, Type};
 
 pub const INT_ARG_REGS: u8 = 8;
@@ -9,6 +8,12 @@ pub const PRESERVE_NONE_INT_REGS: [u8; 24] = [
     20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 9, 15,
 ];
 pub const PRESERVE_NONE_NARROW_INT_REGS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+pub const CALLER_SAVED_INTS: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30];
+pub const CALLER_SAVED_FLOATS: [u8; 24] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+];
+pub const CALLEE_SAVED_FLOAT_LOW_HALVES: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+pub const PRESERVE_MOST_SAVED_INTS: [u8; 7] = [9, 10, 11, 12, 13, 14, 15];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Abi {
@@ -37,17 +42,6 @@ fn stack_slot(abi: Abi, stack: &mut u32, ty: Type) -> u32 {
     let offset = *stack;
     *stack += size;
     offset
-}
-
-fn take_first_free(regs: &[u8], used: &mut u32) -> Option<u8> {
-    for &reg in regs {
-        let bit = 1u32 << reg;
-        if (*used & bit) == 0 {
-            *used |= bit;
-            return Some(reg);
-        }
-    }
-    None
 }
 
 pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>, locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
@@ -104,7 +98,7 @@ pub fn classify_params_for(
             continue;
         }
         if let ParamKind::ByVal { size, align } = param.kind {
-            if align > SLOT_ALIGN_MAX_BYTES {
+            if align > FRAME_ALIGN_MAX_BYTES {
                 return unsupported(format!("byval aligned to {align} bytes"));
             }
             let align = align.max(8);
@@ -136,7 +130,7 @@ pub fn classify_params_for(
                 }
             }
             Type::I128 => {
-                let aligned = if abi == Abi::Darwin {
+                let aligned = if abi == Abi::Darwin && !nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64DarwinI128EvenPair) {
                     next_int
                 } else {
                     next_int.next_multiple_of(2)
@@ -173,13 +167,20 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
     if variadic.is_some() {
         return unsupported("variadic preserve_none call");
     }
+    let int_regs = if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PreserveNoneOrder) {
+        let mut swapped = PRESERVE_NONE_INT_REGS;
+        swapped.swap(0, 1);
+        swapped
+    } else {
+        PRESERVE_NONE_INT_REGS
+    };
     locs.clear();
     let mut used_int = 0u32;
     let mut next_float = 0u8;
     let mut stack = 0u32;
     for param in params {
         if let ParamKind::ByVal { size, align } = param.kind {
-            if align > SLOT_ALIGN_MAX_BYTES {
+            if align > FRAME_ALIGN_MAX_BYTES {
                 return unsupported(format!("byval aligned to {align} bytes"));
             }
             let align = align.max(8);
@@ -191,7 +192,7 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
         }
         if param.kind == ParamKind::Sret {
             assert!(param.ty == Type::Ptr || param.ty == Type::I64);
-            let loc = if let Some(reg) = take_first_free(&PRESERVE_NONE_INT_REGS, &mut used_int) {
+            let loc = if let Some(reg) = take_first_free(&int_regs, &mut used_int) {
                 ArgLoc::Int(reg)
             } else {
                 ArgLoc::Stack {
@@ -218,8 +219,8 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
                 }
             }
             Type::I128 => {
-                if let Some(lo) = take_first_free(&PRESERVE_NONE_INT_REGS, &mut used_int) {
-                    if let Some(hi) = take_first_free(&PRESERVE_NONE_INT_REGS, &mut used_int) {
+                if let Some(lo) = take_first_free(&int_regs, &mut used_int) {
+                    if let Some(hi) = take_first_free(&int_regs, &mut used_int) {
                         ArgLoc::IntPair(lo, hi)
                     } else {
                         stack = stack.next_multiple_of(8);
@@ -244,7 +245,7 @@ fn classify_preserve_none_params(abi: Abi, params: &[AbiParam], variadic: Option
                 }
             }
             _ => {
-                if let Some(reg) = take_first_free(&PRESERVE_NONE_INT_REGS, &mut used_int) {
+                if let Some(reg) = take_first_free(&int_regs, &mut used_int) {
                     ArgLoc::Int(reg)
                 } else {
                     ArgLoc::Stack {

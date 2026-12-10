@@ -106,6 +106,7 @@ pub struct Toolchain {
 }
 
 const MAIN_OPENING: &str = "fn main() {";
+const DELEGATE_LLVM_ENV: &str = "NANORUST_DELEGATE_LLVM";
 const EARLIER_STATEMENT: &str = r#"println!("nanorust-ld earlier version");"#;
 
 const SLOT_READ: &str = r#"if let Some(text) = std::hint::black_box(&NANORUST_LD_SLOT).0 { println!("{text}"); } NANORUST_LD_TLS.with(|cell| cell.set(std::hint::black_box(cell.get()) + 1));"#;
@@ -173,7 +174,7 @@ impl Toolchain {
             default.exists().then_some(default)
         });
         let nanorust = nanorust.or_else(|| {
-            let default = PathBuf::from("target/release/librustc_codegen_nanorust.so");
+            let default = default_plugin();
             default.exists().then(|| std::fs::canonicalize(&default).unwrap_or(default))
         });
         let sysroot = rustc.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
@@ -271,7 +272,20 @@ impl Toolchain {
     }
 
     fn invoke(&self, backend: Backend, optimize: bool, build: &Build, dir: &Path, arguments: &[&str]) -> Result<(), CompileError> {
+        self.invoke_with(backend, optimize, build, dir, arguments, &[])
+    }
+
+    fn invoke_with(
+        &self,
+        backend: Backend,
+        optimize: bool,
+        build: &Build,
+        dir: &Path,
+        arguments: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<(), CompileError> {
         let mut command = Command::new(&self.rustc);
+        command.envs(env.iter().copied());
         command
             .current_dir(dir)
             .args(["--edition", "2024", "--cap-lints", "allow"])
@@ -411,6 +425,68 @@ impl Toolchain {
             ],
         )?;
         Ok(dir.join("main"))
+    }
+
+    pub fn fallback_hashes(
+        &self,
+        dir: &Path,
+        library: &str,
+        optimize: bool,
+        build: &Build,
+    ) -> Result<Vec<(Backend, String, String)>, CompileError> {
+        let mut backends = vec![Backend::Nanorust];
+        if self.aarch64 {
+            backends.push(Backend::NanorustAarch64);
+        }
+        let mut found = Vec::new();
+        for backend in backends {
+            let dir = dir.join("fallback-hash").join(backend.short());
+            std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
+            std::fs::write(dir.join("gen.rs"), library).map_err(|error| CompileError::Failed(format!("write: {error}")))?;
+            let mut hashes = Vec::new();
+            for (output, env) in [
+                ("libgenlib-nanorust.rmeta", &[][..]),
+                ("libgenlib-llvm.rmeta", &[(DELEGATE_LLVM_ENV, "1")][..]),
+            ] {
+                let _ = std::fs::remove_dir_all(dir.join("incremental"));
+                self.invoke_with(
+                    backend,
+                    optimize,
+                    build,
+                    &dir,
+                    &[
+                        "--crate-type",
+                        "lib",
+                        "--crate-name",
+                        "genlib",
+                        "--emit=metadata",
+                        "-o",
+                        output,
+                        "gen.rs",
+                    ],
+                    env,
+                )?;
+                hashes.push(self.crate_hash(&dir.join(output))?);
+            }
+            let llvm = hashes.pop().expect("two hashes");
+            let nanorust = hashes.pop().expect("two hashes");
+            found.push((backend, nanorust, llvm));
+        }
+        Ok(found)
+    }
+
+    fn crate_hash(&self, metadata: &Path) -> Result<String, CompileError> {
+        let output = Command::new(&self.rustc)
+            .arg("-Zls=root")
+            .arg(metadata)
+            .output()
+            .map_err(|error| CompileError::Failed(format!("rustc -Zls: {error}")))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.lines()
+            .find_map(|line| line.strip_prefix("hash "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_string)
+            .ok_or_else(|| CompileError::Failed(format!("no crate hash in rustc -Zls=root {}", metadata.display())))
     }
 
     pub fn run(&self, binary: &Path, timeout: Duration) -> Result<Outcome, String> {
@@ -630,8 +706,8 @@ mod jit_verify {
         });
         let helper = module.declare_func("jit_helper", sig.clone(), Linkage::Export, Visibility::Default);
         let entry = module.declare_func("jit_entry", sig.clone(), Linkage::Export, Visibility::Default);
-        module.funcs[helper.index()].body = Some(build_helper_body(&sig, 1, 10));
-        module.funcs[entry.index()].body = Some(build_entry_body(&sig, counter, helper, 1000));
+        module.funcs[helper].body = Some(build_helper_body(&sig, 1, 10));
+        module.funcs[entry].body = Some(build_entry_body(&sig, counter, helper, 1000));
 
         let base_obj = nanorust_backend::compile_module(&module, Target::X86_64Linux, OptLevel::Template)
             .map_err(|error| format!("compile base: {error}"))?;
@@ -679,7 +755,7 @@ mod jit_verify {
             let mut total_ns = Vec::with_capacity(ROUNDS as usize);
 
             for v in 1..=ROUNDS {
-                module.funcs[helper.index()].body = Some(build_helper_body(&sig, v, v + 1));
+                module.funcs[helper].body = Some(build_helper_body(&sig, v, v + 1));
                 let t0 = Instant::now();
                 let compiled = generator
                     .compile_function(&module, helper, OptLevel::Template)
@@ -714,7 +790,7 @@ mod jit_verify {
                 total_ns.push((t3 - t0).as_nanos() as u64);
             }
 
-            module.funcs[entry.index()].body = Some(build_entry_body(&sig, counter, helper, 10000));
+            module.funcs[entry].body = Some(build_entry_body(&sig, counter, helper, 10000));
             let compiled_entry = generator
                 .compile_function(&module, entry, OptLevel::Template)
                 .map_err(|error| format!("template compile entry: {error}"))?;
@@ -740,7 +816,7 @@ mod jit_verify {
                 return Err(format!("relocated entry patch: expected {expected_entry}, got {got_entry}"));
             }
 
-            module.funcs[helper.index()].body = Some(build_helper_body(&sig, 1, 999));
+            module.funcs[helper].body = Some(build_helper_body(&sig, 1, 999));
             let obj_v2 = nanorust_backend::compile_module(&module, Target::X86_64Linux, OptLevel::Template)
                 .map_err(|error| format!("compile v2 object: {error}"))?;
             let redirected = loaded
@@ -792,4 +868,8 @@ pub fn verify_jit_hotpatch(verbose: bool) -> Result<(), String> {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub fn verify_jit_hotpatch(_verbose: bool) -> Result<(), String> {
     Ok(())
+}
+
+pub fn default_plugin() -> PathBuf {
+    PathBuf::from(format!("target/release/librustc_codegen_nanorust{}", std::env::consts::DLL_SUFFIX))
 }

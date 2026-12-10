@@ -2,8 +2,10 @@ mod backend;
 mod bound;
 mod census;
 mod checkout;
+mod compare;
 mod compiler;
 mod corpus;
+mod criterion;
 mod measure;
 mod report;
 mod suite;
@@ -23,6 +25,7 @@ pub const TIMEOUT_SECONDS_DEFAULT: u64 = 3600;
 pub const CENSUS_DIR_ENV: &str = "NANORUST_BENCH_CENSUS_DIR";
 
 const USAGE: &str = "usage: nanorust-bench backend --ir DIR[,DIR] [--opt none|speed] [--target x86_64,aarch64] [--rounds 3]
+       nanorust-bench compare BASE NEW [--runtime-percent 1] [--compile-percent 2]
        nanorust-bench [build|test|census|runtime] [--corpus bench/corpus.txt] [--corpus-root DIR] [--work DIR] [--repos a,b]
   [--compilers llvm,forge,nanorust] [--profiles debug,release] [--scenarios cold,noop,edit,comment,worktree] [--release-scenarios cold] [--runs 3]
   [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--nanorust-backend PATH] [--timeout-seconds 3600] [--jobs N] [--env NAME=VALUE]... [--markdown]";
@@ -203,6 +206,16 @@ fn main() {
             std::process::exit(2);
         }
         return;
+    }
+    if args.first().map(String::as_str) == Some("compare") {
+        match compare::run(&args[1..]) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("nanorust-bench: {error}");
+                std::process::exit(2);
+            }
+        }
     }
     if let Some(dir) = std::env::var_os(CENSUS_DIR_ENV) {
         std::process::exit(census::wrapper(&PathBuf::from(dir), &args));

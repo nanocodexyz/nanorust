@@ -29,6 +29,10 @@ pub const WAIT_SECONDS_DEFAULT: u64 = 1800;
 pub const SOURCE_EXTENSIONS: [&str; 7] = ["c", "cc", "cpp", "cxx", "S", "s", "C"];
 pub const RECORD: char = '\u{1e}';
 
+pub fn pipeline_on() -> bool {
+    std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|value| value == "1")
+}
+
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut text = path.as_os_str().to_owned();
     text.push(suffix);

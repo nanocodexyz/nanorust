@@ -1,21 +1,12 @@
+use nanorust_sys::{RTLD_DEFAULT, RTLD_LOCAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_void};
 use std::sync::{Mutex, OnceLock};
-
-const RTLD_LOCAL: i32 = 0;
-const RTLD_NOW: i32 = 2;
 
 static DSO_HANDLE: usize = 0;
 
-unsafe extern "C" {
-    fn dlsym(handle: *mut u8, symbol: *const i8) -> *mut u8;
-    fn dlopen(filename: *const i8, flags: i32) -> *mut u8;
-    fn dlclose(handle: *mut u8) -> i32;
-    fn dlerror() -> *const i8;
-}
-
-fn dlsym_with_handle(handle: *mut u8, name: &str) -> Option<usize> {
+fn dlsym_with_handle(handle: *mut c_void, name: &str) -> Option<usize> {
     let bytes = name.as_bytes();
     if bytes.contains(&0) {
         return None;
@@ -23,7 +14,7 @@ fn dlsym_with_handle(handle: *mut u8, name: &str) -> Option<usize> {
     if bytes.len() < 256 {
         let mut buf = [0u8; 256];
         buf[..bytes.len()].copy_from_slice(bytes);
-        let ptr = unsafe { dlsym(handle, buf.as_ptr() as *const i8) };
+        let ptr = unsafe { dlsym(handle, buf.as_ptr().cast()) };
         return if ptr.is_null() { None } else { Some(ptr as usize) };
     }
     let c_name = CString::new(name).ok()?;
@@ -37,7 +28,7 @@ fn shared_lib_cache() -> &'static Mutex<BTreeMap<String, usize>> {
 }
 
 pub struct SharedLib {
-    handle: *mut u8,
+    handle: *mut c_void,
     cached: bool,
 }
 
@@ -48,7 +39,7 @@ impl SharedLib {
     pub fn open(path: &str) -> Result<SharedLib, String> {
         if let Some(&cached) = shared_lib_cache().lock().expect("shared lib cache lock").get(path) {
             return Ok(SharedLib {
-                handle: cached as *mut u8,
+                handle: cached as *mut c_void,
                 cached: true,
             });
         }
@@ -81,14 +72,6 @@ impl Drop for SharedLib {
             let _ = unsafe { dlclose(self.handle) };
         }
     }
-}
-
-pub fn current_thread_pointer() -> usize {
-    let tp: usize;
-    unsafe {
-        std::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, pure, readonly));
-    }
-    tp
 }
 
 #[repr(C)]
@@ -236,7 +219,7 @@ pub extern "C" fn jit_tls_get_addr(desc: *const TlsDesc) -> *mut u8 {
     let desc = unsafe { *desc };
     if desc.engine_id == 0 {
         let tpoff = desc.init_ptr as isize;
-        return current_thread_pointer().wrapping_add_signed(tpoff) as *mut u8;
+        return nanorust_sys::thread_pointer().wrapping_add_signed(tpoff) as *mut u8;
     }
     TLS_STORAGE.with(|storage| {
         let mut map = storage.borrow_mut();
@@ -315,8 +298,8 @@ fn libm_handle() -> Option<usize> {
 }
 
 pub fn dlsym_default(name: &str) -> Option<usize> {
-    if let Some(addr) = dlsym_with_handle(std::ptr::null_mut(), name) {
+    if let Some(addr) = dlsym_with_handle(RTLD_DEFAULT, name) {
         return Some(addr);
     }
-    libm_handle().and_then(|handle| dlsym_with_handle(handle as *mut u8, name))
+    libm_handle().and_then(|handle| dlsym_with_handle(handle as *mut c_void, name))
 }

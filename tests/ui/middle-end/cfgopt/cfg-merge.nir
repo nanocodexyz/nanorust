@@ -1,0 +1,25 @@
+; RUN: %nanorust-ir opt --pass cfg "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: block0(v0: i64, v1: i64):
+; CHECK-NEXT: [[LESS:v[0-9]+]] = icmp ult v0, v1
+; CHECK-NEXT: brif [[LESS]], block4(v0, v1), block4(v1, v0)
+; CHECK-NEXT: block4([[A:v[0-9]+]]: i64, [[B:v[0-9]+]]: i64):
+; CHECK-NEXT: isub.i64 [[A]], [[B]]
+; CHECK-NOT: jump
+func f0 "f" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1
+block1:
+    v2 = icmp ult v0, v1
+    brif v2, block2, block3
+block2:
+    jump block4(v0, v1)
+block3:
+    jump block4(v1, v0)
+block4(v3: i64, v4: i64):
+    v5 = isub.i64 v3, v4
+    jump block5
+block5:
+    return v5
+}

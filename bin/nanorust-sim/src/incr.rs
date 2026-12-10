@@ -17,6 +17,7 @@ pub const ENV_KNOB: &str = "SIM_KNOB";
 pub const BUILD_ENV_KNOB: &str = "SIM_BUILD_KNOB";
 pub const BUILD_SCRIPT: &str = "fn main() {\n    println!(\"cargo:rerun-if-changed=data.txt\");\n    println!(\"cargo:rerun-if-env-changed=SIM_BUILD_KNOB\");\n    let data = std::fs::read_to_string(\"data.txt\").unwrap_or_default();\n    let env = std::env::var(\"SIM_BUILD_KNOB\").unwrap_or_default();\n    let value = data.trim().len() as u64 * 31 + env.len() as u64;\n    let out = std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).join(\"gen.rs\");\n    std::fs::write(out, format!(\"pub const BUILT: u64 = {value};\\n\")).unwrap();\n}\n";
 pub const TYPES: [&str; 4] = ["u8", "u16", "u32", "u64"];
+pub const NATIVE_RETRY_TABLE_LEVELS: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Edit {
@@ -867,6 +868,7 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
         optimize,
     };
     let result = check_multi_crate_dep_graph(seed, &runner, stats)
+        .and_then(|()| check_native_retry(seed, &runner, stats))
         .and_then(|()| run_steps(seed, &runner, &mut prng, library, binary, &program, stats));
     if result.is_ok() && !settings.keep {
         let _ = std::fs::remove_dir_all(&work);
@@ -989,25 +991,7 @@ fn diamond_expected_stdout(base_seed: u64, mid_a_salt: u64, mid_b_salt: u64) -> 
 fn check_multi_crate_dep_graph(seed: u64, runner: &Runner<'_>, stats: &mut Stats) -> Result<(), Violation> {
     let ws = runner.work.join("diamond-ws");
     let incr_target = runner.work.join("diamond-incr");
-    let knobs = Knobs {
-        plain: 0,
-        inline: 0,
-        generic: 0,
-        two_args: false,
-        ty: 0,
-        flip: false,
-        env: None,
-        extras: Vec::new(),
-        data: String::new(),
-        build_env: None,
-        bin: None,
-        patch: 0,
-        rerun_lines: false,
-        pm: 0,
-        moved_in_genlib: false,
-        moved_value: 0,
-        cfg_flag: false,
-    };
+    let knobs = plain_knobs();
     let fail = |kind: &str, detail: String| Violation {
         check: Check::Incremental,
         kind: kind.to_string(),
@@ -1326,5 +1310,145 @@ fn run_steps(
         pending = Some(edit);
     }
     stats.programs += 1;
+    Ok(())
+}
+
+fn plain_knobs() -> Knobs {
+    Knobs {
+        plain: 0,
+        inline: 0,
+        generic: 0,
+        two_args: false,
+        ty: 0,
+        flip: false,
+        env: None,
+        extras: Vec::new(),
+        data: String::new(),
+        build_env: None,
+        bin: None,
+        patch: 0,
+        rerun_lines: false,
+        pm: 0,
+        moved_in_genlib: false,
+        moved_value: 0,
+        cfg_flag: false,
+    }
+}
+
+fn write_native_retry_workspace(dir: &Path, mul: u64, add: u64, input: u64) -> Result<(), String> {
+    let mut source = String::from("#ifdef SIM_FIRST_ATTEMPT\n#define SIM_T1 1,\n");
+    for level in 2..=NATIVE_RETRY_TABLE_LEVELS {
+        let below = level - 1;
+        let _ = writeln!(source, "#define SIM_T{level} SIM_T{below} SIM_T{below} SIM_T{below} SIM_T{below}");
+    }
+    let _ = write!(
+        source,
+        "static const int sim_table[] = {{ SIM_T{NATIVE_RETRY_TABLE_LEVELS} 0 }};\nint sim_late_error(void) {{ return sim_table[0] + sim_missing_symbol; }}\n#endif\nunsigned long long sim_c_value(unsigned long long x) {{ return x * {mul}ull + {add}ull; }}\n"
+    );
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"simc\", \"main\"]\nresolver = \"2\"\n\n[profile.dev]\nopt-level = 0\n".to_string(),
+        ),
+        (
+            "simc/Cargo.toml",
+            "[package]\nname = \"simc\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlinks = \"simc\"\n".to_string(),
+        ),
+        ("simc/csrc/simc.c", source),
+        (
+            "simc/build.rs",
+            r#"use std::path::Path;
+use std::process::Command;
+
+fn attempt(out: &Path, first: bool) -> bool {
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    let object = out.join("5157a7c0de0a11ce-simc.o");
+    let archive = out.join("libsimc.a");
+    let _ = std::fs::remove_file(&archive);
+    let mut compile = Command::new(cc);
+    compile.args(["-O0", "-fPIC"]);
+    if first {
+        compile.arg("-DSIM_FIRST_ATTEMPT");
+    }
+    compile.arg("-o").arg(&object).args(["-c", "csrc/simc.c"]);
+    compile.status().is_ok_and(|status| status.success())
+        && Command::new(ar).arg("crs").arg(&archive).arg(&object).status().is_ok_and(|status| status.success())
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=csrc/simc.c");
+    let out = std::env::var("OUT_DIR").unwrap();
+    let out = Path::new(&out);
+    if !attempt(out, true) {
+        assert!(attempt(out, false), "simc: the retry failed");
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=simc");
+}
+"#
+            .to_string(),
+        ),
+        (
+            "simc/src/lib.rs",
+            "unsafe extern \"C\" {\n    fn sim_c_value(x: u64) -> u64;\n}\n\npub fn value(x: u64) -> u64 {\n    unsafe { sim_c_value(x) }\n}\n".to_string(),
+        ),
+        (
+            "main/Cargo.toml",
+            "[package]\nname = \"main\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nsimc = { path = \"../simc\" }\n".to_string(),
+        ),
+        ("main/src/main.rs", format!("fn main() {{\n    println!(\"{{}}\", simc::value({input}));\n}}\n")),
+    ];
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).map_err(|error| format!("mkdir: {error}"))?;
+        std::fs::write(&path, text).map_err(|error| format!("write {name}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn check_native_retry(seed: u64, runner: &Runner<'_>, stats: &mut Stats) -> Result<(), Violation> {
+    if !Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        stats
+            .skipped
+            .insert("incr: no C compiler for the native retry workspace".to_string());
+        return Ok(());
+    }
+    let fail = |kind: &str, detail: String| Violation {
+        check: Check::Incremental,
+        kind: kind.to_string(),
+        seed,
+        detail,
+        reproducer: None,
+    };
+    let mul = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let add = seed ^ 0x5bd1_e995;
+    let input = seed.wrapping_add(7);
+    let ws = runner.work.join("native-retry-ws");
+    write_native_retry_workspace(&ws, mul, add, input).map_err(|error| fail("NativeRetryHarness", error))?;
+    let expected = format!("{}\n", input.wrapping_mul(mul).wrapping_add(add));
+    let knobs = plain_knobs();
+    for (store, target) in [(true, "native-retry-store"), (false, "native-retry-no-store")] {
+        let built = match runner.build(&ws, Some(store), &runner.work.join(target), &knobs) {
+            Ok(built) => built,
+            Err(BuildError::Timeout) => return Err(fail("NativeRetryTimeout", format!("{target}: build timed out"))),
+            Err(BuildError::Failed(detail)) => return Err(fail("NativeRetryFailed", format!("{target}: {}", first_lines(&detail, 12)))),
+        };
+        stats.runs += 1;
+        if built.outcome.stdout != expected {
+            return Err(fail(
+                "NativeRetryMismatch",
+                format!(
+                    "{target}: expected {:?}, got {:?}",
+                    expected.trim_end(),
+                    built.outcome.stdout.trim_end()
+                ),
+            ));
+        }
+    }
     Ok(())
 }

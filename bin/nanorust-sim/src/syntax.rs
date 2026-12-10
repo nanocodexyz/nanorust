@@ -1,5 +1,6 @@
 use crate::programs::Settings;
 use crate::{Stats, Violation};
+use nanorust_index::DenseBitSet;
 use nanorust_sim_core::{Check, Prng};
 use nanorust_syntax::identity::{self, Change, Item};
 use nanorust_syntax::spans::{Positions, Span, item_span, our_spans, rustc_dump_items, rustc_dump_spans};
@@ -968,14 +969,14 @@ fn resolution_program(seed: u64) -> Vec<(String, String)> {
         index: usize,
         modules: &[Vec<usize>],
         bodies: &[String],
-        outline: &[bool],
+        outline: &DenseBitSet<usize>,
         out: &mut String,
         files: &mut Vec<(String, String)>,
     ) {
         out.push_str(&bodies[index]);
         for (child, path) in modules.iter().enumerate() {
             if child != 0 && path.len() == modules[index].len() + 1 && path[..path.len() - 1] == modules[index][..] {
-                if outline[child] {
+                if outline.contains(child) {
                     out.push_str(&format!("pub mod m{};\n", path[path.len() - 1]));
                     let mut text = String::new();
                     emit_module(child, modules, bodies, outline, &mut text, files);
@@ -989,7 +990,12 @@ fn resolution_program(seed: u64) -> Vec<(String, String)> {
             }
         }
     }
-    let outline: Vec<bool> = (0..modules.len()).map(|index| index != 0 && rng.chance(500)).collect();
+    let mut outline = DenseBitSet::new_empty(modules.len());
+    for index in 0..modules.len() {
+        if index != 0 && rng.chance(500) {
+            outline.insert(index);
+        }
+    }
     out.push_str(RESOLUTION_MACROS);
     let mut files = Vec::new();
     emit_module(0, &modules, &bodies, &outline, &mut out, &mut files);
@@ -1270,7 +1276,7 @@ fn check_resolution(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path,
         edition: Edition::E2024,
         file_name: "resolve.rs",
         crate_name: "resolve",
-        cfg: &nanorust_syntax::expand::HOST_CFG,
+        cfg: nanorust_syntax::expand::HOST_CFG,
         env: Some(&[]),
         library: Some(library),
         read: None,
@@ -1535,7 +1541,7 @@ fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats:
         edition: Edition::E2024,
         file_name: "program.rs",
         crate_name: "program",
-        cfg: &nanorust_syntax::expand::HOST_CFG,
+        cfg: nanorust_syntax::expand::HOST_CFG,
         env: Some(&[]),
         library: Some(library),
         read: None,
@@ -1767,7 +1773,7 @@ fn check_cross_crate(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path
         edition: Edition::E2024,
         file_name: "crossbin.rs",
         crate_name: "crossbin",
-        cfg: &nanorust_syntax::expand::HOST_CFG,
+        cfg: nanorust_syntax::expand::HOST_CFG,
         env: Some(&[]),
         library: Some(&library),
         read: None,

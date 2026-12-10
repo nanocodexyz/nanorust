@@ -1,33 +1,24 @@
-use crate::abi::{Abi, ArgLoc, classify_params_for, classify_returns_for};
+use crate::abi::{
+    Abi, ArgLoc, CALLEE_SAVED_FLOAT_LOW_HALVES, CALLER_SAVED_FLOATS, CALLER_SAVED_INTS, PRESERVE_MOST_SAVED_INTS, classify_params_for,
+    classify_returns_for,
+};
 use crate::encode::{Sym, logical_immediate};
 use crate::inst::{AddOp, Addr, BitfieldOp, Extend, FpUnOp, IndexExtend, Inst, LogicImmOp, LogicOp, MemOp, MovOp, MulOp, Shift};
 use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, Ops, def, float_preg, float_reg, int_preg, int_reg, use_, v, x};
 use crate::regs::{Fp, Reg as Hw, Size};
+use nanorust_abi::FRAME_ALIGN_MAX_BYTES;
 use nanorust_codegen::{MachFunction, Operand, PRegSet, Reg, RegClass, VReg};
+use nanorust_index::{DenseBitSet, Idx, IndexVec};
 use nanorust_ir::{
     Block, Body, CallConv, Callee, DataId, FuncId, Inst as IrInst, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value,
     ValueDef, Visibility,
 };
-type SymbolIds = nanorust_ir::FastMap<RelocTarget, u32>;
+
+pub use nanorust_abi::{Lowered, Unsupported, unsupported};
+
+type SymbolIds = nanorust_ir::FastMap<RelocTarget, Sym>;
 
 pub const BLOCK_NONE: u32 = u32::MAX;
-pub const SLOT_ALIGN_MAX_BYTES: u32 = 1 << 20;
-pub const CALLER_SAVED_INTS: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30];
-pub const CALLER_SAVED_FLOATS: [u8; 24] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
-];
-pub const CALLEE_SAVED_FLOAT_LOW_HALVES: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Unsupported {
-    pub what: String,
-}
-
-pub type Lowered<T> = Result<T, Unsupported>;
-
-pub fn unsupported<T>(what: impl Into<String>) -> Lowered<T> {
-    Err(Unsupported { what: what.into() })
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum RelocTarget {
@@ -83,9 +74,15 @@ pub fn fp_of(ty: Type) -> Fp {
 }
 
 pub fn caller_saved() -> PRegSet {
+    caller_saved_keeping(&[])
+}
+
+fn caller_saved_keeping(kept: &[u8]) -> PRegSet {
     let mut set = PRegSet::EMPTY;
     for number in CALLER_SAVED_INTS {
-        set.insert(int_preg(number));
+        if !kept.contains(&number) {
+            set.insert(int_preg(number));
+        }
     }
     for number in CALLER_SAVED_FLOATS {
         set.insert(float_preg(number));
@@ -116,6 +113,8 @@ pub fn store_op(ty: Type) -> MemOp {
         Type::F64 => MemOp::StrD,
     }
 }
+
+const CARRY_BIT_DEPTH: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fused {
@@ -243,18 +242,27 @@ pub enum Fused {
         src: Value,
         index: u8,
     },
+    AddCarry {
+        op: AddOp,
+        a: Value,
+        b: Value,
+        carry: Option<Value>,
+        carry_out: Option<Value>,
+        carry_in_flags: bool,
+        carry_out_in_flags: bool,
+    },
 }
 
 #[derive(Default)]
 pub struct Scratch {
     pub func: MachFunction<MInst>,
-    pub symbols: Vec<RelocTarget>,
+    pub symbols: IndexVec<Sym, RelocTarget>,
     symbol_ids: SymbolIds,
     pub slots: Vec<(u32, u32)>,
-    vals: Vec<Option<Vals>>,
-    use_counts: Vec<u32>,
-    incoming: Vec<u32>,
-    block_ids: Vec<u32>,
+    vals: IndexVec<Value, Option<Vals>>,
+    use_counts: IndexVec<Value, u32>,
+    incoming: IndexVec<Block, u32>,
+    block_ids: IndexVec<Block, u32>,
     block_positions: Vec<u32>,
     pending_edges: Vec<(u32, u32, u32, u32)>,
     edge_args: Vec<Value>,
@@ -263,19 +271,19 @@ pub struct Scratch {
     arg_locs: Vec<ArgLoc>,
     moves: Vec<(Reg, VReg, RegClass)>,
     pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
-    cleanup_targets: Vec<bool>,
+    cleanup_targets: DenseBitSet<Block>,
     pub catch_pads: Vec<u32>,
-    incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
-    deferred: Vec<bool>,
-    flag_conds: Vec<Option<crate::regs::Cond>>,
-    absorbed: Vec<bool>,
-    has_fused: Vec<bool>,
-    fused_slot: Vec<u32>,
+    incoming_call: IndexVec<Block, Option<nanorust_ir::BlockCall>>,
+    deferred: DenseBitSet<Value>,
+    flag_conds: IndexVec<Value, Option<crate::regs::Cond>>,
+    absorbed: DenseBitSet<IrInst>,
+    has_fused: DenseBitSet<IrInst>,
+    fused_slot: IndexVec<IrInst, u32>,
     fused_pool: Vec<Fused>,
-    forward: Vec<Block>,
-    reachable: Vec<bool>,
-    pinned: Vec<bool>,
-    def_block: Vec<u32>,
+    forward: IndexVec<Block, Block>,
+    reachable: DenseBitSet<Block>,
+    pinned: DenseBitSet<IrInst>,
+    def_block: IndexVec<IrInst, u32>,
 }
 
 fn reset<T: Clone>(buffer: &mut Vec<T>, len: usize, value: T) -> Vec<T> {
@@ -291,21 +299,40 @@ fn emptied<T>(buffer: &mut Vec<T>) -> Vec<T> {
     taken
 }
 
+fn reset_bits<T: Idx>(buffer: &mut DenseBitSet<T>, len: usize) -> DenseBitSet<T> {
+    let mut taken = std::mem::take(buffer);
+    taken.clear_to(len);
+    taken
+}
+
+fn reset_indexed<I: Idx, T: Clone>(buffer: &mut IndexVec<I, T>, len: usize, value: T) -> IndexVec<I, T> {
+    let mut taken = std::mem::take(buffer);
+    taken.clear();
+    taken.resize(len, value);
+    taken
+}
+
+fn emptied_indexed<I: Idx, T>(buffer: &mut IndexVec<I, T>) -> IndexVec<I, T> {
+    let mut taken = std::mem::take(buffer);
+    taken.clear();
+    taken
+}
+
 pub struct Lower<'a> {
     pub module: &'a Module,
     pub body: &'a Body,
     pub sig: &'a Signature,
     pub abi: Abi,
     pub func: MachFunction<MInst>,
-    pub symbols: Vec<RelocTarget>,
+    pub symbols: IndexVec<Sym, RelocTarget>,
     symbol_ids: SymbolIds,
     pub slots: Vec<(u32, u32)>,
     pub outgoing_bytes: u32,
     pub outgoing_align: u32,
-    vals: Vec<Option<Vals>>,
-    pub(crate) use_counts: Vec<u32>,
-    incoming: Vec<u32>,
-    block_ids: Vec<u32>,
+    vals: IndexVec<Value, Option<Vals>>,
+    pub(crate) use_counts: IndexVec<Value, u32>,
+    incoming: IndexVec<Block, u32>,
+    block_ids: IndexVec<Block, u32>,
     pub block_positions: Vec<u32>,
     pending_edges: Vec<(u32, u32, u32, u32)>,
     edge_args: Vec<Value>,
@@ -314,13 +341,13 @@ pub struct Lower<'a> {
     pub arg_locs: Vec<ArgLoc>,
     pub moves: Vec<(Reg, VReg, RegClass)>,
     pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
-    cleanup_targets: Vec<bool>,
+    cleanup_targets: DenseBitSet<Block>,
     pub has_landing_pads: bool,
     catch_pads: Vec<u32>,
-    incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
+    incoming_call: IndexVec<Block, Option<nanorust_ir::BlockCall>>,
     next_inst: Option<IrInst>,
-    pub deferred: Vec<bool>,
-    pub flag_conds: Vec<Option<crate::regs::Cond>>,
+    pub deferred: DenseBitSet<Value>,
+    pub flag_conds: IndexVec<Value, Option<crate::regs::Cond>>,
     pub capture_flag: Option<VReg>,
     pub captured: Option<crate::regs::Cond>,
     pub block_insts: &'a [IrInst],
@@ -331,15 +358,15 @@ pub struct Lower<'a> {
     current_layout_index: u32,
     pub vector: bool,
     pub recent_compare: Option<(Value, crate::regs::Cond, usize)>,
-    pub absorbed: Vec<bool>,
-    has_fused: Vec<bool>,
-    fused_slot: Vec<u32>,
+    pub absorbed: DenseBitSet<IrInst>,
+    has_fused: DenseBitSet<IrInst>,
+    fused_slot: IndexVec<IrInst, u32>,
     fused_pool: Vec<Fused>,
     has_aliases: bool,
-    forward: Vec<Block>,
-    reachable: Vec<bool>,
-    pinned: Vec<bool>,
-    def_block: Vec<u32>,
+    forward: IndexVec<Block, Block>,
+    reachable: DenseBitSet<Block>,
+    pinned: DenseBitSet<IrInst>,
+    def_block: IndexVec<IrInst, u32>,
 }
 
 impl<'a> Lower<'a> {
@@ -350,9 +377,8 @@ impl<'a> Lower<'a> {
 
     #[inline(always)]
     pub fn fused_of(&self, inst: IrInst) -> Option<Fused> {
-        let idx = inst.index();
-        if self.has_fused[idx] {
-            Some(self.fused_pool[self.fused_slot[idx] as usize])
+        if self.has_fused.contains(inst) {
+            Some(self.fused_pool[self.fused_slot[inst] as usize])
         } else {
             None
         }
@@ -360,9 +386,8 @@ impl<'a> Lower<'a> {
 
     #[inline(always)]
     fn set_fused(&mut self, inst: &IrInst, fused: Fused) {
-        let idx = inst.index();
-        self.has_fused[idx] = true;
-        self.fused_slot[idx] = self.fused_pool.len() as u32;
+        self.has_fused.insert(*inst);
+        self.fused_slot[*inst] = self.fused_pool.len() as u32;
         self.fused_pool.push(fused);
     }
 
@@ -387,7 +412,7 @@ impl<'a> Lower<'a> {
             }
         }
         for slot in &body.slots {
-            if slot.align > SLOT_ALIGN_MAX_BYTES {
+            if slot.align > FRAME_ALIGN_MAX_BYTES {
                 return unsupported(format!("stack slot aligned to {} bytes", slot.align));
             }
         }
@@ -401,7 +426,7 @@ impl<'a> Lower<'a> {
                 func.clear();
                 func
             },
-            symbols: emptied(&mut spare.symbols),
+            symbols: emptied_indexed(&mut spare.symbols),
             symbol_ids: {
                 let mut ids = std::mem::take(&mut spare.symbol_ids);
                 ids.clear();
@@ -410,10 +435,10 @@ impl<'a> Lower<'a> {
             slots: emptied(&mut spare.slots),
             outgoing_bytes: 0,
             outgoing_align: 1,
-            vals: reset(&mut spare.vals, body.values.len(), None),
-            use_counts: reset(&mut spare.use_counts, body.values.len(), 0),
-            incoming: reset(&mut spare.incoming, body.blocks.len(), 0),
-            block_ids: reset(&mut spare.block_ids, body.blocks.len(), BLOCK_NONE),
+            vals: reset_indexed(&mut spare.vals, body.values.len(), None),
+            use_counts: reset_indexed(&mut spare.use_counts, body.values.len(), 0),
+            incoming: reset_indexed(&mut spare.incoming, body.blocks.len(), 0),
+            block_ids: reset_indexed(&mut spare.block_ids, body.blocks.len(), BLOCK_NONE),
             block_positions: reset(&mut spare.block_positions, body.layout.len(), BLOCK_NONE),
             pending_edges: emptied(&mut spare.pending_edges),
             edge_args: emptied(&mut spare.edge_args),
@@ -422,13 +447,13 @@ impl<'a> Lower<'a> {
             arg_locs: emptied(&mut spare.arg_locs),
             moves: emptied(&mut spare.moves),
             pending_pads: emptied(&mut spare.pending_pads),
-            cleanup_targets: reset(&mut spare.cleanup_targets, body.blocks.len(), false),
+            cleanup_targets: reset_bits(&mut spare.cleanup_targets, body.blocks.len()),
             has_landing_pads: false,
             catch_pads: emptied(&mut spare.catch_pads),
-            incoming_call: reset(&mut spare.incoming_call, body.blocks.len(), None),
+            incoming_call: reset_indexed(&mut spare.incoming_call, body.blocks.len(), None),
             next_inst: None,
-            deferred: reset(&mut spare.deferred, body.values.len(), false),
-            flag_conds: reset(&mut spare.flag_conds, body.values.len(), None),
+            deferred: reset_bits(&mut spare.deferred, body.values.len()),
+            flag_conds: reset_indexed(&mut spare.flag_conds, body.values.len(), None),
             capture_flag: None,
             captured: None,
             block_insts: &[],
@@ -439,8 +464,8 @@ impl<'a> Lower<'a> {
             current_layout_index: 0,
             vector,
             recent_compare: None,
-            absorbed: reset(&mut spare.absorbed, body.insts.len(), false),
-            has_fused: reset(&mut spare.has_fused, body.insts.len(), false),
+            absorbed: reset_bits(&mut spare.absorbed, body.insts.len()),
+            has_fused: reset_bits(&mut spare.has_fused, body.insts.len()),
             fused_slot: {
                 let mut slots = std::mem::take(&mut spare.fused_slot);
                 if slots.len() < body.insts.len() {
@@ -450,23 +475,23 @@ impl<'a> Lower<'a> {
             },
             fused_pool: emptied(&mut spare.fused_pool),
             has_aliases,
-            forward: emptied(&mut spare.forward),
-            reachable: reset(&mut spare.reachable, body.blocks.len(), false),
-            pinned: Vec::new(),
-            def_block: Vec::new(),
+            forward: emptied_indexed(&mut spare.forward),
+            reachable: reset_bits(&mut spare.reachable, body.blocks.len()),
+            pinned: DenseBitSet::new_empty(0),
+            def_block: IndexVec::new(),
         };
         lower.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
-        lower.forward.extend((0..body.blocks.len()).map(Block::new));
+        lower.forward.extend(body.blocks.indices());
         for (index, block) in body.layout.iter().enumerate() {
-            lower.block_ids[block.index()] = index as u32;
+            lower.block_ids[*block] = index as u32;
         }
         let entry = body.layout[0];
         let trivial = |block: Block| -> Option<Block> {
-            let data = &body.blocks[block.index()];
+            let data = &body.blocks[block];
             if block == entry || !data.params.is_empty() || data.insts.len() != 1 || data.catch {
                 return None;
             }
-            match body.insts[data.insts[0].index()] {
+            match body.insts[data.insts[0]] {
                 InstData::Jump { dest } if body.block_call_args(dest).is_empty() && body.block_call(dest).block != block => {
                     Some(body.block_call(dest).block)
                 }
@@ -481,18 +506,17 @@ impl<'a> Lower<'a> {
                     _ => break,
                 }
             }
-            lower.forward[block.index()] = target;
+            lower.forward[*block] = target;
         }
         let mut stack = std::mem::take(&mut lower.stack);
         stack.push(entry);
-        lower.reachable[entry.index()] = true;
+        lower.reachable.insert(entry);
         while let Some(block) = stack.pop() {
             if let Some(terminator) = body.terminator(block) {
                 let (forward, reachable) = (&lower.forward, &mut lower.reachable);
                 body.for_each_successor(terminator, |call| {
-                    let target = forward[body.block_call(call).block.index()];
-                    if !reachable[target.index()] {
-                        reachable[target.index()] = true;
+                    let target = forward[body.block_call(call).block];
+                    if reachable.insert(target) {
                         stack.push(target);
                     }
                 });
@@ -503,19 +527,19 @@ impl<'a> Lower<'a> {
         let is_stack_addr = |val: Value| -> bool {
             let resolved = if has_aliases { body.resolve(val) } else { val };
             matches!(
-                body.values[resolved.index()].def,
-                ValueDef::Result(def, 0) if matches!(body.insts[def.index()], InstData::StackAddr { .. })
+                body.values[resolved].def,
+                ValueDef::Result(def, 0) if matches!(body.insts[def], InstData::StackAddr { .. })
             )
         };
         for block in &body.layout {
-            if !lower.reachable[block.index()] {
+            if !lower.reachable.contains(*block) {
                 continue;
             }
-            for inst in &body.blocks[block.index()].insts {
-                let data = body.insts[inst.index()];
+            for inst in &body.blocks[*block].insts {
+                let data = body.insts[*inst];
                 body.for_each_arg(*inst, |value| {
                     let value = if has_aliases { body.resolve(value) } else { value };
-                    lower.use_counts[value.index()] += 1;
+                    lower.use_counts[value] += 1;
                 });
                 if has_slots && !lower.stack_addr_escapes {
                     match data {
@@ -542,7 +566,7 @@ impl<'a> Lower<'a> {
                     && let InstData::Memcpy { args } | InstData::Memmove { args } = data
                 {
                     let resolved = if has_aliases { body.resolve(args[2]) } else { args[2] };
-                    if matches!(body.values[resolved.index()].def, ValueDef::Result(c, 0) if matches!(body.insts[c.index()], InstData::Iconst { imm, .. } if (16..=64).contains(&imm)))
+                    if matches!(body.values[resolved].def, ValueDef::Result(c, 0) if matches!(body.insts[c], InstData::Iconst { imm, .. } if (16..=64).contains(&imm)))
                     {
                         lower.vector = true;
                     }
@@ -551,32 +575,32 @@ impl<'a> Lower<'a> {
             if let Some(terminator) = body.terminator(*block) {
                 let (forward, incoming, incoming_call) = (&lower.forward, &mut lower.incoming, &mut lower.incoming_call);
                 body.for_each_successor(terminator, |call| {
-                    let target = forward[body.block_call(call).block.index()];
-                    incoming[target.index()] += 1;
-                    incoming_call[target.index()] = Some(call);
+                    let target = forward[body.block_call(call).block];
+                    incoming[target] += 1;
+                    incoming_call[target] = Some(call);
                 });
-                if let InstData::Invoke { cleanup, .. } = body.insts[terminator.index()] {
+                if let InstData::Invoke { cleanup, .. } = body.insts[terminator] {
                     let target = body.block_call(cleanup).block;
-                    lower.cleanup_targets[target.index()] = true;
+                    lower.cleanup_targets.insert(target);
                 }
             }
         }
-        let mut pinned = reset(&mut spare.pinned, body.insts.len(), false);
-        let mut def_block = reset(&mut spare.def_block, body.insts.len(), u32::MAX);
+        let mut pinned = reset_bits(&mut spare.pinned, body.insts.len());
+        let mut def_block = reset_indexed(&mut spare.def_block, body.insts.len(), u32::MAX);
         let planted_shared_add = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64AbsorbsSharedAdd);
         for block in &body.layout {
-            if !lower.reachable[block.index()] {
+            if !lower.reachable.contains(*block) {
                 continue;
             }
-            let insts = &body.blocks[block.index()].insts;
+            let insts = &body.blocks[*block].insts;
             let mut pos = 0usize;
             while pos + 1 < insts.len() {
                 let l0 = insts[pos];
                 let l1 = insts[pos + 1];
-                if !lower.absorbed[l0.index()]
-                    && !lower.has_fused[l0.index()]
-                    && !lower.absorbed[l1.index()]
-                    && !lower.has_fused[l1.index()]
+                if !lower.absorbed.contains(l0)
+                    && !lower.has_fused.contains(l0)
+                    && !lower.absorbed.contains(l1)
+                    && !lower.has_fused.contains(l1)
                     && let (
                         InstData::Load {
                             ty: t0,
@@ -590,7 +614,7 @@ impl<'a> Lower<'a> {
                             addr: a1,
                             flags: f1,
                         },
-                    ) = (body.insts[l0.index()], body.insts[l1.index()])
+                    ) = (body.insts[l0], body.insts[l1])
                     && matches!(t0, Type::I64 | Type::Ptr)
                     && matches!(t1, Type::I64 | Type::Ptr)
                     && !f0.volatile
@@ -600,17 +624,17 @@ impl<'a> Lower<'a> {
                 {
                     let v0 = lower.resolve(body.inst_results(l0)[0]);
                     let v1 = lower.resolve(body.inst_results(l1)[0]);
-                    if lower.use_counts[v0.index()] == 1 && lower.use_counts[v1.index()] == 1 {
+                    if lower.use_counts[v0] == 1 && lower.use_counts[v1] == 1 {
                         let scan_end = insts.len().min(pos + 66);
                         let mut matched_store = None;
                         let mut j = pos + 2;
                         while j + 1 < scan_end {
                             let s0 = insts[j];
                             let s1 = insts[j + 1];
-                            if !lower.absorbed[s0.index()]
-                                && !lower.has_fused[s0.index()]
-                                && !lower.absorbed[s1.index()]
-                                && !lower.has_fused[s1.index()]
+                            if !lower.absorbed.contains(s0)
+                                && !lower.has_fused.contains(s0)
+                                && !lower.absorbed.contains(s1)
+                                && !lower.has_fused.contains(s1)
                                 && let (
                                     InstData::Store {
                                         offset: do0,
@@ -622,7 +646,7 @@ impl<'a> Lower<'a> {
                                         args: sa1,
                                         flags: sf1,
                                     },
-                                ) = (body.insts[s0.index()], body.insts[s1.index()])
+                                ) = (body.insts[s0], body.insts[s1])
                                 && !sf0.volatile
                                 && !sf1.volatile
                                 && do0.checked_add(8) == Some(do1)
@@ -637,7 +661,7 @@ impl<'a> Lower<'a> {
                         }
                         if let Some((s0, s1, da0, do0)) = matched_store {
                             lower.set_fused(&l0, Fused::WideCopyLoad { addr: a0, offset: o0 });
-                            lower.absorbed[l1.index()] = true;
+                            lower.absorbed.insert(l1);
                             lower.set_fused(
                                 &s0,
                                 Fused::WideCopyStore {
@@ -646,7 +670,7 @@ impl<'a> Lower<'a> {
                                     offset: do0,
                                 },
                             );
-                            lower.absorbed[s1.index()] = true;
+                            lower.absorbed.insert(s1);
                             lower.vector = true;
                             pos += 2;
                             continue;
@@ -657,29 +681,28 @@ impl<'a> Lower<'a> {
             }
         }
         for block in &body.layout {
-            if !lower.reachable[block.index()] {
+            if !lower.reachable.contains(*block) {
                 continue;
             }
             let bid = block.index() as u32;
-            for inst in &body.blocks[block.index()].insts {
-                let idx = inst.index();
-                def_block[idx] = bid;
-                if lower.absorbed[idx] || lower.has_fused[idx] {
+            for inst in &body.blocks[*block].insts {
+                def_block[*inst] = bid;
+                if lower.absorbed.contains(*inst) || lower.has_fused.contains(*inst) {
                     continue;
                 }
-                let (addr, offset, ty) = match body.insts[idx] {
+                let (addr, offset, ty) = match body.insts[*inst] {
                     InstData::Load { ty, offset, addr, .. } => (addr, offset, ty),
                     InstData::Store { offset, args, .. } => (args[1], offset, lower.value_type(args[0])),
                     _ => continue,
                 };
                 if let Some(plan) = lower.index_plan(addr, i64::from(offset), ty) {
                     for absorbed_inst in plan.absorbed.into_iter().flatten() {
-                        lower.absorbed[absorbed_inst.index()] = true;
+                        lower.absorbed.insert(absorbed_inst);
                     }
                     for val in [plan.base, plan.index] {
                         let resolved = if has_aliases { body.resolve(val) } else { val };
-                        if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
-                            pinned[def.index()] = true;
+                        if let ValueDef::Result(def, _) = body.values[resolved].def {
+                            pinned.insert(def);
                         }
                     }
                     continue;
@@ -695,13 +718,13 @@ impl<'a> Lower<'a> {
                         None
                     };
                     if ((planted_shared_add && *op == nanorust_ir::BinaryOp::Iadd) || fold.is_some())
-                        && let ValueDef::Result(add, 0) = body.values[(if has_aliases { body.resolve(addr) } else { addr }).index()].def
+                        && let ValueDef::Result(add, 0) = body.values[if has_aliases { body.resolve(addr) } else { addr }].def
                     {
-                        lower.absorbed[add.index()] = true;
+                        lower.absorbed.insert(add);
                         if let Some(OffsetFold::Base { base, .. }) = fold {
                             let resolved = if has_aliases { body.resolve(base) } else { base };
-                            if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
-                                pinned[def.index()] = true;
+                            if let ValueDef::Result(def, _) = body.values[resolved].def {
+                                pinned.insert(def);
                             }
                         }
                     }
@@ -709,27 +732,23 @@ impl<'a> Lower<'a> {
             }
         }
         for block in &body.layout {
-            if !lower.reachable[block.index()] {
+            if !lower.reachable.contains(*block) {
                 continue;
             }
             let bid = block.index() as u32;
-            for (pos, inst) in body.blocks[block.index()].insts.iter().enumerate() {
-                if lower.absorbed[inst.index()] {
+            for (pos, inst) in body.blocks[*block].insts.iter().enumerate() {
+                if lower.absorbed.contains(*inst) {
                     continue;
                 }
                 let can_absorb = |lower: &Lower, val: Value| -> Option<IrInst> {
                     let resolved = if has_aliases { body.resolve(val) } else { val };
-                    if lower.use_counts[resolved.index()] != 1 {
+                    if lower.use_counts[resolved] != 1 {
                         return None;
                     }
-                    let ValueDef::Result(prod, 0) = body.values[resolved.index()].def else {
+                    let ValueDef::Result(prod, 0) = body.values[resolved].def else {
                         return None;
                     };
-                    if def_block[prod.index()] != bid
-                        || pinned[prod.index()]
-                        || lower.absorbed[prod.index()]
-                        || lower.has_fused[prod.index()]
-                    {
+                    if def_block[prod] != bid || pinned.contains(prod) || lower.absorbed.contains(prod) || lower.has_fused.contains(prod) {
                         return None;
                     }
                     Some(prod)
@@ -737,7 +756,7 @@ impl<'a> Lower<'a> {
                 if let InstData::Unary {
                     op: nanorust_ir::UnaryOp::Ineg,
                     arg,
-                } = body.insts[inst.index()]
+                } = body.insts[*inst]
                 {
                     let ty = lower.value_type(arg);
                     if matches!(ty, Type::I32 | Type::I64 | Type::Ptr)
@@ -745,24 +764,24 @@ impl<'a> Lower<'a> {
                         && let InstData::Binary {
                             op: nanorust_ir::BinaryOp::Imul,
                             args: margs,
-                        } = body.insts[prod.index()]
+                        } = body.insts[prod]
                     {
-                        lower.absorbed[prod.index()] = true;
+                        lower.absorbed.insert(prod);
                         lower.set_fused(inst, Fused::Mneg { a: margs[0], b: margs[1] });
                     }
                     continue;
                 }
-                if let InstData::Brif { cond, .. } = body.insts[inst.index()] {
+                if let InstData::Brif { cond, .. } = body.insts[*inst] {
                     if let Some(comb) = can_absorb(&lower, cond)
                         && let InstData::Binary {
                             op: op @ (nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Band),
                             args: bargs,
-                        } = body.insts[comb.index()]
+                        } = body.insts[comb]
                         && let Some(c1) = can_absorb(&lower, bargs[0])
                         && let Some(c2) = can_absorb(&lower, bargs[1])
                         && c1 != c2
                         && let (InstData::Icmp { cond: cc1, args: a1 }, InstData::Icmp { cond: cc2, args: a2 }) =
-                            (body.insts[c1.index()], body.insts[c2.index()])
+                            (body.insts[c1], body.insts[c2])
                         && matches!(lower.value_type(a1[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
                         && matches!(lower.value_type(a2[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
                         && !lower.is_absorbed_value(a1[0])
@@ -770,13 +789,13 @@ impl<'a> Lower<'a> {
                         && !lower.is_absorbed_value(a2[0])
                         && !lower.is_absorbed_value(a2[1])
                     {
-                        lower.absorbed[comb.index()] = true;
-                        lower.absorbed[c1.index()] = true;
-                        lower.absorbed[c2.index()] = true;
+                        lower.absorbed.insert(comb);
+                        lower.absorbed.insert(c1);
+                        lower.absorbed.insert(c2);
                         for val in [a1[0], a1[1], a2[0], a2[1]] {
                             let resolved = if has_aliases { body.resolve(val) } else { val };
-                            if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
-                                pinned[def.index()] = true;
+                            if let ValueDef::Result(def, _) = body.values[resolved].def {
+                                pinned.insert(def);
                             }
                         }
                         lower.set_fused(
@@ -796,7 +815,7 @@ impl<'a> Lower<'a> {
                     op: nanorust_ir::CastOp::Trunc,
                     arg,
                     ..
-                } = body.insts[inst.index()]
+                } = body.insts[*inst]
                 {
                     if lower.value_type(arg) == Type::I128
                         && let Some(prod) = can_absorb(&lower, arg)
@@ -807,10 +826,10 @@ impl<'a> Lower<'a> {
                                 | nanorust_ir::BinaryOp::Rotr
                                 | nanorust_ir::BinaryOp::Rotl),
                             args: sargs,
-                        } = body.insts[prod.index()]
+                        } = body.insts[prod]
                         && let Some(imm) = lower.const_of(sargs[1])
                     {
-                        lower.absorbed[prod.index()] = true;
+                        lower.absorbed.insert(prod);
                         lower.set_fused(
                             inst,
                             Fused::WideShiftTrunc {
@@ -822,12 +841,12 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
-                if let InstData::Select { args } = body.insts[inst.index()] {
+                if let InstData::Select { args } = body.insts[*inst] {
                     let ty = lower.value_type(args[1]);
                     if matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
                         let match_csel = |lower: &Lower, cand: Value, other: Value, invert: bool| -> Option<(IrInst, Fused)> {
                             let prod = can_absorb(lower, cand)?;
-                            match body.insts[prod.index()] {
+                            match body.insts[prod] {
                                 InstData::Unary {
                                     op: nanorust_ir::UnaryOp::Ineg,
                                     arg,
@@ -930,7 +949,7 @@ impl<'a> Lower<'a> {
                         if let Some((prod, fused)) =
                             match_csel(&lower, args[2], args[1], false).or_else(|| match_csel(&lower, args[1], args[2], true))
                         {
-                            lower.absorbed[prod.index()] = true;
+                            lower.absorbed.insert(prod);
                             lower.set_fused(inst, fused);
                         }
                     }
@@ -938,12 +957,12 @@ impl<'a> Lower<'a> {
                         && let InstData::Binary {
                             op: op @ (nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Band),
                             args: bargs,
-                        } = body.insts[comb.index()]
+                        } = body.insts[comb]
                         && let Some(c1) = can_absorb(&lower, bargs[0])
                         && let Some(c2) = can_absorb(&lower, bargs[1])
                         && c1 != c2
                         && let (InstData::Icmp { cond: cc1, args: a1 }, InstData::Icmp { cond: cc2, args: a2 }) =
-                            (body.insts[c1.index()], body.insts[c2.index()])
+                            (body.insts[c1], body.insts[c2])
                         && matches!(lower.value_type(a1[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
                         && matches!(lower.value_type(a2[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
                         && !lower.is_absorbed_value(a1[0])
@@ -951,13 +970,13 @@ impl<'a> Lower<'a> {
                         && !lower.is_absorbed_value(a2[0])
                         && !lower.is_absorbed_value(a2[1])
                     {
-                        lower.absorbed[comb.index()] = true;
-                        lower.absorbed[c1.index()] = true;
-                        lower.absorbed[c2.index()] = true;
+                        lower.absorbed.insert(comb);
+                        lower.absorbed.insert(c1);
+                        lower.absorbed.insert(c2);
                         for val in [a1[0], a1[1], a2[0], a2[1]] {
                             let resolved = if has_aliases { body.resolve(val) } else { val };
-                            if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
-                                pinned[def.index()] = true;
+                            if let ValueDef::Result(def, _) = body.values[resolved].def {
+                                pinned.insert(def);
                             }
                         }
                         lower.set_fused(
@@ -973,17 +992,17 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
-                if let InstData::Icmp { cond: cc, args } = body.insts[inst.index()]
+                if let InstData::Icmp { cond: cc, args } = body.insts[*inst]
                     && matches!(cc, nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne)
                 {
                     let cmp_ty = lower.value_type(args[0]);
                     if cmp_ty.is_int() && cmp_ty != Type::I128 {
                         let mask_all = cmp_ty.mask();
                         let res_val = body.resolve(body.inst_results(*inst)[0]);
-                        let insts = &body.blocks[block.index()].insts;
+                        let insts = &body.blocks[*block].insts;
                         let feeds_brif = pos + 1 < insts.len()
-                            && lower.use_counts[res_val.index()] == 1
-                            && matches!(body.insts[insts[pos + 1].index()], InstData::Brif { cond, .. } if body.resolve(cond) == res_val);
+                            && lower.use_counts[res_val] == 1
+                            && matches!(body.insts[insts[pos + 1]], InstData::Brif { cond, .. } if body.resolve(cond) == res_val);
                         let other_zero = if lower.const_of(args[1]).is_some_and(|imm| imm & mask_all == 0) {
                             Some(args[0])
                         } else if lower.const_of(args[0]).is_some_and(|imm| imm & mask_all == 0) {
@@ -997,7 +1016,7 @@ impl<'a> Lower<'a> {
                             && let InstData::Binary {
                                 op: nanorust_ir::BinaryOp::Band,
                                 args: bargs,
-                            } = body.insts[prod.index()]
+                            } = body.insts[prod]
                             && lower.value_type(bargs[0]) == cmp_ty
                         {
                             let is_pow2_bit = [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().any(|(_, c)| {
@@ -1007,7 +1026,7 @@ impl<'a> Lower<'a> {
                                 })
                             });
                             if (feeds_brif && is_pow2_bit) || matches!(cmp_ty, Type::I32 | Type::I64 | Type::Ptr) {
-                                lower.absorbed[prod.index()] = true;
+                                lower.absorbed.insert(prod);
                                 absorbed_band = true;
                             }
                         }
@@ -1022,7 +1041,7 @@ impl<'a> Lower<'a> {
                                 let InstData::Binary {
                                     op: nanorust_ir::BinaryOp::Band,
                                     args: bargs,
-                                } = body.insts[prod.index()]
+                                } = body.insts[prod]
                                 else {
                                     continue;
                                 };
@@ -1033,7 +1052,7 @@ impl<'a> Lower<'a> {
                                     .into_iter()
                                     .any(|(_, bc)| lower.const_of(bc).is_some_and(|bimm| (bimm & mask_all) as u64 == mask));
                                 if same_mask {
-                                    lower.absorbed[prod.index()] = true;
+                                    lower.absorbed.insert(prod);
                                     break;
                                 }
                             }
@@ -1041,21 +1060,21 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
-                if let InstData::InsertLane { lanes, lane, args } = body.insts[inst.index()] {
+                if let InstData::InsertLane { lanes, lane, args } = body.insts[*inst] {
                     let resolve_val = |v: Value| if has_aliases { body.resolve(v) } else { v };
                     let extract_of = |lower: &Lower, v: Value| -> Option<(IrInst, Value, u8)> {
                         let rv = resolve_val(v);
-                        let ValueDef::Result(prod, 0) = body.values[rv.index()].def else {
+                        let ValueDef::Result(prod, 0) = body.values[rv].def else {
                             return None;
                         };
-                        if lower.absorbed[prod.index()] || lower.has_fused[prod.index()] {
+                        if lower.absorbed.contains(prod) || lower.has_fused.contains(prod) {
                             return None;
                         }
                         if let InstData::ExtractLane {
                             lanes: elanes,
                             lane: idx,
                             arg: vec,
-                        } = body.insts[prod.index()]
+                        } = body.insts[prod]
                             && elanes == lanes
                             && !lower.is_absorbed_value(vec)
                         {
@@ -1066,11 +1085,11 @@ impl<'a> Lower<'a> {
                     };
                     if matches!(lanes, nanorust_ir::Lanes::I64x2 | nanorust_ir::Lanes::F64x2) && lane <= 1 {
                         let base_resolved = resolve_val(args[0]);
-                        let base_src = if let ValueDef::Result(base_inst, 0) = body.values[base_resolved.index()].def
-                            && !lower.absorbed[base_inst.index()]
+                        let base_src = if let ValueDef::Result(base_inst, 0) = body.values[base_resolved].def
+                            && !lower.absorbed.contains(base_inst)
                         {
-                            if !lower.has_fused[base_inst.index()] {
-                                let other_val = match body.insts[base_inst.index()] {
+                            if !lower.has_fused.contains(base_inst) {
+                                let other_val = match body.insts[base_inst] {
                                     InstData::Splat {
                                         lanes: splat_lanes,
                                         arg: other,
@@ -1088,7 +1107,7 @@ impl<'a> Lower<'a> {
                                 lanes: prev_lanes,
                                 lane: prev_lane,
                                 ..
-                            } = body.insts[base_inst.index()]
+                            } = body.insts[base_inst]
                                 && prev_lanes == lanes
                                 && prev_lane == 1 - lane
                             {
@@ -1108,25 +1127,24 @@ impl<'a> Lower<'a> {
                         if let Some((base_inst, other_ext, other_vec, other_lane)) = base_src
                             && let Some((cur_inst, cur_vec, cur_lane)) = extract_of(&lower, args[1])
                         {
-                            let can_absorb_base = lower.use_counts[base_resolved.index()] == 1
-                                && !pinned[base_inst.index()]
-                                && !lower.absorbed[base_inst.index()];
+                            let can_absorb_base =
+                                lower.use_counts[base_resolved] == 1 && !pinned.contains(base_inst) && !lower.absorbed.contains(base_inst);
                             if can_absorb_base {
-                                lower.absorbed[base_inst.index()] = true;
+                                lower.absorbed.insert(base_inst);
                             }
                             let cur_res = resolve_val(args[1]);
-                            lower.use_counts[cur_res.index()] = lower.use_counts[cur_res.index()].saturating_sub(1);
+                            lower.use_counts[cur_res] = lower.use_counts[cur_res].saturating_sub(1);
                             if let Some((other_val, other_inst)) = other_ext
                                 && can_absorb_base
                             {
                                 let other_res = resolve_val(other_val);
-                                lower.use_counts[other_res.index()] = lower.use_counts[other_res.index()].saturating_sub(1);
-                                if lower.use_counts[other_res.index()] == 0 && !pinned[other_inst.index()] {
-                                    lower.absorbed[other_inst.index()] = true;
+                                lower.use_counts[other_res] = lower.use_counts[other_res].saturating_sub(1);
+                                if lower.use_counts[other_res] == 0 && !pinned.contains(other_inst) {
+                                    lower.absorbed.insert(other_inst);
                                 }
                             }
-                            if lower.use_counts[cur_res.index()] == 0 && !pinned[cur_inst.index()] {
-                                lower.absorbed[cur_inst.index()] = true;
+                            if lower.use_counts[cur_res] == 0 && !pinned.contains(cur_inst) {
+                                lower.absorbed.insert(cur_inst);
                             }
                             let ((lo_vec, lo_lane), (hi_vec, hi_lane)) = if lane == 1 {
                                 ((other_vec, other_lane), (cur_vec, cur_lane))
@@ -1135,8 +1153,8 @@ impl<'a> Lower<'a> {
                             };
                             for vec in [lo_vec, hi_vec] {
                                 let rv = resolve_val(vec);
-                                if let ValueDef::Result(vdef, _) = body.values[rv.index()].def {
-                                    pinned[vdef.index()] = true;
+                                if let ValueDef::Result(vdef, _) = body.values[rv].def {
+                                    pinned.insert(vdef);
                                 }
                             }
                             if resolve_val(lo_vec) == resolve_val(hi_vec) && lo_lane == 0 && hi_lane == 1 {
@@ -1162,20 +1180,20 @@ impl<'a> Lower<'a> {
                         && let InstData::Splat {
                             lanes: nanorust_ir::Lanes::I64x2,
                             arg: src,
-                        } = body.insts[splat_inst.index()]
+                        } = body.insts[splat_inst]
                     {
                         let resolved_src = resolve_val(src);
                         let load_of = |lower: &Lower, resolved: Value| -> Option<(IrInst, Value, i32)> {
-                            if lower.use_counts[resolved.index()] != 1 {
+                            if lower.use_counts[resolved] != 1 {
                                 return None;
                             }
-                            let ValueDef::Result(load_inst, 0) = body.values[resolved.index()].def else {
+                            let ValueDef::Result(load_inst, 0) = body.values[resolved].def else {
                                 return None;
                             };
-                            if def_block[load_inst.index()] != bid
-                                || pinned[load_inst.index()]
-                                || lower.absorbed[load_inst.index()]
-                                || lower.has_fused[load_inst.index()]
+                            if def_block[load_inst] != bid
+                                || pinned.contains(load_inst)
+                                || lower.absorbed.contains(load_inst)
+                                || lower.has_fused.contains(load_inst)
                             {
                                 return None;
                             }
@@ -1184,7 +1202,7 @@ impl<'a> Lower<'a> {
                                 offset,
                                 addr,
                                 flags,
-                            } = body.insts[load_inst.index()]
+                            } = body.insts[load_inst]
                                 && !flags.volatile
                             {
                                 Some((load_inst, addr, offset))
@@ -1194,7 +1212,7 @@ impl<'a> Lower<'a> {
                         };
                         if lower.const_of(args[1]) == Some(0) {
                             let fused_load = if let Some((load_inst, addr, offset)) = load_of(&lower, resolved_src) {
-                                lower.absorbed[splat_inst.index()] = true;
+                                lower.absorbed.insert(splat_inst);
                                 lower.set_fused(&load_inst, Fused::LoadDZeroHi { addr, offset });
                                 lower.set_fused(inst, Fused::CopyVec { src });
                                 lower.vector = true;
@@ -1203,7 +1221,7 @@ impl<'a> Lower<'a> {
                                 false
                             };
                             if !fused_load && !lower.is_absorbed_value(src) {
-                                lower.absorbed[splat_inst.index()] = true;
+                                lower.absorbed.insert(splat_inst);
                                 lower.set_fused(inst, Fused::GprToLowZeroHi { src });
                                 lower.vector = true;
                             }
@@ -1214,7 +1232,7 @@ impl<'a> Lower<'a> {
                             && let Some((lo_load, lo_addr, lo_off)) = load_of(&lower, resolved_src)
                             && let Some((hi_load, hi_addr, hi_off)) = load_of(&lower, resolved_hi)
                         {
-                            lower.absorbed[splat_inst.index()] = true;
+                            lower.absorbed.insert(splat_inst);
                             lower.set_fused(
                                 &lo_load,
                                 Fused::LoadDZeroHi {
@@ -1246,14 +1264,14 @@ impl<'a> Lower<'a> {
                         && let Some((ext_inst, src_vec, src_lane)) = extract_of(&lower, args[1])
                     {
                         let ext_res = resolve_val(args[1]);
-                        lower.use_counts[ext_res.index()] = lower.use_counts[ext_res.index()].saturating_sub(1);
-                        if lower.use_counts[ext_res.index()] == 0 && !pinned[ext_inst.index()] {
-                            lower.absorbed[ext_inst.index()] = true;
+                        lower.use_counts[ext_res] = lower.use_counts[ext_res].saturating_sub(1);
+                        if lower.use_counts[ext_res] == 0 && !pinned.contains(ext_inst) {
+                            lower.absorbed.insert(ext_inst);
                         }
                         for vec in [args[0], src_vec] {
                             let rv = resolve_val(vec);
-                            if let ValueDef::Result(vdef, _) = body.values[rv.index()].def {
-                                pinned[vdef.index()] = true;
+                            if let ValueDef::Result(vdef, _) = body.values[rv].def {
+                                pinned.insert(vdef);
                             }
                         }
                         if resolve_val(args[0]) == resolve_val(src_vec) && src_lane == lane {
@@ -1272,18 +1290,18 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
-                if let InstData::Store { offset, args, flags } = body.insts[inst.index()] {
+                if let InstData::Store { offset, args, flags } = body.insts[*inst] {
                     if !flags.volatile
-                        && !lower.has_fused[inst.index()]
+                        && !lower.has_fused.contains(*inst)
                         && let Some(prod) = can_absorb(&lower, args[0])
                         && let InstData::ExtractLane {
                             lanes: nanorust_ir::Lanes::I64x2 | nanorust_ir::Lanes::F64x2,
                             lane: 0,
                             arg: vec,
-                        } = body.insts[prod.index()]
+                        } = body.insts[prod]
                         && !lower.is_absorbed_value(vec)
                     {
-                        lower.absorbed[prod.index()] = true;
+                        lower.absorbed.insert(prod);
                         lower.set_fused(
                             inst,
                             Fused::StoreLane0D {
@@ -1296,7 +1314,126 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
-                let InstData::Binary { op, args } = body.insts[inst.index()] else {
+                let carry_anchor = match body.insts[*inst] {
+                    InstData::Overflow {
+                        op: op @ (nanorust_ir::OverflowOp::Uadd | nanorust_ir::OverflowOp::Usub),
+                        args,
+                    } => Some((op == nanorust_ir::OverflowOp::Uadd, args, true)),
+                    InstData::Binary {
+                        op: op @ (nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub),
+                        args,
+                    } => Some((op == nanorust_ir::BinaryOp::Iadd, args, false)),
+                    _ => None,
+                };
+                if let Some((is_add, args, overflow)) = carry_anchor
+                    && lower.value_type(args[0]) == Type::I64
+                {
+                    let orders: &[(Value, Value)] = if is_add {
+                        &[(args[0], args[1]), (args[1], args[0])]
+                    } else {
+                        &[(args[0], args[1])]
+                    };
+                    let mut link = None;
+                    for &(partial, extended) in orders {
+                        if let Some(first) = can_absorb(&lower, partial)
+                            && let Some(widen) = can_absorb(&lower, extended)
+                            && first != widen
+                            && let InstData::Cast {
+                                op: nanorust_ir::CastOp::Zext,
+                                arg: carry,
+                                ..
+                            } = body.insts[widen]
+                            && lower.value_type(carry) == Type::I8
+                            && lower.is_carry_bit(carry, CARRY_BIT_DEPTH)
+                            && let Some([a, b]) = (match body.insts[first] {
+                                InstData::Overflow { op, args }
+                                    if overflow
+                                        && op
+                                            == if is_add {
+                                                nanorust_ir::OverflowOp::Uadd
+                                            } else {
+                                                nanorust_ir::OverflowOp::Usub
+                                            } =>
+                                {
+                                    Some(args)
+                                }
+                                InstData::Binary { op, args }
+                                    if !overflow
+                                        && op
+                                            == if is_add {
+                                                nanorust_ir::BinaryOp::Iadd
+                                            } else {
+                                                nanorust_ir::BinaryOp::Isub
+                                            } =>
+                                {
+                                    Some(args)
+                                }
+                                _ => None,
+                            })
+                            && !lower.is_absorbed_value(a)
+                            && !lower.is_absorbed_value(b)
+                        {
+                            link = Some((first, widen, a, b, carry));
+                            break;
+                        }
+                    }
+                    if let Some((first, widen, a, b, carry)) = link {
+                        let comb = if overflow {
+                            let first_carry = lower.resolve(body.inst_results(first)[1]);
+                            let own_carry = lower.resolve(body.inst_results(*inst)[1]);
+                            body.blocks[*block].insts[pos + 1..]
+                                .iter()
+                                .copied()
+                                .find(|&next| {
+                                    let mut uses = false;
+                                    body.for_each_arg(next, |arg| uses |= lower.resolve(arg) == own_carry);
+                                    uses
+                                })
+                                .filter(|&next| {
+                                    lower.use_count(first_carry) == 1
+                                        && lower.use_count(own_carry) == 1
+                                        && !lower.absorbed.contains(next)
+                                        && !lower.has_fused.contains(next)
+                                        && !pinned.contains(next)
+                                        && matches!(
+                                            body.insts[next],
+                                            InstData::Binary { op: nanorust_ir::BinaryOp::Bor, args: [x, y] }
+                                                if [lower.resolve(x), lower.resolve(y)] == [first_carry, own_carry]
+                                                    || [lower.resolve(x), lower.resolve(y)] == [own_carry, first_carry]
+                                        )
+                                })
+                        } else {
+                            None
+                        };
+                        if !overflow || comb.is_some() {
+                            lower.absorbed.insert(first);
+                            lower.absorbed.insert(widen);
+                            if let Some(comb) = comb {
+                                lower.absorbed.insert(comb);
+                            }
+                            for val in [a, b] {
+                                let resolved = if has_aliases { body.resolve(val) } else { val };
+                                if let ValueDef::Result(def, _) = body.values[resolved].def {
+                                    pinned.insert(def);
+                                }
+                            }
+                            lower.set_fused(
+                                inst,
+                                Fused::AddCarry {
+                                    op: if is_add { AddOp::Add } else { AddOp::Sub },
+                                    a,
+                                    b,
+                                    carry: Some(carry),
+                                    carry_out: comb.map(|comb| body.inst_results(comb)[0]),
+                                    carry_in_flags: false,
+                                    carry_out_in_flags: false,
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let InstData::Binary { op, args } = body.insts[*inst] else {
                     continue;
                 };
                 let ty = lower.value_type(args[0]);
@@ -1306,9 +1443,9 @@ impl<'a> Lower<'a> {
                             op: nanorust_ir::CastOp::Zext,
                             arg,
                             ..
-                        } = body.insts[prod.index()]
+                        } = body.insts[prod]
                     {
-                        lower.absorbed[prod.index()] = true;
+                        lower.absorbed.insert(prod);
                         Some(arg)
                     } else {
                         None
@@ -1318,9 +1455,9 @@ impl<'a> Lower<'a> {
                             op: nanorust_ir::CastOp::Zext,
                             arg,
                             ..
-                        } = body.insts[prod.index()]
+                        } = body.insts[prod]
                     {
-                        lower.absorbed[prod.index()] = true;
+                        lower.absorbed.insert(prod);
                         Some(arg)
                     } else {
                         None
@@ -1352,7 +1489,7 @@ impl<'a> Lower<'a> {
                         return None;
                     }
                     let prod = can_absorb(lower, val)?;
-                    let InstData::Binary { op: sop, args: sargs } = body.insts[prod.index()] else {
+                    let InstData::Binary { op: sop, args: sargs } = body.insts[prod] else {
                         return None;
                     };
                     let imm = lower.const_of(sargs[1])?;
@@ -1392,7 +1529,7 @@ impl<'a> Lower<'a> {
                                     op: cast_op @ (nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Sext),
                                     arg,
                                     ..
-                                } = body.insts[prod.index()]
+                                } = body.insts[prod]
                             {
                                 let src_ty = lower.value_type(arg);
                                 let extend = match (cast_op, src_ty) {
@@ -1427,7 +1564,7 @@ impl<'a> Lower<'a> {
                                         op: cast_op @ (nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Sext),
                                         arg,
                                         ..
-                                    } = body.insts[cast_prod.index()]
+                                    } = body.insts[cast_prod]
                                 {
                                     let src_ty = lower.value_type(arg);
                                     let extend = match (cast_op, src_ty) {
@@ -1469,11 +1606,11 @@ impl<'a> Lower<'a> {
                             }
                             if let Some(prod) = {
                                 let resolved = body.resolve(rhs);
-                                if lower.use_counts[resolved.index()] == 1
-                                    && let ValueDef::Result(prod, 0) = body.values[resolved.index()].def
-                                    && def_block[prod.index()] == bid
-                                    && !pinned[prod.index()]
-                                    && !lower.absorbed[prod.index()]
+                                if lower.use_counts[resolved] == 1
+                                    && let ValueDef::Result(prod, 0) = body.values[resolved].def
+                                    && def_block[prod] == bid
+                                    && !pinned.contains(prod)
+                                    && !lower.absorbed.contains(prod)
                                     && matches!(lower.fused_of(prod), None | Some(Fused::WideMulAdd { c: None, .. }))
                                 {
                                     Some(prod)
@@ -1483,7 +1620,7 @@ impl<'a> Lower<'a> {
                             } && let InstData::Binary {
                                 op: nanorust_ir::BinaryOp::Imul,
                                 args: margs,
-                            } = body.insts[prod.index()]
+                            } = body.insts[prod]
                             {
                                 if let Some(Fused::WideMulAdd {
                                     op: wop,
@@ -1558,9 +1695,9 @@ impl<'a> Lower<'a> {
                             }
                         }
                         if let Some((prod, extra, fused)) = matched {
-                            lower.absorbed[prod.index()] = true;
+                            lower.absorbed.insert(prod);
                             if let Some(extra) = extra {
-                                lower.absorbed[extra.index()] = true;
+                                lower.absorbed.insert(extra);
                             }
                             lower.set_fused(inst, fused);
                         }
@@ -1568,25 +1705,25 @@ impl<'a> Lower<'a> {
                     nanorust_ir::BinaryOp::Imul if ty == Type::I64 => {
                         let cast_i32 = |val: Value| -> Option<(nanorust_ir::CastOp, Value, Option<IrInst>)> {
                             let resolved = body.resolve(val);
-                            let ValueDef::Result(prod, 0) = body.values[resolved.index()].def else {
+                            let ValueDef::Result(prod, 0) = body.values[resolved].def else {
                                 return None;
                             };
                             let InstData::Cast {
                                 op: cast_op @ (nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Sext),
                                 arg,
                                 ..
-                            } = body.insts[prod.index()]
+                            } = body.insts[prod]
                             else {
                                 return None;
                             };
                             if lower.value_type(arg) != Type::I32 {
                                 return None;
                             }
-                            let absorb = if def_block[prod.index()] == bid
-                                && !pinned[prod.index()]
-                                && !lower.absorbed[prod.index()]
-                                && !lower.has_fused[prod.index()]
-                                && lower.use_counts[resolved.index()] == 1
+                            let absorb = if def_block[prod] == bid
+                                && !pinned.contains(prod)
+                                && !lower.absorbed.contains(prod)
+                                && !lower.has_fused.contains(prod)
+                                && lower.use_counts[resolved] == 1
                             {
                                 Some(prod)
                             } else {
@@ -1599,21 +1736,21 @@ impl<'a> Lower<'a> {
                         {
                             if body.resolve(args[0]) == body.resolve(args[1]) {
                                 let resolved = body.resolve(args[0]);
-                                if let ValueDef::Result(prod, 0) = body.values[resolved.index()].def
-                                    && def_block[prod.index()] == bid
-                                    && !pinned[prod.index()]
-                                    && !lower.absorbed[prod.index()]
-                                    && !lower.has_fused[prod.index()]
-                                    && lower.use_counts[resolved.index()] == 2
+                                if let ValueDef::Result(prod, 0) = body.values[resolved].def
+                                    && def_block[prod] == bid
+                                    && !pinned.contains(prod)
+                                    && !lower.absorbed.contains(prod)
+                                    && !lower.has_fused.contains(prod)
+                                    && lower.use_counts[resolved] == 2
                                 {
-                                    lower.absorbed[prod.index()] = true;
+                                    lower.absorbed.insert(prod);
                                 }
                             } else {
                                 if let Some(p) = abs0 {
-                                    lower.absorbed[p.index()] = true;
+                                    lower.absorbed.insert(p);
                                 }
                                 if let Some(p) = abs1 {
-                                    lower.absorbed[p.index()] = true;
+                                    lower.absorbed.insert(p);
                                 }
                             }
                             let wop = if op0 == nanorust_ir::CastOp::Sext {
@@ -1644,7 +1781,7 @@ impl<'a> Lower<'a> {
                             let InstData::Binary {
                                 op: nanorust_ir::BinaryOp::Band,
                                 args: [a, b],
-                            } = body.insts[prod.index()]
+                            } = body.insts[prod]
                             else {
                                 return None;
                             };
@@ -1664,11 +1801,11 @@ impl<'a> Lower<'a> {
                                     && let InstData::Binary {
                                         op: nanorust_ir::BinaryOp::Ushr,
                                         args: [src, sh],
-                                    } = body.insts[prod.index()]
+                                    } = body.insts[prod]
                                     && let Some(lsb) = const_shift(sh)
                                 {
                                     let w = width.min(bits - lsb);
-                                    lower.absorbed[prod.index()] = true;
+                                    lower.absorbed.insert(prod);
                                     lower.set_fused(
                                         inst,
                                         Fused::Bitfield {
@@ -1714,7 +1851,7 @@ impl<'a> Lower<'a> {
                                 if lsb > 0 {
                                     let immr = bits - lsb;
                                     let imms = width - 1;
-                                    match body.insts[rhs_prod.index()] {
+                                    match body.insts[rhs_prod] {
                                         InstData::Binary {
                                             op: nanorust_ir::BinaryOp::Ishl,
                                             args: [inner, sh],
@@ -1739,7 +1876,7 @@ impl<'a> Lower<'a> {
                                                 && let InstData::Binary {
                                                     op: nanorust_ir::BinaryOp::Ishl,
                                                     args: [src, sh],
-                                                } = body.insts[sh_inst.index()]
+                                                } = body.insts[sh_inst]
                                                 && const_shift(sh) == Some(lsb)
                                             {
                                                 insert_match = Some((src, immr, imms, Some(sh_inst)));
@@ -1755,7 +1892,7 @@ impl<'a> Lower<'a> {
                                         && let InstData::Binary {
                                             op: nanorust_ir::BinaryOp::Ushr,
                                             args: [src, sh],
-                                        } = body.insts[sh_inst.index()]
+                                        } = body.insts[sh_inst]
                                         && let Some(src_lsb) = const_shift(sh)
                                         && src_lsb + width <= bits
                                     {
@@ -1766,17 +1903,17 @@ impl<'a> Lower<'a> {
                                 } else if let InstData::Binary {
                                     op: nanorust_ir::BinaryOp::Ushr,
                                     args: [src, sh],
-                                } = body.insts[rhs_prod.index()]
+                                } = body.insts[rhs_prod]
                                     && let Some(src_lsb) = const_shift(sh)
                                     && src_lsb + width == bits
                                 {
                                     insert_match = Some((src, src_lsb, bits - 1, None));
                                 }
                                 if let Some((src, immr, imms, extra)) = insert_match {
-                                    lower.absorbed[dst_and.index()] = true;
-                                    lower.absorbed[rhs_prod.index()] = true;
+                                    lower.absorbed.insert(dst_and);
+                                    lower.absorbed.insert(rhs_prod);
                                     if let Some(extra) = extra {
-                                        lower.absorbed[extra.index()] = true;
+                                        lower.absorbed.insert(extra);
                                     }
                                     lower.set_fused(
                                         inst,
@@ -1805,7 +1942,7 @@ impl<'a> Lower<'a> {
                                     && let InstData::Unary {
                                         op: nanorust_ir::UnaryOp::Bnot,
                                         arg,
-                                    } = body.insts[prod.index()]
+                                    } = body.insts[prod]
                                 {
                                     matched = Some((
                                         prod,
@@ -1834,7 +1971,7 @@ impl<'a> Lower<'a> {
                                 }
                             }
                             if let Some((prod, fused)) = matched {
-                                lower.absorbed[prod.index()] = true;
+                                lower.absorbed.insert(prod);
                                 lower.set_fused(inst, fused);
                             }
                         }
@@ -1850,7 +1987,7 @@ impl<'a> Lower<'a> {
                         if let Some(right) = const_shift(args[1])
                             && let Some(prod) = can_absorb(&lower, args[0])
                         {
-                            match body.insts[prod.index()] {
+                            match body.insts[prod] {
                                 InstData::Binary {
                                     op: nanorust_ir::BinaryOp::Ishl,
                                     args: [src, left_val],
@@ -1861,7 +1998,7 @@ impl<'a> Lower<'a> {
                                     } else {
                                         BitfieldOp::Ubfm
                                     };
-                                    lower.absorbed[prod.index()] = true;
+                                    lower.absorbed.insert(prod);
                                     lower.set_fused(
                                         inst,
                                         Fused::Bitfield {
@@ -1886,7 +2023,7 @@ impl<'a> Lower<'a> {
                                         if shifted != 0 && (shifted & (shifted + 1)) == 0 {
                                             let width = shifted.trailing_ones() as u8;
                                             if width >= 1 && right + width <= bits {
-                                                lower.absorbed[prod.index()] = true;
+                                                lower.absorbed.insert(prod);
                                                 lower.set_fused(
                                                     inst,
                                                     Fused::Bitfield {
@@ -1915,7 +2052,7 @@ impl<'a> Lower<'a> {
                                 && let InstData::Binary {
                                     op: nanorust_ir::BinaryOp::Band,
                                     args: [a, b],
-                                } = body.insts[prod.index()]
+                                } = body.insts[prod]
                             {
                                 let pair = if let Some(m) = lower.const_of(b) {
                                     Some((a, m & mask_all))
@@ -1929,7 +2066,7 @@ impl<'a> Lower<'a> {
                                     let width = m.trailing_ones() as u8;
                                     if width >= 1 && width < bits {
                                         let w = width.min(bits - shift);
-                                        lower.absorbed[prod.index()] = true;
+                                        lower.absorbed.insert(prod);
                                         lower.set_fused(
                                             inst,
                                             Fused::Bitfield {
@@ -1949,39 +2086,39 @@ impl<'a> Lower<'a> {
             }
         }
         for block in &body.layout {
-            if !lower.reachable[block.index()] {
+            if !lower.reachable.contains(*block) {
                 continue;
             }
             let bid = block.index() as u32;
-            let insts = &body.blocks[block.index()].insts;
+            let insts = &body.blocks[*block].insts;
             for (pos, inst) in insts.iter().enumerate() {
-                if lower.absorbed[inst.index()] || lower.has_fused[inst.index()] {
+                if lower.absorbed.contains(*inst) || lower.has_fused.contains(*inst) {
                     continue;
                 }
-                let InstData::Splat { lanes, arg } = body.insts[inst.index()] else {
+                let InstData::Splat { lanes, arg } = body.insts[*inst] else {
                     continue;
                 };
                 let resolved = if has_aliases { body.resolve(arg) } else { arg };
-                let ValueDef::Result(def_inst, 0) = body.values[resolved.index()].def else {
+                let ValueDef::Result(def_inst, 0) = body.values[resolved].def else {
                     continue;
                 };
-                if !lower.absorbed[def_inst.index()]
-                    && !lower.has_fused[def_inst.index()]
+                if !lower.absorbed.contains(def_inst)
+                    && !lower.has_fused.contains(def_inst)
                     && let InstData::ExtractLane {
                         lanes: elanes,
                         lane: index,
                         arg: src,
-                    } = body.insts[def_inst.index()]
+                    } = body.insts[def_inst]
                     && elanes == lanes
                     && !lower.is_absorbed_value(src)
                 {
-                    lower.use_counts[resolved.index()] = lower.use_counts[resolved.index()].saturating_sub(1);
-                    if lower.use_counts[resolved.index()] == 0 && !pinned[def_inst.index()] {
-                        lower.absorbed[def_inst.index()] = true;
+                    lower.use_counts[resolved] = lower.use_counts[resolved].saturating_sub(1);
+                    if lower.use_counts[resolved] == 0 && !pinned.contains(def_inst) {
+                        lower.absorbed.insert(def_inst);
                     }
                     let rsrc = if has_aliases { body.resolve(src) } else { src };
-                    if let ValueDef::Result(vdef, _) = body.values[rsrc.index()].def {
-                        pinned[vdef.index()] = true;
+                    if let ValueDef::Result(vdef, _) = body.values[rsrc].def {
+                        pinned.insert(vdef);
                     }
                     lower.set_fused(
                         inst,
@@ -1994,14 +2131,14 @@ impl<'a> Lower<'a> {
                     lower.vector = true;
                     continue;
                 }
-                if lower.use_counts[resolved.index()] != 1 {
+                if lower.use_counts[resolved] != 1 {
                     continue;
                 }
                 let load_inst = def_inst;
-                if def_block[load_inst.index()] != bid
-                    || pinned[load_inst.index()]
-                    || lower.absorbed[load_inst.index()]
-                    || lower.has_fused[load_inst.index()]
+                if def_block[load_inst] != bid
+                    || pinned.contains(load_inst)
+                    || lower.absorbed.contains(load_inst)
+                    || lower.has_fused.contains(load_inst)
                 {
                     continue;
                 }
@@ -2010,7 +2147,7 @@ impl<'a> Lower<'a> {
                     offset: 0,
                     addr,
                     flags,
-                } = body.insts[load_inst.index()]
+                } = body.insts[load_inst]
                 else {
                     continue;
                 };
@@ -2030,7 +2167,7 @@ impl<'a> Lower<'a> {
                 };
                 let safe_to_sink = insts[load_pos + 1..pos].iter().all(|&mid| {
                     matches!(
-                        body.insts[mid.index()],
+                        body.insts[mid],
                         InstData::Iconst { .. }
                             | InstData::Fconst { .. }
                             | InstData::Unary { .. }
@@ -2070,7 +2207,7 @@ impl<'a> Lower<'a> {
                 if !safe_to_sink {
                     continue;
                 }
-                lower.absorbed[load_inst.index()] = true;
+                lower.absorbed.insert(load_inst);
                 lower.set_fused(
                     inst,
                     Fused::Ld1r {
@@ -2079,6 +2216,63 @@ impl<'a> Lower<'a> {
                     },
                 );
                 lower.vector = true;
+            }
+        }
+        for block in &body.layout {
+            if !lower.reachable.contains(*block) {
+                continue;
+            }
+            let mut live: Option<(IrInst, Value, AddOp)> = None;
+            for &inst in &body.blocks[*block].insts {
+                if lower.absorbed.contains(inst)
+                    || matches!(
+                        body.insts[inst],
+                        InstData::Iconst { .. }
+                            | InstData::Fconst { .. }
+                            | InstData::StackAddr { .. }
+                            | InstData::FuncAddr { .. }
+                            | InstData::DataAddr { .. }
+                    )
+                {
+                    continue;
+                }
+                if let Some(Fused::AddCarry {
+                    op, carry: Some(carry), ..
+                }) = lower.fused_of(inst)
+                    && let Some((from, held, held_op)) = live
+                    && held == lower.resolve(carry)
+                    && held_op == op
+                    && lower.use_count(carry) == 1
+                {
+                    lower.chain_carry(from, inst);
+                }
+                live = match (lower.fused_of(inst), body.insts[inst]) {
+                    (
+                        Some(Fused::AddCarry {
+                            op, carry_out: Some(out), ..
+                        }),
+                        _,
+                    ) => Some((inst, lower.resolve(out), op)),
+                    (
+                        None,
+                        InstData::Overflow {
+                            op: op @ (nanorust_ir::OverflowOp::Uadd | nanorust_ir::OverflowOp::Usub),
+                            args,
+                        },
+                    ) if lower.value_type(args[0]) == Type::I64
+                        && !lower.is_absorbed_value(args[0])
+                        && !lower.is_absorbed_value(args[1]) =>
+                    {
+                        let op = if op == nanorust_ir::OverflowOp::Uadd {
+                            AddOp::Add
+                        } else {
+                            AddOp::Sub
+                        };
+                        Some((inst, lower.resolve(body.inst_results(inst)[1]), op))
+                    }
+                    _ if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CarryKeptAcrossClobber) => live,
+                    _ => None,
+                };
             }
         }
         lower.pinned = pinned;
@@ -2124,26 +2318,24 @@ impl<'a> Lower<'a> {
 
     pub fn symbol(&mut self, target: RelocTarget) -> Sym {
         if self.symbol_ids.is_empty() {
-            if let Some(index) = self.symbols.iter().position(|existing| *existing == target) {
-                return Sym(index as u32);
+            if let Some((sym, _)) = self.symbols.iter_enumerated().find(|(_, existing)| **existing == target) {
+                return sym;
             }
-            let id = self.symbols.len() as u32;
-            self.symbols.push(target);
+            let id = self.symbols.push(target);
             if self.symbols.len() > 8 {
                 self.symbol_ids.reserve(self.symbols.len() * 2);
-                for (index, &existing) in self.symbols.iter().enumerate() {
-                    self.symbol_ids.insert(existing, index as u32);
+                for (sym, &existing) in self.symbols.iter_enumerated() {
+                    self.symbol_ids.insert(existing, sym);
                 }
             }
-            return Sym(id);
+            return id;
         }
-        if let Some(id) = self.symbol_ids.get(&target) {
-            return Sym(*id);
+        if let Some(&id) = self.symbol_ids.get(&target) {
+            return id;
         }
-        let id = self.symbols.len() as u32;
-        self.symbols.push(target);
+        let id = self.symbols.push(target);
         self.symbol_ids.insert(target, id);
-        Sym(id)
+        id
     }
 
     pub fn value_type(&self, value: Value) -> Type {
@@ -2164,11 +2356,11 @@ impl<'a> Lower<'a> {
 
     pub fn result_vals(&mut self, value: Value) -> Vals {
         let value = self.resolve(value);
-        if let Some(vals) = self.vals[value.index()] {
+        if let Some(vals) = self.vals[value] {
             return vals;
         }
         let vals = self.fresh_vals(self.body.value_type(value));
-        self.vals[value.index()] = Some(vals);
+        self.vals[value] = Some(vals);
         vals
     }
 
@@ -2179,8 +2371,8 @@ impl<'a> Lower<'a> {
 
     pub fn defining(&self, value: Value) -> Option<&'a InstData> {
         let value = self.resolve(value);
-        match self.body.values[value.index()].def {
-            ValueDef::Result(inst, _) => Some(&self.body.insts[inst.index()]),
+        match self.body.values[value].def {
+            ValueDef::Result(inst, _) => Some(&self.body.insts[inst]),
             _ => None,
         }
     }
@@ -2194,12 +2386,12 @@ impl<'a> Lower<'a> {
 
     pub fn existing_val(&self, value: Value) -> Option<Vals> {
         let resolved = self.resolve(value);
-        self.vals[resolved.index()]
+        self.vals[resolved]
     }
 
     pub fn set_val(&mut self, value: Value, vals: Vals) {
         let resolved = self.resolve(value);
-        self.vals[resolved.index()] = Some(vals);
+        self.vals[resolved] = Some(vals);
     }
 
     pub fn wide_high_is_zero(&self, value: Value, depth: u8) -> bool {
@@ -2260,7 +2452,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn use_count(&self, value: Value) -> u32 {
-        self.use_counts[self.resolve(value).index()]
+        self.use_counts[self.resolve(value)]
     }
 
     pub fn next_inst(&self) -> Option<IrInst> {
@@ -2551,7 +2743,7 @@ impl<'a> Lower<'a> {
     pub fn lower_function(mut self) -> Lowered<LoweredFunction> {
         let body = self.body;
         for (index, block) in body.layout.iter().enumerate() {
-            if !self.reachable[block.index()] {
+            if !self.reachable.contains(*block) {
                 continue;
             }
             self.current_layout_index = index as u32;
@@ -2585,7 +2777,7 @@ impl<'a> Lower<'a> {
             has_landing_pads: self.has_landing_pads,
             has_calls,
             vector: self.vector,
-            preserve_none: self.sig.call_conv == CallConv::PreserveNone,
+            call_conv: self.sig.call_conv,
             scratch: Scratch {
                 func: self.func,
                 symbols: self.symbols,
@@ -2650,7 +2842,7 @@ impl<'a> Lower<'a> {
     }
 
     fn uses_machine_params(&self, block: Block) -> bool {
-        self.incoming[block.index()] > 1 && !self.body.block_params(block).is_empty()
+        self.incoming[block] > 1 && !self.body.block_params(block).is_empty()
     }
 
     fn lower_block(&mut self, id: u32, block: Block) -> Lowered<()> {
@@ -2666,18 +2858,18 @@ impl<'a> Lower<'a> {
         }
         self.begin(id, &params);
         if !is_entry && self.block_is_cold(block) {
-            *self.func.cold.last_mut().expect("started block") = true;
+            self.func.cold.insert(self.func.block_count() - 1);
         }
         self.regs = params;
         if is_entry {
             self.lower_entry_params(block)?;
         } else if !self.uses_machine_params(block)
-            && !self.cleanup_targets[block.index()]
-            && let Some(call) = self.incoming_call[block.index()]
+            && !self.cleanup_targets.contains(block)
+            && let Some(call) = self.incoming_call[block]
         {
             self.copy_params_in(call)?;
         }
-        let insts: &[IrInst] = &body.blocks[block.index()].insts;
+        let insts: &[IrInst] = &body.blocks[block].insts;
         self.block_insts = insts;
         self.recent_compare = None;
         for (index, inst) in insts.iter().enumerate() {
@@ -2781,8 +2973,8 @@ impl<'a> Lower<'a> {
 
     pub fn block_target(&mut self, call: nanorust_ir::BlockCall, single_successor: bool) -> Lowered<u32> {
         let data = self.body.block_call(call);
-        let target_block = self.forward[data.block.index()];
-        let target_id = self.block_ids[target_block.index()];
+        let target_block = self.forward[data.block];
+        let target_id = self.block_ids[target_block];
         let body = self.body;
         let args = body.list(data.args);
         if !self.uses_machine_params(target_block) {
@@ -2841,17 +3033,17 @@ impl<'a> Lower<'a> {
     }
 
     fn block_is_cold(&self, block: Block) -> bool {
-        let data = &self.body.blocks[block.index()];
+        let data = &self.body.blocks[block];
         if data.cold || data.catch {
             return true;
         }
         if matches!(
-            self.body.terminator(block).map(|inst| self.body.insts[inst.index()]),
+            self.body.terminator(block).map(|inst| self.body.insts[inst]),
             Some(InstData::Trap | InstData::Unreachable)
         ) {
             return true;
         }
-        data.insts.iter().any(|&inst| match self.body.insts[inst.index()] {
+        data.insts.iter().any(|&inst| match self.body.insts[inst] {
             InstData::Call {
                 callee: nanorust_ir::Callee::Direct(func),
                 ..
@@ -2870,8 +3062,8 @@ impl<'a> Lower<'a> {
 
     fn lower_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) -> Lowered<()> {
         self.begin(pad, &[]);
-        *self.func.cold.last_mut().expect("started block") = true;
-        if self.body.blocks[self.body.block_call(cleanup).block.index()].catch {
+        self.func.cold.insert(self.func.block_count() - 1);
+        if self.body.blocks[self.body.block_call(cleanup).block].catch {
             self.catch_pads.push(pad);
         }
         let exception = self.int();
@@ -2881,7 +3073,7 @@ impl<'a> Lower<'a> {
             src: int_reg(0),
         });
         let data = self.body.block_call(cleanup);
-        let target = self.block_ids[data.block.index()];
+        let target = self.block_ids[data.block];
         let body = self.body;
         let params = body.block_params(data.block);
         let args = body.list(data.args);
@@ -2940,7 +3132,11 @@ impl<'a> Lower<'a> {
     }
 
     pub fn call_clobbers_for(&self, call_conv: CallConv) -> PRegSet {
-        let mut set = caller_saved();
+        let mut set = if call_conv == CallConv::PreserveMost {
+            caller_saved_keeping(&PRESERVE_MOST_SAVED_INTS)
+        } else {
+            caller_saved()
+        };
         if call_conv == CallConv::PreserveNone {
             for number in 19u8..=28 {
                 set.insert(int_preg(number));
@@ -3201,7 +3397,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn try_lower_tail_call(&mut self, inst: IrInst, callee: nanorust_ir::Callee, sig: &Signature, args: &[Value]) -> Lowered<bool> {
-        if self.stack_addr_escapes || self.has_landing_pads || self.cleanup_targets.iter().any(|&c| c) {
+        if self.stack_addr_escapes || self.has_landing_pads || !self.cleanup_targets.is_empty() {
             return Ok(false);
         }
         if sig.call_conv != self.sig.call_conv {
@@ -3237,7 +3433,7 @@ impl<'a> Lower<'a> {
         let mut dead_return_block: Option<Block> = None;
         let mut resolved_ret = [Value(0); 8];
         let ret_len;
-        match self.body.insts[next.index()] {
+        match self.body.insts[next] {
             InstData::Return { args: ret_values } => {
                 let raw_ret = self.body.list(ret_values);
                 if raw_ret.len() > resolved_ret.len() {
@@ -3248,12 +3444,12 @@ impl<'a> Lower<'a> {
             }
             InstData::Jump { dest } => {
                 let target_call = self.body.block_call(dest);
-                let target = self.forward[target_call.block.index()];
-                let target_block = &self.body.blocks[target.index()];
+                let target = self.forward[target_call.block];
+                let target_block = &self.body.blocks[target];
                 if target_block.insts.len() != 1 {
                     return Ok(false);
                 }
-                let InstData::Return { args: ret_values } = self.body.insts[target_block.insts[0].index()] else {
+                let InstData::Return { args: ret_values } = self.body.insts[target_block.insts[0]] else {
                     return Ok(false);
                 };
                 let raw_ret = self.body.list(ret_values);
@@ -3276,7 +3472,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 if uses_non_param {
-                    if self.incoming[target.index()] != 1 || self.block_ids[target.index()] <= self.current_layout_index {
+                    if self.incoming[target] != 1 || self.block_ids[target] <= self.current_layout_index {
                         return Ok(false);
                     }
                     dead_return_block = Some(target);
@@ -3330,7 +3526,7 @@ impl<'a> Lower<'a> {
             return Ok(false);
         }
         if let Some(target) = dead_return_block {
-            self.reachable[target.index()] = false;
+            self.reachable.remove(target);
         }
         let (target, skip) = self.call_target(callee, args)?;
         let uses = self.call_args_for_inner(sig.call_conv, &sig.params, None, &args[skip..], true)?;
@@ -3544,28 +3740,73 @@ impl<'a> Lower<'a> {
         );
     }
 
+    fn is_carry_bit(&self, value: Value, depth: u32) -> bool {
+        match self.body.values[self.resolve(value)].def {
+            ValueDef::Result(inst, 1) => matches!(self.body.insts[inst], InstData::Overflow { .. }),
+            ValueDef::Result(inst, 0) => match self.body.insts[inst] {
+                InstData::Icmp { .. } => true,
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Band | nanorust_ir::BinaryOp::Bxor,
+                    args,
+                } => depth > 0 && self.is_carry_bit(args[0], depth - 1) && self.is_carry_bit(args[1], depth - 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn chain_carry(&mut self, from: IrInst, to: IrInst) {
+        if self.has_fused.contains(from) {
+            if let Fused::AddCarry { carry_out_in_flags, .. } = &mut self.fused_pool[self.fused_slot[from] as usize] {
+                *carry_out_in_flags = true;
+            }
+        } else if let InstData::Overflow { op, args } = self.body.insts[from] {
+            let op = if op == nanorust_ir::OverflowOp::Uadd {
+                AddOp::Add
+            } else {
+                AddOp::Sub
+            };
+            let carry_out = self.body.inst_results(from)[1];
+            self.set_fused(
+                &from,
+                Fused::AddCarry {
+                    op,
+                    a: args[0],
+                    b: args[1],
+                    carry: None,
+                    carry_out: Some(carry_out),
+                    carry_in_flags: false,
+                    carry_out_in_flags: true,
+                },
+            );
+        }
+        if let Fused::AddCarry { carry_in_flags, .. } = &mut self.fused_pool[self.fused_slot[to] as usize] {
+            *carry_in_flags = true;
+        }
+    }
+
     pub fn is_absorbed_value(&self, value: Value) -> bool {
         let resolved = self.resolve(value);
-        match self.body.values[resolved.index()].def {
-            ValueDef::Result(inst, 0) => self.absorbed[inst.index()],
+        match self.body.values[resolved].def {
+            ValueDef::Result(inst, 0) => self.absorbed.contains(inst),
             _ => false,
         }
     }
 
     pub fn has_fused_value(&self, value: Value) -> bool {
         let resolved = self.resolve(value);
-        match self.body.values[resolved.index()].def {
-            ValueDef::Result(inst, 0) => self.has_fused[inst.index()],
+        match self.body.values[resolved].def {
+            ValueDef::Result(inst, 0) => self.has_fused.contains(inst),
             _ => false,
         }
     }
 
     fn extend_index_i32(&self, val: Value) -> Option<(Value, IndexExtend, IrInst)> {
         let resolved = self.resolve(val);
-        let ValueDef::Result(prod, 0) = self.body.values[resolved.index()].def else {
+        let ValueDef::Result(prod, 0) = self.body.values[resolved].def else {
             return None;
         };
-        match self.body.insts[prod.index()] {
+        match self.body.insts[prod] {
             InstData::Cast { op, arg, .. } if self.value_type(arg) == Type::I32 => {
                 let extend = match op {
                     nanorust_ir::CastOp::Zext => IndexExtend::Uxtw,
@@ -3595,27 +3836,27 @@ impl<'a> Lower<'a> {
             return None;
         }
         let addr = self.resolve(addr);
-        let ValueDef::Result(add, 0) = self.body.values[addr.index()].def else {
+        let ValueDef::Result(add, 0) = self.body.values[addr].def else {
             return None;
         };
         let InstData::Binary {
             op: nanorust_ir::BinaryOp::Iadd,
             args,
-        } = self.body.insts[add.index()]
+        } = self.body.insts[add]
         else {
             return None;
         };
         if self.const_of(args[0]).is_some() || self.const_of(args[1]).is_some() {
             return None;
         }
-        let single = self.use_counts[addr.index()] == 1;
+        let single = self.use_counts[addr] == 1;
         let bytes = u128::from(ty.bytes());
         for (base, index) in [(args[0], args[1]), (args[1], args[0])] {
             let index = self.resolve(index);
-            if let ValueDef::Result(scale_inst, 0) = self.body.values[index.index()].def
+            if let ValueDef::Result(scale_inst, 0) = self.body.values[index].def
                 && bytes > 1
             {
-                let scaled_inner = match self.body.insts[scale_inst.index()] {
+                let scaled_inner = match self.body.insts[scale_inst] {
                     InstData::Binary {
                         op: nanorust_ir::BinaryOp::Ishl,
                         args: shifted,
@@ -3637,10 +3878,10 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 if let Some(inner) = scaled_inner {
-                    let scale_single = single && self.use_counts[index.index()] == 1;
+                    let scale_single = single && self.use_counts[index] == 1;
                     let mut absorbed = [single.then_some(add), scale_single.then_some(scale_inst), None];
                     if let Some((w, extend, cast_inst)) = self.extend_index_i32(inner) {
-                        if scale_single && self.use_counts[self.resolve(inner).index()] == 1 {
+                        if scale_single && self.use_counts[self.resolve(inner)] == 1 {
                             absorbed[2] = Some(cast_inst);
                         }
                         return Some(IndexPlan {
@@ -3661,7 +3902,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if let Some((w, extend, cast_inst)) = self.extend_index_i32(index) {
-                let cast_single = single && self.use_counts[index.index()] == 1;
+                let cast_single = single && self.use_counts[index] == 1;
                 return Some(IndexPlan {
                     base,
                     index: w,
@@ -3688,7 +3929,7 @@ impl<'a> Lower<'a> {
             InstData::DataAddr { data, offset: data_off } => (data, i64::from(data_off)),
             _ => return None,
         };
-        let data_obj = &self.module.datas[data.index()];
+        let data_obj = &self.module.datas[data];
         if data_obj.tls || !self.symbol_is_local(SymbolRef::Data(data)) {
             return None;
         }
@@ -4006,6 +4247,6 @@ pub struct LoweredFunction {
     pub has_landing_pads: bool,
     pub has_calls: bool,
     pub vector: bool,
-    pub preserve_none: bool,
+    pub call_conv: CallConv,
     pub scratch: Scratch,
 }

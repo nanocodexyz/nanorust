@@ -1,6 +1,7 @@
-use crate::util::{Repl, def_data, iconst, iconst_of};
+use crate::util::{Repl, def_data, iconst, iconst_of, invert_cc};
 use nanorust_ir::{
-    BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value, VectorOp,
+    BinaryOp, BlockCall, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value,
+    VectorOp,
 };
 use nanorust_sim_core::{Canary, armed};
 
@@ -646,7 +647,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
         let (scratch, rpo) = &mut *guard;
         if body.layout.len() == 1 {
             let block = body.layout[0];
-            let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+            let mut out = std::mem::take(&mut body.blocks[block].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
             out.clear();
@@ -657,7 +658,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
                     Action::Remove => folder.changed = true,
                 }
             }
-            body.blocks[block.index()].insts = out;
+            body.blocks[block].insts = out;
             return;
         }
         {
@@ -666,7 +667,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
             rpo.extend_from_slice(&cfg.rpo);
         }
         for &block in rpo.iter() {
-            let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+            let mut out = std::mem::take(&mut body.blocks[block].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
             out.clear();
@@ -677,7 +678,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
                     Action::Remove => folder.changed = true,
                 }
             }
-            body.blocks[block.index()].insts = out;
+            body.blocks[block].insts = out;
         }
         folder.repl.apply(body);
     });
@@ -777,7 +778,7 @@ impl Folder<'_> {
     }
 
     fn mutate(&mut self, body: &mut Body, inst: Inst, data: InstData) -> Action {
-        body.insts[inst.index()] = data;
+        body.insts[inst] = data;
         self.changed = true;
         Action::Keep
     }
@@ -788,7 +789,7 @@ impl Folder<'_> {
     }
 
     fn simplify(&mut self, body: &mut Body, inst: Inst, out: &mut Vec<Inst>) -> Action {
-        let data = body.insts[inst.index()];
+        let data = body.insts[inst];
         match data {
             InstData::Unary { op, arg } => self.unary(body, inst, out, op, arg),
             InstData::Binary { op, args } => self.binary(body, inst, out, op, args),
@@ -927,6 +928,26 @@ impl Folder<'_> {
                         );
                     }
                 }
+                if matches!(
+                    def_data(body, args[0]),
+                    Some(InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. })
+                ) && !armed(Canary::FoldSelectKeepsAddressCondition)
+                {
+                    return self.replace(body, inst, args[1]);
+                }
+                if !armed(Canary::FoldKeepsEdgeDecidedSelect) {
+                    let mut picked = args;
+                    for (index, taken) in [(1, true), (2, false)] {
+                        if let Some(InstData::Select { args: [pick, yes, no] }) = def_data(body, args[index])
+                            && let Some(decided) = edge_decides(body, args[0], taken, pick)
+                        {
+                            picked[index] = if decided { yes } else { no };
+                        }
+                    }
+                    if picked != args {
+                        return self.mutate(body, inst, InstData::Select { args: picked });
+                    }
+                }
                 match iconst_of(body, args[0]) {
                     Some(imm) => {
                         let picked = if imm != 0 { args[1] } else { args[2] };
@@ -1010,20 +1031,20 @@ impl Folder<'_> {
                     lanes: Lanes::I64x2,
                     arg: lo,
                 }) = def_data(body, args[0])
-                    && let nanorust_ir::ValueDef::Result(lo_inst, 0) = body.values[lo.index()].def
-                    && let nanorust_ir::ValueDef::Result(hi_inst, 0) = body.values[args[1].index()].def
+                    && let nanorust_ir::ValueDef::Result(lo_inst, 0) = body.values[lo].def
+                    && let nanorust_ir::ValueDef::Result(hi_inst, 0) = body.values[args[1]].def
                     && let InstData::Load {
                         ty: Type::I64,
                         flags: f1,
                         offset: off1,
                         addr: addr1,
-                    } = body.insts[lo_inst.index()]
+                    } = body.insts[lo_inst]
                     && let InstData::Load {
                         ty: Type::I64,
                         flags: f2,
                         offset: off2,
                         addr: addr2,
-                    } = body.insts[hi_inst.index()]
+                    } = body.insts[hi_inst]
                     && !f1.volatile
                     && !f2.volatile
                 {
@@ -1043,7 +1064,7 @@ impl Folder<'_> {
                             if seen_lo && seen_hi {
                                 break;
                             }
-                            if !is_no_mem_write(&body.insts[prev.index()]) {
+                            if !is_no_mem_write(&body.insts[prev]) {
                                 safe = false;
                                 break;
                             }
@@ -1076,7 +1097,7 @@ impl Folder<'_> {
                     let (b2, o2) = address_base(body, args[1], i64::from(offset));
                     for idx in (0..out.len()).rev() {
                         let prev = out[idx];
-                        let pdata = body.insts[prev.index()];
+                        let pdata = body.insts[prev];
                         if is_pure_no_mem(&pdata) {
                             continue;
                         }
@@ -1181,7 +1202,7 @@ impl Folder<'_> {
                 if let Some(InstData::Select { args: picks }) = def_data(body, arg)
                     && let (Some(a), Some(b)) = (iconst_of(body, picks[1]), iconst_of(body, picks[2]))
                 {
-                    let data = &body.jump_tables[table.index()];
+                    let data = &body.jump_tables[table];
                     let target = |key: u128| match data.cases.binary_search_by_key(&key, |case| case.0) {
                         Ok(index) => data.cases[index].1,
                         Err(_) => data.default,
@@ -1200,13 +1221,13 @@ impl Folder<'_> {
                         },
                     );
                 }
-                let default_block = body.block_call(body.jump_tables[table.index()].default).block;
+                let default_block = body.block_call(body.jump_tables[table].default).block;
                 let default_dead = {
-                    let insts = &body.blocks[default_block.index()].insts;
-                    insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Unreachable)
+                    let insts = &body.blocks[default_block].insts;
+                    insts.len() == 1 && matches!(body.insts[insts[0]], InstData::Unreachable)
                 };
-                if default_dead && !body.jump_tables[table.index()].cases.is_empty() {
-                    let data = &mut body.jump_tables[table.index()];
+                if default_dead && !body.jump_tables[table].cases.is_empty() {
+                    let data = &mut body.jump_tables[table];
                     let (last_key, last_call) = data.cases.pop().expect("non-empty");
                     data.default = last_call;
                     let _ = last_key;
@@ -1224,7 +1245,7 @@ impl Folder<'_> {
                         );
                     }
                 }
-                let data = &body.jump_tables[table.index()];
+                let data = &body.jump_tables[table];
                 let dest = match iconst_of(body, arg) {
                     Some(key) => match data.cases.binary_search_by_key(&key, |case| case.0) {
                         Ok(index) => Some(data.cases[index].1),
@@ -1394,7 +1415,7 @@ impl Folder<'_> {
         if is_commutative(op) && ca.is_some() {
             std::mem::swap(&mut a, &mut b);
             std::mem::swap(&mut ca, &mut cb);
-            body.insts[inst.index()] = InstData::Binary { op, args: [a, b] };
+            body.insts[inst] = InstData::Binary { op, args: [a, b] };
             self.changed = true;
         }
         let mask = ty.mask();
@@ -2092,7 +2113,7 @@ impl Folder<'_> {
                         if base != args[0]
                             && let Some(InstData::StackAddr { slot, offset: base_off }) = def_data(body, base)
                         {
-                            let sz = body.slots[slot.index()].size;
+                            let sz = body.slots[slot].size;
                             let total = off.wrapping_add(i64::from(base_off));
                             sz > 0 && total >= 0 && (total as u64) <= u64::from(sz)
                         } else {
@@ -2478,6 +2499,21 @@ impl Folder<'_> {
 
     fn cast(&mut self, body: &mut Body, inst: Inst, op: CastOp, to: Type, arg: Value) -> Action {
         let from = body.value_type(arg);
+        if op == CastOp::Bitcast
+            && to == Type::Ptr
+            && from.is_int()
+            && from.bytes() == Type::Ptr.bytes()
+            && let Some(InstData::Load { flags, offset, addr, .. }) = def_data(body, arg)
+            && !flags.volatile
+            && !armed(Canary::FoldPtrWordLoadKeepsIndirect)
+        {
+            let (base, total) = address_base(body, addr, i64::from(offset));
+            match self.const_load(body, Type::Ptr, flags, base, total) {
+                Some(ConstLoad::Func(func)) => return self.mutate(body, inst, InstData::FuncAddr { func }),
+                Some(ConstLoad::Data(data, offset)) => return self.mutate(body, inst, InstData::DataAddr { data, offset }),
+                _ => {}
+            }
+        }
         let constant = if from.is_float() {
             fconst_of(body, arg).map(u128::from)
         } else {
@@ -2750,6 +2786,29 @@ impl Folder<'_> {
                 },
             );
         }
+        if !armed(Canary::FoldKeepsEdgeDecidedSelect) {
+            let then_args = edge_decided_args(body, cond, true, then_dest);
+            let else_args = edge_decided_args(body, cond, false, else_dest);
+            if then_args.is_some() || else_args.is_some() {
+                let then_dest = match then_args {
+                    Some(args) => body.make_block_call(body.block_call(then_dest).block, &args),
+                    None => then_dest,
+                };
+                let else_dest = match else_args {
+                    Some(args) => body.make_block_call(body.block_call(else_dest).block, &args),
+                    None => else_dest,
+                };
+                return self.mutate(
+                    body,
+                    inst,
+                    InstData::Brif {
+                        cond,
+                        then_dest,
+                        else_dest,
+                    },
+                );
+            }
+        }
         let (then_data, else_data) = (body.block_call(then_dest), body.block_call(else_dest));
         if then_data.block == else_data.block && body.list(then_data.args) == body.list(else_data.args) {
             return self.mutate(body, inst, InstData::Jump { dest: then_dest });
@@ -2824,12 +2883,29 @@ fn eval_under_eq(body: &Body, value: Value, var: Value, var_const: u128, depth: 
 }
 
 fn add_parts(body: &Body, value: Value) -> (Value, u128) {
+    let value = through_ptr_casts(body, value);
     if let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = def_data(body, value)
         && let Some(k) = iconst_of(body, args[1])
     {
-        return (args[0], k);
+        return (through_ptr_casts(body, args[0]), k);
     }
     (value, 0)
+}
+
+fn through_ptr_casts(body: &Body, value: Value) -> Value {
+    if armed(Canary::FoldKeepsPtrDelta) {
+        return value;
+    }
+    let mut value = value;
+    while let Some(InstData::Cast {
+        op: CastOp::Bitcast, arg, ..
+    }) = def_data(body, value)
+        && (body.value_type(arg) == Type::Ptr) != (body.value_type(value) == Type::Ptr)
+        && body.value_type(arg).bits() == body.value_type(value).bits()
+    {
+        value = arg;
+    }
+    value
 }
 
 fn mask_covering(value: u128) -> u128 {
@@ -3146,5 +3222,58 @@ pub(crate) fn match_three_way_cmp(body: &Body, mut value: Value) -> Option<(Valu
         (IntCC::Ugt, IntCC::Ult) => Some((a1[0], a1[1], false, false)),
         (IntCC::Ult, IntCC::Ugt) => Some((a1[0], a1[1], false, true)),
         _ => None,
+    }
+}
+
+fn edge_decided_args(body: &Body, cond: Value, taken: bool, call: BlockCall) -> Option<Vec<Value>> {
+    let mut changed = false;
+    let args = body
+        .block_call_args(call)
+        .iter()
+        .map(|&arg| match def_data(body, arg) {
+            Some(InstData::Select { args: [pick, yes, no] }) => match edge_decides(body, cond, taken, pick) {
+                Some(true) => {
+                    changed = true;
+                    yes
+                }
+                Some(false) => {
+                    changed = true;
+                    no
+                }
+                None => arg,
+            },
+            _ => arg,
+        })
+        .collect();
+    changed.then_some(args)
+}
+
+fn edge_decides(body: &Body, cond: Value, taken: bool, pick: Value) -> Option<bool> {
+    if pick == cond {
+        return Some(taken);
+    }
+    let Some(InstData::Icmp {
+        cond: branch_cc,
+        args: branch_args,
+    }) = def_data(body, cond)
+    else {
+        return None;
+    };
+    let Some(InstData::Icmp {
+        cond: pick_cc,
+        args: pick_args,
+    }) = def_data(body, pick)
+    else {
+        return None;
+    };
+    if pick_args != branch_args {
+        return None;
+    }
+    if pick_cc == branch_cc {
+        Some(taken)
+    } else if pick_cc == invert_cc(branch_cc) {
+        Some(!taken)
+    } else {
+        None
     }
 }

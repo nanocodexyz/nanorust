@@ -2,6 +2,7 @@ use crate::inst::{
     AluOp, BitCountOp, BitImmOp, DoubleShiftOp, ExtendFrom, Inst, Label, LogicOp, Mem, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
+use nanorust_index::IndexVec;
 
 pub const LABEL_UNBOUND: u32 = u32::MAX;
 pub const CODE_BYTES_MAX: u32 = 1 << 30;
@@ -97,9 +98,9 @@ impl Branch {
 pub struct Encoder {
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
-    labels: Vec<u32>,
-    label_branch_idx: Vec<u32>,
-    label_align_idx: Vec<u32>,
+    labels: IndexVec<Label, u32>,
+    label_branch_idx: IndexVec<Label, u32>,
+    label_align_idx: IndexVec<Label, u32>,
     fixups: Vec<Fixup>,
     branches: Vec<Branch>,
     removed_before: Vec<u32>,
@@ -228,10 +229,10 @@ impl Encoder {
     }
 
     pub fn label(&mut self) -> Label {
-        self.labels.push(LABEL_UNBOUND);
+        let label = self.labels.push(LABEL_UNBOUND);
         self.label_branch_idx.push(0);
         self.label_align_idx.push(0);
-        Label(self.labels.len() as u32 - 1)
+        label
     }
 
     pub fn labels_reserve(&mut self, count: u32) {
@@ -303,16 +304,15 @@ impl Encoder {
 
     pub fn bind(&mut self, label: Label) {
         assert!(!self.finished);
-        let idx = label.0 as usize;
-        assert!(self.labels[idx] == LABEL_UNBOUND, "label bound twice");
-        self.labels[idx] = self.bytes.len() as u32;
-        self.label_branch_idx[idx] = self.branches.len() as u32;
-        self.label_align_idx[idx] = self.aligns.len() as u32;
+        assert!(self.labels[label] == LABEL_UNBOUND, "label bound twice");
+        self.labels[label] = self.bytes.len() as u32;
+        self.label_branch_idx[label] = self.branches.len() as u32;
+        self.label_align_idx[label] = self.aligns.len() as u32;
     }
 
     pub fn label_offset(&self, label: Label) -> u32 {
         assert!(self.finished);
-        let offset = self.labels[label.0 as usize];
+        let offset = self.labels[label];
         assert!(offset != LABEL_UNBOUND);
         offset
     }
@@ -1375,7 +1375,7 @@ impl Encoder {
     }
 
     fn target_offset(&self, label: Label) -> u32 {
-        let offset = self.labels[label.0 as usize];
+        let offset = self.labels[label];
         assert!(offset != LABEL_UNBOUND, "branch to an unbound label");
         offset
     }
@@ -1392,11 +1392,11 @@ impl Encoder {
             for index in 0..self.branches.len() {
                 let mut lbl = self.branches[index].label;
                 for _ in 0..8 {
-                    let raw = self.labels[lbl.0 as usize];
+                    let raw = self.labels[lbl];
                     if raw == LABEL_UNBOUND {
                         break;
                     }
-                    let bi = self.label_branch_idx[lbl.0 as usize] as usize;
+                    let bi = self.label_branch_idx[lbl] as usize;
                     if bi < self.branches.len()
                         && bi != index
                         && self.branches[bi].start == raw
@@ -1414,7 +1414,7 @@ impl Encoder {
         for index in 0..self.branches.len() {
             let branch = self.branches[index];
             if optimize_branches && branch.cond.is_none() {
-                let raw = self.labels[branch.label.0 as usize];
+                let raw = self.labels[branch.label];
                 if raw != LABEL_UNBOUND
                     && raw == branch.start + branch.long_bytes()
                     && !self.aligns.iter().any(|align| align.at == raw && align.fill != FILL_NOP)
@@ -1447,7 +1447,7 @@ impl Encoder {
                     align_cursor += 1;
                 }
                 let start = branch.start - self.removed_before[index] + self.added_through[align_cursor];
-                let lbl = branch.label.0 as usize;
+                let lbl = branch.label;
                 let raw_target = self.labels[lbl];
                 assert!(raw_target != LABEL_UNBOUND, "branch to an unbound label");
                 let b_idx = self.label_branch_idx[lbl] as usize;
@@ -1556,12 +1556,12 @@ impl Encoder {
             self.fixups[index].at = self.moved(fixup.at);
             self.fixups[index].end = self.moved(fixup.end);
         }
-        for index in 0..self.labels.len() {
-            let offset = self.labels[index];
+        for label in self.labels.indices() {
+            let offset = self.labels[label];
             if offset != LABEL_UNBOUND {
-                let b_idx = self.label_branch_idx[index] as usize;
+                let b_idx = self.label_branch_idx[label] as usize;
                 let added_at = if has_aligns {
-                    let mut a_idx = self.label_align_idx[index] as usize;
+                    let mut a_idx = self.label_align_idx[label] as usize;
                     while a_idx < a_len && self.aligns[a_idx].at <= offset {
                         a_idx += 1;
                     }
@@ -1569,7 +1569,7 @@ impl Encoder {
                 } else {
                     0
                 };
-                self.labels[index] = offset - self.removed_before[b_idx] + added_at;
+                self.labels[label] = offset - self.removed_before[b_idx] + added_at;
             }
         }
     }
