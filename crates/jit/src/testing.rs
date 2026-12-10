@@ -348,7 +348,7 @@ impl HashCache {
                 break;
             }
         }
-        if matched_inputs == stamps.len() && total_tests > 0 {
+        if matched_inputs == stamps.len() {
             Some((matching_tests, total_tests))
         } else {
             None
@@ -426,7 +426,7 @@ impl HashCache {
     }
 
     pub fn inputs_unchanged(&self, stamps: &BTreeMap<String, (u64, u64)>) -> bool {
-        !self.entries.is_empty() && !self.inputs.is_empty() && self.inputs == *stamps
+        !self.inputs.is_empty() && self.inputs == *stamps
     }
 
     pub fn record_reach(&mut self, name: &str, mut symbols: Vec<String>, mut inputs: Vec<String>) {
@@ -444,7 +444,7 @@ impl HashCache {
     }
 
     pub fn all_matching_passed(&self, filter: Option<&str>) -> Option<(usize, usize)> {
-        if self.entries.is_empty() {
+        if self.inputs.is_empty() && self.entries.is_empty() {
             return None;
         }
         let mut matching = 0usize;

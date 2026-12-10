@@ -480,10 +480,14 @@ impl<'l, 'a> Image<'l, 'a> {
             && !self.linker.options.strip_debug
             && self.linker.options.optimize == 0
             && self.linker.options.icf == crate::args::Icf::None;
-        let dedup_lsdas = !incremental && self.linker.options.gc_sections;
+        let (icf_mode, dedup_lsdas, skip_direct) = if incremental && self.linker.options.gc_sections && !self.linker.options.icf_explicit {
+            (crate::args::Icf::Safe, true, true)
+        } else {
+            (self.linker.options.icf, !incremental && self.linker.options.gc_sections, false)
+        };
         self.merge = MergeTable::build(self.linker);
         mark("merge");
-        self.icf = icf::fold(self.linker, self.frames, self.linker.options.icf, dedup_lsdas, &self.merge);
+        self.icf = icf::fold(self.linker, self.frames, icf_mode, dedup_lsdas, skip_direct, &self.merge);
         mark("icf");
         self.scan()?;
         mark("scan");
@@ -1595,6 +1599,19 @@ impl<'l, 'a> Image<'l, 'a> {
             return;
         }
         let linker = self.linker;
+        let mut fde_bytes = vec![0u64; linker.objects.len()];
+        for frame in self.frames.iter() {
+            let obj = frame.object as usize;
+            if self.command_line[obj] {
+                let bytes: u64 = frame
+                    .records
+                    .iter()
+                    .filter(|record| record.live)
+                    .map(|record| record.size as u64)
+                    .sum();
+                fde_bytes[obj] += bytes;
+            }
+        }
         let (mut text, mut rodata, mut data, mut fdes) = (0u64, 0u64, 0u64, 0u64);
         let mut totals = [0u64; 3];
         for (index, object) in linker.objects.iter().enumerate() {
@@ -1618,19 +1635,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     object_data += bytes;
                 }
             }
-            let object_fdes = self
-                .frames
-                .iter()
-                .filter(|frame| frame.object == index as u32)
-                .map(|frame| {
-                    frame
-                        .records
-                        .iter()
-                        .filter(|record| record.live)
-                        .map(|record| record.size as u64)
-                        .sum::<u64>()
-                })
-                .sum::<u64>();
+            let object_fdes = fde_bytes[index];
             text = text.max(object_text);
             rodata = rodata.max(object_rodata + object_fdes);
             data = data.max(object_data);
@@ -1780,19 +1785,42 @@ impl<'l, 'a> Image<'l, 'a> {
             }
         }
         if track_slots {
-            for (out_index, (_, starts, slots)) in planned.into_iter().enumerate() {
-                let out = &self.outputs[out_index];
-                if out.synthetic != Synthetic::None {
+            let mut scatter_chunks: Vec<(u32, usize, usize)> = Vec::new();
+            const SCATTER_CHUNK: usize = 4096;
+            for (out_index, out) in self.outputs.iter().enumerate() {
+                if out.synthetic != Synthetic::None || out.members.is_empty() {
                     continue;
                 }
-                let out_u32 = out_index as u32;
-                for ((&(object, section), start), slot) in out.members.iter().zip(starts).zip(slots) {
-                    let flat = self.sec_base[object as usize] + section as usize;
-                    self.addresses[flat] = start;
-                    self.out_index[flat] = out_u32;
-                    self.section_slots[object as usize][section as usize] = slot;
+                let mut pos = 0usize;
+                while pos < out.members.len() {
+                    let end = (pos + SCATTER_CHUNK).min(out.members.len());
+                    scatter_chunks.push((out_index as u32, pos, end));
+                    pos = end;
                 }
             }
+            let sec_base = &self.sec_base;
+            let outputs_ref = &self.outputs;
+            let addr_ptr = self.addresses.as_mut_ptr() as usize;
+            let out_ptr = self.out_index.as_mut_ptr() as usize;
+            let slot_ptrs: Vec<usize> = self.section_slots.iter_mut().map(|row| row.as_mut_ptr() as usize).collect();
+            crate::par::for_each(scatter_chunks.len(), |ci| {
+                let (out_u32, start, end) = scatter_chunks[ci];
+                let oi = out_u32 as usize;
+                let members = &outputs_ref[oi].members[start..end];
+                let starts = &planned[oi].1[start..end];
+                let slots = &planned[oi].2[start..end];
+                let addrs = addr_ptr as *const std::sync::atomic::AtomicU64;
+                let outs = out_ptr as *const AtomicU32;
+                for ((&(object, section), &addr), &slot) in members.iter().zip(starts.iter()).zip(slots.iter()) {
+                    let flat = sec_base[object as usize] + section as usize;
+                    let row = slot_ptrs[object as usize] as *const std::sync::atomic::AtomicU64;
+                    unsafe {
+                        (*addrs.add(flat)).store(addr, Ordering::Relaxed);
+                        (*outs.add(flat)).store(out_u32, Ordering::Relaxed);
+                        (*row.add(section as usize)).store(slot, Ordering::Relaxed);
+                    }
+                }
+            });
         } else {
             let mut scatter_chunks: Vec<(u32, usize, usize)> = Vec::new();
             const SCATTER_CHUNK: usize = 4096;
@@ -2043,10 +2071,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 start = end;
             }
         }
-        let strip_anon = self.linker.options.optimize > 0
-            || self.linker.options.discard_locals
-            || self.linker.options.strip_debug
-            || self.growth.text == 0;
+        let strip_anon = true;
         let discard_local_temp = self.linker.options.discard_locals || self.linker.options.strip_debug;
         let mapped = crate::par::map_unit(units.len(), |index| {
             let unit = &units[index];
@@ -2078,6 +2103,13 @@ impl<'l, 'a> Image<'l, 'a> {
                         continue;
                     }
                     let vis = sym.other & 3;
+                    if (vis == elf::STV_HIDDEN || vis == elf::STV_INTERNAL)
+                        && sym.shndx != elf::SHN_ABS
+                        && self.icf.is_folded(object, sym.shndx)
+                        && (self.growth.text == 0 || self.linker.is_member(file.file))
+                    {
+                        continue;
+                    }
                     if (vis == elf::STV_HIDDEN || vis == elf::STV_INTERNAL) && sym.kind() != elf::STT_FUNC && strip_anon {
                         let name = file.symbol_name(&sym);
                         if name.starts_with(b"anon.")
@@ -2155,7 +2187,7 @@ impl<'l, 'a> Image<'l, 'a> {
             per_unit.push(count);
             listed.push(symbols);
         }
-        let tail_compress = self.linker.options.optimize >= 2;
+        let tail_compress = true;
         let (strings_pool, name_offsets, name_bases) = build_strtab_pool(self.linker, &units, &listed, tail_compress);
         (units, per_unit, listed, strings_pool, name_offsets, name_bases)
     }
@@ -2445,21 +2477,21 @@ impl<'l, 'a> Image<'l, 'a> {
 
 const WRITE_JOB_BYTES: u64 = 128 << 10;
 const GROWTH_ALIGN_BYTES: u64 = 4096;
-const GROWTH_FACTOR: u64 = 4;
-const GROWTH_TOTAL_DIVISOR: u64 = 16;
-const GROWTH_TEXT_MIN_BYTES: u64 = 128 << 10;
-const GROWTH_RODATA_MIN_BYTES: u64 = 64 << 10;
-const GROWTH_DATA_MIN_BYTES: u64 = 64 << 10;
-const GROWTH_TEXT_MAX_BYTES: u64 = 16 << 20;
-const GROWTH_RODATA_MAX_BYTES: u64 = 8 << 20;
-const GROWTH_DATA_MAX_BYTES: u64 = 4 << 20;
-const GROWTH_FDES_MIN: u64 = 256;
-const GROWTH_FDES_MAX: u64 = 16384;
-const GROWTH_RELAS_MIN: u64 = 256;
-const GROWTH_RELAS_MAX: u64 = 16384;
-const GROWTH_GOT_MIN: u32 = 256;
-const GROWTH_GOT_MAX: u32 = 8192;
-const GROWTH_GOT_DIVISOR: u32 = 16;
+const GROWTH_FACTOR: u64 = 1;
+const GROWTH_TOTAL_DIVISOR: u64 = 32;
+const GROWTH_TEXT_MIN_BYTES: u64 = 32 << 10;
+const GROWTH_RODATA_MIN_BYTES: u64 = 16 << 10;
+const GROWTH_DATA_MIN_BYTES: u64 = 16 << 10;
+const GROWTH_TEXT_MAX_BYTES: u64 = 2 << 20;
+const GROWTH_RODATA_MAX_BYTES: u64 = 512 << 10;
+const GROWTH_DATA_MAX_BYTES: u64 = 256 << 10;
+const GROWTH_FDES_MIN: u64 = 64;
+const GROWTH_FDES_MAX: u64 = 1024;
+const GROWTH_RELAS_MIN: u64 = 64;
+const GROWTH_RELAS_MAX: u64 = 2048;
+const GROWTH_GOT_MIN: u32 = 64;
+const GROWTH_GOT_MAX: u32 = 1024;
+const GROWTH_GOT_DIVISOR: u32 = 32;
 
 #[derive(Clone, Copy, Default)]
 struct Growth {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 const MAX_WORKERS: usize = 128;
 const WORKER_SPIN_ITERS: usize = 96;
 const MAIN_SPIN_ITERS: usize = 96;
-const INPUT_BYTES_PER_THREAD: u64 = 1 << 20;
+const INPUT_BYTES_PER_THREAD: u64 = 512 << 10;
 
 static REQUESTED: AtomicUsize = AtomicUsize::new(0);
 static LIMIT: AtomicUsize = AtomicUsize::new(0);

@@ -573,6 +573,7 @@ pub fn run(args: &[String], llvm: bool, no_store: bool, jit: JitTestMode) -> Opt
             JitTestMode::Force => return Some(run_jit(args, subcommand, llvm, no_store)),
             JitTestMode::Auto => {
                 if !llvm
+                    && !nanorust_sim_core::armed(nanorust_sim_core::Canary::RunIgnoresShape)
                     && std::env::var("NANORUST_JOURNAL").ok().as_deref() != Some("0")
                     && let Some(code) = try_run_jit_auto(args, subcommand, no_store)
                 {
@@ -683,7 +684,8 @@ pub fn runner(args: &[String]) -> i32 {
     1
 }
 
-const JIT_SESSION_MAGIC: &str = "NRJITSESS1";
+const JIT_SESSION_MAGIC: &str = "NRJITSESS2";
+static IN_JIT_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const JIT_SESSION_FILE: &str = "session.txt";
 const JIT_BASE_SYNTAX_FILE: &str = "base-syntax.bin";
 const JIT_SRC_STAMPS_FILE: &str = "src-stamps.txt";
@@ -791,8 +793,14 @@ fn find_jit_toolchain() -> Option<JitToolchain> {
 
 struct ParsedJitArgs {
     lib_only: bool,
+    bins_only: bool,
+    bins: Vec<String>,
+    tests_only: bool,
+    tests: Vec<String>,
+    workspace: bool,
+    no_fail_fast: bool,
     manifest_path: Option<String>,
-    package: Option<String>,
+    packages: Vec<String>,
     filter: Option<String>,
     exact: bool,
     ignored_only: bool,
@@ -804,13 +812,26 @@ struct ParsedJitArgs {
     nocapture: bool,
     test_threads: Option<usize>,
     extra_jit_flags: Vec<String>,
+    cargo_flags: Vec<String>,
+}
+
+impl ParsedJitArgs {
+    fn has_target_selector(&self) -> bool {
+        self.lib_only || self.bins_only || !self.bins.is_empty() || self.tests_only || !self.tests.is_empty()
+    }
 }
 
 fn parse_jit_test_args(pre: &[String], post: &[String], subcommand: usize, forced: bool) -> Option<ParsedJitArgs> {
     let mut out = ParsedJitArgs {
         lib_only: false,
+        bins_only: false,
+        bins: Vec::new(),
+        tests_only: false,
+        tests: Vec::new(),
+        workspace: false,
+        no_fail_fast: false,
         manifest_path: None,
-        package: None,
+        packages: Vec::new(),
         filter: None,
         exact: false,
         ignored_only: false,
@@ -822,28 +843,47 @@ fn parse_jit_test_args(pre: &[String], post: &[String], subcommand: usize, force
         nocapture: false,
         test_threads: None,
         extra_jit_flags: Vec::new(),
+        cargo_flags: Vec::new(),
     };
     let mut idx = subcommand + 1;
     while idx < pre.len() {
         let arg = &pre[idx];
         match arg.as_str() {
             "--lib" => out.lib_only = true,
+            "--bins" => out.bins_only = true,
+            "--tests" => out.tests_only = true,
+            "--workspace" => out.workspace = true,
+            "--no-fail-fast" => out.no_fail_fast = true,
             "-q" | "--quiet" => out.quiet = true,
-            "--offline" | "--frozen" | "--locked" => {}
+            "--offline" | "--frozen" | "--locked" => out.cargo_flags.push(arg.clone()),
+            "--bin" => {
+                idx += 1;
+                out.bins.push(pre.get(idx)?.clone());
+            }
+            "--test" => {
+                idx += 1;
+                out.tests.push(pre.get(idx)?.clone());
+            }
             "--manifest-path" => {
                 idx += 1;
-                out.manifest_path = Some(pre.get(idx)?.clone());
+                let value = pre.get(idx)?.clone();
+                out.cargo_flags.push("--manifest-path".to_string());
+                out.cargo_flags.push(value.clone());
+                out.manifest_path = Some(value);
             }
             "-p" | "--package" => {
                 idx += 1;
-                out.package = Some(pre.get(idx)?.clone());
+                out.packages.push(pre.get(idx)?.clone());
             }
             "--color" => {
                 idx += 1;
-                let _ = pre.get(idx)?;
+                let value = pre.get(idx)?.clone();
+                out.cargo_flags.push("--color".to_string());
+                out.cargo_flags.push(value);
             }
             "--list" if forced => out.list_only = true,
             "--all" if forced => out.all = true,
+            "--all" => out.workspace = true,
             "--json" if forced => out.json = true,
             "--filter" if forced => {
                 idx += 1;
@@ -855,12 +895,19 @@ fn parse_jit_test_args(pre: &[String], post: &[String], subcommand: usize, force
                 out.extra_jit_flags.push(pre.get(idx)?.clone());
             }
             _ if arg.starts_with("--manifest-path=") => {
+                out.cargo_flags.push(arg.clone());
                 out.manifest_path = Some(arg.strip_prefix("--manifest-path=")?.to_string());
             }
             _ if arg.starts_with("--package=") => {
-                out.package = Some(arg.strip_prefix("--package=")?.to_string());
+                out.packages.push(arg.strip_prefix("--package=")?.to_string());
             }
-            _ if arg.starts_with("--color=") => {}
+            _ if arg.starts_with("--bin=") => {
+                out.bins.push(arg.strip_prefix("--bin=")?.to_string());
+            }
+            _ if arg.starts_with("--test=") => {
+                out.tests.push(arg.strip_prefix("--test=")?.to_string());
+            }
+            _ if arg.starts_with("--color=") => out.cargo_flags.push(arg.clone()),
             _ if forced && arg.starts_with("--filter=") => {
                 out.filter = Some(arg.strip_prefix("--filter=")?.to_string());
             }
@@ -926,28 +973,260 @@ fn parse_jit_test_args(pre: &[String], post: &[String], subcommand: usize, force
     Some(out)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum JitTargetKind {
+    Lib,
+    Bin(String),
+    IntegrationTest(String),
+}
+
+impl JitTargetKind {
+    fn is_lib(&self) -> bool {
+        matches!(self, JitTargetKind::Lib)
+    }
+
+    fn key(&self) -> String {
+        match self {
+            JitTargetKind::Lib => "lib".to_string(),
+            JitTargetKind::Bin(name) => format!("bin-{name}"),
+            JitTargetKind::IntegrationTest(name) => format!("test-{name}"),
+        }
+    }
+
+    fn cargo_target_args(&self) -> Vec<String> {
+        match self {
+            JitTargetKind::Lib => vec!["--lib".to_string()],
+            JitTargetKind::Bin(name) => vec!["--bin".to_string(), name.clone()],
+            JitTargetKind::IntegrationTest(name) => vec!["--test".to_string(), name.clone()],
+        }
+    }
+}
+
+#[derive(Clone)]
 struct JitPkgInfo {
     ws_dir: PathBuf,
     pkg_dir: PathBuf,
     target_dir: PathBuf,
+    pkg_name: String,
+    lib_crate_name: String,
     crate_name: String,
     edition_str: String,
     edition: nanorust_syntax::Edition,
     root_file: PathBuf,
+    kind: JitTargetKind,
+    display_label: String,
+    uses_bin_exe: Vec<String>,
+    has_lib: bool,
     no_deps: bool,
 }
 
-fn parse_manifest_pkg(manifest_path: &Path) -> Option<(String, String, bool, bool, bool)> {
+struct JitWorkspacePlan {
+    targets: Vec<JitPkgInfo>,
+    doctest_packages: Vec<String>,
+    multi_package: bool,
+    ws_src_dirs: Vec<PathBuf>,
+}
+
+struct WorkspaceManifestInfo {
+    has_workspace: bool,
+    has_package: bool,
+    members: Vec<String>,
+    default_members: Vec<String>,
+    exclude: Vec<String>,
+    ws_edition: Option<String>,
+}
+
+struct ExplicitTargetEntry {
+    name: Option<String>,
+    path: Option<String>,
+    test: bool,
+}
+
+struct ParsedPackageManifest {
+    pkg_name: String,
+    edition: String,
+    has_deps: bool,
+    autobins: bool,
+    autotests: bool,
+    lib_name: Option<String>,
+    lib_path: Option<String>,
+    lib_test: bool,
+    bins: Vec<ExplicitTargetEntry>,
+    tests: Vec<ExplicitTargetEntry>,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_toml_string_val(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        return Some(trimmed[1..trimmed.len() - 1].to_string());
+    }
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        return Some(trimmed[1..trimmed.len() - 1].to_string());
+    }
+    None
+}
+
+fn extract_quoted_strings(text: &str, out: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' && quote == b'"' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            if i <= bytes.len() {
+                if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                    out.push(s.to_string());
+                }
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn parse_workspace_manifest(manifest_path: &Path) -> Option<WorkspaceManifestInfo> {
+    let text = fs::read_to_string(manifest_path).ok()?;
+    let mut info = WorkspaceManifestInfo {
+        has_workspace: false,
+        has_package: false,
+        members: Vec::new(),
+        default_members: Vec::new(),
+        exclude: Vec::new(),
+        ws_edition: None,
+    };
+    let mut section = String::new();
+    let mut active_array: Option<u8> = None;
+    for raw_line in text.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(kind) = active_array {
+            match kind {
+                1 => extract_quoted_strings(trimmed, &mut info.members),
+                2 => extract_quoted_strings(trimmed, &mut info.default_members),
+                3 => extract_quoted_strings(trimmed, &mut info.exclude),
+                _ => {}
+            }
+            if trimmed.contains(']') {
+                active_array = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed.to_string();
+            if section == "[workspace]" {
+                info.has_workspace = true;
+            } else if section == "[package]" {
+                info.has_package = true;
+            }
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if section == "[workspace]" {
+            let target = match key {
+                "members" => Some(1u8),
+                "default-members" => Some(2u8),
+                "exclude" => Some(3u8),
+                _ => None,
+            };
+            if let Some(kind) = target {
+                match kind {
+                    1 => extract_quoted_strings(val, &mut info.members),
+                    2 => extract_quoted_strings(val, &mut info.default_members),
+                    3 => extract_quoted_strings(val, &mut info.exclude),
+                    _ => {}
+                }
+                if val.contains('[') && !val.contains(']') {
+                    active_array = Some(kind);
+                }
+            }
+        } else if section == "[workspace.package]"
+            && key == "edition"
+            && let Some(ed) = parse_toml_string_val(val)
+        {
+            info.ws_edition = Some(ed);
+        }
+    }
+    Some(info)
+}
+
+fn expand_member_pattern(ws_dir: &Path, pattern: &str, out: &mut BTreeSet<PathBuf>) {
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        let base = if prefix.is_empty() {
+            ws_dir.to_path_buf()
+        } else {
+            ws_dir.join(prefix)
+        };
+        if let Ok(entries) = fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("Cargo.toml").is_file() {
+                    out.insert(fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+        }
+    } else if !pattern.contains('*') {
+        let p = ws_dir.join(pattern);
+        if p.is_dir() && p.join("Cargo.toml").is_file() {
+            out.insert(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+}
+
+fn parse_package_manifest(manifest_path: &Path, ws_edition: Option<&str>) -> Option<ParsedPackageManifest> {
     let text = fs::read_to_string(manifest_path).ok()?;
     let mut section = String::new();
-    let mut name: Option<String> = None;
+    let mut pkg_name: Option<String> = None;
     let mut edition = "2021".to_string();
     let mut has_deps = false;
-    let mut has_custom_lib = false;
-    let mut has_extra_targets = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    let mut autobins = true;
+    let mut autotests = true;
+    let mut lib_name: Option<String> = None;
+    let mut lib_path: Option<String> = None;
+    let mut lib_test = true;
+    let mut bins: Vec<ExplicitTargetEntry> = Vec::new();
+    let mut tests: Vec<ExplicitTargetEntry> = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -955,8 +1234,18 @@ fn parse_manifest_pkg(manifest_path: &Path) -> Option<(String, String, bool, boo
             if section == "[workspace]" || section.starts_with("[workspace.") {
                 has_deps = true;
             }
-            if matches!(section.as_str(), "[[bin]]" | "[[test]]" | "[[example]]" | "[[bench]]") {
-                has_extra_targets = true;
+            if section == "[[bin]]" {
+                bins.push(ExplicitTargetEntry {
+                    name: None,
+                    path: None,
+                    test: true,
+                });
+            } else if section == "[[test]]" {
+                tests.push(ExplicitTargetEntry {
+                    name: None,
+                    path: None,
+                    test: true,
+                });
             }
             continue;
         }
@@ -973,19 +1262,108 @@ fn parse_manifest_pkg(manifest_path: &Path) -> Option<(String, String, bool, boo
         let val = v.trim();
         if section == "[package]" {
             if key == "name" {
-                name = Some(val.trim_matches('"').replace('-', "_"));
+                pkg_name = parse_toml_string_val(val);
             } else if key == "edition" {
-                let clean = val.trim_matches('"');
-                if !clean.is_empty() && !clean.starts_with('{') {
-                    edition = clean.to_string();
+                if let Some(ed) = parse_toml_string_val(val) {
+                    edition = ed;
+                } else if val.contains("workspace")
+                    && val.contains("true")
+                    && let Some(wed) = ws_edition
+                {
+                    edition = wed.to_string();
+                }
+            } else if key == "edition.workspace" && val == "true" {
+                if let Some(wed) = ws_edition {
+                    edition = wed.to_string();
+                }
+            } else if key == "autobins" {
+                autobins = val != "false";
+            } else if key == "autotests" {
+                autotests = val != "false";
+            }
+        } else if section == "[lib]" {
+            if key == "name" {
+                lib_name = parse_toml_string_val(val);
+            } else if key == "path" {
+                lib_path = parse_toml_string_val(val);
+            } else if key == "test" {
+                lib_test = val != "false";
+            }
+        } else if section == "[[bin]]" {
+            if let Some(entry) = bins.last_mut() {
+                if key == "name" {
+                    entry.name = parse_toml_string_val(val);
+                } else if key == "path" {
+                    entry.path = parse_toml_string_val(val);
+                } else if key == "test" {
+                    entry.test = val != "false";
                 }
             }
-        } else if section == "[lib]" && matches!(key, "path" | "proc-macro" | "crate-type" | "test" | "name") {
-            has_custom_lib = true;
+        } else if section == "[[test]]"
+            && let Some(entry) = tests.last_mut()
+        {
+            if key == "name" {
+                entry.name = parse_toml_string_val(val);
+            } else if key == "path" {
+                entry.path = parse_toml_string_val(val);
+            } else if key == "test" {
+                entry.test = val != "false";
+            }
         }
     }
-    let name = name?;
-    Some((name, edition, has_deps, has_custom_lib, has_extra_targets))
+    Some(ParsedPackageManifest {
+        pkg_name: pkg_name?,
+        edition,
+        has_deps,
+        autobins,
+        autotests,
+        lib_name,
+        lib_path,
+        lib_test,
+        bins,
+        tests,
+    })
+}
+
+fn scan_bin_exe_refs_in_file(path: &Path, out: &mut BTreeSet<String>) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let needle = "CARGO_BIN_EXE_";
+    let mut rest = text.as_str();
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(after.len());
+        if end > 0 {
+            out.insert(after[..end].to_string());
+        }
+        rest = &after[end..];
+    }
+}
+
+fn scan_integration_bin_exe_refs(root_file: &Path) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    if root_file.file_name().and_then(|n| n.to_str()) == Some("main.rs")
+        && let Some(parent) = root_file.parent()
+    {
+        let mut stack = vec![parent.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&cur) else { continue };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    scan_bin_exe_refs_in_file(&p, &mut out);
+                }
+            }
+        }
+    } else {
+        scan_bin_exe_refs_in_file(root_file, &mut out);
+    }
+    out.into_iter().collect()
 }
 
 fn parse_edition_enum(raw: &str) -> nanorust_syntax::Edition {
@@ -995,25 +1373,6 @@ fn parse_edition_enum(raw: &str) -> nanorust_syntax::Edition {
         "2024" => nanorust_syntax::Edition::E2024,
         _ => nanorust_syntax::Edition::E2021,
     }
-}
-
-fn dir_has_rs_files(dir: &Path) -> bool {
-    if !dir.is_dir() {
-        return false;
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else { continue };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn src_has_doctests(src_dir: &Path) -> bool {
@@ -1079,47 +1438,296 @@ fn jit_workspace_dir(cwd: &Path, manifest_path: Option<&str>) -> Option<(PathBuf
     Some((ws, pkg))
 }
 
-fn resolve_jit_pkg(cwd: &Path, parsed: &ParsedJitArgs) -> Option<JitPkgInfo> {
-    let (ws_dir, pkg_dir) = jit_workspace_dir(cwd, parsed.manifest_path.as_deref())?;
+fn display_rel(pkg_dir: &Path, root_file: &Path) -> String {
+    root_file
+        .strip_prefix(pkg_dir)
+        .unwrap_or(root_file)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn discover_pkg_targets(
+    ws_dir: &Path,
+    pkg_dir: &Path,
+    target_dir: &Path,
+    ws_edition: Option<&str>,
+    parsed: &ParsedJitArgs,
+    is_workspace: bool,
+) -> Option<(String, Vec<JitPkgInfo>, bool)> {
     let manifest = pkg_dir.join("Cargo.toml");
-    let (crate_name, edition_str, has_deps, has_custom_lib, has_extra_targets) = parse_manifest_pkg(&manifest)?;
-    if let Some(pkg) = parsed.package.as_deref()
-        && pkg.replace('-', "_") != crate_name
-    {
-        return None;
+    let pm = parse_package_manifest(&manifest, ws_edition)?;
+    let edition = parse_edition_enum(&pm.edition);
+    let lib_crate_name = pm.lib_name.clone().unwrap_or_else(|| pm.pkg_name.replace('-', "_"));
+    let lib_root = pm
+        .lib_path
+        .as_deref()
+        .map(|p| pkg_dir.join(p))
+        .unwrap_or_else(|| pkg_dir.join("src").join("lib.rs"));
+    let has_lib = lib_root.is_file();
+    let selector = parsed.has_target_selector();
+    let want_lib = !selector || parsed.lib_only;
+    let want_all_bins = !selector || parsed.bins_only;
+    let want_all_tests = !selector || parsed.tests_only;
+    let no_deps = !pm.has_deps && !pkg_dir.join("build.rs").is_file() && !is_workspace;
+    let mut targets = Vec::new();
+    let mut has_doctests = false;
+    if has_lib && pm.lib_test && want_lib {
+        let rel = display_rel(pkg_dir, &lib_root);
+        let single_lib_only = no_deps
+            && !pkg_dir.join("src").join("main.rs").is_file()
+            && !pkg_dir.join("src").join("bin").is_dir()
+            && !pkg_dir.join("tests").is_dir()
+            && pm.bins.is_empty()
+            && pm.tests.is_empty();
+        targets.push(JitPkgInfo {
+            ws_dir: ws_dir.to_path_buf(),
+            pkg_dir: pkg_dir.to_path_buf(),
+            target_dir: target_dir.to_path_buf(),
+            pkg_name: pm.pkg_name.clone(),
+            lib_crate_name: lib_crate_name.clone(),
+            crate_name: lib_crate_name.clone(),
+            edition_str: pm.edition.clone(),
+            edition,
+            root_file: lib_root.clone(),
+            kind: JitTargetKind::Lib,
+            display_label: format!("unittests {rel}"),
+            uses_bin_exe: Vec::new(),
+            has_lib: true,
+            no_deps: single_lib_only,
+        });
+        if !selector && src_has_doctests(&pkg_dir.join("src")) {
+            has_doctests = true;
+        }
     }
-    if has_custom_lib {
-        return None;
+    let mut bin_entries: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut seen_bin_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for b in &pm.bins {
+        let Some(name) = b.name.clone() else { continue };
+        let path = match &b.path {
+            Some(p) => pkg_dir.join(p),
+            None => {
+                let candidate = pkg_dir.join("src").join("bin").join(format!("{name}.rs"));
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    pkg_dir.join("src").join("main.rs")
+                }
+            }
+        };
+        if path.is_file() {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            seen_bin_paths.insert(canon);
+            bin_entries.push((name, path, b.test));
+        }
     }
-    let root_file = pkg_dir.join("src").join("lib.rs");
-    if !root_file.is_file() {
-        return None;
+    if pm.autobins {
+        let main_rs = pkg_dir.join("src").join("main.rs");
+        if main_rs.is_file() {
+            let canon = fs::canonicalize(&main_rs).unwrap_or_else(|_| main_rs.clone());
+            if seen_bin_paths.insert(canon) {
+                bin_entries.push((pm.pkg_name.clone(), main_rs, true));
+            }
+        }
+        let bin_dir = pkg_dir.join("src").join("bin");
+        if let Ok(entries) = fs::read_dir(&bin_dir) {
+            let mut auto_bins: Vec<(String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        auto_bins.push((stem.to_string(), p));
+                    }
+                } else if p.is_dir()
+                    && p.join("main.rs").is_file()
+                    && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                {
+                    auto_bins.push((name.to_string(), p.join("main.rs")));
+                }
+            }
+            auto_bins.sort();
+            for (name, path) in auto_bins {
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_bin_paths.insert(canon) {
+                    bin_entries.push((name, path, true));
+                }
+            }
+        }
     }
-    let src_dir = pkg_dir.join("src");
-    if !parsed.lib_only
-        && (has_extra_targets
-            || src_dir.join("main.rs").is_file()
-            || dir_has_rs_files(&src_dir.join("bin"))
-            || dir_has_rs_files(&pkg_dir.join("tests"))
-            || src_has_doctests(&src_dir))
-    {
-        return None;
+    for (name, path, test_enabled) in bin_entries {
+        if !test_enabled {
+            continue;
+        }
+        if !(want_all_bins || parsed.bins.iter().any(|b| b == &name)) {
+            continue;
+        }
+        let rel = display_rel(pkg_dir, &path);
+        targets.push(JitPkgInfo {
+            ws_dir: ws_dir.to_path_buf(),
+            pkg_dir: pkg_dir.to_path_buf(),
+            target_dir: target_dir.to_path_buf(),
+            pkg_name: pm.pkg_name.clone(),
+            lib_crate_name: lib_crate_name.clone(),
+            crate_name: name.replace('-', "_"),
+            edition_str: pm.edition.clone(),
+            edition,
+            root_file: path,
+            kind: JitTargetKind::Bin(name),
+            display_label: format!("unittests {rel}"),
+            uses_bin_exe: Vec::new(),
+            has_lib,
+            no_deps: false,
+        });
     }
-    let no_deps = !has_deps && !pkg_dir.join("build.rs").is_file() && ws_dir == pkg_dir;
+    let mut test_entries: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut seen_test_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    for t in &pm.tests {
+        let Some(name) = t.name.clone() else { continue };
+        let path = match &t.path {
+            Some(p) => pkg_dir.join(p),
+            None => pkg_dir.join("tests").join(format!("{name}.rs")),
+        };
+        if path.is_file() {
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            seen_test_paths.insert(canon);
+            test_entries.push((name, path, t.test));
+        }
+    }
+    if pm.autotests {
+        let tests_dir = pkg_dir.join("tests");
+        if let Ok(entries) = fs::read_dir(&tests_dir) {
+            let mut auto_tests: Vec<(String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        auto_tests.push((stem.to_string(), p));
+                    }
+                } else if p.is_dir()
+                    && p.join("main.rs").is_file()
+                    && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                {
+                    auto_tests.push((name.to_string(), p.join("main.rs")));
+                }
+            }
+            auto_tests.sort();
+            for (name, path) in auto_tests {
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_test_paths.insert(canon) {
+                    test_entries.push((name, path, true));
+                }
+            }
+        }
+    }
+    for (name, path, test_enabled) in test_entries {
+        if !test_enabled {
+            continue;
+        }
+        if !(want_all_tests || parsed.tests.iter().any(|t| t == &name)) {
+            continue;
+        }
+        let rel = display_rel(pkg_dir, &path);
+        let uses_bin_exe = scan_integration_bin_exe_refs(&path);
+        targets.push(JitPkgInfo {
+            ws_dir: ws_dir.to_path_buf(),
+            pkg_dir: pkg_dir.to_path_buf(),
+            target_dir: target_dir.to_path_buf(),
+            pkg_name: pm.pkg_name.clone(),
+            lib_crate_name: lib_crate_name.clone(),
+            crate_name: name.replace('-', "_"),
+            edition_str: pm.edition.clone(),
+            edition,
+            root_file: path,
+            kind: JitTargetKind::IntegrationTest(name),
+            display_label: rel,
+            uses_bin_exe,
+            has_lib,
+            no_deps: false,
+        });
+    }
+    Some((pm.pkg_name, targets, has_doctests))
+}
+
+fn resolve_jit_plan(cwd: &Path, parsed: &ParsedJitArgs) -> Option<JitWorkspacePlan> {
+    let (ws_dir, pkg_dir) = jit_workspace_dir(cwd, parsed.manifest_path.as_deref())?;
+    let ws_manifest = ws_dir.join("Cargo.toml");
+    let ws_info = parse_workspace_manifest(&ws_manifest)?;
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| ws_dir.join("target"));
-    let edition = parse_edition_enum(&edition_str);
-    Some(JitPkgInfo {
-        ws_dir,
-        pkg_dir,
-        target_dir,
-        crate_name,
-        edition_str,
-        edition,
-        root_file,
-        no_deps,
+    let mut all_member_dirs = BTreeSet::new();
+    let mut excluded_dirs = BTreeSet::new();
+    for pat in &ws_info.exclude {
+        expand_member_pattern(&ws_dir, pat, &mut excluded_dirs);
+    }
+    if ws_info.has_workspace {
+        for pat in &ws_info.members {
+            expand_member_pattern(&ws_dir, pat, &mut all_member_dirs);
+        }
+        if ws_info.has_package {
+            all_member_dirs.insert(fs::canonicalize(&ws_dir).unwrap_or_else(|_| ws_dir.clone()));
+        }
+        all_member_dirs.retain(|d| !excluded_dirs.contains(d));
+    } else {
+        all_member_dirs.insert(fs::canonicalize(&pkg_dir).unwrap_or_else(|_| pkg_dir.clone()));
+    }
+    let selected_dirs: Vec<PathBuf> = if ws_info.has_workspace {
+        if parsed.workspace || !parsed.packages.is_empty() {
+            all_member_dirs.iter().cloned().collect()
+        } else if !ws_info.has_package && pkg_dir == ws_dir {
+            if !ws_info.default_members.is_empty() {
+                let mut defaults = BTreeSet::new();
+                for pat in &ws_info.default_members {
+                    expand_member_pattern(&ws_dir, pat, &mut defaults);
+                }
+                defaults.into_iter().collect()
+            } else {
+                all_member_dirs.iter().cloned().collect()
+            }
+        } else {
+            vec![fs::canonicalize(&pkg_dir).unwrap_or_else(|_| pkg_dir.clone())]
+        }
+    } else {
+        vec![fs::canonicalize(&pkg_dir).unwrap_or_else(|_| pkg_dir.clone())]
+    };
+    let mut ws_src_dirs: Vec<PathBuf> = all_member_dirs.iter().map(|d| d.join("src")).filter(|d| d.is_dir()).collect();
+    ws_src_dirs.sort();
+    let mut targets = Vec::new();
+    let mut doctest_packages = Vec::new();
+    let mut matched_packages = BTreeSet::new();
+    let mut package_count = 0usize;
+    for dir in &selected_dirs {
+        let Some((pkg_name, pkg_targets, has_doctests)) = discover_pkg_targets(
+            &ws_dir,
+            dir,
+            &target_dir,
+            ws_info.ws_edition.as_deref(),
+            parsed,
+            ws_info.has_workspace,
+        ) else {
+            continue;
+        };
+        if !parsed.packages.is_empty() && !parsed.packages.iter().any(|p| p == &pkg_name) {
+            continue;
+        }
+        matched_packages.insert(pkg_name.clone());
+        package_count += 1;
+        if has_doctests {
+            doctest_packages.push(pkg_name);
+        }
+        targets.extend(pkg_targets);
+    }
+    if !parsed.packages.is_empty() && parsed.packages.iter().any(|p| !matched_packages.contains(p)) {
+        return None;
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    Some(JitWorkspacePlan {
+        targets,
+        doctest_packages,
+        multi_package: ws_info.has_workspace || package_count > 1,
+        ws_src_dirs,
     })
 }
 
@@ -1202,6 +1810,7 @@ struct JitSession {
     active_deltas: Vec<PathBuf>,
     rlibs: Vec<PathBuf>,
     shared_libs: Vec<PathBuf>,
+    bin_stamps: BTreeMap<String, String>,
 }
 
 impl JitSession {
@@ -1242,6 +1851,13 @@ impl JitSession {
             out.push_str(&path.to_string_lossy());
             out.push('\n');
         }
+        for (path, stamp) in &self.bin_stamps {
+            out.push_str("bin\t");
+            out.push_str(path);
+            out.push('=');
+            out.push_str(stamp);
+            out.push('\n');
+        }
         out
     }
 
@@ -1257,6 +1873,7 @@ impl JitSession {
         let mut active_deltas = Vec::new();
         let mut rlibs = Vec::new();
         let mut shared_libs = Vec::new();
+        let mut bin_stamps = BTreeMap::new();
         for line in lines {
             let (tag, val) = line.split_once('\t')?;
             match tag {
@@ -1267,6 +1884,10 @@ impl JitSession {
                 "delta" => active_deltas.push(PathBuf::from(val)),
                 "rlib" => rlibs.push(PathBuf::from(val)),
                 "lib" => shared_libs.push(PathBuf::from(val)),
+                "bin" => {
+                    let (p, s) = val.rsplit_once('=')?;
+                    bin_stamps.insert(p.to_string(), s.to_string());
+                }
                 _ => return None,
             }
         }
@@ -1281,6 +1902,7 @@ impl JitSession {
             active_deltas,
             rlibs,
             shared_libs,
+            bin_stamps,
         })
     }
 
@@ -1292,10 +1914,23 @@ impl JitSession {
     }
 }
 
+fn collect_bin_exe_stamps(pkg: &JitPkgInfo) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for bin_name in &pkg.uses_bin_exe {
+        let bin_path = pkg.target_dir.join("debug").join(bin_name);
+        let stamp = file_stamp_string(&bin_path).unwrap_or_default();
+        out.insert(bin_path.to_string_lossy().into_owned(), stamp);
+    }
+    out
+}
+
 fn jit_session_dir(pkg: &JitPkgInfo, tc: &JitToolchain) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.field("ws", pkg.ws_dir.to_string_lossy().as_bytes());
     hasher.field("pkg", pkg.pkg_dir.to_string_lossy().as_bytes());
+    hasher.field("pkg_name", pkg.pkg_name.as_bytes());
+    hasher.field("kind", pkg.kind.key().as_bytes());
+    hasher.field("root", pkg.root_file.to_string_lossy().as_bytes());
     hasher.field("crate", pkg.crate_name.as_bytes());
     hasher.field("tc", tc.name.as_bytes());
     hasher.field("std", tc.std_so.to_string_lossy().as_bytes());
@@ -1437,7 +2072,7 @@ fn session_dir_has_test_harness(dir: &Path) -> bool {
     false
 }
 
-fn syntax_root_matches(dir: &Path, root_file: &Path) -> bool {
+fn syntax_root_matches(dir: &Path, root_file: &Path, pkg_dir: &Path, ws_dir: &Path) -> bool {
     let syntax_path = dir.join("nanorust-syntax.bin");
     let Ok(bytes) = fs::read(&syntax_path) else {
         return false;
@@ -1445,15 +2080,56 @@ fn syntax_root_matches(dir: &Path, root_file: &Path) -> bool {
     let Ok(rec) = nanorust_syntax::crate_table::Record::parse(&bytes) else {
         return false;
     };
-    let rec_root = rec.root();
+    let rec_root = nanorust_syntax::crate_table::normalize(rec.root());
     let norm_root = nanorust_syntax::crate_table::normalize(&root_file.to_string_lossy());
-    rec_root == norm_root || rec_root.ends_with("/src/lib.rs") || rec_root == "src/lib.rs"
+    if rec_root == norm_root {
+        return true;
+    }
+    if let Ok(rel) = root_file.strip_prefix(pkg_dir) {
+        let rel_norm = nanorust_syntax::crate_table::normalize(&rel.to_string_lossy());
+        if rec_root == rel_norm || rec_root.ends_with(&format!("/{rel_norm}")) {
+            return true;
+        }
+    }
+    if let Ok(rel) = root_file.strip_prefix(ws_dir) {
+        let rel_norm = nanorust_syntax::crate_table::normalize(&rel.to_string_lossy());
+        if rec_root == rel_norm || rec_root.ends_with(&format!("/{rel_norm}")) {
+            return true;
+        }
+    }
+    false
 }
 
-fn find_test_inc_session(inc_root: &Path, crate_name: &str, root_file: &Path) -> Option<PathBuf> {
+fn session_dir_has_crate_main(dir: &Path, crate_name: &str) -> bool {
+    let needle = format!("_{}{crate_name}s_4main", crate_name.len());
+    let needle_bytes = needle.as_bytes();
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("o") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&p) else { continue };
+        if bytes.windows(needle_bytes.len()).any(|w| w == needle_bytes) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_inc_session(
+    inc_root: &Path,
+    crate_name: &str,
+    root_file: &Path,
+    pkg_dir: &Path,
+    ws_dir: &Path,
+    want_test_harness: bool,
+    is_bin: bool,
+) -> Option<PathBuf> {
     let prefix = format!("{crate_name}-");
     let entries = fs::read_dir(inc_root).ok()?;
-    let mut candidates: Vec<(bool, i128, PathBuf)> = Vec::new();
+    let mut exact: Vec<(i128, PathBuf)> = Vec::new();
+    let mut fallback: Vec<(i128, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_dir() {
@@ -1483,14 +2159,21 @@ fn find_test_inc_session(inc_root: &Path, crate_name: &str, root_file: &Path) ->
             }
         }
         if let Some((mtime, sp)) = newest_sub
-            && session_dir_has_test_harness(&sp)
+            && session_dir_has_test_harness(&sp) == want_test_harness
         {
-            let root_ok = syntax_root_matches(&sp, root_file);
-            candidates.push((root_ok, mtime, sp));
+            if syntax_root_matches(&sp, root_file, pkg_dir, ws_dir) {
+                exact.push((mtime, sp));
+            } else if !sp.join("nanorust-syntax.bin").is_file() && session_dir_has_crate_main(&sp, crate_name) == is_bin {
+                fallback.push((mtime, sp));
+            }
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
-    candidates.into_iter().next().map(|(_, _, p)| p)
+    if !exact.is_empty() {
+        exact.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        return exact.into_iter().next().map(|(_, p)| p);
+    }
+    fallback.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    fallback.into_iter().next().map(|(_, p)| p)
 }
 
 fn collect_dir_objects(dir: &Path) -> Vec<PathBuf> {
@@ -1506,9 +2189,9 @@ fn collect_dir_objects(dir: &Path) -> Vec<PathBuf> {
     objs
 }
 
-fn collect_dep_rlibs(target_dir: &Path, crate_name: &str, sysroot_rlibs: &[PathBuf]) -> Vec<PathBuf> {
+fn collect_dep_rlibs(target_dir: &Path, exclude_lib_crate: Option<&str>, sysroot_rlibs: &[PathBuf]) -> Vec<PathBuf> {
     let mut rlibs = BTreeSet::new();
-    let self_prefix = format!("lib{crate_name}-");
+    let self_prefix = exclude_lib_crate.map(|c| format!("lib{c}-"));
     let build_dir = target_dir.join("debug").join("build");
     if let Ok(pkgs) = fs::read_dir(&build_dir) {
         for pkg in pkgs.flatten() {
@@ -1525,7 +2208,7 @@ fn collect_dep_rlibs(target_dir: &Path, crate_name: &str, sysroot_rlibs: &[PathB
                     let Some(name) = fp.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
-                    if name.ends_with(".rlib") && !name.starts_with(&self_prefix) && fp.is_file() {
+                    if name.ends_with(".rlib") && self_prefix.as_deref().is_none_or(|p| !name.starts_with(p)) && fp.is_file() {
                         rlibs.insert(fp);
                     }
                 }
@@ -1539,7 +2222,7 @@ fn collect_dep_rlibs(target_dir: &Path, crate_name: &str, sysroot_rlibs: &[PathB
             let Some(name) = fp.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.ends_with(".rlib") && !name.starts_with(&self_prefix) && fp.is_file() {
+            if name.ends_with(".rlib") && self_prefix.as_deref().is_none_or(|p| !name.starts_with(p)) && fp.is_file() {
                 rlibs.insert(fp);
             }
         }
@@ -1668,8 +2351,8 @@ fn load_jit_dep_nrx(local_static: &'static [u8], inc_dir: &Path, export_dir: &Pa
     deps
 }
 
-fn default_test_cfg() -> Vec<(String, Option<String>)> {
-    vec![
+fn default_jit_cfg(test_cfg: bool) -> Vec<(String, Option<String>)> {
+    let mut cfgs = vec![
         ("unix".to_string(), None),
         ("target_family".to_string(), Some("unix".to_string())),
         ("target_os".to_string(), Some("linux".to_string())),
@@ -1685,8 +2368,11 @@ fn default_test_cfg() -> Vec<(String, Option<String>)> {
             }),
         ),
         ("debug_assertions".to_string(), None),
-        ("test".to_string(), None),
-    ]
+    ];
+    if test_cfg {
+        cfgs.push(("test".to_string(), None));
+    }
+    cfgs
 }
 
 enum DeltaCompileResult {
@@ -1784,7 +2470,7 @@ fn try_jit_delta_compile(pkg: &JitPkgInfo, session: &JitSession, session_dir: &P
         deps: deps_static,
         panic_symbols,
         overflow_checks: true,
-        cfg: Some(default_test_cfg()),
+        cfg: Some(default_jit_cfg(true)),
     };
     let splice = match nanorust_front::splice::compile_bodies(&new_table, &mut nanorust_front::splice::DiskSources, target, Some(&only)) {
         Ok(s) => s,
@@ -1822,7 +2508,114 @@ enum JitExecOutcome {
     Fallback(String),
 }
 
-fn invoke_jit_runner(jit_bin: &Path, session: &JitSession, session_dir: &Path, parsed: &ParsedJitArgs, pkg_dir: &Path) -> JitExecOutcome {
+fn check_fast_pass_cache(cache_path: &Path, session: &JitSession) -> Option<usize> {
+    let mut stamps: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for path in session
+        .active_deltas
+        .iter()
+        .chain(session.base_objs.iter())
+        .chain(session.rlibs.iter())
+        .chain(session.shared_libs.iter())
+    {
+        let meta = fs::metadata(path).ok()?;
+        let mtime = crate::store::mtime_nanos(&meta);
+        if mtime < 0 {
+            return None;
+        }
+        stamps.insert(path.to_string_lossy().into_owned(), (meta.size(), mtime as u64));
+    }
+    if stamps.is_empty() {
+        return None;
+    }
+    let mut file = fs::File::open(cache_path).ok()?;
+    let mut buf = [0u8; 16384];
+    let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+    let owned;
+    let text = if n < buf.len() || buf[..n].windows(3).any(|w| w == b"\nR " || w == b"\nU ") {
+        std::str::from_utf8(&buf[..n]).ok()?
+    } else {
+        let mut full = Vec::with_capacity(n * 2);
+        full.extend_from_slice(&buf[..n]);
+        std::io::Read::read_to_end(&mut file, &mut full).ok()?;
+        owned = String::from_utf8(full).ok()?;
+        owned.as_str()
+    };
+    let mut lines = text.lines();
+    if lines.next()? != "nanorust-jit-test-cache v2" {
+        return None;
+    }
+    let mut matched_inputs = 0usize;
+    let mut total_tests = 0usize;
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("I ") {
+            let mut parts = rest.splitn(3, ' ');
+            let (Some(size_s), Some(mtime_s), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
+                return None;
+            };
+            let (Ok(size), Ok(mtime)) = (size_s.parse::<u64>(), mtime_s.parse::<u64>()) else {
+                return None;
+            };
+            if stamps.get(p) != Some(&(size, mtime)) {
+                return None;
+            }
+            matched_inputs += 1;
+        } else if let Some(rest) = line.strip_prefix("T ") {
+            let mut parts = rest.splitn(3, ' ');
+            let (Some(_hash), Some(verdict), Some(_name)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            if verdict != "pass" {
+                return None;
+            }
+            total_tests += 1;
+        } else if line.starts_with("R ") || line.starts_with("U ") {
+            break;
+        }
+    }
+    if matched_inputs == stamps.len() { Some(total_tests) } else { None }
+}
+
+fn emit_cached_cargo_pass(total: usize, quiet: bool) {
+    let mut out = String::new();
+    out.push_str(&format!("\nrunning {total} test{}\n", if total == 1 { "" } else { "s" }));
+    if total > 0 && !quiet {
+        out.push_str(&format!(
+            "({total} unchanged test{} skipped via content-addressed pass cache)\n",
+            if total == 1 { "" } else { "s" }
+        ));
+    }
+    out.push_str(&format!(
+        "\ntest result: ok. {total} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+    ));
+    let _ = std::io::stdout().write_all(out.as_bytes());
+}
+
+fn invoke_jit_runner(
+    jit_bin: &Path,
+    session: &JitSession,
+    session_dir: &Path,
+    parsed: &ParsedJitArgs,
+    pkg_dir: &Path,
+    force_run_all: bool,
+) -> JitExecOutcome {
+    let cache_path = session_dir.join(JIT_PASS_CACHE_FILE);
+    let index_cache_path = session_dir.join(format!("{JIT_PASS_CACHE_FILE}.idx"));
+    let can_shortcut_cache = !force_run_all
+        && !parsed.ignored_only
+        && !parsed.include_ignored
+        && !parsed.list_only
+        && !parsed.exact
+        && !parsed.nocapture
+        && !parsed.all
+        && !parsed.json
+        && parsed.extra_jit_flags.is_empty();
+    if can_shortcut_cache
+        && let Some(total) = check_fast_pass_cache(&cache_path, session)
+        && (parsed.filter.is_none() || total == 0)
+    {
+        emit_cached_cargo_pass(total, parsed.quiet);
+        return JitExecOutcome::Exit(0);
+    }
     let mut cmd = Command::new(jit_bin);
     cmd.arg("run-tests");
     for delta in &session.active_deltas {
@@ -1843,11 +2636,13 @@ fn invoke_jit_runner(jit_bin: &Path, session: &JitSession, session_dir: &Path, p
     } else {
         cmd.arg("--format").arg("cargo");
     }
-    let cache_path = session_dir.join(JIT_PASS_CACHE_FILE);
-    let index_cache_path = session_dir.join(format!("{JIT_PASS_CACHE_FILE}.idx"));
-    let is_unfiltered_pass_cache = parsed.filter.is_none() && !parsed.ignored_only && !parsed.list_only && !parsed.nocapture && !parsed.all;
+    let is_unfiltered_pass_cache =
+        !force_run_all && parsed.filter.is_none() && !parsed.ignored_only && !parsed.list_only && !parsed.nocapture && !parsed.all;
     if is_unfiltered_pass_cache {
         cmd.arg("--cache").arg(&cache_path);
+    } else if force_run_all && parsed.filter.is_none() && !parsed.ignored_only && !parsed.list_only {
+        cmd.arg("--cache").arg(&cache_path);
+        cmd.arg("--all");
     } else {
         cmd.arg("--index-cache").arg(&index_cache_path);
         if !parsed.list_only {
@@ -1973,40 +2768,24 @@ fn build_zero_dep_jit_session(pkg: &JitPkgInfo, tc: &JitToolchain, session_dir: 
         active_deltas: Vec::new(),
         rlibs: tc.sysroot_rlibs.clone(),
         shared_libs: vec![tc.std_so.clone()],
+        bin_stamps: BTreeMap::new(),
     };
     ColdBuildOutcome::Ready(session)
 }
 
-fn build_cargo_jit_session(
-    pkg: &JitPkgInfo,
-    tc: &JitToolchain,
-    pre: &[String],
-    subcommand: usize,
-    no_store: bool,
-    mstamp: String,
-) -> ColdBuildOutcome {
-    let mut build_args = pre.to_vec();
-    build_args.insert(subcommand + 1, "--no-run".to_string());
-    let mut driver_args: Vec<String> = Vec::new();
-    if no_store {
-        driver_args.push("--no-store".to_string());
-    }
-    driver_args.extend(build_args);
-    let built = crate::driver::cargo(&driver_args);
-    if built != 0 {
-        return ColdBuildOutcome::CompileFailed(built);
-    }
+fn discover_cargo_jit_session(pkg: &JitPkgInfo, tc: &JitToolchain, mstamp: String) -> Option<JitSession> {
     let inc_root = pkg.target_dir.join("debug").join("incremental");
-    let Some(inc_dir) = find_test_inc_session(&inc_root, &pkg.crate_name, &pkg.root_file) else {
-        return ColdBuildOutcome::Fallback("no incremental test session found".to_string());
-    };
+    let is_bin = matches!(pkg.kind, JitTargetKind::Bin(_));
+    let inc_dir = find_inc_session(&inc_root, &pkg.crate_name, &pkg.root_file, &pkg.pkg_dir, &pkg.ws_dir, true, is_bin)?;
     let base_objs = collect_dir_objects(&inc_dir);
     if base_objs.is_empty() {
-        return ColdBuildOutcome::Fallback("incremental test session has no .o files".to_string());
+        return None;
     }
-    let rlibs = collect_dep_rlibs(&pkg.target_dir, &pkg.crate_name, &tc.sysroot_rlibs);
+    let exclude_lib = pkg.kind.is_lib().then_some(pkg.crate_name.as_str());
+    let rlibs = collect_dep_rlibs(&pkg.target_dir, exclude_lib, &tc.sysroot_rlibs);
     let export_dir = pkg.target_dir.join("nanorust-export");
-    let session = JitSession {
+    let bin_stamps = collect_bin_exe_stamps(pkg);
+    Some(JitSession {
         manifest_stamp: mstamp,
         inc_dir: Some(inc_dir),
         export_dir: export_dir.is_dir().then_some(export_dir),
@@ -2014,8 +2793,246 @@ fn build_cargo_jit_session(
         active_deltas: Vec::new(),
         rlibs,
         shared_libs: vec![tc.std_so.clone()],
+        bin_stamps,
+    })
+}
+
+fn run_driver_cargo_guarded(driver_args: &[String]) -> i32 {
+    IN_JIT_FALLBACK.store(true, std::sync::atomic::Ordering::SeqCst);
+    let code = crate::driver::cargo(driver_args);
+    IN_JIT_FALLBACK.store(false, std::sync::atomic::Ordering::SeqCst);
+    code
+}
+
+fn run_cargo_no_run(pre: &[String], subcommand: usize, no_store: bool) -> i32 {
+    let mut build_args = pre.to_vec();
+    build_args.insert(subcommand + 1, "--no-run".to_string());
+    let mut driver_args: Vec<String> = Vec::new();
+    if no_store {
+        driver_args.push("--no-store".to_string());
+    }
+    driver_args.extend(build_args);
+    run_driver_cargo_guarded(&driver_args)
+}
+
+fn collect_target_rs_stamps(pkg: &JitPkgInfo, ws_src_dirs: &[PathBuf]) -> BTreeMap<String, (u64, i128)> {
+    let mut stamps = BTreeMap::new();
+    if ws_src_dirs.len() > 1 {
+        for dir in ws_src_dirs {
+            stamps.extend(collect_rs_stamps(dir));
+        }
+    } else {
+        stamps.extend(collect_rs_stamps(&pkg.pkg_dir.join("src")));
+    }
+    if matches!(pkg.kind, JitTargetKind::IntegrationTest(_)) {
+        if pkg.root_file.file_name().and_then(|n| n.to_str()) == Some("main.rs")
+            && let Some(parent) = pkg.root_file.parent()
+        {
+            stamps.extend(collect_rs_stamps(parent));
+        } else if let Ok(meta) = fs::metadata(&pkg.root_file) {
+            let key = nanorust_syntax::crate_table::normalize(&pkg.root_file.to_string_lossy());
+            stamps.insert(key, (meta.size(), crate::store::mtime_nanos(&meta)));
+        }
+    }
+    stamps
+}
+
+fn try_nontest_lib_delta(pkg: &JitPkgInfo, lib_session_dir: &Path) -> DeltaCompileResult {
+    if !pkg.has_lib {
+        return DeltaCompileResult::Unchanged;
+    }
+    let lib_root = pkg.pkg_dir.join("src").join("lib.rs");
+    if !lib_root.is_file() {
+        return DeltaCompileResult::RebuildNeeded;
+    }
+    let inc_root = pkg.target_dir.join("debug").join("incremental");
+    let Some(nontest_inc) = find_inc_session(&inc_root, &pkg.lib_crate_name, &lib_root, &pkg.pkg_dir, &pkg.ws_dir, false, false) else {
+        return DeltaCompileResult::RebuildNeeded;
     };
-    ColdBuildOutcome::Ready(session)
+    let export_dir = pkg.target_dir.join("nanorust-export");
+    if !export_dir.is_dir() {
+        return DeltaCompileResult::RebuildNeeded;
+    }
+    let export_bin = nontest_inc.join("nanorust-export.bin");
+    let Some(export_stamp) = file_stamp_string(&export_bin) else {
+        return DeltaCompileResult::RebuildNeeded;
+    };
+    let base_syntax_path = lib_session_dir.join(JIT_BASE_SYNTAX_FILE);
+    let base_bytes = match fs::read(&base_syntax_path) {
+        Ok(b) => b,
+        Err(_) => match fs::read(nontest_inc.join("nanorust-syntax.bin")) {
+            Ok(b) => b,
+            Err(_) => return DeltaCompileResult::RebuildNeeded,
+        },
+    };
+    let Ok(base_rec) = nanorust_syntax::crate_table::Record::parse(&base_bytes) else {
+        return DeltaCompileResult::RebuildNeeded;
+    };
+    let root_str = nanorust_syntax::crate_table::normalize(&lib_root.to_string_lossy());
+    let Ok(new_table) = nanorust_syntax::crate_table::build(&root_str, pkg.edition, "", &mut nanorust_front::splice::DiskSources) else {
+        return DeltaCompileResult::RebuildNeeded;
+    };
+    let mut new_syntax_bytes = Vec::new();
+    nanorust_syntax::crate_table::encode(&new_table, &mut new_syntax_bytes);
+    let Ok(new_rec) = nanorust_syntax::crate_table::Record::parse(&new_syntax_bytes) else {
+        return DeltaCompileResult::RebuildNeeded;
+    };
+    let mut diff_changes = Vec::new();
+    nanorust_syntax::crate_table::diff(&base_rec, &new_rec, &mut diff_changes);
+    if diff_changes.is_empty() {
+        return DeltaCompileResult::Unchanged;
+    }
+    if !nanorust_syntax::crate_table::body_only(&diff_changes) {
+        return DeltaCompileResult::RebuildNeeded;
+    }
+    let mut entry_by_key: HashMap<&str, (u128, Option<&str>)> = HashMap::with_capacity(new_table.entries.len());
+    for entry in &new_table.entries {
+        let fpath = new_table
+            .files
+            .get(entry.file as usize)
+            .filter(|f| f.present)
+            .map(|f| f.path.as_str());
+        entry_by_key.insert(entry.key.as_str(), (entry.body, fpath));
+    }
+    let mut only: HashSet<String> = HashSet::new();
+    let mut body_hashes: BTreeMap<String, u128> = BTreeMap::new();
+    for (key, change) in &diff_changes {
+        if *change != nanorust_syntax::identity::Change::Body {
+            continue;
+        }
+        let Some(fn_name) = jit_last_segment(key).strip_prefix("fn ") else {
+            return DeltaCompileResult::RebuildNeeded;
+        };
+        let base_fn_name = fn_name.split_once('#').map_or(fn_name, |(n, _)| n);
+        let Some(&(body_hash, fpath)) = entry_by_key.get(*key) else {
+            return DeltaCompileResult::RebuildNeeded;
+        };
+        if let Some(path) = fpath
+            && has_inline_always_for_fn(path, base_fn_name)
+        {
+            return DeltaCompileResult::RebuildNeeded;
+        }
+        only.insert((*key).to_string());
+        body_hashes.insert((*key).to_string(), body_hash);
+    }
+    if only.is_empty() {
+        return DeltaCompileResult::Unchanged;
+    }
+    let mut delta_hasher = Sha256::new();
+    delta_hasher.field("export", export_stamp.as_bytes());
+    delta_hasher.field("mode", b"nontest");
+    for (key, body) in &body_hashes {
+        delta_hasher.field("key", key.as_bytes());
+        delta_hasher.field("body", &body.to_le_bytes());
+    }
+    let delta_dir = lib_session_dir.join(JIT_DELTA_DIR);
+    let delta_path = delta_dir.join(format!("nontest-{}.o", &delta_hasher.finish().hex()[..24]));
+    if delta_path.is_file() {
+        return DeltaCompileResult::Delta(delta_path);
+    }
+    let Some(local_static) = nanorust_front::import::map_file(&export_bin) else {
+        return DeltaCompileResult::RebuildNeeded;
+    };
+    let deps_static = load_jit_dep_nrx(local_static, &nontest_inc, &export_dir, &pkg.lib_crate_name);
+    let panic_symbols = load_jit_panic_symbols(&nontest_inc);
+    let target = nanorust_front::splice::Target {
+        record: local_static,
+        deps: deps_static,
+        panic_symbols,
+        overflow_checks: true,
+        cfg: Some(default_jit_cfg(false)),
+    };
+    let Ok(splice) = nanorust_front::splice::compile_bodies(&new_table, &mut nanorust_front::splice::DiskSources, target, Some(&only))
+    else {
+        return DeltaCompileResult::RebuildNeeded;
+    };
+    if !splice.refused.is_empty() {
+        return DeltaCompileResult::RebuildNeeded;
+    }
+    if splice.bodies.is_empty() {
+        return DeltaCompileResult::Unchanged;
+    }
+    let Ok(obj_bytes) = nanorust_front::patch::compile_object(&splice.module) else {
+        return DeltaCompileResult::RebuildNeeded;
+    };
+    if fs::create_dir_all(&delta_dir).is_err() {
+        return DeltaCompileResult::RebuildNeeded;
+    }
+    if crate::store::write_atomic(&delta_path, &obj_bytes, 0o644).is_err() {
+        return DeltaCompileResult::RebuildNeeded;
+    }
+    DeltaCompileResult::Delta(delta_path)
+}
+
+fn run_target_cargo_fallback(pkg: &JitPkgInfo, parsed: &ParsedJitArgs, post: &[String], multi_package: bool, no_store: bool) -> i32 {
+    let mut driver_args: Vec<String> = Vec::new();
+    if no_store {
+        driver_args.push("--no-store".to_string());
+    }
+    driver_args.push("test".to_string());
+    if multi_package {
+        driver_args.push("-p".to_string());
+        driver_args.push(pkg.pkg_name.clone());
+    }
+    driver_args.extend(pkg.kind.cargo_target_args());
+    driver_args.extend(parsed.cargo_flags.iter().cloned());
+    if parsed.quiet {
+        driver_args.push("-q".to_string());
+    }
+    if !post.is_empty() || parsed.filter.is_some() {
+        driver_args.push("--".to_string());
+        if !post.is_empty() {
+            driver_args.extend(post.iter().cloned());
+        } else if let Some(filter) = &parsed.filter {
+            driver_args.push(filter.clone());
+        }
+    }
+    run_driver_cargo_guarded(&driver_args)
+}
+
+fn run_bin_cargo_build(pkg: &JitPkgInfo, bin_name: &str, parsed: &ParsedJitArgs, multi_package: bool, no_store: bool) -> i32 {
+    let mut driver_args: Vec<String> = Vec::new();
+    if no_store {
+        driver_args.push("--no-store".to_string());
+    }
+    driver_args.push("build".to_string());
+    if multi_package {
+        driver_args.push("-p".to_string());
+        driver_args.push(pkg.pkg_name.clone());
+    }
+    driver_args.push("--bin".to_string());
+    driver_args.push(bin_name.to_string());
+    driver_args.extend(parsed.cargo_flags.iter().cloned());
+    if parsed.quiet {
+        driver_args.push("-q".to_string());
+    }
+    run_driver_cargo_guarded(&driver_args)
+}
+
+fn run_doctest_cargo(pkg_name: &str, parsed: &ParsedJitArgs, post: &[String], multi_package: bool, no_store: bool) -> i32 {
+    let mut driver_args: Vec<String> = Vec::new();
+    if no_store {
+        driver_args.push("--no-store".to_string());
+    }
+    driver_args.push("test".to_string());
+    if multi_package {
+        driver_args.push("-p".to_string());
+        driver_args.push(pkg_name.to_string());
+    }
+    driver_args.push("--doc".to_string());
+    driver_args.extend(parsed.cargo_flags.iter().cloned());
+    if parsed.quiet {
+        driver_args.push("-q".to_string());
+    }
+    if !post.is_empty() || parsed.filter.is_some() {
+        driver_args.push("--".to_string());
+        if !post.is_empty() {
+            driver_args.extend(post.iter().cloned());
+        } else if let Some(filter) = &parsed.filter {
+            driver_args.push(filter.clone());
+        }
+    }
+    run_driver_cargo_guarded(&driver_args)
 }
 
 fn save_jit_session(pkg: &JitPkgInfo, session: &JitSession, session_dir: &Path, src_stamps: &BTreeMap<String, (u64, i128)>) {
@@ -2031,8 +3048,21 @@ fn save_jit_session(pkg: &JitPkgInfo, session: &JitSession, session_dir: &Path, 
     }
 }
 
+struct PreparedTarget {
+    pkg: JitPkgInfo,
+    session_dir: PathBuf,
+    mstamp: String,
+    cur_stamps: BTreeMap<String, (u64, i128)>,
+    session: Option<JitSession>,
+    needs_base_syntax: bool,
+    force_run_all: bool,
+}
+
 fn try_run_jit_crate(args: &[String], subcommand: usize, no_store: bool, forced: bool) -> Result<Option<i32>, String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Ok(None);
+    }
+    if IN_JIT_FALLBACK.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
     let jit_bin = match find_jit_binary() {
@@ -2062,84 +3092,302 @@ fn try_run_jit_crate(args: &[String], subcommand: usize, no_store: bool, forced:
         }
         return Ok(None);
     };
-    let Some(pkg) = resolve_jit_pkg(&cwd, &parsed) else {
+    let Some(plan) = resolve_jit_plan(&cwd, &parsed) else {
         return Ok(None);
     };
-    let Some(mstamp) = manifest_stamp(&pkg) else {
-        return Ok(None);
-    };
-    let session_dir = jit_session_dir(&pkg, &tc);
-    let cur_stamps = collect_rs_stamps(&pkg.pkg_dir.join("src"));
-    let mut session: Option<JitSession> = None;
-    let mut needs_base_syntax = false;
-    if let Ok(sess_text) = fs::read_to_string(session_dir.join(JIT_SESSION_FILE))
-        && let Some(mut loaded) = JitSession::decode(&sess_text)
-        && loaded.manifest_stamp == mstamp
-        && loaded.files_valid()
-    {
-        let saved_stamps = fs::read_to_string(session_dir.join(JIT_SRC_STAMPS_FILE))
-            .ok()
-            .and_then(|t| decode_rs_stamps(&t));
-        if saved_stamps.as_ref() == Some(&cur_stamps) {
-            session = Some(loaded);
-        } else {
-            match try_jit_delta_compile(&pkg, &loaded, &session_dir) {
-                DeltaCompileResult::Unchanged => {
-                    loaded.active_deltas.clear();
-                    save_jit_session(&pkg, &loaded, &session_dir, &cur_stamps);
-                    session = Some(loaded);
-                }
-                DeltaCompileResult::Delta(delta_path) => {
-                    loaded.active_deltas = vec![delta_path];
-                    save_jit_session(&pkg, &loaded, &session_dir, &cur_stamps);
-                    session = Some(loaded);
-                }
-                DeltaCompileResult::RebuildNeeded => {}
-            }
+    let single_zero_dep = plan.targets.len() == 1 && plan.targets[0].no_deps;
+    let mut prepared: Vec<PreparedTarget> = Vec::with_capacity(plan.targets.len());
+    let mut lib_session_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for target in &plan.targets {
+        if target.kind.is_lib() {
+            lib_session_dirs.insert(target.pkg_name.clone(), jit_session_dir(target, &tc));
         }
     }
-    if session.is_none() {
-        let built = if pkg.no_deps {
-            build_zero_dep_jit_session(&pkg, &tc, &session_dir, mstamp)
-        } else {
-            build_cargo_jit_session(&pkg, &tc, pre, subcommand, no_store, mstamp)
+    let mut nontest_delta_cache: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
+    let mut nontest_rebuild_pkgs: BTreeSet<String> = BTreeSet::new();
+    let mut any_cargo_rebuild = false;
+    for target in plan.targets {
+        let Some(mstamp) = manifest_stamp(&target) else {
+            return Ok(None);
         };
-        match built {
+        let session_dir = jit_session_dir(&target, &tc);
+        let cur_stamps = collect_target_rs_stamps(&target, &plan.ws_src_dirs);
+        let cur_bin_stamps = collect_bin_exe_stamps(&target);
+        let mut session: Option<JitSession> = None;
+        let mut needs_base_syntax = false;
+        let mut force_run_all = false;
+        if let Ok(sess_text) = fs::read_to_string(session_dir.join(JIT_SESSION_FILE))
+            && let Some(mut loaded) = JitSession::decode(&sess_text)
+            && loaded.manifest_stamp == mstamp
+            && loaded.files_valid()
+        {
+            let saved_stamps = fs::read_to_string(session_dir.join(JIT_SRC_STAMPS_FILE))
+                .ok()
+                .and_then(|t| decode_rs_stamps(&t));
+            let bins_unchanged = loaded.bin_stamps == cur_bin_stamps;
+            if saved_stamps.as_ref() == Some(&cur_stamps) && bins_unchanged {
+                session = Some(loaded);
+            } else if saved_stamps.as_ref() == Some(&cur_stamps) && !bins_unchanged {
+                loaded.bin_stamps = cur_bin_stamps;
+                save_jit_session(&target, &loaded, &session_dir, &cur_stamps);
+                force_run_all = true;
+                session = Some(loaded);
+            } else {
+                let own_delta = try_jit_delta_compile(&target, &loaded, &session_dir);
+                match (&target.kind, own_delta) {
+                    (JitTargetKind::Lib, DeltaCompileResult::Unchanged) => {
+                        loaded.active_deltas.clear();
+                        save_jit_session(&target, &loaded, &session_dir, &cur_stamps);
+                        session = Some(loaded);
+                    }
+                    (JitTargetKind::Lib, DeltaCompileResult::Delta(delta_path)) => {
+                        loaded.active_deltas = vec![delta_path];
+                        save_jit_session(&target, &loaded, &session_dir, &cur_stamps);
+                        session = Some(loaded);
+                    }
+                    (JitTargetKind::Bin(_), DeltaCompileResult::Unchanged) => {
+                        let cache_path = session_dir.join(JIT_PASS_CACHE_FILE);
+                        if check_fast_pass_cache(&cache_path, &loaded) == Some(0) {
+                            loaded.active_deltas.clear();
+                            save_jit_session(&target, &loaded, &session_dir, &cur_stamps);
+                            session = Some(loaded);
+                        } else if !nontest_rebuild_pkgs.contains(&target.pkg_name) {
+                            let lib_dir = lib_session_dirs
+                                .get(&target.pkg_name)
+                                .cloned()
+                                .unwrap_or_else(|| session_dir.clone());
+                            let lib_delta = if let Some(cached) = nontest_delta_cache.get(&target.pkg_name) {
+                                Ok(cached.clone())
+                            } else {
+                                match try_nontest_lib_delta(&target, &lib_dir) {
+                                    DeltaCompileResult::Unchanged => {
+                                        nontest_delta_cache.insert(target.pkg_name.clone(), None);
+                                        Ok(None)
+                                    }
+                                    DeltaCompileResult::Delta(p) => {
+                                        nontest_delta_cache.insert(target.pkg_name.clone(), Some(p.clone()));
+                                        Ok(Some(p))
+                                    }
+                                    DeltaCompileResult::RebuildNeeded => {
+                                        nontest_rebuild_pkgs.insert(target.pkg_name.clone());
+                                        Err(())
+                                    }
+                                }
+                            };
+                            if let Ok(maybe_delta) = lib_delta {
+                                loaded.active_deltas = maybe_delta.into_iter().collect();
+                                save_jit_session(&target, &loaded, &session_dir, &cur_stamps);
+                                session = Some(loaded);
+                            }
+                        }
+                    }
+                    (JitTargetKind::Bin(_), DeltaCompileResult::Delta(delta_path)) => {
+                        loaded.active_deltas = vec![delta_path];
+                        save_jit_session(&target, &loaded, &session_dir, &cur_stamps);
+                        session = Some(loaded);
+                    }
+                    (JitTargetKind::IntegrationTest(_), own_res) if !matches!(own_res, DeltaCompileResult::RebuildNeeded) => {
+                        let own_delta_path = match own_res {
+                            DeltaCompileResult::Delta(p) => Some(p),
+                            _ => None,
+                        };
+                        let lib_dir = lib_session_dirs
+                            .get(&target.pkg_name)
+                            .cloned()
+                            .unwrap_or_else(|| session_dir.clone());
+                        let lib_delta = if nontest_rebuild_pkgs.contains(&target.pkg_name) {
+                            Err(())
+                        } else if let Some(cached) = nontest_delta_cache.get(&target.pkg_name) {
+                            Ok(cached.clone())
+                        } else {
+                            match try_nontest_lib_delta(&target, &lib_dir) {
+                                DeltaCompileResult::Unchanged => {
+                                    nontest_delta_cache.insert(target.pkg_name.clone(), None);
+                                    Ok(None)
+                                }
+                                DeltaCompileResult::Delta(p) => {
+                                    nontest_delta_cache.insert(target.pkg_name.clone(), Some(p.clone()));
+                                    Ok(Some(p))
+                                }
+                                DeltaCompileResult::RebuildNeeded => {
+                                    nontest_rebuild_pkgs.insert(target.pkg_name.clone());
+                                    Err(())
+                                }
+                            }
+                        };
+                        if let Ok(maybe_lib_delta) = lib_delta {
+                            if maybe_lib_delta.is_some() && !target.uses_bin_exe.is_empty() {
+                                for bin_name in &target.uses_bin_exe {
+                                    let code = run_bin_cargo_build(&target, bin_name, &parsed, plan.multi_package, no_store);
+                                    if code != 0 {
+                                        return Ok(Some(code));
+                                    }
+                                }
+                                loaded.bin_stamps = collect_bin_exe_stamps(&target);
+                                force_run_all = true;
+                            } else if !bins_unchanged {
+                                loaded.bin_stamps = cur_bin_stamps;
+                                force_run_all = true;
+                            } else if target.uses_bin_exe.is_empty() {
+                                let mut deltas = Vec::new();
+                                if let Some(p) = own_delta_path {
+                                    deltas.push(p);
+                                }
+                                if let Some(p) = maybe_lib_delta {
+                                    deltas.push(p);
+                                }
+                                loaded.active_deltas = deltas;
+                            } else if let Some(p) = own_delta_path {
+                                loaded.active_deltas = vec![p];
+                            } else {
+                                loaded.active_deltas.clear();
+                            }
+                            save_jit_session(&target, &loaded, &session_dir, &cur_stamps);
+                            session = Some(loaded);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if session.is_none() && !single_zero_dep {
+            if let Some(discovered) = discover_cargo_jit_session(&target, &tc, mstamp.clone()) {
+                let inc_mtime = discovered
+                    .base_objs
+                    .iter()
+                    .filter_map(|p| fs::metadata(p).ok().map(|m| crate::store::mtime_nanos(&m)))
+                    .max()
+                    .unwrap_or(0);
+                let src_mtime = cur_stamps.values().map(|(_, m)| *m).max().unwrap_or(0);
+                let bins_exist = target
+                    .uses_bin_exe
+                    .iter()
+                    .all(|b| target.target_dir.join("debug").join(b).is_file());
+                if inc_mtime >= src_mtime && bins_exist {
+                    needs_base_syntax = true;
+                    session = Some(discovered);
+                }
+            }
+            if session.is_none() {
+                if std::env::var("NANORUST_DEBUG").is_ok_and(|v| v == "1") {
+                    eprintln!("nanorust: debug: jit target needs cargo rebuild: {}", target.display_label);
+                }
+                any_cargo_rebuild = true;
+            }
+        }
+        prepared.push(PreparedTarget {
+            pkg: target,
+            session_dir,
+            mstamp,
+            cur_stamps,
+            session,
+            needs_base_syntax,
+            force_run_all,
+        });
+    }
+    if single_zero_dep && prepared[0].session.is_none() {
+        let item = &mut prepared[0];
+        match build_zero_dep_jit_session(&item.pkg, &tc, &item.session_dir, item.mstamp.clone()) {
             ColdBuildOutcome::Ready(fresh) => {
-                needs_base_syntax = true;
-                session = Some(fresh);
+                item.needs_base_syntax = true;
+                item.session = Some(fresh);
             }
             ColdBuildOutcome::CompileFailed(code) => return Ok(Some(code)),
             ColdBuildOutcome::Fallback(reason) => {
                 if forced {
                     return Err(format!("nanorust test --jit: {reason}"));
                 }
-                if std::env::var("NANORUST_DEBUG").is_ok_and(|v| v == "1") {
-                    eprintln!("nanorust: debug: jit test fallback: {reason}");
-                }
                 return Ok(None);
             }
         }
-    }
-    let session = session.expect("jit session initialized");
-    if needs_base_syntax {
-        let _ = fs::create_dir_all(&session_dir);
-        write_base_syntax(&pkg, &session_dir);
-        save_jit_session(&pkg, &session, &session_dir, &cur_stamps);
-    }
-    match invoke_jit_runner(&jit_bin, &session, &session_dir, &parsed, &pkg.pkg_dir) {
-        JitExecOutcome::Exit(code) => Ok(Some(code)),
-        JitExecOutcome::Fallback(reason) => {
-            let _ = fs::remove_file(session_dir.join(JIT_SESSION_FILE));
-            if forced {
-                return Err(format!("nanorust test --jit: {reason}"));
+    } else if any_cargo_rebuild {
+        let force_fresh = no_store
+            || prepared
+                .iter()
+                .any(|item| item.pkg.target_dir.join("debug").join("incremental").is_dir());
+        let built = run_cargo_no_run(pre, subcommand, force_fresh);
+        if built != 0 {
+            return Ok(Some(built));
+        }
+        for item in &mut prepared {
+            if let Some(fresh) = discover_cargo_jit_session(&item.pkg, &tc, item.mstamp.clone()) {
+                item.needs_base_syntax = true;
+                item.session = Some(fresh);
             }
-            if std::env::var("NANORUST_DEBUG").is_ok_and(|v| v == "1") {
-                eprintln!("nanorust: debug: jit test fallback: {reason}");
-            }
-            Ok(None)
         }
     }
+    let multi_target = prepared.len() > 1 || !plan.doctest_packages.is_empty();
+    let mut exit_code = 0i32;
+    for item in prepared {
+        if let Some(session) = item.session {
+            if item.needs_base_syntax {
+                let _ = fs::create_dir_all(&item.session_dir);
+                write_base_syntax(&item.pkg, &item.session_dir);
+                save_jit_session(&item.pkg, &session, &item.session_dir, &item.cur_stamps);
+            }
+            if multi_target && !parsed.quiet && !parsed.json {
+                status("Running", &item.pkg.display_label);
+            }
+            match invoke_jit_runner(
+                &jit_bin,
+                &session,
+                &item.session_dir,
+                &parsed,
+                &item.pkg.pkg_dir,
+                item.force_run_all,
+            ) {
+                JitExecOutcome::Exit(0) => {}
+                JitExecOutcome::Exit(code) => {
+                    exit_code = code;
+                    if !parsed.no_fail_fast {
+                        return Ok(Some(code));
+                    }
+                }
+                JitExecOutcome::Fallback(reason) => {
+                    let _ = fs::remove_file(item.session_dir.join(JIT_SESSION_FILE));
+                    if forced {
+                        return Err(format!("nanorust test --jit: {reason}"));
+                    }
+                    if std::env::var("NANORUST_DEBUG").is_ok_and(|v| v == "1") {
+                        eprintln!("nanorust: debug: jit test fallback ({}): {reason}", item.pkg.display_label);
+                    }
+                    let code = run_target_cargo_fallback(&item.pkg, &parsed, post, plan.multi_package, no_store);
+                    if code != 0 {
+                        exit_code = code;
+                        if !parsed.no_fail_fast {
+                            return Ok(Some(code));
+                        }
+                    }
+                }
+            }
+        } else {
+            if forced {
+                return Err(format!(
+                    "nanorust test --jit: no incremental test session found for {}",
+                    item.pkg.display_label
+                ));
+            }
+            let code = run_target_cargo_fallback(&item.pkg, &parsed, post, plan.multi_package, no_store);
+            if code != 0 {
+                exit_code = code;
+                if !parsed.no_fail_fast {
+                    return Ok(Some(code));
+                }
+            }
+        }
+    }
+    if exit_code == 0 {
+        for pkg_name in &plan.doctest_packages {
+            let code = run_doctest_cargo(pkg_name, &parsed, post, plan.multi_package, no_store);
+            if code != 0 {
+                exit_code = code;
+                if !parsed.no_fail_fast {
+                    return Ok(Some(code));
+                }
+            }
+        }
+    }
+    Ok(Some(exit_code))
 }
 
 fn try_run_jit_auto(args: &[String], subcommand: usize, no_store: bool) -> Option<i32> {

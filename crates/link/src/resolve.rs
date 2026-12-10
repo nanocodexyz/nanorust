@@ -1047,7 +1047,7 @@ impl<'a> Linker<'a> {
         })
     }
 
-    fn is_member(&self, index: u32) -> bool {
+    pub(crate) fn is_member(&self, index: u32) -> bool {
         matches!(self.sources[index as usize], Source::Object { member: true, .. })
     }
 

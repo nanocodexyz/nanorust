@@ -485,7 +485,7 @@ fn is_drop_glue_name(name: &[u8]) -> bool {
     while i < rest.len() && rest[i].is_ascii_alphanumeric() {
         i += 1;
     }
-    i > 0 && rest[i..].starts_with(b"_4core3ptr9drop_glue")
+    i > 0 && (rest[i..].starts_with(b"_4core3ptr9drop_glue") || rest[i..].starts_with(b"_4core3ptr13drop_in_place"))
 }
 
 fn is_safe_rodata_name(name: &[u8]) -> bool {
@@ -934,12 +934,16 @@ fn fold_lsdas(
     total_sections: usize,
     sec_flags: Option<&[AtomicU8]>,
     taken_bits: Option<&[AtomicU64]>,
+    skip_direct: bool,
     merge: &MergeTable,
     result: &mut IcfMap,
 ) {
     let obj_count = linker.objects.len();
     let per_object = crate::par::map_unit(obj_count, |object_index| {
         let object = &linker.objects[object_index];
+        if skip_direct && !linker.is_member(object.file) {
+            return Vec::new();
+        }
         let base = sec_base[object_index];
         let flags = sec_flags.map(|sf| &sf[base..base + object.sections.len()]);
         let mut has_global: Vec<bool> = Vec::new();
@@ -1165,7 +1169,7 @@ fn verify_group(
     bins
 }
 
-pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: bool, merge: &MergeTable) -> IcfMap {
+pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: bool, skip_direct: bool, merge: &MergeTable) -> IcfMap {
     let mut result = IcfMap::empty();
     if mode == Icf::None && !dedup_lsdas {
         return result;
@@ -1197,6 +1201,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             total_sections,
             None,
             None,
+            skip_direct,
             merge,
             &mut result,
         );
@@ -1447,6 +1452,9 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
     let has_synthetic_bounds = !synthetic_bounds.is_empty();
     let per_object: Vec<Vec<(Candidate, u64)>> = crate::par::map_unit(obj_count, |object_index| {
         let object = &linker.objects[object_index];
+        if skip_direct && !linker.is_member(object.file) {
+            return Vec::new();
+        }
         let base = sec_base[object_index];
         let flags = &sec_flags[base..base + object.sections.len()];
         let lsdas = &lsda_of[base..base + object.sections.len()];
@@ -2042,6 +2050,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
         total_sections,
         Some(&sec_flags),
         Some(&taken_bits),
+        skip_direct,
         merge,
         &mut result,
     );
