@@ -8,6 +8,7 @@ pub const CONTAINER_LENGTH_MAX: u64 = 64;
 pub const TRIES_MAX: u32 = 12;
 pub const TAIL_SALT: u64 = 0x7a11_ca11_5eed_0001;
 pub const TAIL_PER_MILLE: u64 = 400;
+pub const BUILD_SALT: u64 = 0xb011_d5e7_7135_0001;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -94,6 +95,8 @@ pub struct Gen {
     pub corpus: bool,
     pub simd: bool,
     pub tail: bool,
+    pub codegen_units: u32,
+    pub debuginfo: u32,
 }
 
 impl Gen {
@@ -113,6 +116,9 @@ impl Gen {
         }
         let simd = prng.chance(250);
         let tail = Prng::new(seed ^ TAIL_SALT).chance(TAIL_PER_MILLE);
+        let mut build = Prng::new(seed ^ BUILD_SALT);
+        let codegen_units = *build.pick(&[1, 1, 4, 16]);
+        let debuginfo = *build.pick(&[0, 0, 1, 2]);
         Gen {
             prng,
             structs: Vec::new(),
@@ -134,6 +140,8 @@ impl Gen {
             corpus,
             simd,
             tail,
+            codegen_units,
+            debuginfo,
         }
     }
 

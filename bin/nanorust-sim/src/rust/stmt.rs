@@ -67,12 +67,10 @@ impl Gen {
             }
         }
         items.push(Item::Function(self.main()));
-        let codegen_units = *self.prng.pick(&[1, 1, 4, 16]);
-        let debuginfo = *self.prng.pick(&[0, 0, 1, 2]);
         Program {
             overflow_checks: self.overflow_checks,
-            codegen_units,
-            debuginfo,
+            codegen_units: self.codegen_units,
+            debuginfo: self.debuginfo,
             items,
         }
     }
