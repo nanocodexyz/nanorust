@@ -849,3 +849,117 @@ pub fn check_debug_non_rpo_liveness(seed: u64, settings: &crate::programs::Setti
     let _ = std::fs::remove_dir_all(&dir);
     res
 }
+
+pub const CARRY_CHAIN_MODULE: &str = r#"func f0 "add192" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = uadd_overflow.i64 v0, v3
+    v8, v9 = uadd_overflow.i64 v1, v4
+    v10 = zext.i64 v7
+    v11, v12 = uadd_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = iadd.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = iadd.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f1 "sub192" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = usub_overflow.i64 v0, v3
+    v8, v9 = usub_overflow.i64 v1, v4
+    v10 = zext.i64 v7
+    v11, v12 = usub_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = isub.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = isub.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f2 "add192_clobber" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = uadd_overflow.i64 v0, v3
+    v30 = icmp ult v1, v5
+    v31 = select.i64 v30, v5, v1
+    v8, v9 = uadd_overflow.i64 v31, v4
+    v10 = zext.i64 v7
+    v11, v12 = uadd_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = iadd.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = iadd.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f3 "sub192_clobber" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = usub_overflow.i64 v0, v3
+    v30 = icmp ult v1, v5
+    v31 = select.i64 v30, v5, v1
+    v8, v9 = usub_overflow.i64 v31, v4
+    v10 = zext.i64 v7
+    v11, v12 = usub_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = isub.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = isub.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+"#;
+
+pub fn check_carry_chains(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(CARRY_CHAIN_MODULE).expect("valid carry chain module");
+    verify_module(&module).expect("carry chain module verifies");
+    let r = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let q = u128::from((seed ^ 0x5bd1_e995).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    let max = u128::from(u64::MAX);
+    let inputs: [[u128; 6]; 6] = [
+        [0, 0, 0, 0, 0, 0],
+        [max, max, max, 1, 0, 0],
+        [0, 0, 0, 1, 0, 0],
+        [max, 0, 7, 1, max, 3],
+        [r, q, r ^ q, q, r, q.wrapping_add(r) & max],
+        [r | 1, 5, q, r, 9, q & 0xffff],
+    ];
+    let calls: Vec<(String, Vec<u128>)> = ["add192", "sub192", "add192_clobber", "sub192_clobber"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|args| (name.to_string(), args.to_vec())))
+        .collect();
+    let dir = settings.work.join(format!("carry-chains-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "CarryChainFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}

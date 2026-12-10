@@ -113,6 +113,8 @@ pub fn store_op(ty: Type) -> MemOp {
     }
 }
 
+const CARRY_BIT_DEPTH: u32 = 4;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fused {
     Madd {
@@ -238,6 +240,15 @@ pub enum Fused {
         arr: crate::neon::Arr,
         src: Value,
         index: u8,
+    },
+    AddCarry {
+        op: AddOp,
+        a: Value,
+        b: Value,
+        carry: Option<Value>,
+        carry_out: Option<Value>,
+        carry_in_flags: bool,
+        carry_out_in_flags: bool,
     },
 }
 
@@ -1292,6 +1303,125 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
+                let carry_anchor = match body.insts[inst.index()] {
+                    InstData::Overflow {
+                        op: op @ (nanorust_ir::OverflowOp::Uadd | nanorust_ir::OverflowOp::Usub),
+                        args,
+                    } => Some((op == nanorust_ir::OverflowOp::Uadd, args, true)),
+                    InstData::Binary {
+                        op: op @ (nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub),
+                        args,
+                    } => Some((op == nanorust_ir::BinaryOp::Iadd, args, false)),
+                    _ => None,
+                };
+                if let Some((is_add, args, overflow)) = carry_anchor
+                    && lower.value_type(args[0]) == Type::I64
+                {
+                    let orders: &[(Value, Value)] = if is_add {
+                        &[(args[0], args[1]), (args[1], args[0])]
+                    } else {
+                        &[(args[0], args[1])]
+                    };
+                    let mut link = None;
+                    for &(partial, extended) in orders {
+                        if let Some(first) = can_absorb(&lower, partial)
+                            && let Some(widen) = can_absorb(&lower, extended)
+                            && first != widen
+                            && let InstData::Cast {
+                                op: nanorust_ir::CastOp::Zext,
+                                arg: carry,
+                                ..
+                            } = body.insts[widen.index()]
+                            && lower.value_type(carry) == Type::I8
+                            && lower.is_carry_bit(carry, CARRY_BIT_DEPTH)
+                            && let Some([a, b]) = (match body.insts[first.index()] {
+                                InstData::Overflow { op, args }
+                                    if overflow
+                                        && op
+                                            == if is_add {
+                                                nanorust_ir::OverflowOp::Uadd
+                                            } else {
+                                                nanorust_ir::OverflowOp::Usub
+                                            } =>
+                                {
+                                    Some(args)
+                                }
+                                InstData::Binary { op, args }
+                                    if !overflow
+                                        && op
+                                            == if is_add {
+                                                nanorust_ir::BinaryOp::Iadd
+                                            } else {
+                                                nanorust_ir::BinaryOp::Isub
+                                            } =>
+                                {
+                                    Some(args)
+                                }
+                                _ => None,
+                            })
+                            && !lower.is_absorbed_value(a)
+                            && !lower.is_absorbed_value(b)
+                        {
+                            link = Some((first, widen, a, b, carry));
+                            break;
+                        }
+                    }
+                    if let Some((first, widen, a, b, carry)) = link {
+                        let comb = if overflow {
+                            let first_carry = lower.resolve(body.inst_results(first)[1]);
+                            let own_carry = lower.resolve(body.inst_results(*inst)[1]);
+                            body.blocks[block.index()].insts[pos + 1..]
+                                .iter()
+                                .copied()
+                                .find(|&next| {
+                                    let mut uses = false;
+                                    body.for_each_arg(next, |arg| uses |= lower.resolve(arg) == own_carry);
+                                    uses
+                                })
+                                .filter(|&next| {
+                                    lower.use_count(first_carry) == 1
+                                        && lower.use_count(own_carry) == 1
+                                        && !lower.absorbed[next.index()]
+                                        && !lower.has_fused[next.index()]
+                                        && !pinned[next.index()]
+                                        && matches!(
+                                            body.insts[next.index()],
+                                            InstData::Binary { op: nanorust_ir::BinaryOp::Bor, args: [x, y] }
+                                                if [lower.resolve(x), lower.resolve(y)] == [first_carry, own_carry]
+                                                    || [lower.resolve(x), lower.resolve(y)] == [own_carry, first_carry]
+                                        )
+                                })
+                        } else {
+                            None
+                        };
+                        if !overflow || comb.is_some() {
+                            lower.absorbed[first.index()] = true;
+                            lower.absorbed[widen.index()] = true;
+                            if let Some(comb) = comb {
+                                lower.absorbed[comb.index()] = true;
+                            }
+                            for val in [a, b] {
+                                let resolved = if has_aliases { body.resolve(val) } else { val };
+                                if let ValueDef::Result(def, _) = body.values[resolved.index()].def {
+                                    pinned[def.index()] = true;
+                                }
+                            }
+                            lower.set_fused(
+                                inst,
+                                Fused::AddCarry {
+                                    op: if is_add { AddOp::Add } else { AddOp::Sub },
+                                    a,
+                                    b,
+                                    carry: Some(carry),
+                                    carry_out: comb.map(|comb| body.inst_results(comb)[0]),
+                                    carry_in_flags: false,
+                                    carry_out_in_flags: false,
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
                 let InstData::Binary { op, args } = body.insts[inst.index()] else {
                     continue;
                 };
@@ -2075,6 +2205,64 @@ impl<'a> Lower<'a> {
                     },
                 );
                 lower.vector = true;
+            }
+        }
+        for block in &body.layout {
+            if !lower.reachable[block.index()] {
+                continue;
+            }
+            let mut live: Option<(IrInst, Value, AddOp)> = None;
+            for &inst in &body.blocks[block.index()].insts {
+                let idx = inst.index();
+                if lower.absorbed[idx]
+                    || matches!(
+                        body.insts[idx],
+                        InstData::Iconst { .. }
+                            | InstData::Fconst { .. }
+                            | InstData::StackAddr { .. }
+                            | InstData::FuncAddr { .. }
+                            | InstData::DataAddr { .. }
+                    )
+                {
+                    continue;
+                }
+                if let Some(Fused::AddCarry {
+                    op, carry: Some(carry), ..
+                }) = lower.fused_of(inst)
+                    && let Some((from, held, held_op)) = live
+                    && held == lower.resolve(carry)
+                    && held_op == op
+                    && lower.use_count(carry) == 1
+                {
+                    lower.chain_carry(from, inst);
+                }
+                live = match (lower.fused_of(inst), body.insts[idx]) {
+                    (
+                        Some(Fused::AddCarry {
+                            op, carry_out: Some(out), ..
+                        }),
+                        _,
+                    ) => Some((inst, lower.resolve(out), op)),
+                    (
+                        None,
+                        InstData::Overflow {
+                            op: op @ (nanorust_ir::OverflowOp::Uadd | nanorust_ir::OverflowOp::Usub),
+                            args,
+                        },
+                    ) if lower.value_type(args[0]) == Type::I64
+                        && !lower.is_absorbed_value(args[0])
+                        && !lower.is_absorbed_value(args[1]) =>
+                    {
+                        let op = if op == nanorust_ir::OverflowOp::Uadd {
+                            AddOp::Add
+                        } else {
+                            AddOp::Sub
+                        };
+                        Some((inst, lower.resolve(body.inst_results(inst)[1]), op))
+                    }
+                    _ if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CarryKeptAcrossClobber) => live,
+                    _ => None,
+                };
             }
         }
         lower.pinned = pinned;
@@ -3542,6 +3730,51 @@ impl<'a> Lower<'a> {
             },
             &[def(dst), use_(src)],
         );
+    }
+
+    fn is_carry_bit(&self, value: Value, depth: u32) -> bool {
+        match self.body.values[self.resolve(value).index()].def {
+            ValueDef::Result(inst, 1) => matches!(self.body.insts[inst.index()], InstData::Overflow { .. }),
+            ValueDef::Result(inst, 0) => match self.body.insts[inst.index()] {
+                InstData::Icmp { .. } => true,
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Band | nanorust_ir::BinaryOp::Bxor,
+                    args,
+                } => depth > 0 && self.is_carry_bit(args[0], depth - 1) && self.is_carry_bit(args[1], depth - 1),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn chain_carry(&mut self, from: IrInst, to: IrInst) {
+        if self.has_fused[from.index()] {
+            if let Fused::AddCarry { carry_out_in_flags, .. } = &mut self.fused_pool[self.fused_slot[from.index()] as usize] {
+                *carry_out_in_flags = true;
+            }
+        } else if let InstData::Overflow { op, args } = self.body.insts[from.index()] {
+            let op = if op == nanorust_ir::OverflowOp::Uadd {
+                AddOp::Add
+            } else {
+                AddOp::Sub
+            };
+            let carry_out = self.body.inst_results(from)[1];
+            self.set_fused(
+                &from,
+                Fused::AddCarry {
+                    op,
+                    a: args[0],
+                    b: args[1],
+                    carry: None,
+                    carry_out: Some(carry_out),
+                    carry_in_flags: false,
+                    carry_out_in_flags: true,
+                },
+            );
+        }
+        if let Fused::AddCarry { carry_in_flags, .. } = &mut self.fused_pool[self.fused_slot[to.index()] as usize] {
+            *carry_in_flags = true;
+        }
     }
 
     pub fn is_absorbed_value(&self, value: Value) -> bool {

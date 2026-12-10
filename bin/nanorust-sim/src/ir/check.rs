@@ -790,6 +790,7 @@ pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut
     check_regalloc_remat_split(seed, settings, stats)?;
     super::workloads::check_invoke_unwind_live_values(seed, settings, stats)?;
     super::workloads::check_pow2_udiv_urem(seed, settings, stats)?;
+    super::workloads::check_carry_chains(seed, settings, stats)?;
     super::workloads::check_nullable_noalias(seed, settings, stats)?;
     super::workloads::check_debug_non_rpo_liveness(seed, settings, stats)?;
     crate::link_gc::check_parallel_link_small_sections(seed, stats)?;

@@ -741,8 +741,16 @@ impl Lower<'_> {
             | InstData::FuncAddr { .. }
             | InstData::DataAddr { .. } => Ok(()),
             InstData::Unary { op, arg } => self.lower_unary(inst, op, arg),
-            InstData::Binary { op, args } => self.lower_binary(inst, op, args),
+            InstData::Binary { op, args } => {
+                if let Some(fused @ Fused::AddCarry { .. }) = self.fused_of(inst) {
+                    return self.lower_add_carry(inst, fused);
+                }
+                self.lower_binary(inst, op, args)
+            }
             InstData::Overflow { op, args } => {
+                if let Some(fused @ Fused::AddCarry { .. }) = self.fused_of(inst) {
+                    return self.lower_add_carry(inst, fused);
+                }
                 if !self.overflow_fuses(inst) {
                     return self.lower_overflow(inst, op, args);
                 }
@@ -1871,7 +1879,8 @@ impl Lower<'_> {
                 | Fused::Ld1r { .. }
                 | Fused::CombineLanes64 { .. }
                 | Fused::InsertLaneFromVec { .. }
-                | Fused::DupLane { .. } => unreachable!("handled outside scalar lower_binary"),
+                | Fused::DupLane { .. }
+                | Fused::AddCarry { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(
@@ -3886,6 +3895,56 @@ impl Lower<'_> {
             let target = self.block_target(data.default, true)?;
             self.push(MInst::Jump { target });
             self.end();
+        }
+        Ok(())
+    }
+
+    fn lower_add_carry(&mut self, inst: IrInst, fused: Fused) -> Lowered<()> {
+        let Fused::AddCarry {
+            op,
+            a,
+            b,
+            carry,
+            carry_out,
+            carry_in_flags,
+            carry_out_in_flags,
+        } = fused
+        else {
+            unreachable!("lower_add_carry takes an AddCarry fusion");
+        };
+        let dst = self.result(inst, 0).one();
+        let a = self.get_one(a)?;
+        let b = self.get_one(b)?;
+        let flags = carry_out.is_some();
+        match carry {
+            None => self.add3(op, flags, Size::X, dst, a, b),
+            Some(carry) => {
+                if !carry_in_flags {
+                    let carry = self.get_one(carry)?;
+                    if op == AddOp::Add || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CarryBorrowNotInverted) {
+                        self.cmp_imm(Size::W, carry, 1);
+                    } else {
+                        let inst = Inst::AddShifted {
+                            op: AddOp::Sub,
+                            flags: true,
+                            size: Size::W,
+                            rd: Hw::ZR,
+                            rn: Hw::ZR,
+                            rm: x(0),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        };
+                        self.op(inst, &[use_(carry)]);
+                    }
+                }
+                self.carry3(op, flags, dst, a, b);
+            }
+        }
+        if let Some(out) = carry_out
+            && !carry_out_in_flags
+        {
+            let out = self.result_vals(out).one();
+            self.cset(out, if op == AddOp::Add { Cond::Hs } else { Cond::Lo });
         }
         Ok(())
     }
