@@ -227,6 +227,22 @@ pub enum Fused {
         arr: crate::neon::Arr,
         addr: Value,
     },
+    CombineLanes64 {
+        lo_vec: Value,
+        lo_lane: u8,
+        hi_vec: Value,
+        hi_lane: u8,
+    },
+    InsertLaneFromVec {
+        base: Value,
+        src: Value,
+        src_lane: u8,
+    },
+    DupLane {
+        arr: crate::neon::Arr,
+        src: Value,
+        index: u8,
+    },
 }
 
 #[derive(Default)]
@@ -1025,46 +1041,234 @@ impl<'a> Lower<'a> {
                     }
                     continue;
                 }
-                if let InstData::InsertLane {
-                    lanes: nanorust_ir::Lanes::I64x2,
-                    lane: 1,
-                    args,
-                } = body.insts[inst.index()]
-                {
-                    if lower.const_of(args[1]) == Some(0)
+                if let InstData::InsertLane { lanes, lane, args } = body.insts[inst.index()] {
+                    let resolve_val = |v: Value| if has_aliases { body.resolve(v) } else { v };
+                    let extract_of = |lower: &Lower, v: Value| -> Option<(IrInst, Value, u8)> {
+                        let rv = resolve_val(v);
+                        let ValueDef::Result(prod, 0) = body.values[rv.index()].def else {
+                            return None;
+                        };
+                        if lower.absorbed[prod.index()] || lower.has_fused[prod.index()] {
+                            return None;
+                        }
+                        if let InstData::ExtractLane {
+                            lanes: elanes,
+                            lane: idx,
+                            arg: vec,
+                        } = body.insts[prod.index()]
+                            && elanes == lanes
+                            && !lower.is_absorbed_value(vec)
+                        {
+                            Some((prod, vec, idx))
+                        } else {
+                            None
+                        }
+                    };
+                    if matches!(lanes, nanorust_ir::Lanes::I64x2 | nanorust_ir::Lanes::F64x2) && lane <= 1 {
+                        let base_resolved = resolve_val(args[0]);
+                        let base_src = if let ValueDef::Result(base_inst, 0) = body.values[base_resolved.index()].def
+                            && !lower.absorbed[base_inst.index()]
+                        {
+                            if !lower.has_fused[base_inst.index()] {
+                                let other_val = match body.insts[base_inst.index()] {
+                                    InstData::Splat {
+                                        lanes: splat_lanes,
+                                        arg: other,
+                                    } if splat_lanes == lanes => Some(other),
+                                    InstData::InsertLane {
+                                        lanes: prev_lanes,
+                                        lane: prev_lane,
+                                        args: prev_args,
+                                    } if prev_lanes == lanes && prev_lane == 1 - lane => Some(prev_args[1]),
+                                    _ => None,
+                                };
+                                other_val
+                                    .and_then(|ov| extract_of(&lower, ov).map(|(einst, vec, idx)| (base_inst, Some((ov, einst)), vec, idx)))
+                            } else if let InstData::InsertLane {
+                                lanes: prev_lanes,
+                                lane: prev_lane,
+                                ..
+                            } = body.insts[base_inst.index()]
+                                && prev_lanes == lanes
+                                && prev_lane == 1 - lane
+                            {
+                                match lower.fused_of(base_inst) {
+                                    Some(Fused::InsertLaneFromVec { src, src_lane, .. }) if !lower.is_absorbed_value(src) => {
+                                        Some((base_inst, None, src, src_lane))
+                                    }
+                                    Some(Fused::CopyVec { src }) if !lower.is_absorbed_value(src) => Some((base_inst, None, src, 1 - lane)),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((base_inst, other_ext, other_vec, other_lane)) = base_src
+                            && let Some((cur_inst, cur_vec, cur_lane)) = extract_of(&lower, args[1])
+                        {
+                            let can_absorb_base = lower.use_counts[base_resolved.index()] == 1
+                                && !pinned[base_inst.index()]
+                                && !lower.absorbed[base_inst.index()];
+                            if can_absorb_base {
+                                lower.absorbed[base_inst.index()] = true;
+                            }
+                            let cur_res = resolve_val(args[1]);
+                            lower.use_counts[cur_res.index()] = lower.use_counts[cur_res.index()].saturating_sub(1);
+                            if let Some((other_val, other_inst)) = other_ext
+                                && can_absorb_base
+                            {
+                                let other_res = resolve_val(other_val);
+                                lower.use_counts[other_res.index()] = lower.use_counts[other_res.index()].saturating_sub(1);
+                                if lower.use_counts[other_res.index()] == 0 && !pinned[other_inst.index()] {
+                                    lower.absorbed[other_inst.index()] = true;
+                                }
+                            }
+                            if lower.use_counts[cur_res.index()] == 0 && !pinned[cur_inst.index()] {
+                                lower.absorbed[cur_inst.index()] = true;
+                            }
+                            let ((lo_vec, lo_lane), (hi_vec, hi_lane)) = if lane == 1 {
+                                ((other_vec, other_lane), (cur_vec, cur_lane))
+                            } else {
+                                ((cur_vec, cur_lane), (other_vec, other_lane))
+                            };
+                            for vec in [lo_vec, hi_vec] {
+                                let rv = resolve_val(vec);
+                                if let ValueDef::Result(vdef, _) = body.values[rv.index()].def {
+                                    pinned[vdef.index()] = true;
+                                }
+                            }
+                            if resolve_val(lo_vec) == resolve_val(hi_vec) && lo_lane == 0 && hi_lane == 1 {
+                                lower.set_fused(inst, Fused::CopyVec { src: lo_vec });
+                            } else {
+                                lower.set_fused(
+                                    inst,
+                                    Fused::CombineLanes64 {
+                                        lo_vec,
+                                        lo_lane,
+                                        hi_vec,
+                                        hi_lane,
+                                    },
+                                );
+                            }
+                            lower.vector = true;
+                            continue;
+                        }
+                    }
+                    if lanes == nanorust_ir::Lanes::I64x2
+                        && lane == 1
                         && let Some(splat_inst) = can_absorb(&lower, args[0])
                         && let InstData::Splat {
                             lanes: nanorust_ir::Lanes::I64x2,
                             arg: src,
                         } = body.insts[splat_inst.index()]
                     {
-                        let resolved_src = if has_aliases { body.resolve(src) } else { src };
-                        let fused_load = if lower.use_counts[resolved_src.index()] == 1
-                            && let ValueDef::Result(load_inst, 0) = body.values[resolved_src.index()].def
-                            && !pinned[load_inst.index()]
-                            && !lower.absorbed[load_inst.index()]
-                            && !lower.has_fused[load_inst.index()]
-                            && let InstData::Load {
+                        let resolved_src = resolve_val(src);
+                        let load_of = |lower: &Lower, resolved: Value| -> Option<(IrInst, Value, i32)> {
+                            if lower.use_counts[resolved.index()] != 1 {
+                                return None;
+                            }
+                            let ValueDef::Result(load_inst, 0) = body.values[resolved.index()].def else {
+                                return None;
+                            };
+                            if def_block[load_inst.index()] != bid
+                                || pinned[load_inst.index()]
+                                || lower.absorbed[load_inst.index()]
+                                || lower.has_fused[load_inst.index()]
+                            {
+                                return None;
+                            }
+                            if let InstData::Load {
                                 ty: Type::I64,
                                 offset,
                                 addr,
                                 flags,
                             } = body.insts[load_inst.index()]
-                            && !flags.volatile
+                                && !flags.volatile
+                            {
+                                Some((load_inst, addr, offset))
+                            } else {
+                                None
+                            }
+                        };
+                        if lower.const_of(args[1]) == Some(0) {
+                            let fused_load = if let Some((load_inst, addr, offset)) = load_of(&lower, resolved_src) {
+                                lower.absorbed[splat_inst.index()] = true;
+                                lower.set_fused(&load_inst, Fused::LoadDZeroHi { addr, offset });
+                                lower.set_fused(inst, Fused::CopyVec { src });
+                                lower.vector = true;
+                                true
+                            } else {
+                                false
+                            };
+                            if !fused_load && !lower.is_absorbed_value(src) {
+                                lower.absorbed[splat_inst.index()] = true;
+                                lower.set_fused(inst, Fused::GprToLowZeroHi { src });
+                                lower.vector = true;
+                            }
+                            continue;
+                        }
+                        let resolved_hi = resolve_val(args[1]);
+                        if resolved_src != resolved_hi
+                            && let Some((lo_load, lo_addr, lo_off)) = load_of(&lower, resolved_src)
+                            && let Some((hi_load, hi_addr, hi_off)) = load_of(&lower, resolved_hi)
                         {
                             lower.absorbed[splat_inst.index()] = true;
-                            lower.set_fused(&load_inst, Fused::LoadDZeroHi { addr, offset });
-                            lower.set_fused(inst, Fused::CopyVec { src });
+                            lower.set_fused(
+                                &lo_load,
+                                Fused::LoadDZeroHi {
+                                    addr: lo_addr,
+                                    offset: lo_off,
+                                },
+                            );
+                            lower.set_fused(
+                                &hi_load,
+                                Fused::LoadDZeroHi {
+                                    addr: hi_addr,
+                                    offset: hi_off,
+                                },
+                            );
+                            lower.set_fused(
+                                inst,
+                                Fused::CombineLanes64 {
+                                    lo_vec: src,
+                                    lo_lane: 0,
+                                    hi_vec: args[1],
+                                    hi_lane: 0,
+                                },
+                            );
                             lower.vector = true;
-                            true
-                        } else {
-                            false
-                        };
-                        if !fused_load && !lower.is_absorbed_value(src) {
-                            lower.absorbed[splat_inst.index()] = true;
-                            lower.set_fused(inst, Fused::GprToLowZeroHi { src });
-                            lower.vector = true;
+                            continue;
                         }
+                    }
+                    if !lower.is_absorbed_value(args[0])
+                        && let Some((ext_inst, src_vec, src_lane)) = extract_of(&lower, args[1])
+                    {
+                        let ext_res = resolve_val(args[1]);
+                        lower.use_counts[ext_res.index()] = lower.use_counts[ext_res.index()].saturating_sub(1);
+                        if lower.use_counts[ext_res.index()] == 0 && !pinned[ext_inst.index()] {
+                            lower.absorbed[ext_inst.index()] = true;
+                        }
+                        for vec in [args[0], src_vec] {
+                            let rv = resolve_val(vec);
+                            if let ValueDef::Result(vdef, _) = body.values[rv.index()].def {
+                                pinned[vdef.index()] = true;
+                            }
+                        }
+                        if resolve_val(args[0]) == resolve_val(src_vec) && src_lane == lane {
+                            lower.set_fused(inst, Fused::CopyVec { src: args[0] });
+                        } else {
+                            lower.set_fused(
+                                inst,
+                                Fused::InsertLaneFromVec {
+                                    base: args[0],
+                                    src: src_vec,
+                                    src_lane,
+                                },
+                            );
+                        }
+                        lower.vector = true;
                     }
                     continue;
                 }
@@ -1758,12 +1962,42 @@ impl<'a> Lower<'a> {
                     continue;
                 };
                 let resolved = if has_aliases { body.resolve(arg) } else { arg };
+                let ValueDef::Result(def_inst, 0) = body.values[resolved.index()].def else {
+                    continue;
+                };
+                if !lower.absorbed[def_inst.index()]
+                    && !lower.has_fused[def_inst.index()]
+                    && let InstData::ExtractLane {
+                        lanes: elanes,
+                        lane: index,
+                        arg: src,
+                    } = body.insts[def_inst.index()]
+                    && elanes == lanes
+                    && !lower.is_absorbed_value(src)
+                {
+                    lower.use_counts[resolved.index()] = lower.use_counts[resolved.index()].saturating_sub(1);
+                    if lower.use_counts[resolved.index()] == 0 && !pinned[def_inst.index()] {
+                        lower.absorbed[def_inst.index()] = true;
+                    }
+                    let rsrc = if has_aliases { body.resolve(src) } else { src };
+                    if let ValueDef::Result(vdef, _) = body.values[rsrc.index()].def {
+                        pinned[vdef.index()] = true;
+                    }
+                    lower.set_fused(
+                        inst,
+                        Fused::DupLane {
+                            arr: crate::lower_vector::arr_of(lanes),
+                            src,
+                            index,
+                        },
+                    );
+                    lower.vector = true;
+                    continue;
+                }
                 if lower.use_counts[resolved.index()] != 1 {
                     continue;
                 }
-                let ValueDef::Result(load_inst, 0) = body.values[resolved.index()].def else {
-                    continue;
-                };
+                let load_inst = def_inst;
                 if def_block[load_inst.index()] != bid
                     || pinned[load_inst.index()]
                     || lower.absorbed[load_inst.index()]
@@ -1956,6 +2190,11 @@ impl<'a> Lower<'a> {
             Some(InstData::Iconst { imm, .. }) => Some(*imm),
             _ => None,
         }
+    }
+
+    pub fn existing_val(&self, value: Value) -> Option<Vals> {
+        let resolved = self.resolve(value);
+        self.vals[resolved.index()]
     }
 
     pub fn set_val(&mut self, value: Value, vals: Vals) {

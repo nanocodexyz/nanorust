@@ -1868,7 +1868,10 @@ impl Lower<'_> {
                 | Fused::CopyVec { .. }
                 | Fused::GprToLowZeroHi { .. }
                 | Fused::StoreLane0D { .. }
-                | Fused::Ld1r { .. } => unreachable!("handled outside scalar lower_binary"),
+                | Fused::Ld1r { .. }
+                | Fused::CombineLanes64 { .. }
+                | Fused::InsertLaneFromVec { .. }
+                | Fused::DupLane { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(

@@ -499,6 +499,19 @@ impl Lower<'_> {
             self.neon(Neon::Ld1r { arr, rd: v(0), rn: x(1) }, &[def(dst), use_(base)]);
             return Ok(());
         }
+        if let Some(crate::lower::Fused::DupLane { arr, src, index }) = self.fused_of(inst) {
+            let vector = self.get_one(src)?;
+            self.neon(
+                Neon::DupElem {
+                    arr,
+                    rd: v(0),
+                    rn: v(1),
+                    index,
+                },
+                &[def(dst), use_(vector)],
+            );
+            return Ok(());
+        }
         let arr = arr_of(lanes);
         if let Some(imm) = self.const_of(arg) {
             let mask = self.value_type(arg).mask();
@@ -546,15 +559,85 @@ impl Lower<'_> {
     }
 
     pub fn lower_insert_lane(&mut self, inst: IrInst, lanes: Lanes, lane: u8, args: [Value; 2]) -> Lowered<()> {
-        let dst = self.result(inst, 0).one();
         if let Some(crate::lower::Fused::CopyVec { src }) = self.fused_of(inst) {
+            let res = self.body.inst_results(inst)[0];
             let vector = self.get_one(src)?;
-            self.copy(RegClass::Float, dst, vector);
+            if let Some(existing) = self.existing_val(res) {
+                self.copy(RegClass::Float, existing.one(), vector);
+            } else {
+                self.set_val(res, Vals::One(vector));
+            }
             return Ok(());
         }
+        let dst = self.result(inst, 0).one();
         if let Some(crate::lower::Fused::GprToLowZeroHi { src }) = self.fused_of(inst) {
             let gpr = self.get_one(src)?;
             self.gpr_to_low(dst, gpr);
+            return Ok(());
+        }
+        if let Some(crate::lower::Fused::CombineLanes64 {
+            lo_vec,
+            lo_lane,
+            hi_vec,
+            hi_lane,
+        }) = self.fused_of(inst)
+        {
+            let lo = self.get_one(lo_vec)?;
+            let hi = self.get_one(hi_vec)?;
+            if lo == hi && lo_lane == hi_lane {
+                self.neon(
+                    Neon::DupElem {
+                        arr: Arr::D2,
+                        rd: v(0),
+                        rn: v(1),
+                        index: lo_lane,
+                    },
+                    &[def(dst), use_(lo)],
+                );
+            } else if lo_lane == 0 && hi_lane == 0 {
+                self.v3_into(Op3::Zip1, Arr::D2, dst, lo, hi);
+            } else if lo_lane == 1 && hi_lane == 1 {
+                self.v3_into(Op3::Zip2, Arr::D2, dst, lo, hi);
+            } else if lo_lane == 1 && hi_lane == 0 {
+                self.neon(
+                    Neon::Ext {
+                        rd: v(0),
+                        rn: v(1),
+                        rm: v(2),
+                        index: 8,
+                    },
+                    &[def(dst), use_(lo), use_(hi)],
+                );
+            } else {
+                self.copy(RegClass::Float, dst, lo);
+                self.neon(
+                    Neon::InsElem {
+                        elem: Elem::D,
+                        rd: v(0),
+                        index: 1,
+                        rn: v(1),
+                        from: 1,
+                    },
+                    &[mod_(dst), use_(hi)],
+                );
+            }
+            return Ok(());
+        }
+        if let Some(crate::lower::Fused::InsertLaneFromVec { base, src, src_lane }) = self.fused_of(inst) {
+            let base_vec = self.get_one(base)?;
+            let src_vec = self.get_one(src)?;
+            let elem = elem_of(lanes);
+            self.copy(RegClass::Float, dst, base_vec);
+            self.neon(
+                Neon::InsElem {
+                    elem,
+                    rd: v(0),
+                    index: lane,
+                    rn: v(1),
+                    from: src_lane,
+                },
+                &[mod_(dst), use_(src_vec)],
+            );
             return Ok(());
         }
         let vector = self.get_one(args[0])?;

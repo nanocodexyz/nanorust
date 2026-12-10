@@ -1,0 +1,136 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn --mattr=+sha3 "%t.elf.o" | %FileCheck "%s" --check-prefixes=ELF,CODE
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn --mattr=+sha3 "%t.macho.o" | %FileCheck "%s" --check-prefixes=MACHO,CODE
+
+; ELF: file format elf64-littleaarch64
+; MACHO: file format mach-o arm64
+
+; ELF-LABEL: <identity_roundtrip>:
+; MACHO-LABEL: <_identity_roundtrip>:
+; CODE-NOT: dup
+; CODE-NOT: umov
+; CODE-NOT: mov{{.*}}x{{[0-9]+}}
+; CODE: ret
+func f0 "identity_roundtrip" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = extract_lane.i64x2 v0, 0
+    v2 = extract_lane.i64x2 v0, 1
+    v3 = splat.i64x2 v1
+    v4 = insert_lane.i64x2 v3, v2, 1
+    return v4
+}
+
+; ELF-LABEL: <swap_lanes>:
+; MACHO-LABEL: <_swap_lanes>:
+; CODE-NOT: dup
+; CODE: ext
+; CODE: ret
+func f1 "swap_lanes" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = extract_lane.i64x2 v0, 1
+    v2 = extract_lane.i64x2 v0, 0
+    v3 = splat.i64x2 v1
+    v4 = insert_lane.i64x2 v3, v2, 1
+    return v4
+}
+
+; ELF-LABEL: <zip_low_lanes>:
+; MACHO-LABEL: <_zip_low_lanes>:
+; CODE-NOT: dup
+; CODE: zip1
+; CODE: ret
+func f2 "zip_low_lanes" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = extract_lane.i64x2 v0, 0
+    v3 = extract_lane.i64x2 v1, 0
+    v4 = splat.i64x2 v2
+    v5 = insert_lane.i64x2 v4, v3, 1
+    return v5
+}
+
+; ELF-LABEL: <dup_lane1>:
+; MACHO-LABEL: <_dup_lane1>:
+; CODE-NOT: mov{{.*}}x{{[0-9]+}}
+; CODE: dup
+; CODE: ret
+func f3 "dup_lane1" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = extract_lane.i64x2 v0, 1
+    v2 = splat.i64x2 v1
+    return v2
+}
+
+; ELF-LABEL: <combine_two_loads>:
+; MACHO-LABEL: <_combine_two_loads>:
+; CODE-NOT: dup
+; CODE: ldr d
+; CODE: ldr d
+; CODE: zip1
+; CODE: ret
+func f4 "combine_two_loads" export default c (ptr) -> (v128) {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = load.i64 [v0 + 200] align 8
+    v3 = splat.i64x2 v1
+    v4 = insert_lane.i64x2 v3, v2, 1
+    return v4
+}
+
+; ELF-LABEL: <keccak_theta_roundtrip_loop>:
+; MACHO-LABEL: <_keccak_theta_roundtrip_loop>:
+; CODE: rax1
+; CODE-NOT: dup
+; CODE-NOT: mov.d x
+; CODE-NOT: mov x{{[0-9]+}}, v
+; CODE: xar
+; CODE: ret
+func f5 "keccak_theta_roundtrip_loop" export default c (i64, v128, v128, v128, v128, v128) -> (v128) features 0x100000800 {
+block0(v0: i64, v1: v128, v2: v128, v3: v128, v4: v128, v5: v128):
+    jump block1(v0, v1, v2, v3, v4, v5)
+block1(v10: i64, v11: v128, v12: v128, v13: v128, v14: v128, v15: v128):
+    v20 = iconst.i64 0
+    v21 = icmp eq v10, v20
+    brif v21, block3, block2
+block2:
+    v30 = arm.rax1 v15, v12
+    v31 = arm.rax1 v11, v13
+    v32 = arm.rax1 v12, v14
+    v33 = arm.rax1 v13, v15
+    v34 = arm.rax1 v14, v11
+    v40 = extract_lane.i64x2 v30, 0
+    v41 = extract_lane.i64x2 v30, 1
+    v42 = extract_lane.i64x2 v31, 0
+    v43 = extract_lane.i64x2 v31, 1
+    v44 = extract_lane.i64x2 v32, 0
+    v45 = extract_lane.i64x2 v32, 1
+    v46 = extract_lane.i64x2 v33, 0
+    v47 = extract_lane.i64x2 v33, 1
+    v48 = extract_lane.i64x2 v34, 0
+    v49 = extract_lane.i64x2 v34, 1
+    v50 = splat.i64x2 v40
+    v51 = insert_lane.i64x2 v50, v41, 1
+    v52 = splat.i64x2 v42
+    v53 = insert_lane.i64x2 v52, v43, 1
+    v54 = splat.i64x2 v44
+    v55 = insert_lane.i64x2 v54, v45, 1
+    v56 = splat.i64x2 v46
+    v57 = insert_lane.i64x2 v56, v47, 1
+    v58 = splat.i64x2 v48
+    v59 = insert_lane.i64x2 v58, v49, 1
+    v65 = iconst.i64 1
+    v66 = iconst.i64 2
+    v67 = iconst.i64 3
+    v68 = iconst.i64 4
+    v69 = iconst.i64 5
+    v60 = arm.xar v11, v51, v65
+    v61 = arm.xar v12, v53, v66
+    v62 = arm.xar v13, v55, v67
+    v63 = arm.xar v14, v57, v68
+    v64 = arm.xar v15, v59, v69
+    v70 = iconst.i64 1
+    v71 = isub.i64 v10, v70
+    jump block1(v71, v60, v61, v62, v63, v64)
+block3:
+    return v11
+}
