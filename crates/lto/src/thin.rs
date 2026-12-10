@@ -21,17 +21,21 @@ pub const THIN_FLAG_HAS_BODY: u8 = 1 << 5;
 pub const THIN_FLAG_IS_LEAF: u8 = 1 << 6;
 pub const THIN_FLAG_IS_WRAPPER: u8 = 1 << 7;
 
-const THIN_COST_NORMAL_MAX: u32 = 150;
-const THIN_COST_HINT_MAX: u32 = 320;
+const THIN_COST_NORMAL_MAX: u32 = 96;
+const THIN_COST_HINT_MAX: u32 = 180;
+const THIN_OWN_COST_NORMAL_MAX: u32 = 60;
+const THIN_OWN_COST_HINT_MAX: u32 = 140;
 const THIN_COST_ALWAYS_MAX: u32 = 4_000;
-const THIN_COST_SPEC_MAX: u32 = 300;
+const THIN_COST_SPEC_MAX: u32 = 240;
 const THIN_SMALL_INSTS_MAX: u32 = 24;
 const THIN_WRAPPER_INSTS_MAX: u32 = 18;
 const THIN_COLD_INSTS_MAX: u32 = 8;
-const THIN_SLOTS_BYTES_MAX: u32 = 768;
+const THIN_COLD_BLOCK_COST_MAX: u32 = 2;
+const THIN_INVOKE_NONLEAF_PENALTY: u32 = 24;
+const THIN_SLOTS_BYTES_MAX: u32 = 512;
 const THIN_ALWAYS_SLOTS_BYTES_MAX: u32 = 4_096;
-const THIN_CALLER_GROWTH_MAX: u32 = 640;
-const THIN_CALLER_TOTAL_MAX: u32 = 1_400;
+const THIN_CALLER_GROWTH_MAX: u32 = 480;
+const THIN_CALLER_TOTAL_MAX: u32 = 1_024;
 const THIN_CALLER_ALWAYS_TOTAL_MAX: u32 = 10_000;
 const THIN_CALLER_ROUNDS_MAX: usize = 6;
 const THIN_SPEC_CLONES_MAX: usize = 128;
@@ -44,11 +48,12 @@ const BONUS_CONST_ARG: u32 = 20;
 const BONUS_CONST_BRANCH_ARG: u32 = 48;
 const BONUS_FUNC_ARG: u32 = 64;
 const BONUS_DATA_ARG: u32 = 28;
-const BONUS_LOOP_SITE: u32 = 72;
+const BONUS_CONST_ARGS_CAP: u32 = 96;
+const BONUS_LOOP_SITE: u32 = 48;
 const BONUS_SINGLE_CALLER: u32 = 56;
 const BONUS_LEAF: u32 = 26;
 const BONUS_WRAPPER: u32 = 36;
-const BONUS_SRET_SLOT: u32 = 48;
+const BONUS_SRET_SLOT: u32 = 36;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RetInfo {
@@ -379,8 +384,93 @@ fn fold_icmp(cond: IntCC, ty: Type, a: u128, b: u128) -> Option<u128> {
     Some(u128::from(res))
 }
 
+fn func_name<'a>(funcs: &'a [Function], upstream_funcs: Option<&'a [ShellFunc]>, idx: usize) -> &'a str {
+    if idx < funcs.len() && !funcs[idx].name.is_empty() {
+        funcs[idx].name.as_str()
+    } else if let Some(up) = upstream_funcs
+        && idx < up.len()
+    {
+        up[idx].name.as_str()
+    } else {
+        ""
+    }
+}
+
+fn is_cold_symbol_name(name: &str) -> bool {
+    name == "_Unwind_Resume"
+        || name == "abort"
+        || name == "rust_panic"
+        || name.contains("panicking")
+        || name.contains("panic_bounds_check")
+        || name.contains("panic_fmt")
+        || name.contains("panic_str")
+        || name.contains("panic_explicit")
+        || name.contains("panic_nounwind")
+        || name.contains("panic_cold")
+        || name.contains("panic_const")
+        || name.contains("panic_in_cleanup")
+        || name.contains("panic_cannot_unwind")
+        || name.contains("begin_panic")
+        || name.contains("rust_begin_unwind")
+        || name.contains("__rust_start_panic")
+        || name.contains("assert_failed")
+        || name.contains("assert_matches_failed")
+        || name.contains("abort_internal")
+        || name.contains("slice_index_fail")
+        || name.contains("slice_start_index_len_fail")
+        || name.contains("slice_end_index_len_fail")
+        || name.contains("slice_index_order_fail")
+        || name.contains("slice_error_fail")
+        || name.contains("unwrap_failed")
+        || name.contains("expect_failed")
+        || name.contains("capacity_overflow")
+        || name.contains("handle_alloc_error")
+        || name.contains("handle_error")
+        || name.contains("panic_misaligned")
+        || name.contains("panic_null")
+        || name.contains("panic_invalid")
+        || name.contains("panic_in_drop")
+        || name.contains("grow_amortized")
+        || name.contains("grow_one")
+        || name.contains("finish_grow")
+        || name.contains("do_reserve_and_handle")
+        || name.contains("reserve_rehash")
+        || name.contains("cold_path")
+        || name.contains("lock_contended")
+        || name.contains("is_zero_slow_path")
+        || name.contains("precondition_check")
+        || (name.contains("RangeError") && name.contains("report"))
+}
+
+fn is_drop_caller_name(name: &str) -> bool {
+    name.contains("drop_in_place") || name.contains("drop_glue") || name.contains("Dying") || name.contains("Drop")
+}
+
+fn is_drop_callee_name(name: &str) -> bool {
+    name.contains("drop_in_place") || name.contains("drop_glue") || name.contains("4Drop4drop") || name.contains("Dying")
+}
+
+fn is_slow_helper_name(name: &str) -> bool {
+    name.contains("small_sort")
+        || name.contains("smallsort")
+        || name.contains("driftsort")
+        || name.contains("do_reserve_and_handle")
+        || name.contains("grow_one")
+        || name.contains("grow_amortized")
+        || name.contains("finish_grow")
+        || name.contains("reserve_rehash")
+        || name.contains("handle_error")
+        || name.contains("handle_alloc_error")
+        || name.contains("lock_contended")
+        || name.contains("is_zero_slow_path")
+        || name.contains("invalid_type")
+        || name.contains("invalid_length")
+        || name.contains("peek_error")
+        || name.contains("parse_escape")
+}
+
 fn body_summary_budget(func: &Function) -> u32 {
-    if func.cold && func.inline != InlineHint::Always {
+    if (func.cold || is_cold_symbol_name(&func.name)) && func.inline != InlineHint::Always {
         return THIN_COLD_INSTS_MAX;
     }
     match func.inline {
@@ -548,10 +638,15 @@ fn analyze_body_properties(
 
     for (ord, &block) in body.layout.iter().enumerate() {
         let bdata = &body.blocks[block.index()];
+        let is_diverging_cold = bdata
+            .insts
+            .last()
+            .is_some_and(|&t| matches!(body.insts[t.index()], InstData::Trap | InstData::Unreachable));
+        let mut block_cost = 0u32;
         for &inst in &bdata.insts {
             placed_insts = placed_insts.saturating_add(1);
             let data = &body.insts[inst.index()];
-            cost = cost.saturating_add(inst_cost(data));
+            block_cost = block_cost.saturating_add(inst_cost(data));
             let res = body.inst_results(inst);
             let mut dep = 0u64;
             match *data {
@@ -655,6 +750,18 @@ fn analyze_body_properties(
                 }
             }
         }
+        let added = if is_diverging_cold {
+            if bdata.insts.len() == 1 {
+                0
+            } else if block_cost <= 10 {
+                block_cost.min(THIN_COLD_BLOCK_COST_MAX)
+            } else {
+                block_cost
+            }
+        } else {
+            block_cost
+        };
+        cost = cost.saturating_add(added);
     }
 
     if placed_insts <= THIN_SMALL_INSTS_MAX {
@@ -2021,14 +2128,19 @@ fn callee_call_counts_and_refs(
     (counts, own_referenced)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn should_inline_site(
+    caller_name: &str,
     callee_func: &Function,
+    callee_name: &str,
     summary: &ThinSummary,
     args: &[Value],
     known: &[KnownVal],
     cold_block: bool,
     in_loop: bool,
-    single_caller: bool,
+    call_sites: u32,
+    from_upstream: bool,
+    is_invoke: bool,
 ) -> bool {
     if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
         return false;
@@ -2039,7 +2151,8 @@ fn should_inline_site(
     if (summary.flags & THIN_FLAG_IS_PANIC) != 0 && callee_func.inline != InlineHint::Always {
         return false;
     }
-    if callee_func.cold && callee_func.inline != InlineHint::Always {
+    let callee_cold = callee_func.cold || is_cold_symbol_name(callee_name);
+    if callee_cold && callee_func.inline != InlineHint::Always {
         return summary.cost <= THIN_COLD_INSTS_MAX
             && (summary.flags & THIN_FLAG_IS_SMALL) != 0
             && (summary.flags & THIN_FLAG_IS_LEAF) != 0;
@@ -2047,12 +2160,47 @@ fn should_inline_site(
     if cold_block && callee_func.inline != InlineHint::Always {
         return summary.cost <= THIN_COLD_INSTS_MAX && (summary.flags & THIN_FLAG_IS_SMALL) != 0;
     }
+    let is_leaf = (summary.flags & THIN_FLAG_IS_LEAF) != 0;
+    if callee_func.inline != InlineHint::Always
+        && !is_leaf
+        && (is_slow_helper_name(callee_name) || (is_drop_callee_name(callee_name) && !is_drop_caller_name(caller_name)))
+        && summary.cost > if in_loop { 48 } else { 24 }
+    {
+        return false;
+    }
+    let single_caller = call_sites == 1;
     let mut budget = match callee_func.inline {
         InlineHint::Always => THIN_COST_ALWAYS_MAX,
-        InlineHint::Hint => THIN_COST_HINT_MAX,
-        InlineHint::None => THIN_COST_NORMAL_MAX,
+        InlineHint::Hint => {
+            if from_upstream {
+                THIN_COST_HINT_MAX
+            } else {
+                THIN_OWN_COST_HINT_MAX
+            }
+        }
+        InlineHint::None => {
+            if from_upstream {
+                THIN_COST_NORMAL_MAX
+            } else {
+                THIN_OWN_COST_NORMAL_MAX
+            }
+        }
         InlineHint::Never => return false,
     };
+    let is_wrapper = (summary.flags & THIN_FLAG_IS_WRAPPER) != 0;
+    if callee_func.inline != InlineHint::Always && !single_caller && !in_loop && !is_leaf && !is_wrapper {
+        if call_sites >= 8 {
+            budget /= 2;
+        } else if call_sites >= 4 {
+            budget = budget.saturating_mul(2) / 3;
+        }
+    }
+    if is_invoke && !single_caller && !in_loop && callee_func.inline != InlineHint::Always && !is_leaf {
+        if call_sites >= 4 && summary.cost > 48 {
+            return false;
+        }
+        budget = budget.saturating_sub(THIN_INVOKE_NONLEAF_PENALTY);
+    }
     if callee_func.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret))
         && args.first().is_some_and(|a| matches!(known[a.index()], KnownVal::Stack(_, _)))
     {
@@ -2061,13 +2209,13 @@ fn should_inline_site(
     if single_caller && callee_func.linkage == Linkage::Local {
         budget = budget.saturating_add(BONUS_SINGLE_CALLER);
     }
-    if (summary.flags & THIN_FLAG_IS_LEAF) != 0 && !callee_func.cold {
+    if is_leaf && !callee_cold {
         budget = budget.saturating_add(BONUS_LEAF);
     }
-    if (summary.flags & THIN_FLAG_IS_WRAPPER) != 0 && !callee_func.cold {
+    if is_wrapper && !callee_cold {
         budget = budget.saturating_add(BONUS_WRAPPER);
     }
-    if in_loop && !cold_block && !callee_func.cold {
+    if in_loop && !cold_block && !callee_cold {
         budget = budget.saturating_add(BONUS_LOOP_SITE);
     }
     if summary.const_param_mask != 0 {
@@ -2076,17 +2224,19 @@ fn should_inline_site(
         } else {
             BONUS_CONST_ARG
         };
+        let mut const_bonus = 0u32;
         for (i, &arg) in args.iter().take(64).enumerate() {
             if (summary.const_param_mask & (1u64 << i)) == 0 {
                 continue;
             }
             match known[arg.index()] {
-                KnownVal::Func(_) => budget = budget.saturating_add(BONUS_FUNC_ARG),
-                KnownVal::Data(_, _) => budget = budget.saturating_add(BONUS_DATA_ARG),
-                KnownVal::Int(_, _) => budget = budget.saturating_add(int_bonus),
+                KnownVal::Func(_) => const_bonus = const_bonus.saturating_add(BONUS_FUNC_ARG),
+                KnownVal::Data(_, _) => const_bonus = const_bonus.saturating_add(BONUS_DATA_ARG),
+                KnownVal::Int(_, _) => const_bonus = const_bonus.saturating_add(int_bonus),
                 _ => {}
             }
         }
+        budget = budget.saturating_add(const_bonus.min(BONUS_CONST_ARGS_CAP));
     }
     summary.cost <= budget
 }
@@ -2182,11 +2332,12 @@ fn splice_callee(
         scratch.shuffle_map.push(id);
     }
 
+    let caller_cold = caller.blocks[caller_block.index()].cold;
     scratch.block_map.clear();
     scratch.block_map.resize(callee.blocks.len(), Block(u32::MAX));
     for &b in &callee.layout {
         let nb = caller.make_block();
-        caller.blocks[nb.index()].cold = callee.blocks[b.index()].cold;
+        caller.blocks[nb.index()].cold = caller_cold || callee.blocks[b.index()].cold;
         caller.blocks[nb.index()].catch = callee.blocks[b.index()].catch;
         scratch.block_map[b.index()] = nb;
     }
@@ -2659,6 +2810,7 @@ fn inline_into_body(
     caller_func: &Function,
     body: &mut Body,
     funcs: &[Function],
+    upstream_funcs: Option<&[ShellFunc]>,
     upstream_summaries: &[ThinSummary],
     upstream_by_func: &[u32],
     upstream_cache: &UpstreamBodyCache<'_>,
@@ -2733,20 +2885,25 @@ fn inline_into_body(
                 loops_computed = true;
             }
             let in_loop = scratch.in_loop.get(block.index()).copied().unwrap_or(false);
-            let single_caller = call_counts.get(callee_id.index()).copied().unwrap_or(0) == 1;
+            let call_sites = call_counts.get(callee_id.index()).copied().unwrap_or(0);
+            let callee_name = func_name(funcs, upstream_funcs, callee_id.index());
             if !should_inline_site(
+                caller_func.name.as_str(),
                 callee_func,
+                callee_name,
                 summary,
                 &scratch.args_vec,
                 &scratch.known,
                 cold_block,
                 in_loop,
-                single_caller,
+                call_sites,
+                remap_sigs,
+                invoke_targets.is_some(),
             ) {
                 pos += 1;
                 continue;
             }
-            if callee_func.cold {
+            if callee_func.cold || is_cold_symbol_name(callee_name) {
                 body.blocks[block.index()].cold = true;
             }
             let callee_body: &Body = if remap_sigs {
@@ -3118,6 +3275,7 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
 
 fn optimize_modified_bodies(
     funcs: &mut Vec<Function>,
+    upstream_funcs: Option<&[ShellFunc]>,
     datas: &DataTable<'_>,
     sigs: &mut Vec<Signature>,
     targets: &[FuncId],
@@ -3129,20 +3287,55 @@ fn optimize_modified_bodies(
     let mut is_target = vec![false; funcs.len()];
     let mut need_data = vec![false; datas.len()];
     let mut data_work: Vec<usize> = Vec::new();
+    let mut populated_names: Vec<usize> = Vec::new();
     for &func in targets {
         is_target[func.index()] = true;
         if let Some(body) = funcs[func.index()].body.as_ref() {
             for &b in &body.layout {
                 for &inst in &body.blocks[b.index()].insts {
-                    if let InstData::DataAddr { data, .. } | InstData::TlsAddr { data } = body.insts[inst.index()] {
-                        let d = data.index();
-                        if d < need_data.len() && !need_data[d] {
-                            need_data[d] = true;
-                            data_work.push(d);
+                    match body.insts[inst.index()] {
+                        InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
+                            let d = data.index();
+                            if d < need_data.len() && !need_data[d] {
+                                need_data[d] = true;
+                                data_work.push(d);
+                            }
                         }
+                        InstData::Call {
+                            callee: Callee::Direct(callee),
+                            ..
+                        }
+                        | InstData::TailCall {
+                            callee: Callee::Direct(callee),
+                            ..
+                        }
+                        | InstData::Invoke {
+                            callee: Callee::Direct(callee),
+                            ..
+                        }
+                        | InstData::FuncAddr { func: callee } => {
+                            let ci = callee.index();
+                            if let Some(up) = upstream_funcs
+                                && ci < up.len()
+                                && funcs[ci].name.is_empty()
+                                && !up[ci].name.is_empty()
+                            {
+                                populated_names.push(ci);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
+        }
+    }
+    if let Some(up) = upstream_funcs
+        && !populated_names.is_empty()
+    {
+        populated_names.sort_unstable();
+        populated_names.dedup();
+        for &ci in &populated_names {
+            funcs[ci].name = up[ci].name.clone();
         }
     }
     while let Some(d) = data_work.pop() {
@@ -3215,6 +3408,9 @@ fn optimize_modified_bodies(
         if let Some(body) = body {
             funcs[index].body = Some(body);
         }
+    }
+    for ci in populated_names {
+        funcs[ci].name.clear();
     }
 }
 
@@ -3291,6 +3487,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     let upstream_cache = UpstreamBodyCache::new(input.summaries, input.summary_bodies);
 
     let funcs_ref: &[Function] = input.funcs;
+    let upstream_funcs_ref: Option<&[ShellFunc]> = input.upstream_funcs;
     let datas_ref: &DataTable<'_> = input.datas;
     let sigs_ref: &[Signature] = input.sigs;
     let summaries_ref: &[ThinSummary] = input.summaries;
@@ -3362,6 +3559,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                 caller_func,
                 body,
                 funcs_ref,
+                upstream_funcs_ref,
                 summaries_ref,
                 &upstream_by_func,
                 &upstream_cache,
@@ -3578,7 +3776,14 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     to_optimize.extend_from_slice(&specialized_ids);
 
     if !to_optimize.is_empty() {
-        optimize_modified_bodies(input.funcs, input.datas, input.sigs, &to_optimize, input.threads);
+        optimize_modified_bodies(
+            input.funcs,
+            input.upstream_funcs,
+            input.datas,
+            input.sigs,
+            &to_optimize,
+            input.threads,
+        );
     }
 
     (stats, specialized_ids)

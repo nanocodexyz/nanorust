@@ -14,7 +14,7 @@ pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const STACK_PROBE_PAGE_BYTES: u32 = 4096;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
-pub const LOOP_ALIGN_MAX_PAD: u32 = 15;
+pub const LOOP_ALIGN_MAX_PAD: u32 = 7;
 pub const VECTOR_CONSTANT_ALIGN_BYTES: u32 = 16;
 pub const TAIL_DUPLICATE_INSTS_MAX: u32 = 4;
 pub const FORWARDING_STEPS_MAX: u32 = 64;
@@ -5193,7 +5193,7 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
             while *cur < end {
                 let candidate = s.hdr_blocks[*cur as usize];
                 *cur += 1;
-                if !placed[candidate as usize] {
+                if !placed[candidate as usize] && !cold[candidate as usize] {
                     chosen = Some(candidate);
                     break;
                 }

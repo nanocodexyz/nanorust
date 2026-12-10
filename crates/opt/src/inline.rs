@@ -1580,15 +1580,26 @@ fn should_inline(
         return cost <= scc_limit;
     }
     let callee_slots = slot_bytes(callee_body);
-    let caller_is_drop =
-        caller_function.name.contains("drop_in_place") || caller_function.name.contains("Dying") || caller_function.name.contains("Drop");
-    let callee_is_drop = callee_function.name.contains("drop_in_place") || callee_function.name.contains("Dying");
+    let caller_is_drop = caller_function.name.contains("drop_in_place")
+        || caller_function.name.contains("drop_glue")
+        || caller_function.name.contains("Dying")
+        || caller_function.name.contains("Drop");
+    let callee_is_drop = callee_function.name.contains("drop_in_place")
+        || callee_function.name.contains("drop_glue")
+        || callee_function.name.contains("4Drop4drop")
+        || callee_function.name.contains("Dying");
     let slow_cold_helper = callee_function.name.contains("small_sort")
         || callee_function.name.contains("smallsort")
         || callee_function.name.contains("driftsort")
         || callee_function.name.contains("do_reserve_and_handle")
         || callee_function.name.contains("grow_one")
         || callee_function.name.contains("grow_amortized")
+        || callee_function.name.contains("finish_grow")
+        || callee_function.name.contains("reserve_rehash")
+        || callee_function.name.contains("handle_error")
+        || callee_function.name.contains("handle_alloc_error")
+        || callee_function.name.contains("lock_contended")
+        || callee_function.name.contains("is_zero_slow_path")
         || callee_function.name.contains("invalid_type")
         || callee_function.name.contains("invalid_length")
         || callee_function.name.contains("peek_error")
@@ -1596,8 +1607,7 @@ fn should_inline(
     let slow_drop_or_sort = slow_cold_helper || (callee_is_drop && !caller_is_drop);
     if slow_drop_or_sort
         && callee_function.inline != nanorust_ir::InlineHint::Always
-        && !in_loop
-        && total_insts > 24
+        && total_insts > if in_loop { 40 } else { 20 }
         && has_any_call(callee_body)
     {
         return false;
@@ -1623,6 +1633,7 @@ fn should_inline(
         && args
             .first()
             .is_some_and(|&a| matches!(crate::alias::root_of(caller_body, a, 0).0, crate::alias::Root::Slot(_)));
+    let callee_has_call = has_any_call(callee_body);
     if !single && !in_loop {
         let inst_cap = match callee_function.inline {
             nanorust_ir::InlineHint::None => Some(if sites >= 6 { 64 } else { INLINE_MULTI_SITE_INSTS_MAX }),
@@ -1638,6 +1649,17 @@ fn should_inline(
         if callee_slots >= 128 && (graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller)) {
             return false;
         }
+    } else if !single && in_loop && sites >= 4 && callee_has_call {
+        let loop_cap = match callee_function.inline {
+            nanorust_ir::InlineHint::None => Some(110),
+            nanorust_ir::InlineHint::Hint => Some(180),
+            nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
+        };
+        if let Some(cap) = loop_cap
+            && total_insts > cap
+        {
+            return false;
+        }
     }
     let base_limit = match callee_function.inline {
         nanorust_ir::InlineHint::Always => INLINE_ALWAYS_COST_MAX,
@@ -1646,7 +1668,13 @@ fn should_inline(
         nanorust_ir::InlineHint::Never => return false,
     };
     let limit = if in_loop {
-        base_limit.saturating_mul(2)
+        if !single && sites >= 6 && callee_has_call && callee_function.inline != nanorust_ir::InlineHint::Always {
+            base_limit
+        } else if callee_function.inline == nanorust_ir::InlineHint::Hint && !single && callee_has_call {
+            base_limit.saturating_add(60)
+        } else {
+            base_limit.saturating_mul(2)
+        }
     } else if !single && sites >= 6 && callee_function.inline != nanorust_ir::InlineHint::Always {
         base_limit.saturating_mul(2) / 3
     } else {
@@ -1761,6 +1789,7 @@ fn inline_site(
     for (param, arg) in callee.block_params(entry).iter().zip(&args) {
         cloner.values[param.index()] = *arg;
     }
+    let caller_cold = body.blocks[block.index()].cold;
     let callee_reachable = reachable_blocks(callee);
     let mut new_blocks = Vec::with_capacity(callee.layout.len());
     for src_block in &callee.layout {
@@ -1768,7 +1797,7 @@ fn inline_site(
             continue;
         }
         let dst_block = body.make_block();
-        body.blocks[dst_block.index()].cold = callee.blocks[src_block.index()].cold;
+        body.blocks[dst_block.index()].cold = caller_cold || callee.blocks[src_block.index()].cold;
         body.blocks[dst_block.index()].catch = callee.blocks[src_block.index()].catch;
         cloner.blocks[src_block.index()] = dst_block;
         new_blocks.push(dst_block);
