@@ -196,6 +196,7 @@ pub enum Canary {
     EarlyCfgSkipsFold,
     InlinePrunedSiteIgnored,
     MemcmpSkipsBranchUse,
+    FoldKeepsEdgeDecidedSelect,
 }
 
 impl Check {
@@ -417,6 +418,7 @@ impl Canary {
         Canary::EarlyCfgSkipsFold,
         Canary::InlinePrunedSiteIgnored,
         Canary::MemcmpSkipsBranchUse,
+        Canary::FoldKeepsEdgeDecidedSelect,
     ];
 
     pub fn name(self) -> &'static str {
@@ -597,6 +599,7 @@ impl Canary {
             Canary::EarlyCfgSkipsFold => "early-cfg-skips-fold",
             Canary::InlinePrunedSiteIgnored => "inline-pruned-site-ignored",
             Canary::MemcmpSkipsBranchUse => "memcmp-skips-branch-use",
+            Canary::FoldKeepsEdgeDecidedSelect => "fold-keeps-edge-decided-select",
         }
     }
 
@@ -661,7 +664,8 @@ impl Canary {
             | Canary::FoldSelectKeepsAddressCondition
             | Canary::EarlyCfgSkipsFold
             | Canary::InlinePrunedSiteIgnored
-            | Canary::MemcmpSkipsBranchUse => Check::Opt,
+            | Canary::MemcmpSkipsBranchUse
+            | Canary::FoldKeepsEdgeDecidedSelect => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv

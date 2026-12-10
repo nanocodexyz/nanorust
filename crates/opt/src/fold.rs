@@ -1,6 +1,7 @@
-use crate::util::{Repl, def_data, iconst, iconst_of};
+use crate::util::{Repl, def_data, iconst, iconst_of, invert_cc};
 use nanorust_ir::{
-    BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value, VectorOp,
+    BinaryOp, BlockCall, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value,
+    VectorOp,
 };
 use nanorust_sim_core::{Canary, armed};
 
@@ -933,6 +934,19 @@ impl Folder<'_> {
                 ) && !armed(Canary::FoldSelectKeepsAddressCondition)
                 {
                     return self.replace(body, inst, args[1]);
+                }
+                if !armed(Canary::FoldKeepsEdgeDecidedSelect) {
+                    let mut picked = args;
+                    for (index, taken) in [(1, true), (2, false)] {
+                        if let Some(InstData::Select { args: [pick, yes, no] }) = def_data(body, args[index])
+                            && let Some(decided) = edge_decides(body, args[0], taken, pick)
+                        {
+                            picked[index] = if decided { yes } else { no };
+                        }
+                    }
+                    if picked != args {
+                        return self.mutate(body, inst, InstData::Select { args: picked });
+                    }
                 }
                 match iconst_of(body, args[0]) {
                     Some(imm) => {
@@ -2772,6 +2786,29 @@ impl Folder<'_> {
                 },
             );
         }
+        if !armed(Canary::FoldKeepsEdgeDecidedSelect) {
+            let then_args = edge_decided_args(body, cond, true, then_dest);
+            let else_args = edge_decided_args(body, cond, false, else_dest);
+            if then_args.is_some() || else_args.is_some() {
+                let then_dest = match then_args {
+                    Some(args) => body.make_block_call(body.block_call(then_dest).block, &args),
+                    None => then_dest,
+                };
+                let else_dest = match else_args {
+                    Some(args) => body.make_block_call(body.block_call(else_dest).block, &args),
+                    None => else_dest,
+                };
+                return self.mutate(
+                    body,
+                    inst,
+                    InstData::Brif {
+                        cond,
+                        then_dest,
+                        else_dest,
+                    },
+                );
+            }
+        }
         let (then_data, else_data) = (body.block_call(then_dest), body.block_call(else_dest));
         if then_data.block == else_data.block && body.list(then_data.args) == body.list(else_data.args) {
             return self.mutate(body, inst, InstData::Jump { dest: then_dest });
@@ -3168,5 +3205,58 @@ pub(crate) fn match_three_way_cmp(body: &Body, mut value: Value) -> Option<(Valu
         (IntCC::Ugt, IntCC::Ult) => Some((a1[0], a1[1], false, false)),
         (IntCC::Ult, IntCC::Ugt) => Some((a1[0], a1[1], false, true)),
         _ => None,
+    }
+}
+
+fn edge_decided_args(body: &Body, cond: Value, taken: bool, call: BlockCall) -> Option<Vec<Value>> {
+    let mut changed = false;
+    let args = body
+        .block_call_args(call)
+        .iter()
+        .map(|&arg| match def_data(body, arg) {
+            Some(InstData::Select { args: [pick, yes, no] }) => match edge_decides(body, cond, taken, pick) {
+                Some(true) => {
+                    changed = true;
+                    yes
+                }
+                Some(false) => {
+                    changed = true;
+                    no
+                }
+                None => arg,
+            },
+            _ => arg,
+        })
+        .collect();
+    changed.then_some(args)
+}
+
+fn edge_decides(body: &Body, cond: Value, taken: bool, pick: Value) -> Option<bool> {
+    if pick == cond {
+        return Some(taken);
+    }
+    let Some(InstData::Icmp {
+        cond: branch_cc,
+        args: branch_args,
+    }) = def_data(body, cond)
+    else {
+        return None;
+    };
+    let Some(InstData::Icmp {
+        cond: pick_cc,
+        args: pick_args,
+    }) = def_data(body, pick)
+    else {
+        return None;
+    };
+    if pick_args != branch_args {
+        return None;
+    }
+    if pick_cc == branch_cc {
+        Some(taken)
+    } else if pick_cc == invert_cc(branch_cc) {
+        Some(!taken)
+    } else {
+        None
     }
 }

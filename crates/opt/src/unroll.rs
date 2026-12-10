@@ -1,6 +1,6 @@
 use crate::cfg::Cfg;
 use crate::fold::eval_icmp;
-use crate::util::{def_data, iconst_of, remove_unreachable, set_call};
+use crate::util::{def_data, iconst_of, invert_cc, remove_unreachable, set_call};
 use nanorust_ir::{BinaryOp, Block, BlockCall, Body, Inst, InstData, IntCC, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
@@ -309,21 +309,6 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
         apply_runtime(body, plan);
     }
     true
-}
-
-fn invert_cc(cc: IntCC) -> IntCC {
-    match cc {
-        IntCC::Eq => IntCC::Ne,
-        IntCC::Ne => IntCC::Eq,
-        IntCC::Slt => IntCC::Sge,
-        IntCC::Sle => IntCC::Sgt,
-        IntCC::Sgt => IntCC::Sle,
-        IntCC::Sge => IntCC::Slt,
-        IntCC::Ult => IntCC::Uge,
-        IntCC::Ule => IntCC::Ugt,
-        IntCC::Ugt => IntCC::Ule,
-        IntCC::Uge => IntCC::Ult,
-    }
 }
 
 fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {

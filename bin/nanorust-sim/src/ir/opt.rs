@@ -157,6 +157,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_table_dispatch_inline(seed, stats)?;
     check_pruned_site_inline(seed, stats)?;
     check_memcmp_branch(seed, stats)?;
+    check_edge_decided_select(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -846,6 +847,91 @@ fn check_memcmp_branch(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             format!("word_is_nonzero keeps {calls_left} memcmp calls"),
             &optimized,
         ));
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const EDGE_SELECT_MODULE: &str = r#"func f0 "gas_check" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 3
+    v2 = icmp ult v0, v1
+    v3 = iconst.i64 32
+    v4 = iconst.i64 0
+    v5 = select.i64 v2, v3, v4
+    v6 = icmp uge v0, v1
+    brif v6, block1, block2(v5)
+block1:
+    v7 = isub.i64 v0, v1
+    jump block2(v7)
+block2(v8: i64):
+    return v8
+}
+func f1 "gas_check_long" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 3
+    v2 = icmp ult v0, v1
+    v3 = iconst.i64 32
+    v4 = iconst.i64 0
+    v5 = select.i64 v2, v3, v4
+    v6 = icmp uge v0, v1
+    brif v6, block1, block2(v5)
+block1:
+    v7 = isub.i64 v0, v1
+    v8 = imul.i64 v7, v0
+    v9 = bxor.i64 v8, v0
+    v10 = iadd.i64 v9, v0
+    v11 = imul.i64 v10, v0
+    v12 = bxor.i64 v11, v0
+    v13 = iadd.i64 v12, v0
+    v14 = imul.i64 v13, v0
+    v15 = bxor.i64 v14, v0
+    v16 = iadd.i64 v15, v0
+    v17 = imul.i64 v16, v0
+    v18 = bxor.i64 v17, v0
+    v19 = iadd.i64 v18, v0
+    jump block2(v19)
+block2(v20: i64):
+    return v20
+}
+"#;
+
+fn check_edge_decided_select(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(EDGE_SELECT_MODULE).expect("valid edge select module");
+    verify_module(&module).expect("edge select module verifies");
+    let inputs = [0, 3, u128::from(seed % 6), u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))];
+    let calls: Vec<(String, Vec<u128>)> = ["gas_check", "gas_check_long"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|&input| (name.to_string(), vec![input])))
+        .collect();
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation("EdgeSelectTrap", seed, "edge select module trapped".to_string(), &module));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "edge-select", &module, &optimized, &calls, &expected)?;
+    for name in ["gas_check", "gas_check_long"] {
+        let entry = optimized
+            .funcs
+            .iter()
+            .find(|function| function.name == name)
+            .and_then(|function| function.body.as_ref())
+            .expect("edge select function keeps its body");
+        let compares = entry
+            .layout
+            .iter()
+            .flat_map(|&block| entry.blocks[block.index()].insts.iter())
+            .filter(|&&inst| matches!(entry.insts[inst.index()], InstData::Icmp { .. }))
+            .count();
+        if compares != 1 {
+            return Err(violation(
+                "EdgeSelectKept",
+                seed,
+                format!("{name} keeps {compares} compares, the select its branch decides was not folded"),
+                &optimized,
+            ));
+        }
     }
     stats.ir_calls += expected.len() as u64;
     Ok(())
