@@ -25,6 +25,7 @@ pub const INLINE_SCC_MEMBERS_MAX: usize = 16;
 pub const INLINE_SCC_SITES_MAX: usize = 4;
 pub const INLINE_COLD_INSTS_MAX: usize = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
+pub const INLINE_PRUNED_SITE_COST_MAX: u32 = 32;
 pub const CALLER_INSTS_MAX: usize = 3_000;
 pub const CALLER_ALWAYS_INSTS_MAX: usize = 10_000;
 pub const CALLER_GROWTH_FACTOR: usize = 3;
@@ -1648,6 +1649,13 @@ fn should_inline(
         && slot_bytes(caller_body).saturating_add(callee_slots) > 640
     {
         return false;
+    }
+    if callee_function.inline == nanorust_ir::InlineHint::Hint
+        && !armed(Canary::InlinePrunedSiteIgnored)
+        && args.iter().any(|&arg| crate::util::iconst_of(caller_body, arg).is_some())
+        && site_cost(callee_body, caller_body, args).saturating_add(invoke_penalty) <= INLINE_PRUNED_SITE_COST_MAX
+    {
+        return true;
     }
     let has_slot_arg = args.iter().any(|&a| {
         matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))

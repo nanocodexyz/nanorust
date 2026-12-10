@@ -194,6 +194,7 @@ pub enum Canary {
     ColdAlwaysInlineMarksCaller,
     FoldSelectKeepsAddressCondition,
     EarlyCfgSkipsFold,
+    InlinePrunedSiteIgnored,
 }
 
 impl Check {
@@ -413,6 +414,7 @@ impl Canary {
         Canary::ColdAlwaysInlineMarksCaller,
         Canary::FoldSelectKeepsAddressCondition,
         Canary::EarlyCfgSkipsFold,
+        Canary::InlinePrunedSiteIgnored,
     ];
 
     pub fn name(self) -> &'static str {
@@ -591,6 +593,7 @@ impl Canary {
             Canary::ColdAlwaysInlineMarksCaller => "cold-always-inline-marks-caller",
             Canary::FoldSelectKeepsAddressCondition => "fold-select-keeps-address-condition",
             Canary::EarlyCfgSkipsFold => "early-cfg-skips-fold",
+            Canary::InlinePrunedSiteIgnored => "inline-pruned-site-ignored",
         }
     }
 
@@ -653,7 +656,8 @@ impl Canary {
             | Canary::FoldPtrWordLoadKeepsIndirect
             | Canary::ColdAlwaysInlineMarksCaller
             | Canary::FoldSelectKeepsAddressCondition
-            | Canary::EarlyCfgSkipsFold => Check::Opt,
+            | Canary::EarlyCfgSkipsFold
+            | Canary::InlinePrunedSiteIgnored => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv

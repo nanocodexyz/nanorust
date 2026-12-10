@@ -155,6 +155,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_loop_unroll_vector_thread(seed, stats)?;
     check_idiom_opts(seed, stats)?;
     check_table_dispatch_inline(seed, stats)?;
+    check_pruned_site_inline(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -715,6 +716,64 @@ fn check_table_dispatch_inline(seed: u64, stats: &mut Stats) -> Result<(), Viola
             "TableDispatchNotInlined",
             seed,
             format!("dispatch_add keeps {calls_left} calls and {cold_blocks} cold blocks"),
+            &optimized,
+        ));
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub fn pruned_site_module() -> String {
+    const SLOW_INSTS: usize = 100;
+    let mut text = String::from(
+        "func f0 \"push_like\" local default c (i64, i64) -> (i64) inline {\nblock0(v0: i64, v1: i64):\n    v2 = iconst.i64 8\n    v3 = icmp ule v0, v2\n    brif v3, block1, block2\nblock1:\n    v4 = iadd.i64 v1, v0\n    return v4\nblock2:\n",
+    );
+    for step in 0..SLOW_INSTS {
+        let op = ["iadd", "bxor", "imul"][step % 3];
+        let source = if step == 0 { 1 } else { 4 + step };
+        text.push_str(&format!("    v{} = {op}.i64 v{source}, v0\n", 5 + step));
+    }
+    text.push_str(&format!("    return v{}\n}}\n", 4 + SLOW_INSTS));
+    for site in 1..=9 {
+        text.push_str(&format!(
+            "func f{site} \"site_{site}\" export default c (i64) -> (i64) {{\nblock0(v0: i64):\n    v1 = iconst.i64 {site}\n    v2 = call f0(v1, v0)\n    return v2\n}}\n"
+        ));
+    }
+    text
+}
+
+fn check_pruned_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(&pruned_site_module()).expect("valid pruned site module");
+    verify_module(&module).expect("pruned site module verifies");
+    let input = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let calls: Vec<(String, Vec<u128>)> = (1..=9u128).map(|site| (format!("site_{site}"), vec![input ^ site])).collect();
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation("PrunedSiteTrap", seed, "pruned site module trapped".to_string(), &module));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "pruned-site", &module, &optimized, &calls, &expected)?;
+    let kept: Vec<String> = (1..=8)
+        .map(|site| format!("site_{site}"))
+        .filter(|name| {
+            let body = optimized
+                .funcs
+                .iter()
+                .find(|function| &function.name == name)
+                .and_then(|function| function.body.as_ref())
+                .expect("pruned site caller keeps its body");
+            body.layout
+                .iter()
+                .flat_map(|&block| body.blocks[block.index()].insts.iter())
+                .any(|&inst| matches!(body.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+        })
+        .collect();
+    if !kept.is_empty() {
+        return Err(violation(
+            "PrunedSiteNotInlined",
+            seed,
+            format!("{} keep their calls to push_like", kept.join(", ")),
             &optimized,
         ));
     }

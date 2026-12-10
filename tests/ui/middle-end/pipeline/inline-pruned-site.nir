@@ -1,0 +1,179 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f1 "site_1"
+; CHECK-NOT: call
+; CHECK: iadd.i64
+; CHECK: return
+; CHECK-LABEL: func f8 "site_8"
+; CHECK-NOT: call
+; CHECK: iadd.i64
+; CHECK: return
+; CHECK-LABEL: func f9 "site_9"
+; CHECK: call f0
+
+func f0 "push_like" local default c (i64, i64) -> (i64) inline {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 8
+    v3 = icmp ule v0, v2
+    brif v3, block1, block2
+block1:
+    v4 = iadd.i64 v1, v0
+    return v4
+block2:
+    v5 = iadd.i64 v1, v0
+    v6 = bxor.i64 v5, v0
+    v7 = imul.i64 v6, v0
+    v8 = iadd.i64 v7, v0
+    v9 = bxor.i64 v8, v0
+    v10 = imul.i64 v9, v0
+    v11 = iadd.i64 v10, v0
+    v12 = bxor.i64 v11, v0
+    v13 = imul.i64 v12, v0
+    v14 = iadd.i64 v13, v0
+    v15 = bxor.i64 v14, v0
+    v16 = imul.i64 v15, v0
+    v17 = iadd.i64 v16, v0
+    v18 = bxor.i64 v17, v0
+    v19 = imul.i64 v18, v0
+    v20 = iadd.i64 v19, v0
+    v21 = bxor.i64 v20, v0
+    v22 = imul.i64 v21, v0
+    v23 = iadd.i64 v22, v0
+    v24 = bxor.i64 v23, v0
+    v25 = imul.i64 v24, v0
+    v26 = iadd.i64 v25, v0
+    v27 = bxor.i64 v26, v0
+    v28 = imul.i64 v27, v0
+    v29 = iadd.i64 v28, v0
+    v30 = bxor.i64 v29, v0
+    v31 = imul.i64 v30, v0
+    v32 = iadd.i64 v31, v0
+    v33 = bxor.i64 v32, v0
+    v34 = imul.i64 v33, v0
+    v35 = iadd.i64 v34, v0
+    v36 = bxor.i64 v35, v0
+    v37 = imul.i64 v36, v0
+    v38 = iadd.i64 v37, v0
+    v39 = bxor.i64 v38, v0
+    v40 = imul.i64 v39, v0
+    v41 = iadd.i64 v40, v0
+    v42 = bxor.i64 v41, v0
+    v43 = imul.i64 v42, v0
+    v44 = iadd.i64 v43, v0
+    v45 = bxor.i64 v44, v0
+    v46 = imul.i64 v45, v0
+    v47 = iadd.i64 v46, v0
+    v48 = bxor.i64 v47, v0
+    v49 = imul.i64 v48, v0
+    v50 = iadd.i64 v49, v0
+    v51 = bxor.i64 v50, v0
+    v52 = imul.i64 v51, v0
+    v53 = iadd.i64 v52, v0
+    v54 = bxor.i64 v53, v0
+    v55 = imul.i64 v54, v0
+    v56 = iadd.i64 v55, v0
+    v57 = bxor.i64 v56, v0
+    v58 = imul.i64 v57, v0
+    v59 = iadd.i64 v58, v0
+    v60 = bxor.i64 v59, v0
+    v61 = imul.i64 v60, v0
+    v62 = iadd.i64 v61, v0
+    v63 = bxor.i64 v62, v0
+    v64 = imul.i64 v63, v0
+    v65 = iadd.i64 v64, v0
+    v66 = bxor.i64 v65, v0
+    v67 = imul.i64 v66, v0
+    v68 = iadd.i64 v67, v0
+    v69 = bxor.i64 v68, v0
+    v70 = imul.i64 v69, v0
+    v71 = iadd.i64 v70, v0
+    v72 = bxor.i64 v71, v0
+    v73 = imul.i64 v72, v0
+    v74 = iadd.i64 v73, v0
+    v75 = bxor.i64 v74, v0
+    v76 = imul.i64 v75, v0
+    v77 = iadd.i64 v76, v0
+    v78 = bxor.i64 v77, v0
+    v79 = imul.i64 v78, v0
+    v80 = iadd.i64 v79, v0
+    v81 = bxor.i64 v80, v0
+    v82 = imul.i64 v81, v0
+    v83 = iadd.i64 v82, v0
+    v84 = bxor.i64 v83, v0
+    v85 = imul.i64 v84, v0
+    v86 = iadd.i64 v85, v0
+    v87 = bxor.i64 v86, v0
+    v88 = imul.i64 v87, v0
+    v89 = iadd.i64 v88, v0
+    v90 = bxor.i64 v89, v0
+    v91 = imul.i64 v90, v0
+    v92 = iadd.i64 v91, v0
+    v93 = bxor.i64 v92, v0
+    v94 = imul.i64 v93, v0
+    v95 = iadd.i64 v94, v0
+    v96 = bxor.i64 v95, v0
+    v97 = imul.i64 v96, v0
+    v98 = iadd.i64 v97, v0
+    v99 = bxor.i64 v98, v0
+    v100 = imul.i64 v99, v0
+    v101 = iadd.i64 v100, v0
+    v102 = bxor.i64 v101, v0
+    v103 = imul.i64 v102, v0
+    v104 = iadd.i64 v103, v0
+    return v104
+}
+func f1 "site_1" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = call f0(v1, v0)
+    return v2
+}
+func f2 "site_2" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 2
+    v2 = call f0(v1, v0)
+    return v2
+}
+func f3 "site_3" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 3
+    v2 = call f0(v1, v0)
+    return v2
+}
+func f4 "site_4" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 4
+    v2 = call f0(v1, v0)
+    return v2
+}
+func f5 "site_5" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 5
+    v2 = call f0(v1, v0)
+    return v2
+}
+func f6 "site_6" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 6
+    v2 = call f0(v1, v0)
+    return v2
+}
+func f7 "site_7" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 7
+    v2 = call f0(v1, v0)
+    return v2
+}
+func f8 "site_8" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 8
+    v2 = call f0(v1, v0)
+    return v2
+}
+func f9 "site_9" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 9
+    v2 = call f0(v1, v0)
+    return v2
+}
