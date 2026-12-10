@@ -1,7 +1,7 @@
 use super::check::{Call, calls_for, interpret};
 use super::generate::generate;
 use crate::{Stats, Violation};
-use nanorust_ir::{Block, InstData, Module, Type, Value, parse_module, print_module, verify_module};
+use nanorust_ir::{BinaryOp, Block, InstData, Module, Type, Value, parse_module, print_module, verify_module};
 use nanorust_opt::Pass;
 use nanorust_sim_core::{Canary, Check};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -158,6 +158,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_pruned_site_inline(seed, stats)?;
     check_memcmp_branch(seed, stats)?;
     check_edge_decided_select(seed, stats)?;
+    check_packed_cursor(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -929,6 +930,127 @@ fn check_edge_decided_select(seed: u64, stats: &mut Stats) -> Result<(), Violati
                 "EdgeSelectKept",
                 seed,
                 format!("{name} keeps {compares} compares, the select its branch decides was not folded"),
+                &optimized,
+            ));
+        }
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const PACKED_CURSOR_MODULE: &str = r#"func f0 "advance" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i32 11
+    v2 = ushr.i64 v0, v1
+    v3 = bitcast.ptr v2
+    v4 = iconst.ptr 2
+    v5 = iadd.ptr v3, v4
+    brif v5, block1, block2
+block1:
+    v6 = bitcast.i64 v5
+    v7 = isub.i64 v6, v2
+    v8 = ishl.i64 v7, v1
+    v9 = iadd.i64 v0, v8
+    return v9
+block2:
+    v10 = iconst.i64 2047
+    v11 = band.i64 v0, v10
+    return v11
+}
+func f1 "advance_wrapping" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = bitcast.ptr v0
+    v2 = iconst.ptr 2
+    v3 = iadd.ptr v1, v2
+    brif v3, block1, block2
+block1:
+    v4 = bitcast.i64 v3
+    v5 = isub.i64 v4, v0
+    return v5
+block2:
+    v6 = iconst.i64 7
+    return v6
+}
+func f2 "advance_select" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v11: i64):
+    v12 = iconst.i64 3
+    v13 = icmp uge v11, v12
+    brif v13, block1, block2
+block1:
+    v1 = iconst.i32 11
+    v2 = ushr.i64 v0, v1
+    v3 = bitcast.ptr v2
+    v4 = iconst.ptr 2
+    v5 = iadd.ptr v3, v4
+    v6 = iconst.i64 4097
+    v7 = iadd.i64 v0, v6
+    v8 = iconst.i64 2047
+    v9 = band.i64 v0, v8
+    v10 = select.i64 v5, v7, v9
+    return v10
+block2:
+    return v11
+}
+"#;
+
+fn check_packed_cursor(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(PACKED_CURSOR_MODULE).expect("valid packed cursor module");
+    verify_module(&module).expect("packed cursor module verifies");
+    let inputs = [
+        0,
+        2047,
+        u128::from(u64::MAX - 1),
+        u128::from(u64::MAX),
+        u128::from(seed),
+        u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+    ];
+    let calls: Vec<(String, Vec<u128>)> = ["advance", "advance_wrapping"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|&input| (name.to_string(), vec![input])))
+        .chain(inputs.iter().map(|&input| ("advance_select".to_string(), vec![input, input % 7])))
+        .collect();
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation(
+            "PackedCursorTrap",
+            seed,
+            "packed cursor module trapped".to_string(),
+            &module,
+        ));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "packed-cursor", &module, &optimized, &calls, &expected)?;
+    for (name, select_form) in [("advance", false), ("advance_select", true)] {
+        let entry = optimized
+            .funcs
+            .iter()
+            .find(|function| function.name == name)
+            .and_then(|function| function.body.as_ref())
+            .expect("packed cursor function keeps its body");
+        let insts: Vec<&InstData> = entry
+            .layout
+            .iter()
+            .flat_map(|&block| entry.blocks[block.index()].insts.iter())
+            .map(|&inst| &entry.insts[inst.index()])
+            .collect();
+        if insts.iter().any(|data| match data {
+            InstData::Select { .. } => select_form,
+            InstData::Brif { .. } => !select_form,
+            _ => false,
+        }) {
+            return Err(violation(
+                "PackedCursorNullCheck",
+                seed,
+                format!("{name} keeps the null check of a pointer whose range excludes zero"),
+                &optimized,
+            ));
+        }
+        if insts.iter().any(|data| matches!(data, InstData::Binary { op: BinaryOp::Isub, .. })) {
+            return Err(violation(
+                "PackedCursorDelta",
+                seed,
+                format!("{name} keeps the difference of a pointer and the integer it was cast from"),
                 &optimized,
             ));
         }

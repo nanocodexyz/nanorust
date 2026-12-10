@@ -1286,6 +1286,16 @@ impl Facts {
             .iter()
             .any(|fact| (fact.a == value && fact.cond == wanted) || (fact.b == value && fact.cond == reversed))
     }
+
+    fn truth(&self, body: &Body, cond: Value) -> Option<bool> {
+        self.flag(cond)
+            .or_else(|| self.is_nonzero(cond).then_some(true))
+            .or_else(|| self.exact_const(body, cond).map(|v| v != 0))
+            .or_else(|| {
+                let range = self.eval_range(body, cond, 0);
+                (!armed(Canary::CondIgnoresNonzeroRange) && range.is_valid() && range.lo > 0).then_some(true)
+            })
+    }
 }
 
 fn learn(body: &Body, facts: &mut Facts, cond: Value, truth: bool) {
@@ -2900,10 +2910,7 @@ pub fn run(body: &mut Body) -> bool {
                         }
                     }
                     InstData::Select { args } => {
-                        let truth = facts
-                            .flag(args[0])
-                            .or_else(|| facts.is_nonzero(args[0]).then_some(true))
-                            .or_else(|| facts.exact_const(body, args[0]).map(|v| v != 0));
+                        let truth = facts.truth(body, args[0]);
                         if let Some(truth) = truth {
                             repl.set(body.inst_results(inst)[0], if truth { args[1] } else { args[2] });
                             changed = true;
@@ -2991,10 +2998,7 @@ pub fn run(body: &mut Body) -> bool {
                         then_dest,
                         else_dest,
                     } => {
-                        let truth = facts
-                            .flag(cond)
-                            .or_else(|| facts.is_nonzero(cond).then_some(true))
-                            .or_else(|| facts.exact_const(body, cond).map(|v| v != 0));
+                        let truth = facts.truth(body, cond);
                         if let Some(truth) = truth {
                             let truth = if armed(Canary::OptCond) { !truth } else { truth };
                             let dest = if truth { then_dest } else { else_dest };

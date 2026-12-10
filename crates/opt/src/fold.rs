@@ -2883,12 +2883,29 @@ fn eval_under_eq(body: &Body, value: Value, var: Value, var_const: u128, depth: 
 }
 
 fn add_parts(body: &Body, value: Value) -> (Value, u128) {
+    let value = through_ptr_casts(body, value);
     if let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = def_data(body, value)
         && let Some(k) = iconst_of(body, args[1])
     {
-        return (args[0], k);
+        return (through_ptr_casts(body, args[0]), k);
     }
     (value, 0)
+}
+
+fn through_ptr_casts(body: &Body, value: Value) -> Value {
+    if armed(Canary::FoldKeepsPtrDelta) {
+        return value;
+    }
+    let mut value = value;
+    while let Some(InstData::Cast {
+        op: CastOp::Bitcast, arg, ..
+    }) = def_data(body, value)
+        && (body.value_type(arg) == Type::Ptr) != (body.value_type(value) == Type::Ptr)
+        && body.value_type(arg).bits() == body.value_type(value).bits()
+    {
+        value = arg;
+    }
+    value
 }
 
 fn mask_covering(value: u128) -> u128 {
