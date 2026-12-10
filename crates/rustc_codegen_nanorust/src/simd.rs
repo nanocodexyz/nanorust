@@ -978,26 +978,82 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             }
             Ok(true)
         }
-        "llvm.x86.avx512.permvar.qi.512" | "llvm.x86.avx512.vpermi2var.qi.512" => {
+        "llvm.x86.avx512.permvar.qi.128"
+        | "llvm.x86.avx512.permvar.qi.256"
+        | "llvm.x86.avx512.permvar.qi.512"
+        | "llvm.x86.avx512.permvar.hi.128"
+        | "llvm.x86.avx512.permvar.hi.256"
+        | "llvm.x86.avx512.permvar.hi.512"
+        | "llvm.x86.avx512.permvar.si.128"
+        | "llvm.x86.avx512.permvar.si.256"
+        | "llvm.x86.avx512.permvar.si.512"
+        | "llvm.x86.avx512.permvar.sf.128"
+        | "llvm.x86.avx512.permvar.sf.256"
+        | "llvm.x86.avx512.permvar.sf.512"
+        | "llvm.x86.avx512.permvar.di.128"
+        | "llvm.x86.avx512.permvar.di.256"
+        | "llvm.x86.avx512.permvar.di.512"
+        | "llvm.x86.avx512.permvar.df.128"
+        | "llvm.x86.avx512.permvar.df.256"
+        | "llvm.x86.avx512.permvar.df.512"
+        | "llvm.x86.avx512.vpermi2var.qi.128"
+        | "llvm.x86.avx512.vpermi2var.qi.256"
+        | "llvm.x86.avx512.vpermi2var.qi.512"
+        | "llvm.x86.avx512.vpermi2var.hi.128"
+        | "llvm.x86.avx512.vpermi2var.hi.256"
+        | "llvm.x86.avx512.vpermi2var.hi.512"
+        | "llvm.x86.avx512.vpermi2var.d.128"
+        | "llvm.x86.avx512.vpermi2var.d.256"
+        | "llvm.x86.avx512.vpermi2var.d.512"
+        | "llvm.x86.avx512.vpermi2var.ps.128"
+        | "llvm.x86.avx512.vpermi2var.ps.256"
+        | "llvm.x86.avx512.vpermi2var.ps.512"
+        | "llvm.x86.avx512.vpermi2var.q.128"
+        | "llvm.x86.avx512.vpermi2var.q.256"
+        | "llvm.x86.avx512.vpermi2var.q.512"
+        | "llvm.x86.avx512.vpermi2var.pd.128"
+        | "llvm.x86.avx512.vpermi2var.pd.256"
+        | "llvm.x86.avx512.vpermi2var.pd.512" => {
             let two_tables = name.contains("vpermi2var");
+            let lane_ty = if name.contains(".qi.") {
+                Type::I8
+            } else if name.contains(".hi.") {
+                Type::I16
+            } else if name.contains(".si.") || name.contains(".sf.") || name.contains(".d.") || name.contains(".ps.") {
+                Type::I32
+            } else {
+                Type::I64
+            };
+            let lane_bytes = u64::from(lane_ty.bytes());
+            let count = dest.layout.size.bytes() / lane_bytes;
             let a = vec_ptr(fx, values[0])?;
             let idx = vec_ptr(fx, values[1])?;
             let b = if two_tables { vec_ptr(fx, values[2])? } else { a };
             let (out, _) = dest.addr()?;
-            let mut lanes = Vec::with_capacity(64);
-            for index in 0..64 {
-                let selector = ld(fx, idx, Type::I8, index);
-                let low_mask = imm(fx, Type::I8, 63);
+            let mut lanes = Vec::with_capacity(count as usize);
+            let low_mask = imm(fx, lane_ty, u128::from(count - 1));
+            let high_mask = imm(fx, lane_ty, u128::from(count));
+            let scale = imm(fx, Type::Ptr, u128::from(lane_bytes));
+            for index in 0..count {
+                let selector = ld(fx, idx, lane_ty, index * lane_bytes);
                 let low = fx.b.binary(BinaryOp::Band, selector, low_mask);
-                let high_mask = imm(fx, Type::I8, 64);
-                let high = fx.b.binary(BinaryOp::Band, selector, high_mask);
-                let table = if two_tables { fx.b.select(high, b, a) } else { a };
-                let offset = fx.convert_int(low, Type::Ptr, false)?;
+                let table = if two_tables {
+                    let high = fx.b.binary(BinaryOp::Band, selector, high_mask);
+                    fx.b.select(high, b, a)
+                } else {
+                    a
+                };
+                let low_ptr = fx.convert_int(low, Type::Ptr, false)?;
+                let offset = if lane_bytes == 1 {
+                    low_ptr
+                } else {
+                    fx.b.binary(BinaryOp::Imul, low_ptr, scale)
+                };
                 let addr = fx.b.binary(BinaryOp::Iadd, table, offset);
-                lanes.push(ld(fx, addr, Type::I8, 0));
+                lanes.push(ld(fx, addr, lane_ty, 0));
             }
             for (index, value) in lanes.into_iter().enumerate() {
-                st(fx, out, index as u64, value);
+                st(fx, out, index as u64 * lane_bytes, value);
             }
             Ok(true)
         }
