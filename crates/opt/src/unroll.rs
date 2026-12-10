@@ -8,6 +8,7 @@ pub const TRIPS_MAX: u64 = 32;
 pub const UNROLLED_INSTS_MAX: usize = 1024;
 pub const ROUNDS_MAX: u32 = 8;
 pub const EXITS_MAX: usize = 8;
+pub const EARLY_UNROLLED_INSTS_MAX: usize = 160;
 const RUNTIME_UNROLL_FACTOR: usize = 4;
 const RUNTIME_BODY_INSTS_MAX: usize = 36;
 const RUNTIME_BODY_INSTS_X4_MAX: usize = 24;
@@ -32,7 +33,7 @@ pub fn run(body: &mut Body) -> bool {
     }
     for _ in 0..ROUNDS_MAX {
         let cfg = crate::cfg::borrow_cfg(body);
-        let Some(plan) = find(body, &cfg) else { break };
+        let Some(plan) = find(body, &cfg, UNROLLED_INSTS_MAX) else { break };
         apply(body, &plan);
         remove_unreachable(body);
         changed = true;
@@ -43,6 +44,19 @@ pub fn run(body: &mut Body) -> bool {
             remove_unreachable(body);
             changed = true;
         }
+    }
+    changed
+}
+
+pub fn run_full(body: &mut Body, unrolled_max: usize) -> bool {
+    remove_unreachable(body);
+    let mut changed = false;
+    for _ in 0..ROUNDS_MAX {
+        let cfg = crate::cfg::borrow_cfg(body);
+        let Some(plan) = find(body, &cfg, unrolled_max) else { break };
+        apply(body, &plan);
+        remove_unreachable(body);
+        changed = true;
     }
     changed
 }
@@ -454,7 +468,7 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
     body.layout.insert(at, guard);
 }
 
-fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
+fn find(body: &Body, cfg: &Cfg, unrolled_max: usize) -> Option<Plan> {
     let mut plans: Vec<Plan> = Vec::new();
     for header in &cfg.rpo {
         let latches: Vec<Block> = cfg
@@ -479,14 +493,14 @@ fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
             work.extend(cfg.preds(block).iter().copied().filter(|pred| !in_loop[pred.index()]));
         }
         let size: usize = blocks.iter().map(|block| body.blocks[block.index()].insts.len()).sum();
-        if size > UNROLLED_INSTS_MAX {
+        if size > unrolled_max {
             continue;
         }
         if let Some(plan) = plan_loop(body, cfg, *header, &latches, blocks, &in_loop) {
             let limit = if has_iv_branch(body, &plan) {
-                UNROLLED_INSTS_MAX * 2
+                unrolled_max * 2
             } else {
-                UNROLLED_INSTS_MAX
+                unrolled_max
             };
             let unrolled = size * plan.trips as usize;
             if unrolled <= limit {

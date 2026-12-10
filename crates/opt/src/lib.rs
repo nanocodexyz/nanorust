@@ -22,6 +22,8 @@ use nanorust_ir::{Body, FuncId, Module, ParamKind};
 use nanorust_sim_core::{Canary, armed};
 
 pub const LATE_ROUNDS_MAX: u32 = 2;
+pub const SIMPLIFY_INSTS_MAX: usize = 256;
+pub const SIMPLIFY_ROUNDS: usize = 2;
 
 pub fn preopt_name_flags(name: &str) -> u8 {
     let mut flags = 0u8;
@@ -261,6 +263,42 @@ fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observe
 
 fn branchy(body: &Body) -> bool {
     body.layout.len() > 1
+}
+
+fn simplify(
+    module: &Module,
+    func: FuncId,
+    body: &mut Body,
+    observer: &mut dyn Observer,
+    noalias: &[Option<u32>],
+    resume: Option<FuncId>,
+    nounwind: &[bool],
+) {
+    early(module, func, body, observer, noalias, resume, nounwind);
+    if module.func(func).cold || crate::util::placed_insts(body) > SIMPLIFY_INSTS_MAX {
+        return;
+    }
+    if !armed(Canary::SimplifySkipsUnroll) && has_cycle(body) && gate_allows(Pass::Unroll) {
+        observer.before(Pass::Unroll);
+        let unrolled = unroll::run_full(body, unroll::EARLY_UNROLLED_INSTS_MAX);
+        observer.after(Pass::Unroll, unrolled);
+        if unrolled {
+            early(module, func, body, observer, noalias, resume, nounwind);
+        }
+    }
+    if !branchy(body) {
+        return;
+    }
+    for _ in 0..SIMPLIFY_ROUNDS {
+        let changed = step(module, body, Pass::Cfg, observer, noalias)
+            | step(module, body, Pass::Cond, observer, noalias)
+            | step(module, body, Pass::Thread, observer, noalias)
+            | step(module, body, Pass::Fold, observer, noalias)
+            | step(module, body, Pass::Dce, observer, noalias);
+        if !changed {
+            break;
+        }
+    }
 }
 
 fn early(
@@ -617,7 +655,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                                             nounwind: &[bool]| {
         let noalias = noalias_params(module, func);
         enter(&module.func(func).name);
-        early(module, func, body, &mut Quiet, &noalias, resume, nounwind);
+        simplify(module, func, body, &mut Quiet, &noalias, resume, nounwind);
     });
     ipcp::run(module);
     inline::strip_noop_calls(module);
@@ -727,7 +765,7 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
         let noalias = noalias_params(module, func);
         enter(&module.func(func).name);
-        early(module, func, body, observer, &noalias, resume, nounwind);
+        simplify(module, func, body, observer, &noalias, resume, nounwind);
     });
     ipcp::run(module);
     inline::strip_noop_calls(module);

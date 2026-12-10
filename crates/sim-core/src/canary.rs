@@ -202,6 +202,7 @@ pub enum Canary {
     FoldKeepsPtrDelta,
     CondIgnoresNonzeroRange,
     AllocatorReloadKeepsClobbered,
+    SimplifySkipsUnroll,
 }
 
 impl Check {
@@ -429,6 +430,7 @@ impl Canary {
         Canary::FoldKeepsPtrDelta,
         Canary::CondIgnoresNonzeroRange,
         Canary::AllocatorReloadKeepsClobbered,
+        Canary::SimplifySkipsUnroll,
     ];
 
     pub fn name(self) -> &'static str {
@@ -615,6 +617,7 @@ impl Canary {
             Canary::FoldKeepsPtrDelta => "fold-keeps-ptr-delta",
             Canary::CondIgnoresNonzeroRange => "cond-ignores-nonzero-range",
             Canary::AllocatorReloadKeepsClobbered => "allocator-reload-keeps-clobbered",
+            Canary::SimplifySkipsUnroll => "simplify-skips-unroll",
         }
     }
 
@@ -682,7 +685,8 @@ impl Canary {
             | Canary::MemcmpSkipsBranchUse
             | Canary::FoldKeepsEdgeDecidedSelect
             | Canary::FoldKeepsPtrDelta
-            | Canary::CondIgnoresNonzeroRange => Check::Opt,
+            | Canary::CondIgnoresNonzeroRange
+            | Canary::SimplifySkipsUnroll => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv

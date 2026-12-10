@@ -159,6 +159,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_memcmp_branch(seed, stats)?;
     check_edge_decided_select(seed, stats)?;
     check_packed_cursor(seed, stats)?;
+    check_hash_loop_inline(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -679,16 +680,40 @@ block2:
 }
 "#;
 
+pub fn table_dispatch_module() -> String {
+    const PAD_ROUNDS: usize = 100;
+    let mut text = String::from(TABLE_DISPATCH_MODULE);
+    text.push_str(
+        "func f4 \"dispatch_add_large\" export default c (i64, i64) -> (i64) {\nblock0(v0: i64, v1: i64):\n    v2 = iconst.i64 0\n    v3 = icmp eq v1, v2\n    brif v3, block2, block1\nblock1:\n    v4 = iconst.i64 1\n    v5 = call f2(v0, v1, v4)\n    return v5\nblock2:\n    v6 = iconst.i64 7\n    v7 = iconst.i64 -7046029254386353131\n",
+    );
+    let mut last = 0;
+    for round in 0..PAD_ROUNDS {
+        let shifted = 8 + round * 3;
+        text.push_str(&format!(
+            "    v{shifted} = ushr.i64 v{last}, v6\n    v{} = bxor.i64 v{last}, v{shifted}\n    v{} = imul.i64 v{}, v7\n",
+            shifted + 1,
+            shifted + 2,
+            shifted + 1
+        ));
+        last = shifted + 2;
+    }
+    text.push_str(&format!("    return v{last}\n}}\n"));
+    text
+}
+
 fn check_table_dispatch_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
-    let module = parse_module(TABLE_DISPATCH_MODULE).expect("valid table dispatch module");
+    let module = parse_module(&table_dispatch_module()).expect("valid table dispatch module");
     verify_module(&module).expect("table dispatch module verifies");
     let left = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let right = u128::from(seed ^ 0x5bd1_e995);
-    let calls = vec![
-        ("dispatch_add".to_string(), vec![left, right]),
-        ("dispatch_add".to_string(), vec![left, 0]),
-        ("dispatch_add".to_string(), vec![right, 1]),
-    ];
+    let calls: Vec<(String, Vec<u128>)> = ["dispatch_add", "dispatch_add_large"]
+        .iter()
+        .flat_map(|name| {
+            [vec![left, right], vec![left, 0], vec![right, 1]]
+                .into_iter()
+                .map(|args| (name.to_string(), args))
+        })
+        .collect();
     let expected = interpret(&module, &calls);
     if expected.iter().any(|call| call.result.is_err()) {
         return Err(violation(
@@ -701,26 +726,28 @@ fn check_table_dispatch_inline(seed: u64, stats: &mut Stats) -> Result<(), Viola
     let mut optimized = module.clone();
     nanorust_opt::optimize(&mut optimized);
     compare(seed, "table-dispatch", &module, &optimized, &calls, &expected)?;
-    let entry = optimized
-        .funcs
-        .iter()
-        .find(|function| function.name == "dispatch_add")
-        .and_then(|function| function.body.as_ref())
-        .expect("dispatch_add keeps its body");
-    let calls_left = entry
-        .layout
-        .iter()
-        .flat_map(|&block| entry.blocks[block.index()].insts.iter())
-        .filter(|&&inst| matches!(entry.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
-        .count();
-    let cold_blocks = entry.layout.iter().filter(|&&block| entry.blocks[block.index()].cold).count();
-    if calls_left != 0 || cold_blocks != 0 {
-        return Err(violation(
-            "TableDispatchNotInlined",
-            seed,
-            format!("dispatch_add keeps {calls_left} calls and {cold_blocks} cold blocks"),
-            &optimized,
-        ));
+    for name in ["dispatch_add", "dispatch_add_large"] {
+        let entry = optimized
+            .funcs
+            .iter()
+            .find(|function| function.name == name)
+            .and_then(|function| function.body.as_ref())
+            .expect("table dispatch caller keeps its body");
+        let calls_left = entry
+            .layout
+            .iter()
+            .flat_map(|&block| entry.blocks[block.index()].insts.iter())
+            .filter(|&&inst| matches!(entry.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+            .count();
+        let cold_blocks = entry.layout.iter().filter(|&&block| entry.blocks[block.index()].cold).count();
+        if calls_left != 0 || cold_blocks != 0 {
+            return Err(violation(
+                "TableDispatchNotInlined",
+                seed,
+                format!("{name} keeps {calls_left} calls and {cold_blocks} cold blocks"),
+                &optimized,
+            ));
+        }
     }
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -1054,6 +1081,288 @@ fn check_packed_cursor(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 &optimized,
             ));
         }
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const HASH_LOOP_MODULE: &str = r#"data d0 "hash_seed" local default align 8 const bytes "157c4a7fb979379e"
+func f0 "hash_key" local default c (i64, i64, i64, i64, i64) -> (i64) {
+    ss0 = slot 32 align 8
+block0(v5: i64, v200: i64, v201: i64, v202: i64, v203: i64):
+    v1 = stack_addr ss0 + 0
+    store v200, [v1 + 0] align 8
+    store v201, [v1 + 8] align 8
+    store v202, [v1 + 16] align 8
+    store v203, [v1 + 24] align 8
+    v2 = iconst.i32 64
+    v3 = iconst.i128 0
+    v4 = iconst.i8 0
+    v6 = data_addr d0 + 0
+    v7 = iconst.i64 4
+    v8 = iconst.i64 8
+    v9 = iconst.i64 32
+    v10 = iconst.i64 2
+    v11 = iconst.ptr 8
+    v12 = iconst.i64 -8
+    v13 = iconst.i8 64
+    v14 = iconst.i64 64
+    v15 = iconst.i64 128
+    v16 = iconst.ptr 4
+    v17 = iconst.i64 -4
+    v18 = iconst.i8 32
+    v19 = iconst.ptr 2
+    v20 = iconst.i64 -2
+    v21 = iconst.i8 16
+    v22 = iconst.i64 16
+    v23 = iconst.i8 8
+    jump block1(v1, v9, v3, v5, v4)
+block1(v24: ptr, v25: i64, v26: i128, v27: i64, v28: i8):
+    v29 = icmp uge v25, v8
+    brif v29, block4, block7
+block2(v30: ptr, v31: i64, v32: i128, v33: i64, v34: i8):
+    v35 = icmp uge v31, v10
+    brif v35, block11, block3(v30, v31, v32, v33, v34)
+block3(v36: ptr, v37: i64, v38: i128, v39: i64, v40: i8):
+    brif v37, block14, block17(v38, v39, v40)
+block4:
+    v41 = iadd.ptr v24, v11
+    v42 = iadd.i64 v25, v12
+    v43 = load.i64 [v24 + 0] align 1
+    v44 = zext.i64 v28
+    v45 = iadd.i64 v44, v14
+    v46 = icmp ugt v45, v15
+    brif v46, block5, block6
+block5:
+    v47 = trunc.i64 v26
+    v48 = ushr.i128 v26, v2
+    v49 = trunc.i64 v48
+    v50 = bxor.i64 v47, v27
+    v51 = load.i64 [v6 + 0] align 8
+    v52 = bxor.i64 v49, v51
+    v53 = zext.i128 v50
+    v54 = zext.i128 v52
+    v55 = imul.i128 v53, v54
+    v56 = trunc.i64 v55
+    v57 = ushr.i128 v55, v2
+    v58 = trunc.i64 v57
+    v59 = bxor.i64 v56, v58
+    v60 = zext.i128 v43
+    jump block1(v41, v42, v60, v59, v13)
+block6:
+    v61 = zext.i128 v43
+    v62 = ishl.i128 v61, v28
+    v63 = bor.i128 v62, v26
+    v64 = iadd.i8 v28, v13
+    jump block1(v41, v42, v63, v27, v64)
+block7:
+    v65 = icmp uge v25, v7
+    brif v65, block8, block2(v24, v25, v26, v27, v28)
+block8:
+    v66 = iadd.ptr v24, v16
+    v67 = iadd.i64 v25, v17
+    v68 = load.i32 [v24 + 0] align 1
+    v69 = zext.i64 v28
+    v70 = iadd.i64 v69, v9
+    v71 = icmp ugt v70, v15
+    brif v71, block9, block10
+block9:
+    v72 = trunc.i64 v26
+    v73 = ushr.i128 v26, v2
+    v74 = trunc.i64 v73
+    v75 = bxor.i64 v72, v27
+    v76 = load.i64 [v6 + 0] align 8
+    v77 = bxor.i64 v74, v76
+    v78 = zext.i128 v75
+    v79 = zext.i128 v77
+    v80 = imul.i128 v78, v79
+    v81 = trunc.i64 v80
+    v82 = ushr.i128 v80, v2
+    v83 = trunc.i64 v82
+    v84 = bxor.i64 v81, v83
+    v85 = zext.i128 v68
+    jump block2(v66, v67, v85, v84, v18)
+block10:
+    v86 = zext.i128 v68
+    v87 = ishl.i128 v86, v28
+    v88 = bor.i128 v87, v26
+    v89 = iadd.i8 v28, v18
+    jump block2(v66, v67, v88, v27, v89)
+block11:
+    v90 = iadd.ptr v30, v19
+    v91 = iadd.i64 v31, v20
+    v92 = load.i16 [v30 + 0] align 1
+    v93 = zext.i64 v34
+    v94 = iadd.i64 v93, v22
+    v95 = icmp ugt v94, v15
+    brif v95, block12, block13
+block12:
+    v96 = trunc.i64 v32
+    v97 = ushr.i128 v32, v2
+    v98 = trunc.i64 v97
+    v99 = bxor.i64 v96, v33
+    v100 = load.i64 [v6 + 0] align 8
+    v101 = bxor.i64 v98, v100
+    v102 = zext.i128 v99
+    v103 = zext.i128 v101
+    v104 = imul.i128 v102, v103
+    v105 = trunc.i64 v104
+    v106 = ushr.i128 v104, v2
+    v107 = trunc.i64 v106
+    v108 = bxor.i64 v105, v107
+    v109 = zext.i128 v92
+    jump block3(v90, v91, v109, v108, v21)
+block13:
+    v110 = zext.i128 v92
+    v111 = ishl.i128 v110, v34
+    v112 = bor.i128 v111, v32
+    v113 = iadd.i8 v34, v21
+    jump block3(v90, v91, v112, v33, v113)
+block14:
+    v114 = load.i8 [v36 + 0] align 1
+    v115 = zext.i64 v40
+    v116 = iadd.i64 v115, v8
+    v117 = icmp ugt v116, v15
+    brif v117, block15, block16
+block15:
+    v118 = trunc.i64 v38
+    v119 = ushr.i128 v38, v2
+    v120 = trunc.i64 v119
+    v121 = bxor.i64 v118, v39
+    v122 = load.i64 [v6 + 0] align 8
+    v123 = bxor.i64 v120, v122
+    v124 = zext.i128 v121
+    v125 = zext.i128 v123
+    v126 = imul.i128 v124, v125
+    v127 = trunc.i64 v126
+    v128 = ushr.i128 v126, v2
+    v129 = trunc.i64 v128
+    v130 = bxor.i64 v127, v129
+    v131 = zext.i128 v114
+    jump block17(v131, v130, v23)
+block16:
+    v132 = zext.i128 v114
+    v133 = ishl.i128 v132, v40
+    v134 = bor.i128 v133, v38
+    v135 = iadd.i8 v40, v23
+    jump block17(v134, v39, v135)
+block17(v136: i128, v137: i64, v138: i8):
+    brif v138, block18, block19(v137)
+block18:
+    v139 = trunc.i64 v136
+    v140 = ushr.i128 v136, v2
+    v141 = trunc.i64 v140
+    v142 = bxor.i64 v139, v137
+    v143 = load.i64 [v6 + 0] align 8
+    v144 = bxor.i64 v141, v143
+    v145 = zext.i128 v142
+    v146 = zext.i128 v144
+    v147 = imul.i128 v145, v146
+    v148 = trunc.i64 v147
+    v149 = ushr.i128 v147, v2
+    v150 = trunc.i64 v149
+    v151 = bxor.i64 v148, v150
+    jump block19(v151)
+block19(v152: i64):
+    return v152
+}
+func f1 "site_1" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 1
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+func f2 "site_2" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 2
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+func f3 "site_3" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 3
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+func f4 "site_4" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 4
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+func f5 "site_5" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 5
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+func f6 "site_6" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 6
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+func f7 "site_7" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 7
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+func f8 "site_8" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 8
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+func f9 "site_9" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 9
+    v5 = call f0(v4, v0, v1, v2, v3)
+    return v5
+}
+"#;
+
+fn check_hash_loop_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(HASH_LOOP_MODULE).expect("valid hash loop module");
+    verify_module(&module).expect("hash loop module verifies");
+    let key = [
+        u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        u128::from(seed ^ 0x5bd1_e995),
+        u128::from(u64::MAX - seed),
+        u128::from(seed.rotate_left(17)),
+    ];
+    let calls: Vec<(String, Vec<u128>)> = (1..=9u128)
+        .map(|site| (format!("site_{site}"), vec![key[0] ^ site, key[1], key[2], key[3]]))
+        .collect();
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation("HashLoopTrap", seed, "hash loop module trapped".to_string(), &module));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "hash-loop", &module, &optimized, &calls, &expected)?;
+    let kept: Vec<String> = (1..=9)
+        .map(|site| format!("site_{site}"))
+        .filter(|name| {
+            let body = optimized
+                .funcs
+                .iter()
+                .find(|function| &function.name == name)
+                .and_then(|function| function.body.as_ref())
+                .expect("hash loop caller keeps its body");
+            body.layout
+                .iter()
+                .flat_map(|&block| body.blocks[block.index()].insts.iter())
+                .any(|&inst| matches!(body.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+        })
+        .collect();
+    if !kept.is_empty() {
+        return Err(violation(
+            "HashLoopNotInlined",
+            seed,
+            format!("{} keep their calls to hash_key", kept.join(", ")),
+            &optimized,
+        ));
     }
     stats.ir_calls += expected.len() as u64;
     Ok(())
