@@ -324,12 +324,7 @@ fn select_candidates(
         let next_int = (live_int as isize + net_int).max(0) as usize;
         let next_float = (live_float as isize + net_float).max(0) as usize;
         let cheap_blocked = has_calls && is_cheap_alu(&root_data) && net_int > 0 && live_int >= CALL_CHEAP_HOIST_CAP;
-        let load_int_budget = if matches!(root_data, InstData::Load { .. }) {
-            int_budget + 4
-        } else {
-            int_budget
-        };
-        let allow = !cheap_blocked && ((net_int <= 0 && net_float <= 0) || (next_int <= load_int_budget && next_float <= float_budget));
+        let allow = !cheap_blocked && ((net_int <= 0 && net_float <= 0) || (next_int <= int_budget && next_float <= float_budget));
         if allow {
             for &c in &cone {
                 kept[c] = true;
