@@ -11,6 +11,13 @@ ROOT = Path(__file__).resolve().parent.parent
 PROOFS = ROOT / "proofs"
 THEOREMS = [
     "Kernels.U256Add.aarch64_eq_spec",
+    "Kernels.U256Sub.aarch64_eq_spec",
+    "Kernels.U256Cmp.lt_eq_spec",
+    "Kernels.U256Cmp.eq_eq_spec",
+    "Kernels.U256Cmp.isZero_eq_spec",
+    "Kernels.U256Shift.shl_eq_spec",
+    "Kernels.U256Shift.shr_eq_spec",
+    "Kernels.U256Shift.sar_eq_spec",
 ]
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 DEPENDS = re.compile(r"'([^']+)' depends on axioms: \[([^\]]*)\]")
