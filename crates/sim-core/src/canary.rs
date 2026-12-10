@@ -201,6 +201,7 @@ pub enum Canary {
     FoldKeepsEdgeDecidedSelect,
     FoldKeepsPtrDelta,
     CondIgnoresNonzeroRange,
+    AllocatorReloadKeepsClobbered,
 }
 
 impl Check {
@@ -427,6 +428,7 @@ impl Canary {
         Canary::FoldKeepsEdgeDecidedSelect,
         Canary::FoldKeepsPtrDelta,
         Canary::CondIgnoresNonzeroRange,
+        Canary::AllocatorReloadKeepsClobbered,
     ];
 
     pub fn name(self) -> &'static str {
@@ -612,6 +614,7 @@ impl Canary {
             Canary::FoldKeepsEdgeDecidedSelect => "fold-keeps-edge-decided-select",
             Canary::FoldKeepsPtrDelta => "fold-keeps-ptr-delta",
             Canary::CondIgnoresNonzeroRange => "cond-ignores-nonzero-range",
+            Canary::AllocatorReloadKeepsClobbered => "allocator-reload-keeps-clobbered",
         }
     }
 
@@ -739,7 +742,8 @@ impl Canary {
             | Canary::Aarch64CarryBorrowNotInverted
             | Canary::Aarch64CarryKeptAcrossClobber
             | Canary::RegallocEdgeMoveCycle
-            | Canary::RegallocRematLiveRangeSplit => Check::Native,
+            | Canary::RegallocRematLiveRangeSplit
+            | Canary::AllocatorReloadKeepsClobbered => Check::Native,
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses

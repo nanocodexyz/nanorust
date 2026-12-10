@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 pub const POSITION_NONE: u32 = u32::MAX;
+const SLOT_HELD_NONE: u32 = u32::MAX;
 pub const VREG_NONE: u32 = u32::MAX;
 pub const HOT_BASE_WEIGHT: u64 = 16;
 pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 8;
@@ -673,6 +674,9 @@ impl Allocator {
         }
         if out.edits.len() > 1 && !out.edits.is_sorted_by_key(|edit| (edit.inst, edit.after, edit.stage)) {
             self.sort_edits(&mut out.edits);
+        }
+        if out.spill_slots != 0 {
+            self.elide_redundant_reloads(func, out);
         }
 
         if !out.edits.is_empty() {
@@ -2922,6 +2926,65 @@ impl Allocator {
                 }
             }
         }
+    }
+
+    fn elide_redundant_reloads<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
+        let edits = std::mem::take(&mut out.edits);
+        let mut kept = std::mem::take(&mut self.edit_sort_buf);
+        kept.clear();
+        kept.reserve(edits.len());
+        let keep_clobbered = nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorReloadKeepsClobbered);
+        let mut cursor = 0usize;
+        let mut last_end = 0u32;
+        for block in &func.blocks {
+            assert!(block.insts_start >= last_end, "machine blocks are laid out in instruction order");
+            last_end = block.insts_end;
+            let mut holds = [SLOT_HELD_NONE; PREG_COUNT];
+            while cursor < edits.len() && edits[cursor].inst < block.insts_start {
+                kept.push(edits[cursor]);
+                cursor += 1;
+            }
+            for inst in block.insts_start..block.insts_end {
+                while cursor < edits.len() && edits[cursor].inst == inst && !edits[cursor].after {
+                    let edit = edits[cursor];
+                    cursor += 1;
+                    if edit.stage == EDIT_STAGE_OPERAND
+                        && let (Location::Slot(slot), Location::Reg(preg)) = (edit.from, edit.to)
+                        && holds[preg.index()] == slot
+                    {
+                        continue;
+                    }
+                    track_held_slot(&mut holds, &edit);
+                    kept.push(edit);
+                }
+                let start = out.operand_starts[inst as usize] as usize;
+                let end = out.operand_starts[inst as usize + 1] as usize;
+                for index in start..end {
+                    if self.operands[index].kind != OperandKind::Use {
+                        holds[out.operand_pregs[index].index()] = SLOT_HELD_NONE;
+                    }
+                }
+                let mut clobbers = if keep_clobbered {
+                    0
+                } else {
+                    func.insts[inst as usize].clobbers().0
+                };
+                while clobbers != 0 {
+                    holds[clobbers.trailing_zeros() as usize] = SLOT_HELD_NONE;
+                    clobbers &= clobbers - 1;
+                }
+                while cursor < edits.len() && edits[cursor].inst == inst {
+                    let edit = edits[cursor];
+                    cursor += 1;
+                    track_held_slot(&mut holds, &edit);
+                    kept.push(edit);
+                }
+            }
+        }
+        kept.extend_from_slice(&edits[cursor..]);
+        assert!(kept.len() <= edits.len(), "reload elision only removes edits");
+        out.edits = kept;
+        self.edit_sort_buf = edits;
     }
 
     fn sort_edits(&mut self, edits: &mut Vec<Edit>) {
@@ -6285,6 +6348,28 @@ impl Allocator {
                 }
                 self.edge_pending = edge_pending;
                 self.edge_out = edge_out;
+            }
+        }
+    }
+}
+
+fn track_held_slot(holds: &mut [u32; PREG_COUNT], edit: &Edit) {
+    match (edit.from, edit.to) {
+        (Location::Slot(slot), Location::Reg(preg)) => holds[preg.index()] = slot,
+        (Location::Reg(preg), Location::Slot(slot)) => {
+            for held in holds.iter_mut() {
+                if *held == slot {
+                    *held = SLOT_HELD_NONE;
+                }
+            }
+            holds[preg.index()] = slot;
+        }
+        (Location::Reg(from), Location::Reg(to)) => holds[to.index()] = holds[from.index()],
+        (Location::Slot(_), Location::Slot(slot)) => {
+            for held in holds.iter_mut() {
+                if *held == slot {
+                    *held = SLOT_HELD_NONE;
+                }
             }
         }
     }
