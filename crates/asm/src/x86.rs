@@ -1255,6 +1255,11 @@ fn pick(entry: &Entry, args: &[Arg]) -> Option<Picked> {
     let picked = |reg: u8, rm: Rm, imm: Option<u8>, w: bool| Some(Picked { reg, rm, imm, w });
     match (entry.form, args) {
         (Form::Rm, [Arg::Vec(dst, _), src]) => picked(*dst, vec_rm(src)?, None, w),
+        (Form::Rm, [Arg::Vec(dst, _), src, Arg::Vec(0, 128)])
+            if matches!(entry.name, "sha256rnds2" | "pblendvb" | "blendvps" | "blendvpd") =>
+        {
+            picked(*dst, vec_rm(src)?, None, w)
+        }
         (Form::RmI, [Arg::Vec(dst, _), src, imm]) => picked(*dst, vec_rm(src)?, Some(imm8(imm)?), w),
         (Form::Mr, [Arg::Mem(mem, _), Arg::Vec(src, _)]) => picked(*src, Rm::Mem(*mem), None, w),
         (Form::MrI, [dst, Arg::Vec(src, _), imm]) => picked(*src, vec_rm(dst)?, Some(imm8(imm)?), w),
