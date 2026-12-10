@@ -1057,6 +1057,52 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             }
             Ok(true)
         }
+        "llvm.x86.vgf2p8affineqb.128" | "llvm.x86.vgf2p8affineqb.256" | "llvm.x86.vgf2p8affineqb.512" => {
+            let bytes = dest.layout.size.bytes();
+            let blocks = bytes / 8;
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let imm_val = values[2].load_scalar(fx)?;
+            let imm_byte = fx.convert_int(imm_val, Type::I8, false)?;
+            let (out, _) = dest.addr()?;
+            let one = imm(fx, Type::I8, 1);
+            let two = imm(fx, Type::I8, 2);
+            let four = imm(fx, Type::I8, 4);
+            let mut results = Vec::with_capacity(bytes as usize);
+            for block in 0..blocks {
+                let base = block * 8;
+                let mut rows = [one; 8];
+                for bit in 0..8usize {
+                    rows[bit] = ld(fx, b, Type::I8, base + (7 - bit) as u64);
+                }
+                for lane in 0..8u64 {
+                    let x = ld(fx, a, Type::I8, base + lane);
+                    let mut res = imm_byte;
+                    for (bit, &row) in rows.iter().enumerate() {
+                        let p = fx.b.binary(BinaryOp::Band, x, row);
+                        let s4 = fx.b.binary(BinaryOp::Ushr, p, four);
+                        let p = fx.b.binary(BinaryOp::Bxor, p, s4);
+                        let s2 = fx.b.binary(BinaryOp::Ushr, p, two);
+                        let p = fx.b.binary(BinaryOp::Bxor, p, s2);
+                        let s1 = fx.b.binary(BinaryOp::Ushr, p, one);
+                        let p = fx.b.binary(BinaryOp::Bxor, p, s1);
+                        let p = fx.b.binary(BinaryOp::Band, p, one);
+                        let term = if bit == 0 {
+                            p
+                        } else {
+                            let sh = imm(fx, Type::I8, bit as u128);
+                            fx.b.binary(BinaryOp::Ishl, p, sh)
+                        };
+                        res = fx.b.binary(BinaryOp::Bxor, res, term);
+                    }
+                    results.push(res);
+                }
+            }
+            for (index, value) in results.into_iter().enumerate() {
+                st(fx, out, index as u64, value);
+            }
+            Ok(true)
+        }
         "llvm.x86.avx512.mask.compress.w.512" => {
             let a = vec_ptr(fx, values[0])?;
             let src = vec_ptr(fx, values[1])?;
