@@ -41,6 +41,7 @@ pub enum Canary {
     TemplateSlotEarlyReuse,
     TemplateKeepIgnoresUses,
     TemplateRedZoneRbpSlots,
+    TemplateDebugBackEdgeLiveness,
     StoreKeyIgnoresInput,
     RootPrefixOfLongerDir,
     ManifestDropsEnv,
@@ -242,6 +243,7 @@ impl Canary {
         Canary::TemplateSlotEarlyReuse,
         Canary::TemplateKeepIgnoresUses,
         Canary::TemplateRedZoneRbpSlots,
+        Canary::TemplateDebugBackEdgeLiveness,
         Canary::StoreKeyIgnoresInput,
         Canary::RootPrefixOfLongerDir,
         Canary::ManifestDropsEnv,
@@ -423,6 +425,7 @@ impl Canary {
             Canary::TemplateSlotEarlyReuse => "template-slot-early-reuse",
             Canary::TemplateKeepIgnoresUses => "template-keep-ignores-uses",
             Canary::TemplateRedZoneRbpSlots => "template-red-zone-rbp-slots",
+            Canary::TemplateDebugBackEdgeLiveness => "template-debug-back-edge-liveness",
             Canary::StoreKeyIgnoresInput => "store-key-ignores-input",
             Canary::RootPrefixOfLongerDir => "root-prefix-of-longer-dir",
             Canary::ManifestDropsEnv => "manifest-drops-env",
@@ -637,6 +640,7 @@ impl Canary {
             | Canary::X86MirrorKeepsDefs
             | Canary::X86LayoutFallthrough
             | Canary::TemplateConstOffByOne
+            | Canary::TemplateDebugBackEdgeLiveness
             | Canary::X86FramelessIncoming
             | Canary::X86RbpUnderFramePointer
             | Canary::X86LoadFoldPastStore

@@ -761,3 +761,91 @@ pub fn check_nullable_noalias(seed: u64, settings: &crate::programs::Settings, s
     let _ = std::fs::remove_dir_all(&dir);
     res
 }
+
+fn debug_non_rpo_liveness_module(seed: u64) -> Module {
+    let k1 = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1357_2468) | 1;
+    let k2 = (seed.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x2468_1357) | 1;
+    let text = format!(
+        r#"func f0 "non_rpo_enclosed" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    jump block2
+block1:
+    v2 = iconst.i64 {k1}
+    v3 = bxor.i64 v0, v2
+    v4 = iadd.i64 v3, v1
+    v5 = imul.i64 v4, v3
+    v6 = bxor.i64 v5, v4
+    jump block3(v6)
+block2:
+    v7 = iconst.i64 {k2}
+    v8 = iadd.i64 v0, v7
+    v9 = imul.i64 v8, v1
+    jump block4
+block3(v10: i64):
+    v11 = iadd.i64 v9, v10
+    v12 = bxor.i64 v11, v8
+    return v12
+block4:
+    jump block1
+}}
+func f1 "non_rpo_branch" export default c (i64, i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64, v2: i64):
+    jump block2
+block1:
+    v3 = iconst.i64 1
+    v4 = icmp eq v2, v3
+    v5 = zext.i64 v4
+    v6 = iadd.i64 v5, v0
+    v7 = bxor.i64 v6, v1
+    jump block3(v7)
+block2:
+    v8 = imul.i64 v0, v1
+    v9 = iadd.i64 v8, v2
+    v10 = iconst.i64 0
+    v11 = icmp ne v2, v10
+    brif v11, block4, block3(v8)
+block3(v12: i64):
+    v13 = iadd.i64 v9, v12
+    v14 = iadd.i64 v13, v8
+    return v14
+block4:
+    jump block1
+}}
+"#
+    );
+    let module = parse_module(&text).expect("valid debug non-rpo liveness module");
+    verify_module(&module).expect("debug non-rpo liveness module verifies");
+    module
+}
+
+pub fn check_debug_non_rpo_liveness(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = debug_non_rpo_liveness_module(seed);
+    for a64_opt in [OptLevel::None, OptLevel::Speed] {
+        nanorust_backend::compile_module(&module, Target::Aarch64Linux, a64_opt)
+            .map_err(|error| native_violation(seed, "Aarch64DebugNonRpoFailed", format!("aarch64 {a64_opt:?}: {error}"), &module))?;
+    }
+    let s = seed as u128;
+    let calls: Vec<(String, Vec<u128>)> = vec![
+        ("non_rpo_enclosed".to_string(), vec![s + 17, s * 3 + 5]),
+        ("non_rpo_enclosed".to_string(), vec![s ^ 0x55aa, s + 99]),
+        ("non_rpo_branch".to_string(), vec![s + 11, s + 23, 0]),
+        ("non_rpo_branch".to_string(), vec![s + 11, s + 23, 1]),
+        ("non_rpo_branch".to_string(), vec![s * 7 + 3, s ^ 0x1234, 2]),
+    ];
+    let dir = settings.work.join(format!("debug-non-rpo-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "DebugNonRpoLivenessFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}

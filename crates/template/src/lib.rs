@@ -544,6 +544,15 @@ struct Emitter {
     rcx_imm: Option<u64>,
     may_mat: Vec<u32>,
     def_pos: Vec<u32>,
+    def_block: Vec<u32>,
+    last_use_blk: Vec<u32>,
+    cross_uses: Vec<(u32, u32)>,
+    pred_off: Vec<u32>,
+    pred_cursor: Vec<u32>,
+    preds: Vec<u32>,
+    visit_stamp: Vec<u32>,
+    visit_serial: u32,
+    dfs_stack: Vec<u32>,
     back_edges: Vec<(u32, u32)>,
     block_start: Vec<u32>,
     block_end: Vec<u32>,
@@ -672,6 +681,15 @@ impl Emitter {
             rcx_imm: None,
             may_mat: Vec::new(),
             def_pos: Vec::new(),
+            def_block: Vec::new(),
+            last_use_blk: Vec::new(),
+            cross_uses: Vec::new(),
+            pred_off: Vec::new(),
+            pred_cursor: Vec::new(),
+            preds: Vec::new(),
+            visit_stamp: Vec::new(),
+            visit_serial: 0,
+            dfs_stack: Vec::new(),
             back_edges: Vec::new(),
             block_start: Vec::new(),
             block_end: Vec::new(),
@@ -4010,14 +4028,15 @@ fn finish_compiled(e: &Emitter, module: &Module, func: FuncId) -> CompiledCode {
 
 fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) -> Result<()> {
     let canary = nanorust_sim_core::armed_canary();
-    if canary != nanorust_sim_core::Canary::None {
+    let back_edge_canary = canary == nanorust_sim_core::Canary::TemplateDebugBackEdgeLiveness;
+    if canary != nanorust_sim_core::Canary::None && !back_edge_canary {
         return compile_into_emitter(e, module, func);
     }
     let function = module.func(func);
     let Some(body) = &function.body else {
         return unsupported("function without a body");
     };
-    if fast_x86::try_compile_fast_leaf(&mut e.fast_leaf, &mut e.code, body, &function.sig) {
+    if !back_edge_canary && fast_x86::try_compile_fast_leaf(&mut e.fast_leaf, &mut e.code, body, &function.sig) {
         e.frameless = true;
         e.relocs.clear();
         e.calls.clear();
@@ -4064,18 +4083,31 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     if e.def_pos.len() < value_count {
         e.def_pos.resize(value_count, u32::MAX);
     }
+    if e.def_block.len() < value_count {
+        e.def_block.resize(value_count, u32::MAX);
+    }
+    if e.last_use_blk.len() < value_count {
+        e.last_use_blk.resize(value_count, u32::MAX);
+    }
     if e.may_mat.len() < value_count {
         e.may_mat.resize(value_count, 0);
     }
     e.born[..value_count].fill(u32::MAX);
     e.last[..value_count].fill(0);
     e.def_pos[..value_count].fill(u32::MAX);
+    e.def_block[..value_count].fill(u32::MAX);
+    e.last_use_blk[..value_count].fill(u32::MAX);
+    e.cross_uses.clear();
     let block_count = body.blocks.len();
     if e.block_start.len() < block_count {
         e.block_start.resize(block_count, u32::MAX);
         e.block_end.resize(block_count, 0);
     }
     e.block_start[..block_count].fill(u32::MAX);
+    if e.pred_off.len() < block_count + 1 {
+        e.pred_off.resize(block_count + 1, 0);
+    }
+    e.pred_off[..=block_count].fill(0);
     let mut slots = std::mem::take(&mut e.slots);
     slots.clear();
     slots.resize(value_count, 0);
@@ -4094,10 +4126,12 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     let mut pos = 1u32;
     for block in &body.layout {
         let bi = block.index();
+        let bi_u32 = bi as u32;
         let b_start = pos;
         e.block_start[bi] = b_start;
         for &param in &body.blocks[bi].params {
             let pi = param.index();
+            e.def_block[pi] = bi_u32;
             e.def_pos[pi] = b_start;
             e.born[pi] = e.born[pi].min(b_start);
             e.last[pi] = e.last[pi].max(b_start);
@@ -4169,6 +4203,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                 let ri = results[0].index();
                 e.defs[ri] = def;
                 e.def_stamps[ri] = serial;
+                e.def_block[ri] = bi_u32;
                 e.def_pos[ri] = pos;
                 e.order.push(results[0]);
             } else {
@@ -4178,6 +4213,10 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                     if e.def_stamps[vi] != serial {
                         e.born[vi] = e.born[vi].min(pos);
                         e.last[vi] = e.last[vi].max(pos);
+                        if e.def_block[vi] != bi_u32 && e.last_use_blk[vi] != bi_u32 {
+                            e.last_use_blk[vi] = bi_u32;
+                            e.cross_uses.push((vi as u32, bi_u32));
+                        }
                     }
                 });
                 let mut mark_mat = |value: Value| {
@@ -4348,6 +4387,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                 }
                 for &result in results {
                     let ri = result.index();
+                    e.def_block[ri] = bi_u32;
                     e.def_pos[ri] = pos;
                     e.born[ri] = e.born[ri].min(pos);
                     e.last[ri] = e.last[ri].max(pos);
@@ -4371,13 +4411,6 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         e.born[pi] = 0;
         e.def_pos[pi] = 0;
     }
-    for &value in &e.order {
-        let vi = value.index();
-        if e.born[vi] < e.def_pos[vi] {
-            e.born[vi] = 0;
-            e.last[vi] = max_pos;
-        }
-    }
     for block in &body.layout {
         let bi = block.index();
         let Some(&term_inst) = body.blocks[bi].insts.last() else {
@@ -4386,12 +4419,14 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         let term_pos = e.block_end[bi];
         let mut handle_edge = |call: BlockCall| {
             let target = body.block_call(call).block;
-            let dst_start = e.block_start[target.index()];
+            let ti = target.index();
+            let dst_start = e.block_start[ti];
             if dst_start != u32::MAX {
                 if dst_start <= term_pos {
                     e.back_edges.push((term_pos, dst_start));
                 }
-                for &param in &body.blocks[target.index()].params {
+                e.pred_off[ti + 1] += 1;
+                for &param in &body.blocks[ti].params {
                     let pi = param.index();
                     e.born[pi] = e.born[pi].min(term_pos);
                     e.last[pi] = e.last[pi].max(term_pos);
@@ -4418,6 +4453,122 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             _ => {}
         }
     }
+    if !e.back_edges.is_empty() && !e.cross_uses.is_empty() && !back_edge_canary {
+        let mut sum = 0u32;
+        for slot in &mut e.pred_off[..=block_count] {
+            sum += *slot;
+            *slot = sum;
+        }
+        e.preds.resize(sum as usize, 0);
+        e.pred_cursor.clear();
+        e.pred_cursor.extend_from_slice(&e.pred_off[..block_count]);
+        for block in &body.layout {
+            let bi = block.index();
+            let Some(&term_inst) = body.blocks[bi].insts.last() else {
+                continue;
+            };
+            let bi_u32 = bi as u32;
+            let mut add_pred = |call: BlockCall| {
+                let ti = body.block_call(call).block.index();
+                if e.block_start[ti] != u32::MAX {
+                    let idx = e.pred_cursor[ti] as usize;
+                    e.pred_cursor[ti] = (idx + 1) as u32;
+                    e.preds[idx] = bi_u32;
+                }
+            };
+            match body.insts[term_inst.index()] {
+                InstData::Jump { dest } => add_pred(dest),
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    add_pred(then_dest);
+                    add_pred(else_dest);
+                }
+                InstData::Switch { table, .. } => {
+                    let sw = &body.jump_tables[table.index()];
+                    add_pred(sw.default);
+                    for &(_, call) in &sw.cases {
+                        add_pred(call);
+                    }
+                }
+                InstData::Invoke { normal, cleanup, .. } => {
+                    add_pred(normal);
+                    add_pred(cleanup);
+                }
+                _ => {}
+            }
+        }
+        e.cross_uses.sort_unstable();
+        if e.visit_stamp.len() < block_count {
+            e.visit_stamp.resize(block_count, 0);
+        }
+        let step_budget = (block_count * 64).max(1 << 20);
+        let mut steps = 0usize;
+        let mut idx = 0usize;
+        while idx < e.cross_uses.len() {
+            let vi = e.cross_uses[idx].0 as usize;
+            let mut end = idx + 1;
+            while end < e.cross_uses.len() && e.cross_uses[end].0 as usize == vi {
+                end += 1;
+            }
+            if e.def_stamps[vi] != serial && !is_wide(body.values[vi].ty) && !(e.born[vi] == 0 && e.last[vi] == max_pos) {
+                let def_b = e.def_block[vi];
+                if def_b == u32::MAX || steps >= step_budget {
+                    e.born[vi] = 0;
+                    e.last[vi] = max_pos;
+                } else {
+                    e.visit_serial = e.visit_serial.wrapping_add(1);
+                    if e.visit_serial == 0 {
+                        e.visit_stamp.fill(0);
+                        e.visit_serial = 1;
+                    }
+                    let stamp = e.visit_serial;
+                    e.dfs_stack.clear();
+                    for &(_, use_bi) in &e.cross_uses[idx..end] {
+                        if use_bi != def_b && e.visit_stamp[use_bi as usize] != stamp {
+                            e.visit_stamp[use_bi as usize] = stamp;
+                            e.dfs_stack.push(use_bi);
+                        }
+                    }
+                    let mut b = e.born[vi];
+                    let mut l = e.last[vi];
+                    while let Some(cur) = e.dfs_stack.pop() {
+                        let cs = e.block_start[cur as usize];
+                        b = b.min(cs);
+                        l = l.max(cs);
+                        steps += 1;
+                        if steps >= step_budget {
+                            b = 0;
+                            l = max_pos;
+                            e.dfs_stack.clear();
+                            break;
+                        }
+                        let p_start = e.pred_off[cur as usize] as usize;
+                        let p_end = e.pred_off[cur as usize + 1] as usize;
+                        for p_i in p_start..p_end {
+                            let pred = e.preds[p_i];
+                            let pe = e.block_end[pred as usize];
+                            b = b.min(pe);
+                            l = l.max(pe);
+                            if pred != def_b && e.visit_stamp[pred as usize] != stamp {
+                                e.visit_stamp[pred as usize] = stamp;
+                                e.dfs_stack.push(pred);
+                            }
+                        }
+                    }
+                    e.born[vi] = b;
+                    e.last[vi] = l;
+                }
+            }
+            idx = end;
+        }
+    } else if e.back_edges.is_empty() {
+        for &value in &e.order {
+            let vi = value.index();
+            if e.def_stamps[vi] != serial && e.born[vi] < e.def_pos[vi] {
+                e.born[vi] = 0;
+                e.last[vi] = max_pos;
+            }
+        }
+    }
     let mut wide_words = 0i32;
     for &value in &e.order {
         let vi = value.index();
@@ -4433,7 +4584,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             e.live_list.push((e.born[vi], value));
         }
     }
-    if !e.back_edges.is_empty() && !e.live_list.is_empty() {
+    if back_edge_canary && !e.back_edges.is_empty() && !e.live_list.is_empty() {
         let mut changed = true;
         while changed {
             changed = false;
