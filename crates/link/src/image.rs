@@ -471,19 +471,37 @@ impl<'l, 'a> Image<'l, 'a> {
         }
     }
 
+    fn direct_has_size_marker(&self) -> bool {
+        for object in &self.linker.objects {
+            if self.linker.is_member(object.file) {
+                continue;
+            }
+            for index in 1..object.sections.len() {
+                if object.sections[index].flags & elf::SHF_ALLOC == 0 && object.name_is(index as u32, b".nanorust.opt.size") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn build(
         mut self,
         output: &mut dyn crate::OutputFile,
         mark: &mut dyn FnMut(&'static str),
         fingerprint: u64,
     ) -> Result<(u64, Vec<u8>), LinkError> {
+        let size_opt = self.direct_has_size_marker();
         let incremental = output.wants_incremental()
             && !self.linker.options.strip_all
             && !self.linker.options.strip_debug
             && self.linker.options.optimize == 0
+            && !size_opt
             && self.linker.options.icf == crate::args::Icf::None;
         let (icf_mode, dedup_lsdas, skip_direct) = if incremental && self.linker.options.gc_sections && !self.linker.options.icf_explicit {
             (crate::args::Icf::Safe, true, true)
+        } else if size_opt && self.linker.options.gc_sections && !self.linker.options.icf_explicit {
+            (crate::args::Icf::Safe, true, false)
         } else {
             (self.linker.options.icf, !incremental && self.linker.options.gc_sections, false)
         };
@@ -2597,14 +2615,14 @@ impl<'l, 'a> Image<'l, 'a> {
 
 const WRITE_JOB_BYTES: u64 = 128 << 10;
 const GROWTH_ALIGN_BYTES: u64 = 4096;
-const GROWTH_FACTOR: u64 = 4;
-const GROWTH_TOTAL_DIVISOR: u64 = 8;
+const GROWTH_FACTOR: u64 = 2;
+const GROWTH_TOTAL_DIVISOR: u64 = 32;
 const GROWTH_TEXT_MIN_BYTES: u64 = 128 << 10;
 const GROWTH_RODATA_MIN_BYTES: u64 = 64 << 10;
 const GROWTH_DATA_MIN_BYTES: u64 = 64 << 10;
-const GROWTH_TEXT_MAX_BYTES: u64 = 16 << 20;
-const GROWTH_RODATA_MAX_BYTES: u64 = 8 << 20;
-const GROWTH_DATA_MAX_BYTES: u64 = 4 << 20;
+const GROWTH_TEXT_MAX_BYTES: u64 = 4 << 20;
+const GROWTH_RODATA_MAX_BYTES: u64 = 2 << 20;
+const GROWTH_DATA_MAX_BYTES: u64 = 1 << 20;
 const GROWTH_FDES_MIN: u64 = 256;
 const GROWTH_FDES_MAX: u64 = 4096;
 const GROWTH_RELAS_MIN: u64 = 256;

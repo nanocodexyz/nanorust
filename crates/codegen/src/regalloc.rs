@@ -6,10 +6,21 @@ use std::collections::BinaryHeap;
 
 pub const POSITION_NONE: u32 = u32::MAX;
 pub const VREG_NONE: u32 = u32::MAX;
+pub const REMAT_SLOT_BASE: u32 = 0x8000_0000;
+const INST_NONE: u32 = u32::MAX;
 pub const HOT_BASE_WEIGHT: u64 = 16;
 pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 8;
 pub const LOOP_USE_WEIGHT: u64 = 10;
 pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
+
+#[inline(always)]
+pub fn is_remat_slot(slot: u32) -> Option<u32> {
+    if slot >= REMAT_SLOT_BASE {
+        Some(slot & !REMAT_SLOT_BASE)
+    } else {
+        None
+    }
+}
 
 #[inline(always)]
 fn spill_span_denom(length: u64) -> u64 {
@@ -109,11 +120,17 @@ pub struct Allocation {
     pub operand_starts: Vec<u32>,
     pub operand_pregs: Vec<PReg>,
     pub edits: Vec<Edit>,
+    pub remat_defs: Vec<u32>,
     pub spill_slots: u32,
     pub used: PRegSet,
 }
 
 impl Allocation {
+    #[inline]
+    pub fn is_remat_dead(&self, inst: u32) -> bool {
+        !self.remat_defs.is_empty() && self.remat_defs.binary_search(&inst).is_ok()
+    }
+
     #[inline(always)]
     pub fn inst_pregs(&self, inst: u32) -> &[PReg] {
         let start = self.operand_starts[inst as usize] as usize;
@@ -354,6 +371,10 @@ pub struct Allocator {
     verify_successors: Vec<u32>,
     targets: Vec<u32>,
     slot_ends: Vec<(RegClass, u32)>,
+    slot_extra_ivs: Vec<(u32, u32, u32)>,
+    remat_def: Vec<u32>,
+    remat_state: Vec<u8>,
+    vreg_max_depth: Vec<u8>,
 
     save_slot_ends: Vec<(RegClass, u32, u32)>,
     edge_pending: Vec<Move>,
@@ -520,6 +541,10 @@ impl Default for Allocator {
             verify_successors: Vec::new(),
             targets: Vec::new(),
             slot_ends: Vec::new(),
+            slot_extra_ivs: Vec::new(),
+            remat_def: Vec::new(),
+            remat_state: Vec::new(),
+            vreg_max_depth: Vec::new(),
 
             save_slot_ends: Vec::new(),
             edge_pending: Vec::new(),
@@ -620,8 +645,10 @@ impl Allocator {
         }
         self.allocatable_mask = self.order_sets[0].0 | self.order_sets[1].0;
         out.edits.clear();
+        out.remat_defs.clear();
         out.spill_slots = 0;
         out.used = PRegSet::EMPTY;
+        self.slot_extra_ivs.clear();
         self.refs_built = false;
         self.weights_built = false;
         self.use_weight_built = false;
@@ -650,6 +677,7 @@ impl Allocator {
             self.use_weight_built = false;
             reset(&mut self.loop_weight, 1, HOT_BASE_WEIGHT);
             reset(&mut self.block_cold, 1, false);
+            self.loop_depth.clear();
             if !self.call_clobbers.is_empty() {
                 let vreg_count = func.vreg_classes.len();
                 if self.vreg_hot_call.len() < vreg_count {
@@ -670,6 +698,13 @@ impl Allocator {
         std::mem::swap(&mut out.operand_starts, &mut self.operand_starts);
         if self.multi_block && !func.edge_args.is_empty() {
             self.edge_moves(func, env, out);
+        }
+        if !out.remat_defs.is_empty() {
+            out.remat_defs.sort_unstable();
+            out.remat_defs.dedup();
+        }
+        if out.spill_slots > 1 {
+            self.compact_spill_slots(func, out);
         }
         if out.edits.len() > 1 && !out.edits.is_sorted_by_key(|edit| (edit.inst, edit.after, edit.stage)) {
             self.sort_edits(&mut out.edits);
@@ -1212,6 +1247,8 @@ impl Allocator {
         self.block_end.clear();
         reset(&mut self.start, vreg_count, POSITION_NONE);
         resize_dirty(&mut self.end, vreg_count, 0);
+        reset(&mut self.remat_def, vreg_count, INST_NONE);
+        reset(&mut self.remat_state, vreg_count, 0);
         let ignore_clobbers = nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorIgnoresClobbers);
         if !self.multi_block {
             if let Some(block) = func.blocks.first() {
@@ -1219,6 +1256,8 @@ impl Allocator {
                 self.block_end.push(use_position(block.insts_end - 1, 0) + 1);
                 for param in func.block_params(0) {
                     let idx = param.index();
+                    self.remat_state[idx] = 2;
+                    self.remat_def[idx] = INST_NONE;
                     if self.start[idx] == POSITION_NONE {
                         self.start[idx] = 1;
                         self.end[idx] = 1;
@@ -1238,6 +1277,7 @@ impl Allocator {
                     let before = self.operands.len();
                     self.operand_starts.push(before as u32);
                     machine.collect_operands(&mut self.operands);
+                    let remat_cand = machine.is_rematerializable() && self.operands.len() - before == 1;
                     if !ignore_clobbers {
                         let clobbers = machine.clobbers();
                         if !clobbers.is_empty() {
@@ -1259,6 +1299,18 @@ impl Allocator {
                             Reg::Virtual(vreg) => {
                                 let idx = vreg.index();
                                 assert!(idx < vreg_count, "operand names a missing vreg");
+                                if operand.kind == OperandKind::Def {
+                                    if remat_cand && self.remat_state[idx] == 0 {
+                                        self.remat_state[idx] = 1;
+                                        self.remat_def[idx] = inst;
+                                    } else {
+                                        self.remat_state[idx] = 2;
+                                        self.remat_def[idx] = INST_NONE;
+                                    }
+                                } else if operand.kind == OperandKind::Mod {
+                                    self.remat_state[idx] = 2;
+                                    self.remat_def[idx] = INST_NONE;
+                                }
                                 if self.start[idx] == POSITION_NONE {
                                     self.start[idx] = from;
                                     self.end[idx] = to;
@@ -1305,6 +1357,9 @@ impl Allocator {
             self.block_entry.push(entry);
             self.block_end.push(use_position(block.insts_end - 1, block_index) + 1);
             for param in func.block_params(block_index) {
+                let pidx = param.index();
+                self.remat_state[pidx] = 2;
+                self.remat_def[pidx] = INST_NONE;
                 self.record_multi_operand(param.0, block_index, entry + 1, entry + 1, OperandKind::Def);
             }
             let start_inst = block.insts_start as usize;
@@ -1316,6 +1371,7 @@ impl Allocator {
                 let before = self.operands.len();
                 self.operand_starts.push(before as u32);
                 machine.collect_operands(&mut self.operands);
+                let remat_cand = machine.is_rematerializable() && self.operands.len() - before == 1;
                 if !ignore_clobbers {
                     let clobbers = machine.clobbers();
                     if !clobbers.is_empty() {
@@ -1344,7 +1400,20 @@ impl Allocator {
                             continue;
                         }
                     };
-                    assert!(vreg.index() < vreg_count, "operand names a missing vreg");
+                    let vidx = vreg.index();
+                    assert!(vidx < vreg_count, "operand names a missing vreg");
+                    if operand.kind == OperandKind::Def {
+                        if remat_cand && self.remat_state[vidx] == 0 {
+                            self.remat_state[vidx] = 1;
+                            self.remat_def[vidx] = inst;
+                        } else {
+                            self.remat_state[vidx] = 2;
+                            self.remat_def[vidx] = INST_NONE;
+                        }
+                    } else if operand.kind == OperandKind::Mod {
+                        self.remat_state[vidx] = 2;
+                        self.remat_def[vidx] = INST_NONE;
+                    }
                     self.record_multi_operand(vreg.0, block_index, from, to, operand.kind);
                 }
             }
@@ -2855,7 +2924,10 @@ impl Allocator {
                     .sum()
             };
             let denom = spill_span_denom(length);
-            let w = uses.saturating_mul(SPILL_WEIGHT_SCALE) / denom;
+            let mut w = uses.saturating_mul(SPILL_WEIGHT_SCALE) / denom;
+            if self.remat_def[vreg] != INST_NONE {
+                w /= 3;
+            }
             self.weight[vreg] = if uses > 0 { w.max(1) } else { 0 };
         }
         self.weights_built = true;
@@ -2882,11 +2954,22 @@ impl Allocator {
         let has_edges = func.blocks.len() > 1 && (!func.params.is_empty() || !func.edge_args.is_empty());
         let track_mod = !self.refs_built;
         reset(&mut self.use_weight, vreg_count, 0);
+        reset(&mut self.vreg_max_depth, vreg_count, 0);
         if track_mod {
             reset(&mut self.vreg_has_mod, vreg_count, 0);
         }
         for (block_index, block) in func.blocks.iter().enumerate() {
             let bw = self.block_weight(block_index);
+            let bdepth = if self.multi_block
+                && self.has_backward_edge
+                && block_index < self.loop_depth.len()
+                && block_index < self.block_cold.len()
+                && !self.block_cold[block_index]
+            {
+                self.loop_depth[block_index].min(u8::MAX as u32) as u8
+            } else {
+                0
+            };
             let op_start = self.operand_starts[block.insts_start as usize] as usize;
             let op_end = self.operand_starts[block.insts_end as usize] as usize;
             for operand in &self.operands[op_start..op_end] {
@@ -2902,12 +2985,19 @@ impl Allocator {
                     };
                     let slot = &mut self.use_weight[idx];
                     *slot = slot.saturating_add(add);
+                    if bdepth > self.vreg_max_depth[idx] {
+                        self.vreg_max_depth[idx] = bdepth;
+                    }
                 }
             }
             if has_edges {
                 for param in func.block_params(block_index as u32) {
-                    let slot = &mut self.use_weight[param.index()];
+                    let idx = param.index();
+                    let slot = &mut self.use_weight[idx];
                     *slot = slot.saturating_add(bw);
+                    if bdepth > self.vreg_max_depth[idx] {
+                        self.vreg_max_depth[idx] = bdepth;
+                    }
                 }
                 for edge in func.block_edges(block_index as u32) {
                     let ew = if edge.block <= block_index as u32 {
@@ -2916,8 +3006,12 @@ impl Allocator {
                         bw.min(self.block_weight(edge.block as usize))
                     };
                     for arg in func.edge_args_of(edge) {
-                        let slot = &mut self.use_weight[arg.index()];
+                        let idx = arg.index();
+                        let slot = &mut self.use_weight[idx];
                         *slot = slot.saturating_add(ew);
+                        if bdepth > self.vreg_max_depth[idx] {
+                            self.vreg_max_depth[idx] = bdepth;
+                        }
                     }
                 }
             }
@@ -3178,6 +3272,7 @@ impl Allocator {
         }
         if !any_cold && !self.has_backward_edge {
             self.uniform_weights = true;
+            self.loop_depth.clear();
             if !self.call_clobbers.is_empty() {
                 let n = func.vreg_classes.len();
                 if self.vreg_hot_call.len() < n {
@@ -3319,6 +3414,7 @@ impl Allocator {
                 }
             }
         } else {
+            self.loop_depth.clear();
             for block in 0..block_count {
                 self.loop_weight[block] = if self.block_cold[block] { 1 } else { HOT_BASE_WEIGHT };
             }
@@ -5358,6 +5454,7 @@ impl Allocator {
         self.ensure_weights(func);
         let own_uses = self.use_weight[vreg as usize];
         let own_weight = self.weight[vreg as usize];
+        let own_depth = self.vreg_max_depth[vreg as usize];
         let own_len = if self.vreg_is_single(vreg) {
             u64::from(to - from) + 1
         } else {
@@ -5473,7 +5570,12 @@ impl Allocator {
                     break;
                 }
                 cost = cost.saturating_add(self.weight[owner as usize]);
-                raw_cost = raw_cost.saturating_add(self.use_weight[owner as usize]);
+                let oidx = owner as usize;
+                if self.vreg_max_depth[oidx] > own_depth && self.remat_def[oidx] == INST_NONE && self.use_weight[oidx] > own_uses {
+                    evictable = false;
+                    break;
+                }
+                raw_cost = raw_cost.saturating_add(self.use_weight[oidx]);
                 if cost >= limit {
                     evictable = false;
                     break;
@@ -5617,13 +5719,7 @@ impl Allocator {
         false
     }
 
-    fn spill_slot(&mut self, class: RegClass, from: u32, to: u32, out: &mut Allocation) -> u32 {
-        for (index, entry) in self.slot_ends.iter_mut().enumerate() {
-            if entry.0 == class && entry.1 < from {
-                entry.1 = to;
-                return index as u32;
-            }
-        }
+    fn spill_slot(&mut self, class: RegClass, _from: u32, to: u32, out: &mut Allocation) -> u32 {
         self.slot_ends.push((class, to));
         out.spill_slots = self.slot_ends.len() as u32;
         self.slot_ends.len() as u32 - 1
@@ -5666,12 +5762,22 @@ impl Allocator {
                 self.refresh_next_busy(p_idx);
             }
         }
-        let slot = self.spill_slot(class, self.start[vreg as usize], self.end[vreg as usize], out);
+        let remat = self.remat_def[vreg as usize];
+        let slot = if remat != INST_NONE {
+            out.remat_defs.push(remat);
+            REMAT_SLOT_BASE | remat
+        } else {
+            self.spill_slot(class, self.start[vreg as usize], self.end[vreg as usize], out)
+        };
         self.homes[vreg as usize] = Home::Spilled { slot };
         let first = self.refs_start[vreg as usize] as usize;
         let last = self.refs_start[vreg as usize + 1] as usize;
         for index in first..last {
             let operand = self.refs[index];
+            if remat != INST_NONE && self.operands[operand as usize].kind == OperandKind::Def {
+                self.operand_pregs[operand as usize] = if class == RegClass::Int { 0 } else { 16 };
+                continue;
+            }
             let (from, to) = self.operand_positions(operand as usize);
             if from < now {
                 assert!(to < now, "victims never straddle the split position");
@@ -5936,9 +6042,23 @@ impl Allocator {
                         && let Home::Reg(preg) = self.homes[vreg as usize]
                     {
                         let class = func.vreg_classes[vreg as usize];
-                        let slot = out.spill_slots;
-                        out.spill_slots += 1;
-                        self.slot_ends.push((class, POSITION_NONE));
+                        let remat = self.remat_def[vreg as usize];
+                        let slot = if remat != INST_NONE {
+                            REMAT_SLOT_BASE | remat
+                        } else {
+                            let s = out.spill_slots;
+                            out.spill_slots += 1;
+                            self.slot_ends.push((class, POSITION_NONE));
+                            if self.vreg_is_single(vreg) {
+                                self.slot_extra_ivs.push((s, self.start[vreg as usize], self.end[vreg as usize]));
+                            } else {
+                                let range = self.vreg_ranges(vreg);
+                                for &(a, b) in &self.ranges[range] {
+                                    self.slot_extra_ivs.push((s, a, b));
+                                }
+                            }
+                            s
+                        };
                         self.vreg_dedicated_slots.push((vreg, slot));
                         if !skip_restore {
                             for &pad in &self.vreg_reload_pads {
@@ -6032,30 +6152,29 @@ impl Allocator {
                 } else {
                     self.vreg_dedicated_slots.iter().find(|&&(v, _)| v == vreg).map(|&(_, s)| s)
                 };
-                let slot = if let Some(s) = dedicated {
+                let remat = self.remat_def[vreg as usize];
+                let slot = if remat != INST_NONE {
+                    REMAT_SLOT_BASE | remat
+                } else if let Some(s) = dedicated {
+                    self.slot_extra_ivs.push((s, from_pos, to_pos));
                     s
-                } else if let Some(entry) = runs.iter_mut().find(|e| e.0 == class && e.1 < from_pos) {
-                    entry.1 = to_pos;
-                    entry.2
-                } else if let Some((idx, entry)) = self.slot_ends.iter_mut().enumerate().find(|(_, e)| e.0 == class && e.1 < from_pos) {
-                    entry.1 = POSITION_NONE;
-                    runs.push((class, to_pos, idx as u32));
-                    idx as u32
                 } else {
                     let s = out.spill_slots;
                     out.spill_slots += 1;
                     self.slot_ends.push((class, POSITION_NONE));
-                    runs.push((class, to_pos, s));
+                    self.slot_extra_ivs.push((s, from_pos, to_pos));
                     s
                 };
-                out.edits.push(Edit {
-                    inst: first_inst,
-                    after: false,
-                    stage: EDIT_STAGE_CALL_SAVE,
-                    class,
-                    from: Location::Reg(preg),
-                    to: Location::Slot(slot),
-                });
+                if remat == INST_NONE {
+                    out.edits.push(Edit {
+                        inst: first_inst,
+                        after: false,
+                        stage: EDIT_STAGE_CALL_SAVE,
+                        class,
+                        from: Location::Reg(preg),
+                        to: Location::Slot(slot),
+                    });
+                }
                 if !skip_restore {
                     for &restore_inst in &sub_runs[sub_start as usize..sub_end as usize] {
                         out.edits.push(Edit {
@@ -6104,10 +6223,15 @@ impl Allocator {
                             assert!(self.operand_pregs[index] == PREG_NONE);
                             preg
                         }
-                        Home::Spilled { .. } => {
+                        Home::Spilled { slot } => {
                             let placed = self.operand_pregs[index];
                             assert!(placed != PREG_NONE, "every spilled operand got a register");
-                            PReg::from_index(placed as usize)
+                            let preg = PReg::from_index(placed as usize);
+                            if is_remat_slot(slot).is_some() && operand.kind == OperandKind::Def {
+                                out.operand_pregs.push(preg);
+                                continue;
+                            }
+                            preg
                         }
                         Home::Unassigned => unreachable!("every referenced vreg is allocated"),
                     },
@@ -6269,7 +6393,12 @@ impl Allocator {
                 if let Some(scratch) = used_scratch {
                     match scratch {
                         Location::Reg(preg) => out.used.insert(preg),
-                        Location::Slot(slot) if slot == out.spill_slots => out.spill_slots += 1,
+                        Location::Slot(slot) if slot == out.spill_slots => {
+                            out.spill_slots += 1;
+                            self.slot_ends.push((class, POSITION_NONE));
+                            self.slot_extra_ivs
+                                .push((slot, use_position(terminator, block_index as u32), self.block_end[block_index]));
+                        }
                         Location::Slot(_) => {}
                     }
                 }
@@ -6288,4 +6417,166 @@ impl Allocator {
             }
         }
     }
+
+    fn compact_spill_slots<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
+        let old_count = out.spill_slots as usize;
+        if old_count <= 1 {
+            return;
+        }
+        let mut slot_ivs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); old_count];
+        let mut slot_used = vec![false; old_count];
+        for edit in &out.edits {
+            let block = self.inst_block_of(edit.inst);
+            let pos = use_position(edit.inst, block) + u32::from(edit.after);
+            if let Location::Slot(s) = edit.from
+                && is_remat_slot(s).is_none()
+            {
+                let si = s as usize;
+                slot_used[si] = true;
+                slot_ivs[si].push((pos, pos));
+            }
+            if let Location::Slot(s) = edit.to
+                && is_remat_slot(s).is_none()
+            {
+                let si = s as usize;
+                slot_used[si] = true;
+                slot_ivs[si].push((pos, pos));
+            }
+        }
+        for vreg in 0..func.vreg_classes.len() {
+            if let Home::Spilled { slot } = self.homes[vreg]
+                && is_remat_slot(slot).is_none()
+            {
+                let si = slot as usize;
+                if !slot_used[si] {
+                    continue;
+                }
+                if self.vreg_is_single(vreg as u32) {
+                    if self.start[vreg] != POSITION_NONE {
+                        slot_ivs[si].push((self.start[vreg], self.end[vreg]));
+                    }
+                } else {
+                    let range = self.vreg_ranges(vreg as u32);
+                    slot_ivs[si].extend_from_slice(&self.ranges[range]);
+                }
+            }
+        }
+        if self.multi_block && !func.edge_args.is_empty() {
+            for (block_index, block) in func.blocks.iter().enumerate() {
+                let term = block.insts_end - 1;
+                let term_use = use_position(term, block_index as u32);
+                let term_end = self.block_end[block_index];
+                for edge in func.block_edges(block_index as u32) {
+                    for (param, arg) in func.block_params(edge.block).iter().zip(func.edge_args_of(edge)) {
+                        if let Home::Spilled { slot } = self.homes[param.index()]
+                            && is_remat_slot(slot).is_none()
+                            && slot_used[slot as usize]
+                        {
+                            slot_ivs[slot as usize].push((term_use, term_end));
+                        }
+                        if let Home::Spilled { slot } = self.homes[arg.index()]
+                            && is_remat_slot(slot).is_none()
+                            && slot_used[slot as usize]
+                        {
+                            slot_ivs[slot as usize].push((term_use, term_end));
+                        }
+                    }
+                }
+            }
+        }
+        for &(slot, a, b) in &self.slot_extra_ivs {
+            let si = slot as usize;
+            if si < old_count && slot_used[si] {
+                slot_ivs[si].push((a, b));
+            }
+        }
+        let mut order: Vec<(u32, u32, usize)> = Vec::with_capacity(old_count);
+        for (si, ivs) in slot_ivs.iter_mut().enumerate() {
+            if !slot_used[si] || ivs.is_empty() {
+                continue;
+            }
+            ivs.sort_unstable();
+            let mut write = 0usize;
+            for read in 1..ivs.len() {
+                let (a, b) = ivs[read];
+                if a <= ivs[write].1.saturating_add(1) {
+                    if b > ivs[write].1 {
+                        ivs[write].1 = b;
+                    }
+                } else {
+                    write += 1;
+                    ivs[write] = (a, b);
+                }
+            }
+            ivs.truncate(write + 1);
+            let first = ivs[0].0;
+            let span: u32 = ivs.iter().map(|&(a, b)| b.saturating_sub(a).saturating_add(1)).sum();
+            order.push((first, u32::MAX - span, si));
+        }
+        order.sort_unstable();
+        let mut remap = vec![0u32; old_count];
+        let mut colors: Vec<(RegClass, Vec<(u32, u32)>)> = Vec::new();
+        for &(_, _, si) in &order {
+            let class = self.slot_ends[si].0;
+            let ivs = &slot_ivs[si];
+            let mut chosen = None;
+            for (ci, (cclass, civs)) in colors.iter().enumerate() {
+                if *cclass == class && !sorted_intervals_overlap(civs, ivs) {
+                    chosen = Some(ci);
+                    break;
+                }
+            }
+            let ci = if let Some(ci) = chosen {
+                let civs = &mut colors[ci].1;
+                civs.extend_from_slice(ivs);
+                civs.sort_unstable();
+                let mut write = 0usize;
+                for read in 1..civs.len() {
+                    let (a, b) = civs[read];
+                    if a <= civs[write].1.saturating_add(1) {
+                        if b > civs[write].1 {
+                            civs[write].1 = b;
+                        }
+                    } else {
+                        write += 1;
+                        civs[write] = (a, b);
+                    }
+                }
+                civs.truncate(write + 1);
+                ci
+            } else {
+                let ci = colors.len();
+                colors.push((class, ivs.clone()));
+                ci
+            };
+            remap[si] = ci as u32;
+        }
+        for edit in &mut out.edits {
+            if let Location::Slot(s) = edit.from
+                && is_remat_slot(s).is_none()
+            {
+                edit.from = Location::Slot(remap[s as usize]);
+            }
+            if let Location::Slot(s) = edit.to
+                && is_remat_slot(s).is_none()
+            {
+                edit.to = Location::Slot(remap[s as usize]);
+            }
+        }
+        out.spill_slots = colors.len() as u32;
+    }
+}
+
+fn sorted_intervals_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i].1 < b[j].0 {
+            i += 1;
+        } else if b[j].1 < a[i].0 {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
 }

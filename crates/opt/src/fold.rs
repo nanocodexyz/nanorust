@@ -700,6 +700,165 @@ fn address_base(body: &Body, mut addr: Value, mut offset: i64) -> (Value, i64) {
     (addr, offset)
 }
 
+fn fold_mem_addr_offset(body: &mut Body, out: &mut Vec<Inst>, base: Value, total: i64) -> Option<(Value, i32)> {
+    let InstData::Binary {
+        op: BinaryOp::Iadd,
+        args: [a, b],
+    } = def_data(body, base)?
+    else {
+        return None;
+    };
+    let base_ty = body.value_type(base);
+    if !matches!(base_ty, Type::I64 | Type::Ptr) {
+        return None;
+    }
+    for (side, other) in [(a, b), (b, a)] {
+        let (inner_side, wrap_ptr) = match def_data(body, side) {
+            Some(InstData::Cast {
+                op: CastOp::Bitcast,
+                to: Type::Ptr,
+                arg,
+            }) if body.value_type(arg) == Type::I64 => (arg, true),
+            _ => (side, false),
+        };
+        if let Some(InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [inner, cval],
+        }) = def_data(body, inner_side)
+            && let Some(c) = iconst_of(body, cval)
+            && c != 0
+            && let Ok(new_off) = i32::try_from(total.wrapping_add(Type::Ptr.sign_extend(c) as i64))
+        {
+            let addend = if wrap_ptr {
+                crate::util::new_value(
+                    body,
+                    out,
+                    InstData::Cast {
+                        op: CastOp::Bitcast,
+                        to: Type::Ptr,
+                        arg: inner,
+                    },
+                    Type::Ptr,
+                )
+            } else {
+                inner
+            };
+            let new_addr = crate::util::new_value(
+                body,
+                out,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [addend, other],
+                },
+                base_ty,
+            );
+            return Some((new_addr, new_off));
+        }
+        if let Some(InstData::Binary {
+            op: BinaryOp::Ishl,
+            args: [lhs, shval],
+        }) = def_data(body, inner_side)
+            && let Some(sh) = iconst_of(body, shval)
+            && sh < 64
+            && matches!(body.value_type(lhs), Type::I64 | Type::Ptr)
+            && let Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [idx, kval],
+            }) = def_data(body, lhs)
+            && let Some(k) = iconst_of(body, kval)
+            && k != 0
+        {
+            let delta = (Type::Ptr.sign_extend(k) as i64).wrapping_shl(sh as u32);
+            if let Ok(new_off) = i32::try_from(total.wrapping_add(delta)) {
+                let scaled = crate::util::new_value(
+                    body,
+                    out,
+                    InstData::Binary {
+                        op: BinaryOp::Ishl,
+                        args: [idx, shval],
+                    },
+                    body.value_type(inner_side),
+                );
+                let addend = if wrap_ptr {
+                    crate::util::new_value(
+                        body,
+                        out,
+                        InstData::Cast {
+                            op: CastOp::Bitcast,
+                            to: Type::Ptr,
+                            arg: scaled,
+                        },
+                        Type::Ptr,
+                    )
+                } else {
+                    scaled
+                };
+                let new_addr = crate::util::new_value(
+                    body,
+                    out,
+                    InstData::Binary {
+                        op: BinaryOp::Iadd,
+                        args: [other, addend],
+                    },
+                    base_ty,
+                );
+                return Some((new_addr, new_off));
+            }
+        }
+        if let Some(InstData::Binary {
+            op: BinaryOp::Imul,
+            args: [lhs, sval],
+        }) = def_data(body, inner_side)
+            && let Some(stride) = iconst_of(body, sval)
+            && matches!(body.value_type(lhs), Type::I64 | Type::Ptr)
+            && let Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [idx, kval],
+            }) = def_data(body, lhs)
+            && let Some(k) = iconst_of(body, kval)
+            && k != 0
+        {
+            let delta = (Type::Ptr.sign_extend(k) as i64).wrapping_mul(Type::Ptr.sign_extend(stride) as i64);
+            if let Ok(new_off) = i32::try_from(total.wrapping_add(delta)) {
+                let scaled = crate::util::new_value(
+                    body,
+                    out,
+                    InstData::Binary {
+                        op: BinaryOp::Imul,
+                        args: [idx, sval],
+                    },
+                    body.value_type(inner_side),
+                );
+                let addend = if wrap_ptr {
+                    crate::util::new_value(
+                        body,
+                        out,
+                        InstData::Cast {
+                            op: CastOp::Bitcast,
+                            to: Type::Ptr,
+                            arg: scaled,
+                        },
+                        Type::Ptr,
+                    )
+                } else {
+                    scaled
+                };
+                let new_addr = crate::util::new_value(
+                    body,
+                    out,
+                    InstData::Binary {
+                        op: BinaryOp::Iadd,
+                        args: [other, addend],
+                    },
+                    base_ty,
+                );
+                return Some((new_addr, new_off));
+            }
+        }
+    }
+    None
+}
+
 fn same_addr_depth(body: &Body, a: Value, b: Value, depth: u8) -> bool {
     if a == b {
         return true;
@@ -963,6 +1122,18 @@ impl Folder<'_> {
                         },
                     );
                 }
+                if let Some((new_addr, new_off)) = fold_mem_addr_offset(body, out, base, total) {
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Load {
+                            ty,
+                            flags,
+                            offset: new_off,
+                            addr: new_addr,
+                        },
+                    );
+                }
                 Action::Keep
             }
             InstData::Movemask { lanes, arg } => {
@@ -1129,6 +1300,17 @@ impl Folder<'_> {
                             flags,
                             offset,
                             args: [args[0], base],
+                        },
+                    );
+                }
+                if let Some((new_addr, new_off)) = fold_mem_addr_offset(body, out, base, total) {
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Store {
+                            flags,
+                            offset: new_off,
+                            args: [args[0], new_addr],
                         },
                     );
                 }
@@ -1450,7 +1632,110 @@ impl Folder<'_> {
         }
         if cb.is_none() {
             match op {
+                BinaryOp::Iadd => {
+                    if let (
+                        Some(InstData::Binary {
+                            op: BinaryOp::Iadd,
+                            args: aa,
+                        }),
+                        Some(InstData::Binary {
+                            op: BinaryOp::Iadd,
+                            args: bb,
+                        }),
+                    ) = (def_data(body, a), def_data(body, b))
+                        && let (Some(c1), Some(c2)) = (iconst_of(body, aa[1]), iconst_of(body, bb[1]))
+                    {
+                        let sum = c1.wrapping_add(c2) & ty.mask();
+                        if sum == 0 {
+                            return self.mutate(
+                                body,
+                                inst,
+                                InstData::Binary {
+                                    op: BinaryOp::Iadd,
+                                    args: [aa[0], bb[0]],
+                                },
+                            );
+                        }
+                        let xy = crate::util::new_value(
+                            body,
+                            out,
+                            InstData::Binary {
+                                op: BinaryOp::Iadd,
+                                args: [aa[0], bb[0]],
+                            },
+                            ty,
+                        );
+                        let cval = crate::util::new_value(body, out, InstData::Iconst { ty, imm: sum }, ty);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Iadd,
+                                args: [xy, cval],
+                            },
+                        );
+                    }
+                }
                 BinaryOp::Bor | BinaryOp::Bxor => {
+                    if op == BinaryOp::Bor {
+                        if let Some(InstData::Binary {
+                            op: BinaryOp::Bor,
+                            args: aa,
+                        }) = def_data(body, a)
+                            && (aa[0] == b || aa[1] == b)
+                        {
+                            return self.replace(body, inst, a);
+                        }
+                        if let Some(InstData::Binary {
+                            op: BinaryOp::Bor,
+                            args: bb,
+                        }) = def_data(body, b)
+                            && (bb[0] == a || bb[1] == a)
+                        {
+                            return self.replace(body, inst, b);
+                        }
+                        if let Some(InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: aa,
+                        }) = def_data(body, a)
+                            && (aa[0] == b || aa[1] == b)
+                        {
+                            return self.replace(body, inst, b);
+                        }
+                        if let Some(InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: bb,
+                        }) = def_data(body, b)
+                            && (bb[0] == a || bb[1] == a)
+                        {
+                            return self.replace(body, inst, a);
+                        }
+                    } else {
+                        if let Some(InstData::Binary {
+                            op: BinaryOp::Bxor,
+                            args: aa,
+                        }) = def_data(body, a)
+                        {
+                            if aa[1] == b {
+                                return self.replace(body, inst, aa[0]);
+                            }
+                            if aa[0] == b {
+                                return self.replace(body, inst, aa[1]);
+                            }
+                        }
+                        if let Some(InstData::Binary {
+                            op: BinaryOp::Bxor,
+                            args: bb,
+                        }) = def_data(body, b)
+                        {
+                            if bb[1] == a {
+                                return self.replace(body, inst, bb[0]);
+                            }
+                            if bb[0] == a {
+                                return self.replace(body, inst, bb[1]);
+                            }
+                        }
+                    }
                     if let (
                         Some(InstData::Binary {
                             op: BinaryOp::Band,
@@ -1487,6 +1772,38 @@ impl Folder<'_> {
                     }
                 }
                 BinaryOp::Band => {
+                    if let Some(InstData::Binary {
+                        op: BinaryOp::Band,
+                        args: aa,
+                    }) = def_data(body, a)
+                        && (aa[0] == b || aa[1] == b)
+                    {
+                        return self.replace(body, inst, a);
+                    }
+                    if let Some(InstData::Binary {
+                        op: BinaryOp::Band,
+                        args: bb,
+                    }) = def_data(body, b)
+                        && (bb[0] == a || bb[1] == a)
+                    {
+                        return self.replace(body, inst, b);
+                    }
+                    if let Some(InstData::Binary {
+                        op: BinaryOp::Bor,
+                        args: aa,
+                    }) = def_data(body, a)
+                        && (aa[0] == b || aa[1] == b)
+                    {
+                        return self.replace(body, inst, b);
+                    }
+                    if let Some(InstData::Binary {
+                        op: BinaryOp::Bor,
+                        args: bb,
+                    }) = def_data(body, b)
+                        && (bb[0] == a || bb[1] == a)
+                    {
+                        return self.replace(body, inst, a);
+                    }
                     if let (
                         Some(InstData::Binary {
                             op: BinaryOp::Bor,

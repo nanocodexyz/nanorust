@@ -3320,7 +3320,6 @@ fn try_run_jit_crate(args: &[String], subcommand: usize, no_store: bool, forced:
             }
         }
     }
-    let multi_target = prepared.len() > 1 || !plan.doctest_packages.is_empty();
     let mut exit_code = 0i32;
     for item in prepared {
         if let Some(session) = item.session {
@@ -3329,8 +3328,20 @@ fn try_run_jit_crate(args: &[String], subcommand: usize, no_store: bool, forced:
                 write_base_syntax(&item.pkg, &item.session_dir);
                 save_jit_session(&item.pkg, &session, &item.session_dir, &item.cur_stamps);
             }
-            if multi_target && !parsed.quiet && !parsed.json {
-                status("Running", &item.pkg.display_label);
+            if !parsed.quiet && !parsed.json {
+                let bin_name = match &item.pkg.kind {
+                    JitTargetKind::Lib => item.pkg.lib_crate_name.as_str(),
+                    JitTargetKind::Bin(name) | JitTargetKind::IntegrationTest(name) => name.as_str(),
+                };
+                status(
+                    "Running",
+                    &format!(
+                        "{} ({}/debug/deps/{})",
+                        item.pkg.display_label,
+                        item.pkg.target_dir.display(),
+                        bin_name
+                    ),
+                );
             }
             match invoke_jit_runner(
                 &jit_bin,

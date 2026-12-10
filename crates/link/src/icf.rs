@@ -1468,7 +1468,9 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
     let has_synthetic_bounds = !synthetic_bounds.is_empty();
     let per_object: Vec<Vec<(Candidate, u64)>> = crate::par::map_unit(obj_count, |object_index| {
         let object = &linker.objects[object_index];
-        let is_direct = skip_direct && !linker.is_member(object.file);
+        if skip_direct && !linker.is_member(object.file) {
+            return Vec::new();
+        }
         let base = sec_base[object_index];
         let flags = &sec_flags[base..base + object.sections.len()];
         let lsdas = &lsda_of[base..base + object.sections.len()];
@@ -1491,9 +1493,6 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             let is_exec = header.flags & elf::SHF_EXECINSTR != 0;
             let is_write = header.flags & elf::SHF_WRITE != 0;
             if is_exec && is_write {
-                continue;
-            }
-            if is_direct && (is_exec || (is_write && sec_flag & SEC_GLOBAL != 0)) {
                 continue;
             }
             let is_taken = bit_is_set(&taken_bits, base + section_index);

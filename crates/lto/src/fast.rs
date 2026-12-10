@@ -1,9 +1,9 @@
 use crate::dedup::{FuncDedupInfo, build_tail_call_stub, deduplicate, rewrite_body_symbols};
 use crate::image::Image;
 use crate::pack::Pack;
-use crate::thin::{CrossCguInput, optimize_cross_cgu};
+use crate::thin::{CrossCguInput, ThinProfile, optimize_cross_cgu_with_profile};
 use crate::{DataTable, FxBuild};
-use nanorust_backend::{BackendError, CodeGenerator, CodeTarget, CompiledFunction, OptLevel, Precompiled};
+use nanorust_backend::{BackendError, CodeGenerator, CodeTarget, CompiledFunction, Precompiled};
 use nanorust_fncache::{
     Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode_view, encode, encode_fnids, link_id, remap_compiled,
 };
@@ -131,17 +131,27 @@ pub fn write(prepared: &Prepared<'_>, mut generated: Generated, input: &LtoInput
         generated.ids.sort_by_key(|id| id.func);
         let mut table = Vec::new();
         encode_fnids(shell, &mut generated.ids, &mut table);
-        nanorust_backend::write_object_extra(
+        nanorust_backend::write_object_for_opt(
             shell,
             target,
             &generated.compiled,
             &prepared.precompiled,
             true,
+            input.context.opt,
             &[(FNID_SECTION, &table)],
         )
         .map_err(LtoError::Backend)
     } else {
-        nanorust_backend::write_object_sections(shell, target, &generated.compiled, &prepared.precompiled, true).map_err(LtoError::Backend)
+        nanorust_backend::write_object_for_opt(
+            shell,
+            target,
+            &generated.compiled,
+            &prepared.precompiled,
+            true,
+            input.context.opt,
+            &[],
+        )
+        .map_err(LtoError::Backend)
     }
 }
 
@@ -1179,20 +1189,23 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
 
     let mut sigs = own.sigs.clone();
-    if input.context.opt == OptLevel::Speed && !own_func_ids.is_empty() {
-        let (thin_stats, specialized_ids) = optimize_cross_cgu(CrossCguInput {
-            funcs: &mut funcs,
-            datas: &datas,
-            sigs: &mut sigs,
-            own_func_ids: &own_func_ids,
-            upstream_count,
-            upstream_funcs: Some(&image.funcs),
-            summaries: &image.inline_bodies,
-            summary_bodies: &image.inline_body_bytes,
-            summary_sigs: &image.inline_sigs,
-            upstream_active: &upstream_active,
-            threads,
-        });
+    if input.context.opt.is_optimized() && !own_func_ids.is_empty() {
+        let (thin_stats, specialized_ids) = optimize_cross_cgu_with_profile(
+            CrossCguInput {
+                funcs: &mut funcs,
+                datas: &datas,
+                sigs: &mut sigs,
+                own_func_ids: &own_func_ids,
+                upstream_count,
+                upstream_funcs: Some(&image.funcs),
+                summaries: &image.inline_bodies,
+                summary_bodies: &image.inline_body_bytes,
+                summary_sigs: &image.inline_sigs,
+                upstream_active: &upstream_active,
+                threads,
+            },
+            ThinProfile::from_opt(input.context.opt),
+        );
         stats.thin_inlined = thin_stats.inlined;
         stats.thin_devirtualized = thin_stats.devirtualized;
         stats.thin_specialized = thin_stats.specialized;

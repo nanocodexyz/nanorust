@@ -257,7 +257,7 @@ pub fn summarize(
     let datas = upstream.datas.clone();
     let data_kept: Vec<bool> = datas.iter().map(|data| always_kept(&data.name)).collect();
     let names = build_name_table(&funcs, &datas);
-    let (inline_sigs, inline_bodies, inline_body_bytes) = if context.opt == OptLevel::Speed {
+    let (inline_sigs, inline_bodies, inline_body_bytes) = if context.opt.is_optimized() {
         extract_summaries(upstream, threads)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
@@ -312,20 +312,11 @@ fn summarize_chunk(upstream: &Module, context: &KeyContext, chunk_idx: usize, ke
 }
 
 fn opt_to_u8(opt: OptLevel) -> u8 {
-    match opt {
-        OptLevel::None => 0,
-        OptLevel::Template => 1,
-        OptLevel::Speed => 2,
-    }
+    opt.tag_byte()
 }
 
 fn opt_from_u8(tag: u8) -> Result<OptLevel, String> {
-    match tag {
-        0 => Ok(OptLevel::None),
-        1 => Ok(OptLevel::Template),
-        2 => Ok(OptLevel::Speed),
-        other => Err(format!("LTO image bad opt level {other}")),
-    }
+    OptLevel::from_tag_byte(tag).ok_or_else(|| format!("LTO image bad opt level {tag}"))
 }
 
 pub fn encode_image(image: &Image, chunk_items: usize, threads: usize) -> Vec<u8> {

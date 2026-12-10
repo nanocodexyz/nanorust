@@ -215,6 +215,10 @@ fn is_redundant_self_store(
 }
 
 pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: &[bool]) -> bool {
+    run_with_nocapture(module, body, noalias, nounwind, &[])
+}
+
+pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: &[bool], nocapture: &[u64]) -> bool {
     if crate::inline::is_stub(body) {
         return false;
     }
@@ -237,7 +241,7 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let memory = Memory::new(module, body, &cfg, noalias);
+    let memory = Memory::new_nc(module, body, &cfg, noalias, nocapture);
     let slot_count = body.slots.len();
     DSE_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
@@ -347,6 +351,15 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                                 read_mask[s as usize] = ByteMask::ALL;
                             }
                         }
+                        InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
+                            for arg in body.inst_args(inst) {
+                                let s = memory.slot_of_value(arg);
+                                if s != NO_OWNER && !memory.escaped[s as usize] {
+                                    ever_read[s as usize] = true;
+                                    read_mask[s as usize] = ByteMask::ALL;
+                                }
+                            }
+                        }
                         InstData::Store { flags, offset, args } => {
                             let (root, _) = root_of(body, args[1], i64::from(offset));
                             if flags.volatile {
@@ -443,6 +456,17 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                                 }
                             }
                         }
+                        InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
+                            for arg in body.inst_args(inst) {
+                                let s = memory.slot_of_value(arg);
+                                if s != NO_OWNER && !memory.escaped[s as usize] {
+                                    let li = large_idx[s as usize];
+                                    if li != u8::MAX {
+                                        mask |= 1u64 << li;
+                                    }
+                                }
+                            }
+                        }
                         InstData::Store { flags, offset, args } if flags.volatile => {
                             let (root, _) = root_of(body, args[1], i64::from(offset));
                             let s = match root {
@@ -498,6 +522,19 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
             for &block in &cfg.rpo {
                 let base_i = block.index() * n_tracked;
                 let insts = &body.blocks[block.index()].insts;
+                if let Some(&term_inst) = insts.last()
+                    && matches!(body.insts[term_inst.index()], InstData::TailCall { .. } | InstData::Invoke { .. })
+                {
+                    for arg in body.inst_args(term_inst) {
+                        let s = memory.slot_of_value(arg);
+                        if s != NO_OWNER && !memory.escaped[s as usize] {
+                            let ti = tracked_idx[s as usize];
+                            if ti != u32::MAX {
+                                use_mask[base_i + ti as usize] = ByteMask::ALL;
+                            }
+                        }
+                    }
+                }
                 if insts.len() < 2 {
                     continue;
                 }
@@ -602,6 +639,17 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                                 _ => {}
                             }
                         }
+                        InstData::Call { .. } => {
+                            for arg in body.inst_args(inst) {
+                                let s = memory.slot_of_value(arg);
+                                if s != NO_OWNER && !memory.escaped[s as usize] {
+                                    let ti = tracked_idx[s as usize];
+                                    if ti != u32::MAX {
+                                        use_mask[base_i + ti as usize] = ByteMask::ALL;
+                                    }
+                                }
+                            }
+                        }
                         InstData::AtomicLoad { addr, .. }
                         | InstData::AtomicStore { args: [_, addr], .. }
                         | InstData::AtomicRmw { args: [addr, _], .. }
@@ -691,6 +739,21 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                 }
             }
             let mut large_dead = if n_large > 0 { !large_live_out[block.index()] } else { 0 };
+            if matches!(term, InstData::TailCall { .. } | InstData::Invoke { .. }) {
+                let term_inst = insts[insts.len() - 1];
+                for arg in body.inst_args(term_inst) {
+                    let s = memory.slot_of_value(arg);
+                    if s != NO_OWNER && !memory.escaped[s as usize] {
+                        if has_trackable_slot {
+                            dead_slots[s as usize] = ByteMask::ZERO;
+                        }
+                        let li = large_idx[s as usize];
+                        if li != u8::MAX {
+                            large_dead &= !(1u64 << li);
+                        }
+                    }
+                }
+            }
             dead_locs.clear();
             read_locs.clear();
             keep.clear();
@@ -970,6 +1033,19 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>], nounwind: 
                             Callee::Direct(func) if nounwind.get(func.index()).copied().unwrap_or(false)
                         );
                         dead_locs.retain(|entry| !memory.call_observes(*entry, may_unwind));
+                        for arg in body.inst_args(inst) {
+                            let s = memory.slot_of_value(arg);
+                            if s != NO_OWNER && !memory.escaped[s as usize] {
+                                if has_trackable_slot {
+                                    dead_slots[s as usize] = ByteMask::ZERO;
+                                }
+                                let li = large_idx[s as usize];
+                                if li != u8::MAX {
+                                    large_dead &= !(1u64 << li);
+                                }
+                                dead_locs.retain(|entry| memory.slot_of(*entry) != s);
+                            }
+                        }
                         read_locs.clear();
                     }
                     InstData::AtomicLoad { addr, .. }

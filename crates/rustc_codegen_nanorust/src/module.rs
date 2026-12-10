@@ -385,6 +385,10 @@ pub struct QueryCache<'tcx> {
     pub def_path_hashes: FxHashMap<DefId, (u64, u64)>,
     pub needs_tl_shim: FxHashMap<DefId, bool>,
     pub needs_drop: FxHashMap<Ty<'tcx>, bool>,
+    pub validity_reqs: FxHashMap<(rustc_middle::ty::layout::ValidityRequirement, Ty<'tcx>), bool>,
+    pub intrinsics: FxHashMap<DefId, Option<rustc_middle::ty::IntrinsicDef>>,
+    pub crate_hashes: FxHashMap<rustc_hir::def_id::CrateNum, u128>,
+    pub mono_ty_hashes: FxHashMap<Ty<'tcx>, Option<([u64; 2], u8)>>,
     pub caller_location_ty: Option<Ty<'tcx>>,
     pub lower_scratch: LowerScratch<'tcx>,
     pub verify: nanorust_ir::VerifyScratch,
@@ -619,6 +623,9 @@ pub struct LowerScratch<'tcx> {
     pub call_args: Vec<Value>,
     pub call_values: Vec<(crate::place::CValue<'tcx>, bool)>,
     pub switch_cases: Vec<(u128, Block)>,
+    pub cleanup_state: Vec<u8>,
+    pub cleanup_path: Vec<usize>,
+    pub slot_plan: crate::lower::SlotPlanScratch,
 }
 
 pub struct ModuleCx<'tcx> {
@@ -1498,6 +1505,33 @@ impl<'tcx> ModuleCx<'tcx> {
         self.local_query(|c| &mut c.needs_tl_shim, def_id, || self.tcx.needs_thread_local_shim(def_id))
     }
 
+    pub fn check_validity_requirement(&self, requirement: rustc_middle::ty::layout::ValidityRequirement, ty: Ty<'tcx>) -> bool {
+        self.local_query(
+            |c| &mut c.validity_reqs,
+            (requirement, ty),
+            || {
+                let input = ty::TypingEnv::fully_monomorphized().as_query_input(ty);
+                self.tcx.check_validity_requirement((requirement, input)).unwrap_or(true)
+            },
+        )
+    }
+
+    pub fn intrinsic_def(&self, def_id: DefId) -> Option<rustc_middle::ty::IntrinsicDef> {
+        self.local_query(|c| &mut c.intrinsics, def_id, || self.tcx.intrinsic(def_id))
+    }
+
+    pub fn crate_hash_u128(&self, krate: rustc_hir::def_id::CrateNum) -> u128 {
+        self.local_query(|c| &mut c.crate_hashes, krate, || self.tcx.crate_hash(krate).as_u128())
+    }
+
+    pub fn cached_mono_ty_hash(&self, ty: Ty<'tcx>) -> Option<Option<([u64; 2], u8)>> {
+        self.cache.borrow().mono_ty_hashes.get(&ty).copied()
+    }
+
+    pub fn store_mono_ty_hash(&self, ty: Ty<'tcx>, value: Option<([u64; 2], u8)>) {
+        self.cache.borrow_mut().mono_ty_hashes.insert(ty, value);
+    }
+
     pub fn type_const_flags(&self, ty: Ty<'tcx>) -> u8 {
         if matches!(
             ty.kind(),
@@ -1761,12 +1795,13 @@ impl<'tcx> ModuleCx<'tcx> {
         self.instances.insert(instance, id);
         self.set_func_origin(id, FuncOrigin::Instance(instance));
         if let Some(summary) = summary {
-            let fn_name = self.module.funcs[id.index()].name.clone();
             let function = &mut self.module.funcs[id.index()];
             function.target_features = self.base_features | summary.features;
             function.inline = summary.inline;
             function.cold = summary.cold;
-            self.record_func_align(&fn_name, summary.align)?;
+            if summary.align != 0 {
+                self.record_func_align(name, summary.align)?;
+            }
         }
         Ok(id)
     }
@@ -1925,12 +1960,13 @@ impl<'tcx> ModuleCx<'tcx> {
         let id = self.declare_func_cow(Cow::Borrowed(name), sig, linkage, visibility)?;
         self.instances.insert(instance, id);
         self.set_func_origin(id, FuncOrigin::Instance(instance));
-        let fn_name = self.module.funcs[id.index()].name.clone();
         let function = &mut self.module.funcs[id.index()];
         function.target_features = self.base_features | summary.features;
         function.inline = summary.inline;
         function.cold = summary.cold;
-        self.record_func_align(&fn_name, summary.align)?;
+        if summary.align != 0 {
+            self.record_func_align(name, summary.align)?;
+        }
         Ok(id)
     }
 

@@ -2,7 +2,10 @@ mod elf;
 mod macho;
 pub mod read;
 pub mod sim;
+pub mod strip;
 pub mod unwind;
+
+pub use strip::{StripOptions, strip_elf_object};
 
 use std::collections::HashMap;
 use std::fmt;

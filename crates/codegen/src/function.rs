@@ -49,6 +49,10 @@ pub trait MachInst {
     fn has_table_targets(&self) -> bool {
         false
     }
+
+    fn is_rematerializable(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

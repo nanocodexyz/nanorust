@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fs;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: nanorust-ir opt [--pass PASS] INPUT.nir\n       nanorust-ir codegen TARGET INPUT.nir OUTPUT.o";
+const USAGE: &str = "usage: nanorust-ir opt [--pass PASS] INPUT.nir\n       nanorust-ir codegen [--opt] TARGET INPUT.nir OUTPUT.o";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -25,7 +25,10 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             let pass = Pass::from_name(pass).ok_or_else(|| format!("unknown optimization pass: {pass}"))?;
             optimize(input, Some(pass))
         }
-        [command, target, input, output] if command == "codegen" => codegen(target, input, output),
+        [command, target, input, output] if command == "codegen" => codegen(target, input, output, OptLevel::None),
+        [command, flag, target, input, output] if command == "codegen" && flag == "--opt" => {
+            codegen(target, input, output, OptLevel::Speed)
+        }
         _ => Err(USAGE.into()),
     }
 }
@@ -48,7 +51,7 @@ fn optimize(input: &str, pass: Option<Pass>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn codegen(target: &str, input: &str, output: &str) -> Result<(), Box<dyn Error>> {
+fn codegen(target: &str, input: &str, output: &str, opt: OptLevel) -> Result<(), Box<dyn Error>> {
     let target = match target {
         "x86_64-unknown-linux-gnu" => Target::X86_64Linux,
         "aarch64-unknown-linux-gnu" => Target::Aarch64Linux,
@@ -57,7 +60,7 @@ fn codegen(target: &str, input: &str, output: &str) -> Result<(), Box<dyn Error>
     };
     let module = read_module(input)?;
     nanorust_backend::set_full_tier(true);
-    let object = nanorust_backend::compile_module(&module, target, OptLevel::None)?;
+    let object = nanorust_backend::compile_module(&module, target, opt)?;
     fs::write(output, object).map_err(|error| format!("{output}: {error}"))?;
     Ok(())
 }

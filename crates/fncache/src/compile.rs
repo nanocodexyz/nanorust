@@ -344,10 +344,15 @@ pub fn compile_module(
     stats: &mut Stats,
 ) -> Result<Vec<u8>, BackendError> {
     let optimized;
-    let module = if context.opt == OptLevel::Speed {
+    let module = if context.opt.is_optimized() {
         verify_module(module).map_err(BackendError::Verify)?;
         let mut copy = module.clone();
-        nanorust_opt::optimize(&mut copy);
+        let profile = match context.opt {
+            OptLevel::Size => nanorust_opt::OptProfile::Size,
+            OptLevel::SizeMin => nanorust_opt::OptProfile::SizeMin,
+            _ => nanorust_opt::OptProfile::Speed,
+        };
+        nanorust_opt::optimize_with_profile(&mut copy, profile);
         verify_module(&copy).map_err(BackendError::Verify)?;
         optimized = copy;
         &optimized
@@ -449,10 +454,18 @@ pub fn compile_module(
     })?;
 
     if !identities {
-        return nanorust_backend::write_object_owned_with(module, target, compiled, precompiled);
+        return nanorust_backend::write_object_owned_for_opt(module, target, compiled, precompiled, false, context.opt, &[]);
     }
     encode_fnids(module, &mut ids, &mut scratch);
-    nanorust_backend::write_object_owned_extra(module, target, compiled, precompiled, false, &[(FNID_SECTION, &scratch)])
+    nanorust_backend::write_object_owned_for_opt(
+        module,
+        target,
+        compiled,
+        precompiled,
+        false,
+        context.opt,
+        &[(FNID_SECTION, &scratch)],
+    )
 }
 
 pub const CHUNK_FUNCTIONS: usize = 8;

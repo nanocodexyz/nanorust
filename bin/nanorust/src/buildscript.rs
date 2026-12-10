@@ -20,7 +20,10 @@ pub const REAL_SUFFIX: &str = ".nanorust-real";
 pub const REAL_DIRECTORY: &str = ".nanorust-real";
 pub const OUT_FILES_MAX: usize = 20000;
 pub const RECORD_THREADS_MAX: usize = 16;
-pub const DETACHED_SCRIPT_BYTES_MIN: u64 = 16 * 1024 * 1024;
+pub const DETACHED_SCRIPT_BYTES_MIN: u64 = 256 * 1024;
+pub const DETACHED_SCRIPT_FILES_MIN: usize = 16;
+pub const DETACHED_WATCH_FILES_MIN: usize = 32;
+pub const DETACHED_WATCH_BYTES_MIN: u64 = 256 * 1024;
 
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -284,10 +287,16 @@ fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), Str
         let path = out_dir.join(directory);
         fs::create_dir_all(&path).map_err(|error| io_at(&path)(error).to_string())?;
     }
+    let mut created_dirs = std::collections::BTreeSet::new();
     for file in &run.files {
         let path = out_dir.join(&file.path);
         let parent = path.parent().expect("output file has a parent");
-        fs::create_dir_all(parent).map_err(|error| io_at(parent)(error).to_string())?;
+        if created_dirs.insert(parent.to_path_buf()) {
+            fs::create_dir_all(parent).map_err(|error| io_at(parent)(error).to_string())?;
+        }
+    }
+    let restore_one = |file: &ScriptFile| -> Result<(), String> {
+        let path = out_dir.join(&file.path);
         if file.relocated {
             let text = String::from_utf8(context.store.read_blob(&file.digest).map_err(|error| error.to_string())?)
                 .map_err(|_| "relocated file is not UTF-8")?;
@@ -298,6 +307,47 @@ fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), Str
                 .store
                 .restore_blob(&file.digest, file.bytes, &path, file.executable)
                 .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    };
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(RECORD_THREADS_MAX)
+        .min(run.files.len());
+    if workers <= 1 || run.files.len() < 8 {
+        for file in &run.files {
+            restore_one(file)?;
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_error: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let next = &next;
+                let failed = &failed;
+                let first_error = &first_error;
+                let files = &run.files;
+                let restore_one = &restore_one;
+                scope.spawn(move || {
+                    while !failed.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(file) = files.get(index) else { break };
+                        if let Err(error) = restore_one(file) {
+                            failed.store(true, Ordering::Relaxed);
+                            let mut guard = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(error);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(error) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(error);
         }
     }
     let expand = |bytes: &[u8]| -> Result<Vec<u8>, String> {
@@ -632,6 +682,15 @@ fn on_path(program: &str) -> bool {
 }
 
 fn configure_c_compiler(command: &mut Command) {
+    if std::env::var("CMAKE_BUILD_PARALLEL_LEVEL")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .is_none()
+        && let Ok(jobs) = std::env::var("NUM_JOBS")
+        && !jobs.is_empty()
+    {
+        command.env("CMAKE_BUILD_PARALLEL_LEVEL", jobs);
+    }
     if !cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) {
         return;
     }
@@ -686,20 +745,92 @@ fn configure_c_compiler(command: &mut Command) {
     }
 }
 
-fn out_dir_bytes_at_least(directory: &Path, limit: u64) -> bool {
+struct OutDirScan {
+    has_pending: bool,
+    has_failed: bool,
+    bytes: u64,
+    files: usize,
+}
+
+fn scan_out_dir(directory: &Path) -> OutDirScan {
+    let mut scan = OutDirScan {
+        has_pending: false,
+        has_failed: false,
+        bytes: 0,
+        files: 0,
+    };
     let mut stack = vec![directory.to_path_buf()];
-    let mut total = 0u64;
     while let Some(current) = stack.pop() {
         let Ok(entries) = fs::read_dir(&current) else { continue };
         for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.ends_with(crate::native::PENDING) || text.ends_with(crate::native::COMPILING) {
+                scan.has_pending = true;
+                continue;
+            }
+            if text.ends_with(crate::native::FAILED) {
+                scan.has_failed = true;
+                continue;
+            }
+            if is_native_transient(&text) || text.ends_with(crate::native::FINALIZING) {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else { continue };
             if meta.is_dir() {
                 stack.push(entry.path());
             } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
-                if total >= limit {
-                    return true;
+                scan.files = scan.files.saturating_add(1);
+                scan.bytes = scan.bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    scan
+}
+
+fn watched_input_exceeds_sync_budget(stdout: &[u8], package: &Path) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    let found = derive::directives(text);
+    let mut stack: Vec<PathBuf> = if found.changed.is_empty() {
+        vec![package.to_path_buf()]
+    } else {
+        found
+            .changed
+            .iter()
+            .map(|entry| {
+                let path = Path::new(entry);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    package.join(path)
                 }
+            })
+            .collect()
+    };
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    while let Some(current) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&current) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if let Some(name) = current.file_name().and_then(|n| n.to_str())
+                && matches!(name, ".git" | "target")
+            {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&current) else { continue };
+            for entry in entries.filter_map(Result::ok) {
+                stack.push(entry.path());
+            }
+        } else if meta.is_file() {
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
+            if files >= DETACHED_WATCH_FILES_MIN || bytes >= DETACHED_WATCH_BYTES_MIN {
+                return true;
             }
         }
     }
@@ -948,9 +1079,19 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
         }
     };
     let out_path = Path::new(&context.out_dir);
-    let mut pending = code == 0 && has_pending(out_path);
+    let mut scan = if code == 0 {
+        scan_out_dir(out_path)
+    } else {
+        OutDirScan {
+            has_pending: false,
+            has_failed: false,
+            bytes: 0,
+            files: 0,
+        }
+    };
+    let mut pending = code == 0 && scan.has_pending;
     let native_pipeline = std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|value| value == "1");
-    if code == 0 && native_pipeline && (has_failed(out_path) || (!pending && missing_static_lib(&stdout, out_path).is_some())) {
+    if code == 0 && native_pipeline && (scan.has_failed || (!pending && missing_static_lib(&stdout, out_path).is_some())) {
         if pending {
             wait_pending(out_path, Some(&context.store));
         }
@@ -961,6 +1102,9 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
                 stdout = sync_out;
                 stderr = sync_err;
                 pending = false;
+                if code == 0 {
+                    scan = scan_out_dir(out_path);
+                }
             }
             Err(error) => {
                 eprintln!("nanorust: cannot re-run build script {real} synchronously: {error}");
@@ -973,12 +1117,14 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
         log(&config, Some(&context), "failed", elapsed, "");
         return code;
     }
-    if has_failed(out_path) {
+    if scan.has_failed {
         log(&config, Some(&context), "failed", elapsed, "native compile failed");
         return 1;
     }
     let detach_large = std::env::var("NANORUST_DETACHED_RECORD").map_or(true, |value| value != "0")
-        && out_dir_bytes_at_least(out_path, DETACHED_SCRIPT_BYTES_MIN);
+        && (scan.bytes >= DETACHED_SCRIPT_BYTES_MIN
+            || scan.files >= DETACHED_SCRIPT_FILES_MIN
+            || watched_input_exceeds_sync_budget(&stdout, Path::new(&context.package)));
     if pending || detach_large {
         let finalizing = if pending && native_pipeline {
             let marker = out_path.join(format!("buildscript{}", crate::native::FINALIZING));
@@ -1068,6 +1214,7 @@ impl Drop for FinalizingGuard {
 
 fn wait_pending(directory: &Path, store: Option<&Store>) -> bool {
     let clock = std::time::Instant::now();
+    let mut poll_ms = 5u64;
     while has_pending(directory) {
         if let Some(store) = store
             && !store.root_intact()
@@ -1077,7 +1224,8 @@ fn wait_pending(directory: &Path, store: Option<&Store>) -> bool {
         if clock.elapsed().as_secs() >= crate::native::WAIT_SECONDS_DEFAULT {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(20);
     }
     true
 }

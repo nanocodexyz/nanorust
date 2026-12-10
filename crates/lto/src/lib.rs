@@ -10,6 +10,7 @@ pub use fast::{FastStats, Generated, LtoError, LtoInput, Prepared, generate, lin
 pub use image::{CHUNK_ITEMS, IMAGE_MAGIC, IMAGE_VERSION, Image, ShellFunc, decode_image, encode_image, summarize};
 pub use pack::{PACK_MAGIC, PACK_VERSION, Pack, build_pack};
 pub use reference::{ReferenceInput, reference_link_and_generate};
+pub use thin::ThinProfile;
 
 use std::hash::{BuildHasher, Hasher};
 

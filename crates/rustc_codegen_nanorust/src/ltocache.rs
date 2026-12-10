@@ -26,7 +26,7 @@ fn enabled() -> bool {
 fn identity(rlibs: &[PathBuf], context: &KeyContext) -> Option<String> {
     let mut bytes: Vec<u8> = Vec::with_capacity(64 + rlibs.len() * 96);
     bytes.extend_from_slice(IMAGE_SCHEMA);
-    bytes.extend_from_slice(format!("{:?} {:?}", context.target, context.opt).as_bytes());
+    bytes.extend_from_slice(format!("{:?} {:?} {}", context.target, context.opt, context.opt.tag_byte()).as_bytes());
     bytes.extend_from_slice(&context.salt);
     for rlib in rlibs {
         let metadata = std::fs::metadata(rlib).ok()?;
@@ -83,7 +83,12 @@ pub fn fat_lto(
     let Some(first) = parts.first() else {
         return Err("nanorust: -C lto without modules".to_string());
     };
-    if first.dump.is_some() || first.lower_only || !first.codegen || parts.iter().any(|part| !part.func_aligns.is_empty()) {
+    if first.dump.is_some()
+        || first.lower_only
+        || !first.codegen
+        || first.opt.is_size()
+        || parts.iter().any(|part| !part.func_aligns.is_empty())
+    {
         return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto, allow_merged_sections)
             .map(|m| Output::Module(Box::new(m)));
     }
@@ -181,7 +186,7 @@ pub fn fat_lto(
         ir.push(own);
         ir.extend(units);
         let mut linked = nanorust_ir::link_modules_owned(ir).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
-        if merged_upstream && opt == nanorust_backend::OptLevel::Speed {
+        if merged_upstream && opt.is_optimized() {
             if crate::lower::verify_ir_enabled() {
                 nanorust_backend::optimize_module_threads(&mut linked, opt, threads).map_err(|error| error.to_string())?;
             } else {
@@ -213,7 +218,7 @@ pub fn fat_lto(
     let mut upstream_module =
         nanorust_ir::link_modules_owned(units).map_err(|error| format!("nanorust: linking upstream modules for -C lto: {error}"))?;
     timing(&format!("link {} upstream functions", upstream_module.funcs.len()), start);
-    if opt == nanorust_backend::OptLevel::Speed {
+    if opt.is_optimized() {
         let opt_start = Instant::now();
         if crate::lower::verify_ir_enabled() {
             nanorust_backend::optimize_module_threads(&mut upstream_module, opt, threads).map_err(|error| error.to_string())?;

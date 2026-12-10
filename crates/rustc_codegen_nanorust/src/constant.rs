@@ -193,9 +193,9 @@ fn hash_alloc<'tcx>(
     }
 }
 
-fn hashed_alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> Option<String> {
+fn hashed_alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> Option<std::sync::Arc<str>> {
     if let Some(found) = mcx.cached_alloc_name(alloc_id) {
-        return found.map(|name| name.to_string());
+        return found;
     }
     let mut stable = rustc_data_structures::stable_hash::StableHasher::new();
     let hashed: Option<std::sync::Arc<str>> = if hash_alloc(mcx, alloc_id, ALLOC_NAME_DEPTH_MAX, &mut stable) {
@@ -205,7 +205,7 @@ fn hashed_alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> Option<String> {
         None
     };
     mcx.store_alloc_name(alloc_id, hashed.clone());
-    hashed.map(|name| name.to_string())
+    hashed
 }
 
 pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mutability) -> R<DataId> {
@@ -219,11 +219,11 @@ pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mut
     };
     let name = match hashed {
         Some(name) => {
-            if let Some(SymbolRef::Data(existing)) = mcx.names.get(name.as_str()).copied() {
+            if let Some(SymbolRef::Data(existing)) = mcx.names.get(name.as_ref()).copied() {
                 mcx.allocs.insert(alloc_id, existing);
                 return Ok(existing);
             }
-            name
+            name.to_string()
         }
         None => mcx.fresh_anon_alloc_name(),
     };

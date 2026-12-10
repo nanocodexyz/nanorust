@@ -450,18 +450,22 @@ pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut B
 }
 
 pub fn run(body: &mut Body) -> bool {
-    run_with(None, body, &[], false)
+    run_with(None, body, &[], false, true)
 }
 
 pub fn run_with_facts(module: &nanorust_ir::Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
-    run_with(Some(module), body, noalias, false)
+    run_with(Some(module), body, noalias, false, true)
+}
+
+pub fn run_for_size(module: &nanorust_ir::Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    run_with(Some(module), body, noalias, false, false)
 }
 
 pub fn thread_pass(body: &mut Body) -> bool {
-    run_with(None, body, &[], true)
+    run_with(None, body, &[], true, true)
 }
 
-fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[Option<u32>], repair: bool) -> bool {
+fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[Option<u32>], repair: bool, allow_thread: bool) -> bool {
     let mut changed = remove_unreachable(body);
     let rounds_max = if repair { THREAD_ROUNDS_MAX } else { ROUNDS_MAX };
     for _ in 0..rounds_max {
@@ -470,13 +474,15 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[O
             round = true;
             remove_unreachable(body);
         }
-        let mut demoted_round = false;
-        if has_forwarders(body) && thread(body, repair, &mut demoted_round) {
-            round = true;
-            remove_unreachable(body);
-            if demoted_round {
-                crate::sroa::run(body);
-                crate::dce::run(body);
+        if allow_thread {
+            let mut demoted_round = false;
+            if has_forwarders(body) && thread(body, repair, &mut demoted_round) {
+                round = true;
+                remove_unreachable(body);
+                if demoted_round {
+                    crate::sroa::run(body);
+                    crate::dce::run(body);
+                }
             }
         }
         round |= merge(body);

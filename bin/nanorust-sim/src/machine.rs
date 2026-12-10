@@ -465,6 +465,8 @@ block0:
                 nanorust_backend::OptLevel::None => "o0",
                 nanorust_backend::OptLevel::Template => "tmpl",
                 nanorust_backend::OptLevel::Speed => "o2",
+                nanorust_backend::OptLevel::Size => "os",
+                nanorust_backend::OptLevel::SizeMin => "oz",
             };
             for (tag, current) in [("stress", &module), ("empty", &empty_module)] {
                 let obj = nanorust_backend::compile_module(current, target, opt).map_err(|error| {

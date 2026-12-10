@@ -1,6 +1,6 @@
 use crate::emit::{EmitScratch, Frame, STACK_ALIGN_BYTES, emit_function};
 use crate::encode::{Encoder, RelocKind};
-use crate::inst::Label;
+use crate::inst::{AluOp, Label};
 use crate::lower::{
     ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, callee_saved_for, classify_params, classify_returns,
     int_arg_regs_for, unsupported,
@@ -8,7 +8,10 @@ use crate::lower::{
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
-use nanorust_codegen::{Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, PReg, PRegSet, Reg, RegClass};
+use crate::regs::{Cond, Width};
+use nanorust_codegen::{
+    Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, Operand, OperandKind, PReg, PRegSet, Reg, RegClass,
+};
 use nanorust_ir::{FuncId, Module};
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 
@@ -164,9 +167,244 @@ fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, r
     Ok(())
 }
 
+fn reads_flags_minst(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::Jcc { .. }
+            | MInst::Cmov { .. }
+            | MInst::CmovMem { .. }
+            | MInst::Setcc { .. }
+            | MInst::Alu {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+            | MInst::AluImm {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+            | MInst::AluMem {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+            | MInst::AluMemReg {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+    )
+}
+
+fn flags_dead_from(insts: &[MInst], from: usize, end: usize) -> bool {
+    for inst in &insts[from..end] {
+        if reads_flags_minst(inst) {
+            return false;
+        }
+        if !inst.preserves_flags() {
+            return true;
+        }
+    }
+    true
+}
+
+fn inst_touches_vreg(inst: &MInst, vreg: nanorust_codegen::VReg, ops: &mut Vec<Operand>) -> bool {
+    ops.clear();
+    inst.collect_operands(ops);
+    ops.iter().any(|op| op.reg == Reg::Virtual(vreg))
+}
+
+fn peephole_minst(func: &mut MachFunction<MInst>) {
+    let vreg_count = func.vreg_classes.len();
+    if vreg_count == 0 || func.insts.is_empty() {
+        return;
+    }
+    let mut def_count = vec![0u32; vreg_count];
+    let mut use_count = vec![0u32; vreg_count];
+    for &p in &func.params {
+        def_count[p.index()] = def_count[p.index()].saturating_add(1);
+    }
+    for &a in &func.edge_args {
+        use_count[a.index()] = use_count[a.index()].saturating_add(1);
+    }
+    let mut ops: Vec<Operand> = Vec::with_capacity(8);
+    let mut seen_use: Vec<u32> = Vec::with_capacity(8);
+    for inst in &func.insts {
+        ops.clear();
+        inst.collect_operands(&mut ops);
+        seen_use.clear();
+        for op in &ops {
+            if let Reg::Virtual(v) = op.reg {
+                let vi = v.index();
+                if op.kind != OperandKind::Use {
+                    def_count[vi] = def_count[vi].saturating_add(1);
+                }
+                if op.kind != OperandKind::Def && !seen_use.contains(&v.0) {
+                    seen_use.push(v.0);
+                    use_count[vi] = use_count[vi].saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut dead = vec![false; func.insts.len()];
+    let mut any_dead = false;
+    let mut chain: Vec<usize> = Vec::with_capacity(4);
+    for block_idx in 0..func.blocks.len() {
+        let start = func.blocks[block_idx].insts_start as usize;
+        let end = func.blocks[block_idx].insts_end as usize;
+        for i in start..end {
+            if dead[i] {
+                continue;
+            }
+            match func.insts[i] {
+                MInst::Copy { dst, src, .. } if dst == src => {
+                    dead[i] = true;
+                    any_dead = true;
+                }
+                MInst::Copy {
+                    class,
+                    dst: Reg::Virtual(v1),
+                    src: Reg::Virtual(v0),
+                } if def_count[v1.index()] == 1 && use_count[v1.index()] == 1 && i + 1 < end => {
+                    if let MInst::Copy {
+                        class: c2,
+                        src: Reg::Virtual(s2),
+                        ..
+                    } = func.insts[i + 1]
+                        && c2 == class
+                        && s2 == v1
+                    {
+                        if let MInst::Copy { src, .. } = &mut func.insts[i + 1] {
+                            *src = Reg::Virtual(v0);
+                        }
+                        dead[i] = true;
+                        any_dead = true;
+                    }
+                }
+                MInst::Setcc {
+                    cond,
+                    dst: Reg::Virtual(v),
+                } => {
+                    let vi = v.index();
+                    if use_count[vi] == 0 {
+                        dead[i] = true;
+                        any_dead = true;
+                        continue;
+                    }
+                    if def_count[vi] != 1 || use_count[vi] != 1 {
+                        continue;
+                    }
+                    chain.clear();
+                    chain.push(i);
+                    let mut cur_v = v;
+                    let mut cur_w = Width::W8;
+                    let mut j = i + 1;
+                    while j < end {
+                        if dead[j] {
+                            j += 1;
+                            continue;
+                        }
+                        match func.insts[j] {
+                            MInst::Copy {
+                                class: RegClass::Int,
+                                dst: Reg::Virtual(d),
+                                src: Reg::Virtual(s),
+                            } if s == cur_v && def_count[d.index()] == 1 && use_count[d.index()] == 1 => {
+                                cur_v = d;
+                                chain.push(j);
+                                j += 1;
+                                continue;
+                            }
+                            MInst::Extend {
+                                signed: false,
+                                from: Width::W8,
+                                to,
+                                dst: Reg::Virtual(d),
+                                src: Reg::Virtual(s),
+                            } if s == cur_v && def_count[d.index()] == 1 && use_count[d.index()] == 1 => {
+                                cur_v = d;
+                                cur_w = to;
+                                chain.push(j);
+                                j += 1;
+                                continue;
+                            }
+                            MInst::Test {
+                                width,
+                                left: Reg::Virtual(l),
+                                right: Reg::Virtual(r),
+                            } if l == cur_v && r == cur_v && (width == Width::W8 || width == cur_w) => {}
+                            MInst::AluImm {
+                                op: AluOp::Cmp,
+                                width,
+                                dst: Reg::Virtual(d),
+                                imm: 0,
+                            } if d == cur_v && (width == Width::W8 || width == cur_w) => {}
+                            _ => {
+                                if func.insts[j].preserves_flags() && !inst_touches_vreg(&func.insts[j], cur_v, &mut ops) {
+                                    j += 1;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        if j + 1 < end {
+                            let flags_ok = flags_dead_from(&func.insts, j + 2, end);
+                            let fused = match &mut func.insts[j + 1] {
+                                MInst::Jcc { cond: jc, .. } if matches!(*jc, Cond::E | Cond::Ne) => {
+                                    *jc = if *jc == Cond::Ne { cond } else { cond.invert() };
+                                    true
+                                }
+                                MInst::Cmov { cond: cc, .. } | MInst::CmovMem { cond: cc, .. }
+                                    if matches!(*cc, Cond::E | Cond::Ne) && flags_ok =>
+                                {
+                                    *cc = if *cc == Cond::Ne { cond } else { cond.invert() };
+                                    true
+                                }
+                                MInst::Setcc { cond: sc, .. } if matches!(*sc, Cond::E | Cond::Ne) && flags_ok => {
+                                    *sc = if *sc == Cond::Ne { cond } else { cond.invert() };
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if fused {
+                                for &idx in &chain {
+                                    dead[idx] = true;
+                                }
+                                dead[j] = true;
+                                any_dead = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any_dead {
+        return;
+    }
+    let mut write = 0usize;
+    for block in &mut func.blocks {
+        let old_start = block.insts_start as usize;
+        let old_end = block.insts_end as usize;
+        block.insts_start = write as u32;
+        for read in old_start..old_end {
+            if !dead[read] {
+                if write != read {
+                    func.insts[write] = func.insts[read];
+                }
+                write += 1;
+            }
+        }
+        block.insts_end = write as u32;
+    }
+    func.insts.truncate(write);
+}
+
 fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &MachineEnv) -> PRegSet {
     let mut writes = PRegSet::EMPTY;
     for (index, inst) in func.insts.iter().enumerate() {
+        if allocation.is_remat_dead(index as u32) {
+            continue;
+        }
         let pregs = allocation.inst_pregs(index as u32);
         if let MInst::Copy { .. } = inst
             && pregs.len() == 2
@@ -314,6 +552,9 @@ impl Compiler {
             }
         }
         let use_local = self.local && stencil.is_none();
+        if !use_local {
+            peephole_minst(&mut lowered.func);
+        }
         let reserve_rbp = realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer);
         let env = if reserve_rbp {
             if use_local { &self.local_env } else { &self.env }

@@ -263,7 +263,7 @@ impl Lower<'_> {
         }
         let insts = self.block_insts();
         let &terminator = insts.last()?;
-        let limit = insts.len().min(start_index + 10);
+        let limit = insts.len().min(start_index + 48);
         for &other in &insts[start_index + 1..limit] {
             match self.body.insts[other.index()] {
                 InstData::Brif { cond, .. } if self.body.resolve(cond) == result => return Some(other),
@@ -743,7 +743,7 @@ impl Lower<'_> {
         };
         let cur = self.current_inst_index();
         let insts = self.block_insts();
-        let start = cur.saturating_sub(10);
+        let start = cur.saturating_sub(48);
         let Some(rel) = insts[start..cur].iter().rposition(|&inst| inst == def) else {
             return false;
         };

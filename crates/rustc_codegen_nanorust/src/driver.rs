@@ -134,11 +134,7 @@ fn new_module(
         .clone();
     let lower_only = *LOWER_ONLY.get_or_init(|| env_flag("NANORUST_LOWER_ONLY"));
     let codegen = *CODEGEN_ON.get_or_init(|| std::env::var("NANORUST_CODEGEN").map_or(true, |value| value != "0"));
-    let opt = match tcx.sess.opts.optimize {
-        rustc_session::config::OptLevel::No if tier_template => OptLevel::Template,
-        rustc_session::config::OptLevel::No => OptLevel::None,
-        _ => OptLevel::Speed,
-    };
+    let opt = map_opt_level(tcx.sess.opts.optimize, tier_template);
     if crate::gate::active() {
         crate::gate::report_names(tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).as_str(), &module);
     }
@@ -272,13 +268,40 @@ fn warm_queries<'tcx>(tcx: TyCtxt<'tcx>, items: &[(MonoItem<'tcx>, MonoItemData)
     });
 }
 
+fn map_opt_level(opt: rustc_session::config::OptLevel, tier_template: bool) -> OptLevel {
+    match opt {
+        rustc_session::config::OptLevel::No if tier_template => OptLevel::Template,
+        rustc_session::config::OptLevel::No => OptLevel::None,
+        rustc_session::config::OptLevel::Size => OptLevel::Size,
+        rustc_session::config::OptLevel::SizeMin => OptLevel::SizeMin,
+        rustc_session::config::OptLevel::Less | rustc_session::config::OptLevel::More | rustc_session::config::OptLevel::Aggressive => {
+            OptLevel::Speed
+        }
+    }
+}
+
 fn opt_level_of(tcx: TyCtxt<'_>) -> OptLevel {
     static TIER_TEMPLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let tier_template = *TIER_TEMPLATE.get_or_init(|| std::env::var("NANORUST_TIER").is_ok_and(|tier| tier == "template"));
-    match tcx.sess.opts.optimize {
-        rustc_session::config::OptLevel::No if tier_template => OptLevel::Template,
-        rustc_session::config::OptLevel::No => OptLevel::None,
-        _ => OptLevel::Speed,
+    map_opt_level(tcx.sess.opts.optimize, tier_template)
+}
+
+fn optimize_module_for_level(
+    module: &mut nanorust_ir::Module,
+    opt: OptLevel,
+    threads: usize,
+    verify: bool,
+) -> Result<(), nanorust_backend::BackendError> {
+    match opt {
+        OptLevel::None | OptLevel::Template => Ok(()),
+        OptLevel::Speed | OptLevel::Size | OptLevel::SizeMin => {
+            if verify {
+                nanorust_backend::optimize_module_threads(module, opt, threads)
+            } else {
+                nanorust_backend::optimize_module_unchecked(module, opt, threads, &mut || {});
+                Ok(())
+            }
+        }
     }
 }
 
@@ -605,7 +628,7 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     out.mono_hits = mono_hits;
     out.mono_misses = mono_misses;
     out.local_crate_suffix = mono_info.and_then(|info| info.local_crate_suffix.clone());
-    if out.opt != OptLevel::Speed {
+    if !out.opt.is_optimized() {
         out.shared_compiled = active_pool.and_then(CachePool::compiled);
         out.shared_funcs = shared_funcs;
     }
@@ -731,17 +754,12 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
                 }
                 let start = std::time::Instant::now();
-                let bytes = match ir_payload.as_deref() {
-                    Some(payload) => nanorust_backend::write_object_owned_extra(
-                        &ir,
-                        target,
-                        compiled,
-                        &precompiled,
-                        merged_sections,
-                        &[(crate::lto::IR_SECTION, payload)],
-                    ),
-                    None => nanorust_backend::write_object_owned_sections(&ir, target, compiled, &precompiled, merged_sections),
-                };
+                let mut extra: Vec<(&str, &[u8])> = Vec::with_capacity(2);
+                if let Some(payload) = ir_payload.as_deref() {
+                    extra.push((crate::lto::IR_SECTION, payload));
+                }
+                extra.extend_from_slice(nanorust_backend::size_marker_extra(target, opt));
+                let bytes = nanorust_backend::write_object_owned_for_opt(&ir, target, compiled, &precompiled, merged_sections, opt, &extra);
                 timing("write object", start);
                 if let Ok(bytes) = &bytes {
                     component("object", start, object_bound_ns(bytes));
@@ -764,7 +782,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     .filter(|f| f.body.is_some())
                     .count()
                     .saturating_sub(module.mono_hits.len());
-                if module.opt == OptLevel::Speed {
+                if module.opt.is_optimized() {
                     if defined >= 1024 {
                         8
                     } else if defined >= 512 {
@@ -801,7 +819,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     },
                 ),
                 None => {
-                    if module.opt != OptLevel::Speed
+                    if !module.opt.is_optimized()
                         && let Some(cache) = module.shared_compiled.as_deref()
                         && module.shared_funcs.iter().any(|&v| v)
                     {
@@ -817,22 +835,20 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                             &module.shared_funcs,
                         )
                     } else if !module.func_aligns.is_empty() {
-                        let opt_res = if verify {
-                            nanorust_backend::optimize_module_threads(&mut module.module, module.opt, cgu_threads)
-                        } else {
-                            nanorust_backend::optimize_module_unchecked(&mut module.module, module.opt, cgu_threads, &mut || {});
-                            Ok(())
-                        };
+                        let opt_res = optimize_module_for_level(&mut module.module, module.opt, cgu_threads, verify);
                         opt_res.and_then(|()| {
                             let mut compiled =
                                 nanorust_backend::generate_functions_threads(&module.module, module.target, module.opt, cgu_threads)?;
                             apply_func_aligns(&module.module, &mut compiled, &module.func_aligns);
-                            nanorust_backend::write_object_owned_sections(
+                            let extra = nanorust_backend::size_marker_extra(module.target, module.opt);
+                            nanorust_backend::write_object_owned_for_opt(
                                 &module.module,
                                 module.target,
                                 compiled,
                                 &module.precompiled,
                                 module.merged_sections,
+                                module.opt,
+                                extra,
                             )
                         })
                     } else {
@@ -1461,7 +1477,7 @@ pub(crate) fn merge_for_lto(
         };
         let opt_start = std::time::Instant::now();
         let own_insts = if components() { instructions(&own) } else { 0 };
-        let (mut preopt_hits, preopt_pending, pinned_locals) = if opt == OptLevel::Speed
+        let (mut preopt_hits, preopt_pending, pinned_locals) = if opt.is_optimized()
             && !crate::lower::verify_ir_enabled()
             && let Some((store, salt)) = crate::fncache::open().filter(|_| !crate::gate::active())
         {
@@ -1494,10 +1510,8 @@ pub(crate) fn merge_for_lto(
             threads.min(16)
         };
         crate::fncache::pin_locals(&mut own, &pre_pinned);
-        if crate::lower::verify_ir_enabled() {
-            nanorust_backend::optimize_module_threads(&mut own, opt, thin_threads).map_err(|error| error.to_string())?;
-        } else if defined > 0 {
-            nanorust_backend::optimize_module_unchecked(&mut own, opt, thin_threads, &mut || {});
+        if crate::lower::verify_ir_enabled() || defined > 0 {
+            optimize_module_for_level(&mut own, opt, thin_threads, crate::lower::verify_ir_enabled()).map_err(|error| error.to_string())?;
         }
         crate::fncache::restore_pinned_locals(&mut own, &pinned_locals);
         crate::fncache::restore_pinned_locals(&mut own, &pre_pinned);
@@ -1616,14 +1630,10 @@ pub(crate) fn merge_for_lto(
             start,
         );
     }
-    if merged_upstream && opt == OptLevel::Speed {
+    if merged_upstream && opt.is_optimized() {
         let start = std::time::Instant::now();
         let insts = if components() { instructions(&linked) } else { 0 };
-        if crate::lower::verify_ir_enabled() {
-            nanorust_backend::optimize_module_threads(&mut linked, opt, threads).map_err(|error| error.to_string())?;
-        } else {
-            nanorust_backend::optimize_module_unchecked(&mut linked, opt, threads, &mut || {});
-        }
+        optimize_module_for_level(&mut linked, opt, threads, crate::lower::verify_ir_enabled()).map_err(|error| error.to_string())?;
         timing(&format!("optimize linked modules ({} functions)", linked.funcs.len()), start);
         component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
         if pruned {

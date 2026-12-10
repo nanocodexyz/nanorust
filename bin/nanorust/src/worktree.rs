@@ -1557,36 +1557,117 @@ fn restore_from_view(
         return Err(None);
     }
 
+    let mut stamps = vec![Stamp::ABSENT; count];
+    let mut prevalidated_ws = false;
+    let fresh_ws = AtomicBool::new(false);
     if defer_staging && !relocated_outputs.is_empty() {
-        let mut buffer = Vec::new();
-        let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
-        #[cfg(target_os = "linux")]
-        let mut cbuf = Vec::new();
-        let mut dir_scratch = ListingScratch::default();
-        let probe_fresh = AtomicBool::new(false);
-        for index in view.ws_range() {
-            if validate_and_stamp(
-                view,
-                index,
-                ws,
-                #[cfg(target_os = "linux")]
-                ws_fd,
-                store,
-                &mut buffer,
-                &mut scratch,
-                #[cfg(target_os = "linux")]
-                &mut cbuf,
-                &mut dir_scratch,
-                Some(&probe_fresh),
-            )
-            .is_none()
-            {
+        let ws_range = view.ws_range();
+        let ws_len = ws_range.len();
+        if ws_len < 32 {
+            let mut buffer = Vec::new();
+            let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
+            #[cfg(target_os = "linux")]
+            let mut cbuf = Vec::new();
+            let mut dir_scratch = ListingScratch::default();
+            for index in ws_range {
+                let Some(current) = validate_and_stamp(
+                    view,
+                    index,
+                    ws,
+                    #[cfg(target_os = "linux")]
+                    ws_fd,
+                    store,
+                    &mut buffer,
+                    &mut scratch,
+                    #[cfg(target_os = "linux")]
+                    &mut cbuf,
+                    &mut dir_scratch,
+                    Some(&fresh_ws),
+                ) else {
+                    if let Some(dir) = &local_stage_dir {
+                        let _ = fs::remove_dir_all(dir);
+                    }
+                    return Err(Some((view.path(index).to_vec(), view.kind(index))));
+                };
+                stamps[index] = current;
+            }
+        } else {
+            let workers = crate::noop::parallelism()
+                .clamp(1, THREADS_MAX)
+                .min(ws_len.div_ceil(VALIDATE_CHUNK_ITEMS));
+            let ws_stale = AtomicBool::new(false);
+            let ws_next = AtomicUsize::new(ws_range.start);
+            let ws_end = ws_range.end;
+            let ws_first_stale: Mutex<Option<(Vec<u8>, u8)>> = Mutex::new(None);
+            let parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let (ws_stale, ws_next, ws_first_stale, fresh_ws) = (&ws_stale, &ws_next, &ws_first_stale, &fresh_ws);
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        let mut buffer = Vec::new();
+                        let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
+                        #[cfg(target_os = "linux")]
+                        let mut cbuf = Vec::new();
+                        let mut dir_scratch = ListingScratch::default();
+                        loop {
+                            if ws_stale.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let start = ws_next.fetch_add(VALIDATE_CHUNK_ITEMS, Ordering::Relaxed);
+                            if start >= ws_end {
+                                break;
+                            }
+                            let end = (start + VALIDATE_CHUNK_ITEMS).min(ws_end);
+                            for index in start..end {
+                                if ws_stale.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                match validate_and_stamp(
+                                    view,
+                                    index,
+                                    ws,
+                                    #[cfg(target_os = "linux")]
+                                    ws_fd,
+                                    store,
+                                    &mut buffer,
+                                    &mut scratch,
+                                    #[cfg(target_os = "linux")]
+                                    &mut cbuf,
+                                    &mut dir_scratch,
+                                    Some(fresh_ws),
+                                ) {
+                                    Some(current) => local.push((index, current)),
+                                    None => {
+                                        if let Ok(mut slot) = ws_first_stale.lock()
+                                            && slot.is_none()
+                                        {
+                                            *slot = Some((view.path(index).to_vec(), view.kind(index)));
+                                        }
+                                        ws_stale.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            if ws_stale.load(Ordering::Relaxed) {
                 if let Some(dir) = &local_stage_dir {
                     let _ = fs::remove_dir_all(dir);
                 }
-                return Err(Some((view.path(index).to_vec(), view.kind(index))));
+                return Err(ws_first_stale.into_inner().ok().flatten());
+            }
+            for part in parts {
+                for (index, current) in part {
+                    stamps[index] = current;
+                }
             }
         }
+        prevalidated_ws = true;
     }
 
     let mut unique_rel_parents: Vec<&[u8]> = Vec::new();
@@ -1615,11 +1696,14 @@ fn restore_from_view(
         }
     }
 
+    if prevalidated_ws {
+        let ws_range = view.ws_range();
+        input_indices.retain(|&index| !ws_range.contains(&index));
+    }
     let target_existed = target.exists();
     let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
     let threads = crate::noop::parallelism().clamp(1, THREADS_MAX);
     let stale = AtomicBool::new(false);
-    let fresh_ws = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
     let batch = if !relocated_outputs.is_empty() {
         let batch_specs: Vec<(Digest, &[u64], u64, PathBuf, bool)> = relocated_outputs
@@ -1649,7 +1733,6 @@ fn restore_from_view(
     } else {
         0
     };
-    let mut stamps = vec![Stamp::ABSENT; count];
     let mat_failed = AtomicBool::new(false);
     let plain_next = AtomicUsize::new(0);
     let first_stale: Mutex<Option<(Vec<u8>, u8)>> = Mutex::new(None);

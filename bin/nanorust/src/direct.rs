@@ -1030,11 +1030,15 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     if defer_store_restore && let Some(line) = crate::noop::restore_with_hint(plan, hint.and_then(|info| info.first_stale.as_deref())) {
         return Outcome::Built(line);
     }
+    let mut sidecar_added: BTreeSet<usize> = BTreeSet::new();
     if let Ok(text) = fs::read_to_string(&live_sidecar) {
         let mut added = false;
         for idx in text.lines().filter_map(|line| line.parse::<usize>().ok()) {
-            if idx < units.units.len() && dirty.insert(idx) {
-                added = true;
+            if idx < units.units.len() {
+                sidecar_added.insert(idx);
+                if dirty.insert(idx) {
+                    added = true;
+                }
             }
         }
         if added && !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents) {
@@ -1062,7 +1066,11 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     let jobs = std::thread::available_parallelism()
         .map_or(1, |cores| cores.get())
         .clamp(1, JOBS_MAX);
+    let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
+    let skip_dependents_canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
     let mut done: BTreeSet<usize> = BTreeSet::new();
+    let mut rebuilt: BTreeSet<usize> = BTreeSet::new();
+    let mut rmeta_propagates_change: BTreeSet<usize> = BTreeSet::new();
     while done.len() < dirty.len() {
         let ready: Vec<usize> = dirty
             .iter()
@@ -1072,7 +1080,39 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
         if ready.is_empty() {
             return Outcome::Cargo("unit graph has a cycle".to_string());
         }
-        for wave in ready.chunks(jobs) {
+        let mut to_run: Vec<usize> = Vec::with_capacity(ready.len());
+        for index in ready {
+            let upstream_rmeta_unchanged = deps[index]
+                .iter()
+                .all(|dep| !dirty.contains(dep) || !rmeta_propagates_change.contains(dep));
+            if !skip_dependents_canary
+                && !root_dirty.contains(&index)
+                && !sidecar_added.contains(&index)
+                && upstream_rmeta_unchanged
+                && unit_is_rlib_only(&units.units[index])
+            {
+                if debug {
+                    eprintln!("nanorust: debug: direct skipped unit {} (unchanged upstream rmeta)", index);
+                }
+                done.insert(index);
+            } else {
+                to_run.push(index);
+            }
+        }
+        for wave in to_run.chunks(jobs) {
+            let before_rmetas: Vec<Option<nanorust::sha256::Digest>> = wave
+                .iter()
+                .map(|&index| {
+                    let can_cutoff = !skip_dependents_canary
+                        && !sidecar_added.contains(&index)
+                        && !dependents[index].is_empty()
+                        && deps[index]
+                            .iter()
+                            .all(|dep| !dirty.contains(dep) || !rmeta_propagates_change.contains(dep))
+                        && unit_is_rlib_only(&units.units[index]);
+                    if can_cutoff { unit_rmeta_digest(&units.units[index]) } else { None }
+                })
+                .collect();
             let failures: Vec<i32> = std::thread::scope(|scope| {
                 let handles: Vec<_> = wave
                     .iter()
@@ -1091,12 +1131,21 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                 let _ = fs::remove_file(&log);
                 return Outcome::Failed(*code);
             }
-            done.extend(wave.iter().copied());
+            for (&index, before) in wave.iter().zip(before_rmetas.iter()) {
+                done.insert(index);
+                rebuilt.insert(index);
+                let unchanged = before.is_some() && *before == unit_rmeta_digest(&units.units[index]);
+                if !unchanged {
+                    rmeta_propagates_change.insert(index);
+                } else if debug {
+                    eprintln!("nanorust: debug: direct unit {} rmeta unchanged", index);
+                }
+            }
         }
     }
     let summary = crate::driver::summarize(&log);
     let _ = fs::remove_file(&log);
-    for index in &dirty {
+    for index in &rebuilt {
         for (from, to) in &units.units[*index].uplifts {
             let _ = fs::remove_file(to);
             if fs::hard_link(from, to).is_err() && fs::copy(from, to).is_err() {
@@ -1105,10 +1154,10 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
         }
     }
     let _ = fs::remove_file(&live_sidecar);
-    update_journals(plan, &units, &dirty, &changes, target.as_deref());
+    update_journals(plan, &units, &rebuilt, &changes, target.as_deref());
     let mut line = format!(
         "    Finished nanorust: {} units rebuilt without cargo ({:.1} ms)",
-        dirty.len(),
+        rebuilt.len(),
         clock.elapsed().as_secs_f64() * 1000.0
     );
     if let Some(summary) = summary {
@@ -1267,6 +1316,127 @@ fn update_journals_live(
         }
         let _ = neutral_handle.join();
     });
+}
+
+fn unit_is_rlib_only(unit: &Unit) -> bool {
+    if unit.outputs.is_empty() {
+        return false;
+    }
+    let Ok(inv) = nanorust::invocation::parse(&unit.argv[1..]) else {
+        return false;
+    };
+    if inv.crate_name == "build_script_build" || inv.crate_name == "build-script-build" {
+        return false;
+    }
+    if inv.args.iter().any(|arg| arg == "--test") {
+        return false;
+    }
+    let mut saw_crate_type = false;
+    let mut i = 0;
+    while i < inv.args.len() {
+        let arg = &inv.args[i];
+        let val = if let Some(rest) = arg.strip_prefix("--crate-type=") {
+            Some(rest)
+        } else if arg == "--crate-type" {
+            i += 1;
+            inv.args.get(i).map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(types) = val {
+            for ct in types.split(',') {
+                if ct.is_empty() {
+                    continue;
+                }
+                saw_crate_type = true;
+                if ct != "lib" && ct != "rlib" {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    if !saw_crate_type {
+        return false;
+    }
+    unit.outputs.iter().all(|path| Path::new(path).is_file())
+}
+
+fn read_ar_rmeta_member(rlib_bytes: &[u8]) -> Option<&[u8]> {
+    if rlib_bytes.len() < 8 || &rlib_bytes[..8] != b"!<arch>\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut strtab: &[u8] = &[];
+    while pos + 60 <= rlib_bytes.len() {
+        let hdr = &rlib_bytes[pos..pos + 60];
+        if hdr[58] != b'`' || hdr[59] != b'\n' {
+            return None;
+        }
+        let size_str = std::str::from_utf8(&hdr[48..58]).ok()?.trim();
+        let size: usize = size_str.parse().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > rlib_bytes.len() {
+            return None;
+        }
+        let raw_name = &hdr[0..16];
+        let name_bytes: &[u8] = if raw_name[0] == b'/' && raw_name[1] == b'/' && raw_name[2] == b' ' {
+            strtab = &rlib_bytes[data_start..data_end];
+            b""
+        } else if raw_name.starts_with(b"/") && raw_name[1].is_ascii_digit() {
+            let off_str = std::str::from_utf8(&raw_name[1..]).ok()?.trim();
+            let off: usize = off_str.parse().ok()?;
+            let tail = strtab.get(off..)?;
+            let end = tail.iter().position(|&b| b == b'/' || b == b'\n' || b == 0).unwrap_or(tail.len());
+            &tail[..end]
+        } else {
+            let trimmed = raw_name.iter().position(|&b| b == b'/').unwrap_or(raw_name.len());
+            let mut slice = &raw_name[..trimmed];
+            while slice.last() == Some(&b' ') {
+                slice = &slice[..slice.len() - 1];
+            }
+            slice
+        };
+        if name_bytes == b"lib.rmeta" {
+            return Some(&rlib_bytes[data_start..data_end]);
+        }
+        pos = data_end + (size & 1);
+    }
+    None
+}
+
+fn unit_rmeta_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {
+    let mut rmeta_paths: Vec<&str> = Vec::new();
+    let mut rlib_paths: Vec<&str> = Vec::new();
+    for out in &unit.outputs {
+        if out.ends_with(".rmeta") {
+            rmeta_paths.push(out.as_str());
+        } else if out.ends_with(".rlib") {
+            rlib_paths.push(out.as_str());
+        }
+    }
+    rmeta_paths.sort_unstable();
+    rlib_paths.sort_unstable();
+    let mut hasher = nanorust::sha256::Sha256::new();
+    let mut count = 0usize;
+    for path in rmeta_paths {
+        let bytes = fs::read(path).ok()?;
+        hasher.update(b"rmeta:");
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        count += 1;
+    }
+    for path in rlib_paths {
+        let bytes = fs::read(path).ok()?;
+        if let Some(rmeta) = read_ar_rmeta_member(&bytes) {
+            hasher.update(b"rlib_rmeta:");
+            hasher.update(&(rmeta.len() as u64).to_le_bytes());
+            hasher.update(rmeta);
+            count += 1;
+        }
+    }
+    (count > 0).then(|| hasher.finish())
 }
 
 fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes: &[String], target: Option<&Path>) {

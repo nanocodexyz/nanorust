@@ -27,6 +27,7 @@ const SHF_INFO_LINK: u64 = 0x40;
 const SHF_GROUP: u64 = 0x200;
 const SHF_TLS: u64 = 0x400;
 const SHF_GNU_RETAIN: u64 = 0x20_0000;
+const SHF_EXCLUDE: u64 = 0x8000_0000;
 
 const SHN_ABS: u16 = 0xfff1;
 const SHN_COMMON: u16 = 0xfff2;
@@ -402,6 +403,9 @@ fn write_with_scratch(
         }
         if section.retain {
             flags |= SHF_GNU_RETAIN;
+        }
+        if section.kind == SectionKind::Unallocated && section.name == ".nanorust.opt.size" {
+            flags |= SHF_EXCLUDE;
         }
         let name = if section.relocations.is_empty() {
             s.strings.add(section.name.as_bytes())

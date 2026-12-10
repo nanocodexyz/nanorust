@@ -171,7 +171,7 @@ impl CodegenBackend for NanorustBackend {
         let start = std::time::Instant::now();
         rustc_codegen_ssa::back::link::link_binary(
             sess,
-            &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
+            &NanorustArchiveBuilderBuilder,
             compiled_modules,
             crate_info,
             metadata,
@@ -197,6 +197,206 @@ pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
     }
     Box::new(NanorustBackend)
 }
+
+struct NanorustArchiveBuilderBuilder;
+
+impl rustc_codegen_ssa::back::archive::ArchiveBuilderBuilder for NanorustArchiveBuilderBuilder {
+    fn new_archive_builder<'a>(&self, sess: &'a Session) -> Box<dyn rustc_codegen_ssa::back::archive::ArchiveBuilder + 'a> {
+        let inner = rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder.new_archive_builder(sess);
+        Box::new(NanorustArchiveBuilder { sess, inner })
+    }
+}
+
+struct NanorustArchiveBuilder<'a> {
+    sess: &'a Session,
+    inner: Box<dyn rustc_codegen_ssa::back::archive::ArchiveBuilder + 'a>,
+}
+
+impl<'a> rustc_codegen_ssa::back::archive::ArchiveBuilder for NanorustArchiveBuilder<'a> {
+    fn add_file(&mut self, path: &std::path::Path, kind: rustc_codegen_ssa::back::archive::ArchiveEntryKind) {
+        self.inner.add_file(path, kind);
+    }
+
+    fn add_archive(
+        &mut self,
+        archive: &std::path::Path,
+        kind: rustc_codegen_ssa::back::archive::AddArchiveKind<'_>,
+    ) -> std::io::Result<()> {
+        self.inner.add_archive(archive, kind)
+    }
+
+    fn build(self: Box<Self>, output: &std::path::Path, symbols: Option<rustc_codegen_ssa::back::archive::ArchiveSymbols>) -> bool {
+        let sess = self.sess;
+        let default_symbols = symbols.is_none();
+        let any = self.inner.build(output, symbols);
+        let strip_debug = sess.opts.cg.strip != rustc_session::config::Strip::None;
+        let optimized = sess.opts.optimize != rustc_session::config::OptLevel::No;
+        if any && default_symbols && (optimized || strip_debug) && output.extension().and_then(|ext| ext.to_str()) == Some("a") {
+            strip_staticlib_archive(sess, output, strip_debug);
+        }
+        any
+    }
+}
+
+fn parse_ar_members(data: &[u8]) -> Option<Vec<(String, &[u8])>> {
+    const MAGIC: &[u8] = b"!<arch>\n";
+    if !data.starts_with(MAGIC) {
+        return None;
+    }
+    let mut pos = MAGIC.len();
+    let mut longnames: &[u8] = &[];
+    let mut members: Vec<(String, &[u8])> = Vec::new();
+    while pos + 60 <= data.len() {
+        let header = &data[pos..pos + 60];
+        if &header[58..60] != b"`\n" {
+            return None;
+        }
+        let raw_name = &header[0..16];
+        let size_str = std::str::from_utf8(&header[48..58]).ok()?.trim();
+        let size: usize = size_str.parse().ok()?;
+        let body_start = pos + 60;
+        let body_end = body_start.checked_add(size)?;
+        if body_end > data.len() {
+            return None;
+        }
+        let body = &data[body_start..body_end];
+        pos = body_end + (size & 1);
+        if raw_name.starts_with(b"/ ") || raw_name.starts_with(b"/SYM64/") {
+            continue;
+        }
+        if raw_name.starts_with(b"//") {
+            longnames = body;
+            continue;
+        }
+        let name = if raw_name.starts_with(b"#1/") {
+            let len_str = std::str::from_utf8(&raw_name[3..]).ok()?.trim();
+            let name_len: usize = len_str.parse().ok()?;
+            if name_len > body.len() {
+                return None;
+            }
+            let name_bytes = &body[..name_len];
+            let trimmed = name_bytes.iter().position(|&b| b == 0).map_or(name_bytes, |end| &name_bytes[..end]);
+            let name = std::str::from_utf8(trimmed).ok()?.to_owned();
+            members.push((name, &body[name_len..]));
+            continue;
+        } else if raw_name[0] == b'/' {
+            let off_str = std::str::from_utf8(&raw_name[1..]).ok()?.trim();
+            let off: usize = off_str.parse().ok()?;
+            let rest = longnames.get(off..)?;
+            let end = rest.iter().position(|&b| b == b'/' || b == b'\n' || b == 0).unwrap_or(rest.len());
+            std::str::from_utf8(&rest[..end]).ok()?.to_owned()
+        } else {
+            let trimmed = std::str::from_utf8(raw_name).ok()?.trim_end();
+            trimmed.strip_suffix('/').unwrap_or(trimmed).to_owned()
+        };
+        if name == "__.SYMDEF" || name == "__.SYMDEF SORTED" || name == "__.SYMDEF_64" || name == "__.SYMDEF_64 SORTED" {
+            continue;
+        }
+        members.push((name, body));
+    }
+    Some(members)
+}
+
+fn sanitize_member_name(name: &str, index: usize) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    if base.is_empty() || base == "." || base == ".." {
+        format!("member_{index}.o")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn strip_staticlib_archive(sess: &Session, output: &std::path::Path, strip_debug: bool) {
+    let Ok(bytes) = std::fs::read(output) else {
+        return;
+    };
+    let Some(members) = parse_ar_members(&bytes) else {
+        return;
+    };
+    if members.is_empty() {
+        return;
+    }
+    let options = nanorust_backend::StripOptions {
+        strip_bitcode: true,
+        strip_debug,
+    };
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(members.len().max(1))
+        .min(8);
+    let mut stripped: Vec<Option<Vec<u8>>> = (0..members.len()).map(|_| None).collect();
+    if threads <= 1 || members.len() < 4 {
+        for (slot, (_, body)) in stripped.iter_mut().zip(members.iter()) {
+            *slot = nanorust_backend::strip_elf_object(body, options);
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let members_ref = &members;
+        let parts: Vec<Vec<(usize, Vec<u8>)>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= members_ref.len() {
+                                break;
+                            }
+                            if let Some(clean) = nanorust_backend::strip_elf_object(members_ref[idx].1, options) {
+                                out.push((idx, clean));
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            workers.into_iter().filter_map(|w| w.join().ok()).collect()
+        });
+        for part in parts {
+            for (idx, clean) in part {
+                stripped[idx] = Some(clean);
+            }
+        }
+    }
+    if !stripped.iter().any(Option::is_some) {
+        return;
+    }
+    let parent = output.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let pid = std::process::id();
+    let seq = ARCHIVE_STRIP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = parent.join(format!(".nanorust-strip-{pid}-{seq}"));
+    if std::fs::create_dir_all(&tmp_dir).is_err() {
+        return;
+    }
+    let mut paths: Vec<std::path::PathBuf> = Vec::with_capacity(members.len());
+    let mut ok = true;
+    for (idx, ((name, orig), clean)) in members.iter().zip(stripped.iter()).enumerate() {
+        let sub = tmp_dir.join(format!("m{idx}"));
+        if std::fs::create_dir(&sub).is_err() {
+            ok = false;
+            break;
+        }
+        let file_path = sub.join(sanitize_member_name(name, idx));
+        let content: &[u8] = clean.as_deref().unwrap_or(orig);
+        if std::fs::write(&file_path, content).is_err() {
+            ok = false;
+            break;
+        }
+        paths.push(file_path);
+    }
+    if ok {
+        use rustc_codegen_ssa::back::archive::{ArchiveBuilderBuilder, ArchiveEntryKind};
+        let mut rebuilt = rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder.new_archive_builder(sess);
+        for path in &paths {
+            rebuilt.add_file(path, ArchiveEntryKind::Other);
+        }
+        rebuilt.build(output, None);
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+static ARCHIVE_STRIP_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub const NATIVE_PENDING_SUFFIX: &str = ".nanorust-pending";
 pub const NATIVE_FAILED_SUFFIX: &str = ".nanorust-failed";

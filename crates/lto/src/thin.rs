@@ -21,21 +21,52 @@ pub const THIN_FLAG_HAS_BODY: u8 = 1 << 5;
 pub const THIN_FLAG_IS_LEAF: u8 = 1 << 6;
 pub const THIN_FLAG_IS_WRAPPER: u8 = 1 << 7;
 
-const THIN_COST_NORMAL_MAX: u32 = 96;
-const THIN_COST_HINT_MAX: u32 = 180;
-const THIN_OWN_COST_NORMAL_MAX: u32 = 60;
-const THIN_OWN_COST_HINT_MAX: u32 = 140;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub enum ThinProfile {
+    #[default]
+    Speed,
+    Size,
+    SizeMin,
+}
+
+impl ThinProfile {
+    pub const fn is_size(self) -> bool {
+        !matches!(self, Self::Speed)
+    }
+
+    pub const fn from_opt(opt: OptLevel) -> Self {
+        match opt {
+            OptLevel::Size => Self::Size,
+            OptLevel::SizeMin => Self::SizeMin,
+            _ => Self::Speed,
+        }
+    }
+
+    pub const fn opt_level(self) -> OptLevel {
+        match self {
+            Self::Speed => OptLevel::Speed,
+            Self::Size => OptLevel::Size,
+            Self::SizeMin => OptLevel::SizeMin,
+        }
+    }
+}
+
+const THIN_COST_NORMAL_MAX: u32 = 128;
+const THIN_COST_HINT_MAX: u32 = 240;
+const THIN_OWN_COST_NORMAL_MAX: u32 = 110;
+const THIN_OWN_COST_HINT_MAX: u32 = 220;
 const THIN_COST_ALWAYS_MAX: u32 = 4_000;
 const THIN_COST_SPEC_MAX: u32 = 240;
 const THIN_SMALL_INSTS_MAX: u32 = 24;
-const THIN_WRAPPER_INSTS_MAX: u32 = 18;
+const THIN_WRAPPER_COST_MAX: u32 = 24;
 const THIN_COLD_INSTS_MAX: u32 = 8;
 const THIN_COLD_BLOCK_COST_MAX: u32 = 2;
-const THIN_INVOKE_NONLEAF_PENALTY: u32 = 24;
+const THIN_INVOKE_NONLEAF_PENALTY: u32 = 16;
 const THIN_SLOTS_BYTES_MAX: u32 = 512;
 const THIN_ALWAYS_SLOTS_BYTES_MAX: u32 = 4_096;
-const THIN_CALLER_GROWTH_MAX: u32 = 480;
-const THIN_CALLER_TOTAL_MAX: u32 = 1_024;
+const THIN_CALLER_GROWTH_MAX: u32 = 600;
+const THIN_CALLER_TOTAL_MAX: u32 = 1_400;
+const THIN_CALLER_TINY_TOTAL_MAX: u32 = 2_400;
 const THIN_CALLER_ALWAYS_TOTAL_MAX: u32 = 10_000;
 const THIN_CALLER_ROUNDS_MAX: usize = 6;
 const THIN_SPEC_CLONES_MAX: usize = 128;
@@ -49,7 +80,7 @@ const BONUS_CONST_BRANCH_ARG: u32 = 48;
 const BONUS_FUNC_ARG: u32 = 64;
 const BONUS_DATA_ARG: u32 = 28;
 const BONUS_CONST_ARGS_CAP: u32 = 96;
-const BONUS_LOOP_SITE: u32 = 48;
+const BONUS_LOOP_SITE: u32 = 64;
 const BONUS_SINGLE_CALLER: u32 = 56;
 const BONUS_LEAF: u32 = 26;
 const BONUS_WRAPPER: u32 = 36;
@@ -635,13 +666,19 @@ fn analyze_body_properties(
     let mut has_return = false;
     let mut is_pure = true;
     let mut call_count = 0u32;
+    let mut hot_call_count = 0u32;
+    let mut hot_block_count = 0u32;
 
     for (ord, &block) in body.layout.iter().enumerate() {
         let bdata = &body.blocks[block.index()];
-        let is_diverging_cold = bdata
-            .insts
-            .last()
-            .is_some_and(|&t| matches!(body.insts[t.index()], InstData::Trap | InstData::Unreachable));
+        let is_diverging_cold = bdata.cold
+            || bdata
+                .insts
+                .last()
+                .is_some_and(|&t| matches!(body.insts[t.index()], InstData::Trap | InstData::Unreachable));
+        if !is_diverging_cold {
+            hot_block_count = hot_block_count.saturating_add(1);
+        }
         let mut block_cost = 0u32;
         for &inst in &bdata.insts {
             placed_insts = placed_insts.saturating_add(1);
@@ -716,6 +753,9 @@ fn analyze_body_properties(
                 InstData::Call { callee, args } | InstData::TailCall { callee, args } | InstData::Invoke { callee, args, .. } => {
                     is_pure = false;
                     call_count = call_count.saturating_add(1);
+                    if !is_diverging_cold {
+                        hot_call_count = hot_call_count.saturating_add(1);
+                    }
                     if let Callee::Indirect(_) = callee {
                         flags |= THIN_FLAG_HAS_INDIRECT_CALL;
                         let slice = body.list(args);
@@ -751,12 +791,14 @@ fn analyze_body_properties(
             }
         }
         let added = if is_diverging_cold {
-            if bdata.insts.len() == 1 {
+            if bdata.insts.len() == 1 && matches!(body.insts[bdata.insts[0].index()], InstData::Trap | InstData::Unreachable) {
                 0
-            } else if block_cost <= 10 {
+            } else if block_cost <= 6 {
                 block_cost.min(THIN_COLD_BLOCK_COST_MAX)
+            } else if block_cost <= 18 {
+                THIN_COLD_BLOCK_COST_MAX
             } else {
-                block_cost
+                block_cost / 3
             }
         } else {
             block_cost
@@ -774,9 +816,9 @@ fn analyze_body_properties(
     if is_pure && has_return {
         flags |= THIN_FLAG_IS_PURE;
     }
-    if call_count == 0 {
+    if hot_call_count == 0 {
         flags |= THIN_FLAG_IS_LEAF;
-    } else if call_count == 1 && body.layout.len() == 1 && placed_insts <= THIN_WRAPPER_INSTS_MAX && has_return && !func.cold {
+    } else if hot_call_count == 1 && hot_block_count <= 2 && cost <= THIN_WRAPPER_COST_MAX && has_return && !func.cold {
         flags |= THIN_FLAG_IS_WRAPPER;
     }
 
@@ -2128,6 +2170,63 @@ fn callee_call_counts_and_refs(
     (counts, own_referenced)
 }
 
+fn body_slot_bytes(body: &Body) -> u32 {
+    body.slots.iter().fold(0u32, |total, slot| total.saturating_add(slot.size))
+}
+
+fn body_has_loop(body: &Body) -> bool {
+    let n = body.blocks.len();
+    if body.layout.len() <= 1 || n <= 1 {
+        return false;
+    }
+    let mut order = vec![u32::MAX; n];
+    for (idx, &b) in body.layout.iter().enumerate() {
+        order[b.index()] = idx as u32;
+    }
+    for (idx, &b) in body.layout.iter().enumerate() {
+        let cur = idx as u32;
+        let Some(&term) = body.blocks[b.index()].insts.last() else {
+            continue;
+        };
+        let mut back = false;
+        match body.insts[term.index()] {
+            InstData::Jump { dest } => {
+                if order[body.block_call(dest).block.index()] <= cur {
+                    back = true;
+                }
+            }
+            InstData::Brif { then_dest, else_dest, .. } => {
+                if order[body.block_call(then_dest).block.index()] <= cur || order[body.block_call(else_dest).block.index()] <= cur {
+                    back = true;
+                }
+            }
+            InstData::Switch { table, .. } => {
+                let jt = &body.jump_tables[table.index()];
+                if order[body.block_call(jt.default).block.index()] <= cur {
+                    back = true;
+                } else {
+                    for &(_, call) in &jt.cases {
+                        if order[body.block_call(call).block.index()] <= cur {
+                            back = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            InstData::Invoke { normal, cleanup, .. } => {
+                if order[body.block_call(normal).block.index()] <= cur || order[body.block_call(cleanup).block.index()] <= cur {
+                    back = true;
+                }
+            }
+            _ => {}
+        }
+        if back {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn should_inline_site(
     caller_name: &str,
@@ -2141,6 +2240,8 @@ fn should_inline_site(
     call_sites: u32,
     from_upstream: bool,
     is_invoke: bool,
+    current_insts: u32,
+    profile: ThinProfile,
 ) -> bool {
     if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
         return false;
@@ -2151,52 +2252,80 @@ fn should_inline_site(
     if (summary.flags & THIN_FLAG_IS_PANIC) != 0 && callee_func.inline != InlineHint::Always {
         return false;
     }
+    let is_leaf = (summary.flags & THIN_FLAG_IS_LEAF) != 0;
     let callee_cold = callee_func.cold || is_cold_symbol_name(callee_name);
     if callee_cold && callee_func.inline != InlineHint::Always {
-        return summary.cost <= THIN_COLD_INSTS_MAX
-            && (summary.flags & THIN_FLAG_IS_SMALL) != 0
-            && (summary.flags & THIN_FLAG_IS_LEAF) != 0;
+        return summary.cost <= THIN_COLD_INSTS_MAX && (summary.flags & THIN_FLAG_IS_SMALL) != 0 && is_leaf;
     }
     if cold_block && callee_func.inline != InlineHint::Always {
-        return summary.cost <= THIN_COLD_INSTS_MAX && (summary.flags & THIN_FLAG_IS_SMALL) != 0;
+        return summary.cost <= THIN_COLD_INSTS_MAX && (summary.flags & THIN_FLAG_IS_SMALL) != 0 && is_leaf;
     }
-    let is_leaf = (summary.flags & THIN_FLAG_IS_LEAF) != 0;
-    if callee_func.inline != InlineHint::Always
-        && !is_leaf
-        && (is_slow_helper_name(callee_name) || (is_drop_callee_name(callee_name) && !is_drop_caller_name(caller_name)))
-        && summary.cost > if in_loop { 48 } else { 24 }
-    {
-        return false;
+    if callee_func.inline != InlineHint::Always && !is_leaf {
+        if is_slow_helper_name(callee_name) && summary.cost > if in_loop { 32 } else { 20 } {
+            return false;
+        }
+        if is_drop_callee_name(callee_name) && !is_drop_caller_name(caller_name) {
+            let drop_cap = match profile {
+                ThinProfile::Size | ThinProfile::SizeMin => 16,
+                ThinProfile::Speed => {
+                    if in_loop {
+                        72
+                    } else {
+                        48
+                    }
+                }
+            };
+            if summary.cost > drop_cap {
+                return false;
+            }
+        }
     }
     let single_caller = call_sites == 1;
     let mut budget = match callee_func.inline {
         InlineHint::Always => THIN_COST_ALWAYS_MAX,
-        InlineHint::Hint => {
-            if from_upstream {
-                THIN_COST_HINT_MAX
-            } else {
-                THIN_OWN_COST_HINT_MAX
+        InlineHint::Hint => match profile {
+            ThinProfile::Speed => {
+                if from_upstream {
+                    THIN_COST_HINT_MAX
+                } else {
+                    THIN_OWN_COST_HINT_MAX
+                }
             }
-        }
-        InlineHint::None => {
-            if from_upstream {
-                THIN_COST_NORMAL_MAX
-            } else {
-                THIN_OWN_COST_NORMAL_MAX
+            ThinProfile::Size => 36,
+            ThinProfile::SizeMin => 18,
+        },
+        InlineHint::None => match profile {
+            ThinProfile::Speed => {
+                if from_upstream {
+                    THIN_COST_NORMAL_MAX
+                } else {
+                    THIN_OWN_COST_NORMAL_MAX
+                }
             }
-        }
+            ThinProfile::Size => 20,
+            ThinProfile::SizeMin => 12,
+        },
         InlineHint::Never => return false,
     };
+    if callee_func.inline != InlineHint::Always && profile.is_size() {
+        if single_caller && callee_func.linkage == Linkage::Local {
+            budget = budget.saturating_add(if profile == ThinProfile::Size { 64 } else { 40 });
+        }
+        if is_invoke && !single_caller && !is_leaf && summary.cost > budget {
+            return false;
+        }
+        return summary.cost <= budget;
+    }
     let is_wrapper = (summary.flags & THIN_FLAG_IS_WRAPPER) != 0;
     if callee_func.inline != InlineHint::Always && !single_caller && !in_loop && !is_leaf && !is_wrapper {
         if call_sites >= 8 {
-            budget /= 2;
-        } else if call_sites >= 4 {
             budget = budget.saturating_mul(2) / 3;
+        } else if call_sites >= 4 {
+            budget = budget.saturating_mul(3) / 4;
         }
     }
     if is_invoke && !single_caller && !in_loop && callee_func.inline != InlineHint::Always && !is_leaf {
-        if call_sites >= 4 && summary.cost > 48 {
+        if call_sites >= 6 && summary.cost > 96 {
             return false;
         }
         budget = budget.saturating_sub(THIN_INVOKE_NONLEAF_PENALTY);
@@ -2237,6 +2366,13 @@ fn should_inline_site(
             }
         }
         budget = budget.saturating_add(const_bonus.min(BONUS_CONST_ARGS_CAP));
+    }
+    if callee_func.inline != InlineHint::Always {
+        if current_insts > 1_100 {
+            budget = (budget / 2).max(20);
+        } else if current_insts > 700 {
+            budget = (budget.saturating_mul(3) / 4).max(24);
+        }
     }
     summary.cost <= budget
 }
@@ -2819,12 +2955,19 @@ fn inline_into_body(
     own_by_func: &[u32],
     summary_sig_map: &[SigId],
     call_counts: &[u32],
+    profile: ThinProfile,
     scratch: &mut InlineScratch,
 ) -> usize {
     let mut total_inlined = 0usize;
     let initial_insts: u32 = body.layout.iter().map(|b| body.blocks[b.index()].insts.len() as u32).sum();
     let mut current_insts = initial_insts;
-    let growth_limit = initial_insts.saturating_add(THIN_CALLER_GROWTH_MAX).min(THIN_CALLER_TOTAL_MAX);
+    let mut caller_slots = body_slot_bytes(body);
+    let (growth_max, total_max) = match profile {
+        ThinProfile::Speed => (THIN_CALLER_GROWTH_MAX, THIN_CALLER_TOTAL_MAX),
+        ThinProfile::Size => (160, 640),
+        ThinProfile::SizeMin => (80, 400),
+    };
+    let growth_limit = initial_insts.saturating_add(growth_max).min(total_max);
 
     let mut loops_computed = false;
     let mut layout_idx = 0usize;
@@ -2867,8 +3010,13 @@ fn inline_into_body(
                 continue;
             };
             let callee_func = &funcs[callee_id.index()];
+            let is_leaf = (summary.flags & THIN_FLAG_IS_LEAF) != 0;
+            let is_wrapper = (summary.flags & THIN_FLAG_IS_WRAPPER) != 0;
+            let is_tiny = summary.cost <= 14 || ((is_leaf || is_wrapper) && summary.cost <= 20);
             let caller_cap = if callee_func.inline == InlineHint::Always {
                 THIN_CALLER_ALWAYS_TOTAL_MAX
+            } else if profile == ThinProfile::Speed && is_tiny {
+                THIN_CALLER_TINY_TOTAL_MAX
             } else {
                 growth_limit
             };
@@ -2899,6 +3047,8 @@ fn inline_into_body(
                 call_sites,
                 remap_sigs,
                 invoke_targets.is_some(),
+                current_insts,
+                profile,
             ) {
                 pos += 1;
                 continue;
@@ -2921,6 +3071,35 @@ fn inline_into_body(
                 pos += 1;
                 continue;
             }
+            let callee_slots = body_slot_bytes(callee_body);
+            if callee_func.inline != InlineHint::Always {
+                let single_caller = call_sites == 1 && callee_func.linkage == Linkage::Local;
+                let callee_loops = body_has_loop(callee_body);
+                if profile.is_size() && callee_loops && (!single_caller || summary.cost > 48) {
+                    pos += 1;
+                    continue;
+                }
+                if in_loop && callee_loops && ((!single_caller && summary.cost > 60) || (single_caller && summary.cost > 160)) {
+                    pos += 1;
+                    continue;
+                }
+                if in_loop
+                    && callee_slots >= 64
+                    && caller_slots.saturating_add(callee_slots) > 256
+                    && (!single_caller || callee_slots >= 128)
+                {
+                    pos += 1;
+                    continue;
+                }
+                if !in_loop
+                    && callee_slots >= 96
+                    && caller_slots.saturating_add(callee_slots) > 448
+                    && (!single_caller || caller_slots.saturating_add(callee_slots) > 640)
+                {
+                    pos += 1;
+                    continue;
+                }
+            }
 
             if splice_callee(
                 body,
@@ -2936,6 +3115,7 @@ fn inline_into_body(
             ) {
                 total_inlined += 1;
                 current_insts = current_insts.saturating_add(summary.cost);
+                caller_slots = caller_slots.saturating_add(callee_slots);
                 scratch.known.resize(body.values.len(), KnownVal::Unknown);
                 break;
             }
@@ -3280,6 +3460,7 @@ fn optimize_modified_bodies(
     sigs: &mut Vec<Signature>,
     targets: &[FuncId],
     threads: usize,
+    profile: ThinProfile,
 ) {
     if targets.is_empty() {
         return;
@@ -3398,7 +3579,7 @@ fn optimize_modified_bodies(
         datas: opt_datas,
         sigs: std::mem::take(sigs),
     };
-    optimize_module_unchecked(&mut module, OptLevel::Speed, threads, &mut || {});
+    optimize_module_unchecked(&mut module, profile.opt_level(), threads, &mut || {});
     *funcs = module.funcs;
     *sigs = module.sigs;
     for (index, linkage) in saved_linkages {
@@ -3414,7 +3595,7 @@ fn optimize_modified_bodies(
     }
 }
 
-pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<FuncId>) {
+pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile: ThinProfile) -> (ThinStats, Vec<FuncId>) {
     if input.own_func_ids.is_empty() {
         return (ThinStats::default(), Vec::new());
     }
@@ -3568,6 +3749,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                 &own_by_func,
                 &summary_sig_map,
                 &call_counts,
+                profile,
                 scratch,
             );
             total_inlined += inlined;
@@ -3594,18 +3776,20 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
             );
         }
         let mut sites = Vec::new();
-        collect_specialization_sites(
-            pos,
-            fid,
-            body,
-            funcs_ref,
-            summaries_ref,
-            &upstream_by_func,
-            &own_summaries,
-            &own_by_func,
-            scratch,
-            &mut sites,
-        );
+        if !profile.is_size() {
+            collect_specialization_sites(
+                pos,
+                fid,
+                body,
+                funcs_ref,
+                summaries_ref,
+                &upstream_by_func,
+                &own_summaries,
+                &own_by_func,
+                scratch,
+                &mut sites,
+            );
+        }
         (total_inlined, total_devirt, any_changed, sites)
     };
 
@@ -3783,6 +3967,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
             input.sigs,
             &to_optimize,
             input.threads,
+            profile,
         );
     }
 

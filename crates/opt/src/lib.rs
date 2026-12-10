@@ -22,6 +22,20 @@ use nanorust_ir::{Body, FuncId, Module, ParamKind};
 
 pub const LATE_ROUNDS_MAX: u32 = 2;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub enum OptProfile {
+    #[default]
+    Speed,
+    Size,
+    SizeMin,
+}
+
+impl OptProfile {
+    pub const fn is_size(self) -> bool {
+        !matches!(self, Self::Speed)
+    }
+}
+
 pub fn preopt_name_flags(name: &str) -> u8 {
     let mut flags = 0u8;
     if cfgopt::is_cold_symbol(name) {
@@ -242,7 +256,7 @@ fn step_facts(
     }
     observer.before(pass);
     let changed = match pass {
-        Pass::Gvn => gvn::run_with_readonly(module, body, noalias, readonly),
+        Pass::Gvn => gvn::run_with_facts(module, body, noalias, readonly, nocapture),
         Pass::Licm => licm::run_with_facts(module, body, noalias, readonly, nocapture),
         _ => run_function_pass(module, body, pass, noalias),
     };
@@ -262,6 +276,7 @@ fn branchy(body: &Body) -> bool {
     body.layout.len() > 1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn early(
     module: &Module,
     func: FuncId,
@@ -270,6 +285,7 @@ fn early(
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
     nounwind: &[bool],
+    profile: OptProfile,
 ) {
     if inline::is_stub(body) {
         return;
@@ -277,7 +293,11 @@ fn early(
     let mut any_changed = false;
     if branchy(body) {
         cfgopt::mark_cold(module, body);
-        any_changed |= step(module, body, Pass::Cfg, observer, noalias);
+        any_changed |= if profile.is_size() {
+            cfgopt::run_for_size(module, body, noalias)
+        } else {
+            step(module, body, Pass::Cfg, observer, noalias)
+        };
     }
     let mut dirty = cfgopt::tco(module, func, body);
     dirty |= step(module, body, Pass::Fold, observer, noalias);
@@ -319,7 +339,11 @@ fn early(
     }
     if dirty && branchy(body) && (!module.func(func).cold || body.blocks.len() <= 64) {
         cfgopt::mark_cold(module, body);
-        step(module, body, Pass::Cfg, observer, noalias);
+        if profile.is_size() {
+            cfgopt::run_for_size(module, body, noalias);
+        } else {
+            step(module, body, Pass::Cfg, observer, noalias);
+        }
     }
     if branchy(body) && cfgopt::sink_to_cold(body) {
         dirty = true;
@@ -415,18 +439,24 @@ fn late(
     nounwind: &[bool],
     readonly: &[bool],
     nocapture: &[u64],
+    profile: OptProfile,
 ) {
     if inline::is_stub(body) {
         return;
     }
+    let size_opt = profile.is_size();
     if !branchy(body) {
         let mut single_changed = sroa::forward_slot_copies(module, body, noalias, nocapture);
+        if !body.slots.is_empty() && step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            single_changed = true;
+        }
         if single_changed {
-            dse::run(module, body, noalias, nounwind);
+            dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
         if slotcolor::run(body, nocapture) {
-            if dse::run(module, body, noalias, nounwind) {
+            if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
                 step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             }
             single_changed = true;
@@ -444,20 +474,22 @@ fn late(
     if !is_cold {
         if cyc {
             changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
-            for _ in 0..3 {
-                if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-                    break;
+            if !size_opt {
+                for _ in 0..3 {
+                    if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                        break;
+                    }
+                    early(module, func, body, observer, noalias, resume, nounwind, profile);
+                    step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+                    changed = true;
+                    cyc = has_cycle(body);
                 }
-                early(module, func, body, observer, noalias, resume, nounwind);
-                step_ro(module, body, Pass::Cond, observer, noalias, readonly);
-                changed = true;
-                cyc = has_cycle(body);
             }
         }
         let thread_limit = if cyc { 2048 } else { 512 };
-        if body.blocks.len() <= thread_limit && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
+        if !size_opt && body.blocks.len() <= thread_limit && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
             step_ro(module, body, Pass::Cond, observer, noalias, readonly);
@@ -470,27 +502,29 @@ fn late(
                 changed = true;
                 loop_changed = true;
             }
-            if vecopt::run(body) {
-                changed = true;
-                loop_changed = true;
-            }
             let mut loop_xformed = false;
-            if vecopt::vectorize_loops(body) {
-                loop_xformed = true;
-                changed = true;
-                loop_changed = true;
-            }
-            if !loop_xformed {
-                for _ in 0..3 {
-                    if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-                        break;
-                    }
-                    early(module, func, body, observer, noalias, resume, nounwind);
-                    step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            if !size_opt {
+                if vecopt::run(body) {
+                    changed = true;
+                    loop_changed = true;
+                }
+                if vecopt::vectorize_loops(body) {
                     loop_xformed = true;
                     changed = true;
                     loop_changed = true;
-                    cyc = has_cycle(body);
+                }
+                if !loop_xformed {
+                    for _ in 0..3 {
+                        if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                            break;
+                        }
+                        early(module, func, body, observer, noalias, resume, nounwind, profile);
+                        step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+                        loop_xformed = true;
+                        changed = true;
+                        loop_changed = true;
+                        cyc = has_cycle(body);
+                    }
                 }
             }
             let hoisted = step_facts(module, body, Pass::Licm, observer, noalias, readonly, nocapture);
@@ -499,20 +533,22 @@ fn late(
                 loop_changed = true;
                 step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-                step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+                step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
                 step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                 changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
-                if vecopt::run(body) {
-                    changed = true;
-                }
-                if !loop_xformed && vecopt::vectorize_loops(body) {
-                    loop_xformed = true;
-                    changed = true;
-                }
-                if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-                    early(module, func, body, observer, noalias, resume, nounwind);
-                    step_ro(module, body, Pass::Cond, observer, noalias, readonly);
-                    changed = true;
+                if !size_opt {
+                    if vecopt::run(body) {
+                        changed = true;
+                    }
+                    if !loop_xformed && vecopt::vectorize_loops(body) {
+                        loop_xformed = true;
+                        changed = true;
+                    }
+                    if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                        early(module, func, body, observer, noalias, resume, nounwind, profile);
+                        step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -528,7 +564,7 @@ fn late(
     if changed || fwd_changed {
         if !ran_thread_cleanup || loop_changed || fwd_changed {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
         }
@@ -538,21 +574,30 @@ fn late(
         {
             sroa::forward_slot_copies(module, body, noalias, nocapture);
         }
-        dse::run(module, body, noalias, nounwind);
+        dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
-        if loop_changed && body.blocks.len() <= 1024 && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
+        if !size_opt && loop_changed && body.blocks.len() <= 1024 && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+            step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
             if step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
-        if step_ro(module, body, Pass::Cfg, observer, noalias, readonly) {
-            if step_ro(module, body, Pass::Gvn, observer, noalias, readonly)
+        let cfg_changed = if size_opt {
+            cfgopt::run_for_size(module, body, noalias)
+        } else {
+            step_ro(module, body, Pass::Cfg, observer, noalias, readonly)
+        };
+        if cfg_changed {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture)
                 | step_ro(module, body, Pass::Fold, observer, noalias, readonly)
             {
-                step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
@@ -565,7 +610,7 @@ fn late(
     }
     let mut post_changed = false;
     if slotcolor::run(body, nocapture) {
-        if dse::run(module, body, noalias, nounwind) {
+        if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
         post_changed = true;
@@ -579,7 +624,16 @@ fn late(
 }
 
 pub fn optimize(module: &mut Module) {
-    optimize_observed(module, &mut Quiet);
+    optimize_observed_with_profile(module, OptProfile::Speed, &mut Quiet);
+}
+
+pub fn optimize_with_profile(module: &mut Module, profile: OptProfile) {
+    optimize_observed_with_profile(module, profile, &mut Quiet);
+}
+
+pub fn optimize_module_for_size(module: &mut Module, min: bool) {
+    let profile = if min { OptProfile::SizeMin } else { OptProfile::Size };
+    optimize_observed_with_profile(module, profile, &mut Quiet);
 }
 
 fn resolve_all(module: &mut Module) {
@@ -593,26 +647,36 @@ fn resolve_all(module: &mut Module) {
 pub const PARALLEL_CHUNK_FUNCTIONS: usize = 16;
 
 pub fn optimize_threads(module: &mut Module, threads: usize) {
-    optimize_threads_marked(module, threads, &mut || {});
+    optimize_threads_marked_with_profile(module, threads, OptProfile::Speed, &mut || {});
+}
+
+pub fn optimize_threads_with_profile(module: &mut Module, threads: usize, profile: OptProfile) {
+    optimize_threads_marked_with_profile(module, threads, profile, &mut || {});
 }
 
 pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline: &mut dyn FnMut()) {
+    optimize_threads_marked_with_profile(module, threads, OptProfile::Speed, after_inline);
+}
+
+pub fn optimize_threads_marked_with_profile(module: &mut Module, threads: usize, profile: OptProfile, after_inline: &mut dyn FnMut()) {
     assert!(threads >= 1);
     if threads == 1 {
-        return optimize(module);
+        return optimize_observed_with_profile(module, profile, &mut Quiet);
     }
     resolve_all(module);
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run_parallel(module, threads, &|module: &Module,
-                                            func: FuncId,
-                                            body: &mut Body,
-                                            nounwind: &[bool]| {
-        let noalias = noalias_params(module, func);
-        enter(&module.func(func).name);
-        early(module, func, body, &mut Quiet, &noalias, resume, nounwind);
-    });
+    inline::run_parallel_with_profile(
+        module,
+        threads,
+        profile,
+        &|module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
+            let noalias = noalias_params(module, func);
+            enter(&module.func(func).name);
+            early(module, func, body, &mut Quiet, &noalias, resume, nounwind, profile);
+        },
+    );
     ipcp::run(module);
     inline::strip_noop_calls(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
@@ -673,6 +737,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             nounwind_ref,
                             readonly_ref,
                             nocapture_ref,
+                            profile,
                         );
                     }
                     loop {
@@ -697,6 +762,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                                 nounwind_ref,
                                 readonly_ref,
                                 nocapture_ref,
+                                profile,
                             );
                         }
                     }
@@ -714,15 +780,23 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
 }
 
 pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
+    optimize_observed_with_profile(module, OptProfile::Speed, observer);
+}
+
+pub fn optimize_observed_with_profile(module: &mut Module, profile: OptProfile, observer: &mut dyn Observer) {
     resolve_all(module);
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
-        let noalias = noalias_params(module, func);
-        enter(&module.func(func).name);
-        early(module, func, body, observer, &noalias, resume, nounwind);
-    });
+    inline::run_with_profile(
+        module,
+        profile,
+        &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
+            let noalias = noalias_params(module, func);
+            enter(&module.func(func).name);
+            early(module, func, body, observer, &noalias, resume, nounwind, profile);
+        },
+    );
     ipcp::run(module);
     inline::strip_noop_calls(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
@@ -745,6 +819,7 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
             &late_nounwind,
             &late_readonly,
             &late_nocapture,
+            profile,
         );
         module.funcs[index].body = Some(body);
     }

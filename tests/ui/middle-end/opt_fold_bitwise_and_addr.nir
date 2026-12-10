@@ -1,0 +1,52 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "band_idempotent"
+; CHECK: [[AB:v[0-9]+]] = band.i64 v0, v1
+; CHECK-NOT: band.i64
+; CHECK: return [[AB]]
+func f0 "band_idempotent" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = band.i64 v0, v1
+    v3 = band.i64 v2, v1
+    return v3
+}
+
+; CHECK-LABEL: func f1 "bxor_cancel"
+; CHECK-NOT: bxor.i64
+; CHECK: return v0
+func f1 "bxor_cancel" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = bxor.i64 v0, v1
+    v3 = bxor.i64 v2, v1
+    return v3
+}
+
+; CHECK-LABEL: func f2 "band_bor_absorb"
+; CHECK-NOT: band.i64
+; CHECK-NOT: bor.i64
+; CHECK: return v0
+func f2 "band_bor_absorb" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = bor.i64 v0, v1
+    v3 = band.i64 v0, v2
+    return v3
+}
+
+; CHECK-LABEL: func f3 "load_scaled_index_offset"
+; CHECK: [[SH:v[0-9]+]] = ishl.i64 v1,
+; CHECK: [[P:v[0-9]+]] = bitcast.ptr [[SH]]
+; CHECK: [[ADDR:v[0-9]+]] = iadd.ptr v0, [[P]]
+; CHECK: [[VAL:v[0-9]+]] = load.i64 [[[ADDR]] + 8] align 8
+; CHECK: return [[VAL]]
+func f3 "load_scaled_index_offset" export default c (ptr, i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 1
+    v3 = iadd.i64 v1, v2
+    v4 = iconst.i64 3
+    v5 = ishl.i64 v3, v4
+    v8 = bitcast.ptr v5
+    v6 = iadd.ptr v0, v8
+    v7 = load.i64 [v6 + 0] align 8
+    return v7
+}

@@ -26,20 +26,55 @@ fn finish(fx: &mut FunctionCx<'_, '_>, target: Option<Block>) {
     }
 }
 
-fn operands<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, args: &[Spanned<Operand<'tcx>>]) -> R<Vec<CValue<'tcx>>> {
+enum SmallSlice<T: Copy, const N: usize> {
+    Inline([T; N], usize),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> std::ops::Deref for SmallSlice<T, N> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len],
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
+fn operands<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, args: &[Spanned<Operand<'tcx>>]) -> R<SmallSlice<CValue<'tcx>, 4>> {
+    if args.is_empty() {
+        return Ok(SmallSlice::Heap(Vec::new()));
+    }
+    if args.len() <= 4 {
+        let first = fx.lower_operand(&args[0].node)?;
+        let mut buf = [first; 4];
+        for (slot, arg) in buf[1..args.len()].iter_mut().zip(&args[1..]) {
+            *slot = fx.lower_operand(&arg.node)?;
+        }
+        return Ok(SmallSlice::Inline(buf, args.len()));
+    }
     let mut values = Vec::with_capacity(args.len());
     for arg in args {
         values.push(fx.lower_operand(&arg.node)?);
     }
-    Ok(values)
+    Ok(SmallSlice::Heap(values))
 }
 
-fn scalars<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, values: &[CValue<'tcx>]) -> R<Vec<Value>> {
+fn scalars<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, values: &[CValue<'tcx>]) -> R<SmallSlice<Value, 4>> {
+    if values.len() <= 4 {
+        let mut buf = [Value::new(0); 4];
+        for (slot, value) in buf[..values.len()].iter_mut().zip(values) {
+            *slot = value.load_scalar(fx)?;
+        }
+        return Ok(SmallSlice::Inline(buf, values.len()));
+    }
     let mut out = Vec::with_capacity(values.len());
     for value in values {
         out.push(value.load_scalar(fx)?);
     }
-    Ok(out)
+    Ok(SmallSlice::Heap(out))
 }
 
 pub fn lower_intrinsic<'tcx>(
@@ -50,7 +85,6 @@ pub fn lower_intrinsic<'tcx>(
     target: Option<Block>,
     source_info: mir::SourceInfo,
 ) -> R<Option<Instance<'tcx>>> {
-    let tcx = fx.tcx;
     let name = fx.mcx.item_name(instance.def_id());
     let generic = instance.args;
     let layout = dest.layout;
@@ -94,8 +128,7 @@ pub fn lower_intrinsic<'tcx>(
             let Some(requirement) = ValidityRequirement::from_intrinsic(name) else {
                 return unsupported(format!("validity intrinsic {name}"));
             };
-            let input = ty::TypingEnv::fully_monomorphized().as_query_input(ty);
-            let valid = tcx.check_validity_requirement((requirement, input)).unwrap_or(true);
+            let valid = fx.mcx.check_validity_requirement(requirement, ty);
             if !valid {
                 let message = with_no_visible_paths!({
                     with_no_trimmed_paths!({
@@ -445,7 +478,7 @@ pub fn lower_intrinsic<'tcx>(
             if let Some(value) = float_intrinsic(fx, other, args)? {
                 Some(value)
             } else {
-                let Some(def) = tcx.intrinsic(instance.def_id()) else {
+                let Some(def) = fx.mcx.intrinsic_def(instance.def_id()) else {
                     return unsupported(format!("intrinsic {other}"));
                 };
                 if def.must_be_overridden {

@@ -227,7 +227,7 @@ impl GvnScratch {
         self.mod_built = false;
     }
 
-    fn ensure_mod_table(&mut self, module: &Module, body: &Body, readonly: &[bool]) {
+    fn ensure_mod_table(&mut self, module: &Module, body: &Body, memory: &Memory, readonly: &[bool]) {
         if self.mod_built {
             return;
         }
@@ -270,6 +270,16 @@ impl GvnScratch {
                     InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
                         if !is_readonly_call(module, readonly, data) {
                             calls = true;
+                            for arg in body.inst_args(inst) {
+                                let s = memory.slot_of_value(arg);
+                                if s != crate::alias::NO_OWNER && !memory.escaped[s as usize] {
+                                    self.mod_stores.push(Loc {
+                                        root: crate::alias::Root::Slot(s),
+                                        offset: 0,
+                                        size: u32::MAX,
+                                    });
+                                }
+                            }
                         }
                     }
                     InstData::AtomicLoad { .. }
@@ -384,7 +394,7 @@ impl GvnScratch {
             if p_len == 0 {
                 return;
             }
-            self.ensure_mod_table(module, body, readonly);
+            self.ensure_mod_table(module, body, memory, readonly);
             self.seen_gen = self.seen_gen.wrapping_add(1);
             if self.seen_gen == 0 {
                 self.seen_mark.fill(0);
@@ -476,18 +486,33 @@ fn bitcast_forwardable(from: Type, to: Type) -> bool {
         )
 }
 
-pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
-    run_with_readonly(module, body, noalias, &[])
+fn is_safe_slot_loc(body: &Body, loc: Loc) -> bool {
+    matches!(
+        loc.root,
+        crate::alias::Root::Slot(s)
+            if loc.offset >= 0
+                && (loc.offset as u64)
+                    .checked_add(u64::from(loc.size))
+                    .is_some_and(|end| end <= u64::from(body.slots[s as usize].size))
+    )
 }
 
-pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
+fn call_touches_slot(body: &Body, memory: &Memory, inst: Inst, slot: u32) -> bool {
+    body.inst_args(inst).iter().any(|&arg| memory.slot_of_value(arg) == slot)
+}
+
+pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    run_with_facts(module, body, noalias, &[], &[])
+}
+
+pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool], nocapture: &[u64]) -> bool {
     if crate::inline::is_stub(body) {
         return false;
     }
     remove_unreachable(body);
     hoist_constants(body);
     let cfg = crate::cfg::borrow_cfg(body);
-    let memory = Memory::new(module, body, &cfg, noalias);
+    let memory = Memory::new_nc(module, body, &cfg, noalias, nocapture);
     let mut repl = Repl::new(body);
     let mut inst_block: Option<Vec<u32>> = None;
     let mut changed = false;
@@ -584,8 +609,29 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                 changed = true;
                                 continue;
                             }
+                            if let Some(entry) = st
+                                .cur_avail
+                                .iter()
+                                .rev()
+                                .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
+                                .copied()
+                            {
+                                let old = body.inst_results(inst)[0];
+                                repl.set(old, repl.get(entry.value));
+                                changed = true;
+                                continue;
+                            }
                             let previous = st.table.insert(data, inst);
                             st.undo.push((data, previous));
+                            push_avail(
+                                &mut st.cur_avail,
+                                Avail {
+                                    ty,
+                                    value: body.inst_results(inst)[0],
+                                    loc,
+                                    store: None,
+                                },
+                            );
                             out.push(inst);
                             continue;
                         }
@@ -858,10 +904,11 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                 store: None,
                             },
                         );
-                        block_had_trap = true;
+                        if !is_safe_slot_loc(body, loc) {
+                            block_had_trap = true;
+                        }
                     }
                     InstData::Store { flags, offset, args } if !flags.volatile => {
-                        block_had_trap = true;
                         let ty = body.value_type(args[0]);
                         let (root, base) = root_of(body, args[1], i64::from(offset));
                         let loc = Loc {
@@ -869,6 +916,9 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                             offset: base,
                             size: ty.bytes(),
                         };
+                        if !is_safe_slot_loc(body, loc) {
+                            block_had_trap = true;
+                        }
                         if st.block_writes.len() < 32 {
                             st.block_writes.push(loc);
                         } else {
@@ -1075,11 +1125,45 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                         block_had_trap = true;
                         if !is_readonly_call(module, readonly, data) {
                             block_had_call = true;
-                            st.cur_avail.retain(|entry| !memory.call_clobbers(entry.loc));
-                            st.cur_memsets.retain(|entry| !memory.call_clobbers(entry.loc));
+                            for arg in body.inst_args(inst) {
+                                let s = memory.slot_of_value(arg);
+                                if s != crate::alias::NO_OWNER && !memory.escaped[s as usize] {
+                                    if st.block_writes.len() < 32 {
+                                        st.block_writes.push(Loc {
+                                            root: crate::alias::Root::Slot(s),
+                                            offset: 0,
+                                            size: u32::MAX,
+                                        });
+                                    } else {
+                                        block_had_unknown = true;
+                                    }
+                                }
+                            }
+                            st.cur_avail.retain(|entry| {
+                                if memory.call_clobbers(entry.loc) {
+                                    return false;
+                                }
+                                let s = memory.slot_of(entry.loc);
+                                s == crate::alias::NO_OWNER || !call_touches_slot(body, &memory, inst, s)
+                            });
+                            st.cur_memsets.retain(|entry| {
+                                if memory.call_clobbers(entry.loc) {
+                                    return false;
+                                }
+                                let s = memory.slot_of(entry.loc);
+                                s == crate::alias::NO_OWNER || !call_touches_slot(body, &memory, inst, s)
+                            });
                         }
                         for entry in st.cur_avail.iter_mut() {
-                            entry.store = None;
+                            if entry.store.is_some() {
+                                let s = memory.slot_of(entry.loc);
+                                let keep = s != crate::alias::NO_OWNER
+                                    && !memory.call_clobbers(entry.loc)
+                                    && !call_touches_slot(body, &memory, inst, s);
+                                if !keep {
+                                    entry.store = None;
+                                }
+                            }
                         }
                     }
                     InstData::AtomicLoad { .. }

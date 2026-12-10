@@ -14,9 +14,12 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 pub use nanorust_object::RelocKind as ObjectRelocKind;
-pub use nanorust_object::Target;
+pub use nanorust_object::{StripOptions, Target, strip_elf_object};
 
 pub const FUNCTION_ALIGN_BYTES_MAX: u64 = nanorust_object::SECTION_ALIGN_MAX_BYTES;
+pub const COMPACT_FUNCTION_ALIGN_X86_64: u64 = 1;
+pub const COMPACT_FUNCTION_ALIGN_AARCH64: u64 = 4;
+pub const OPT_SIZE_SECTION: &str = ".nanorust.opt.size";
 pub const EXTRA_SECTION_ALIGN_BYTES: u64 = 8;
 pub const CODEGEN_CHUNK_FUNCTIONS: usize = 8;
 const OBJECT_RESERVE_SLACK: usize = 16;
@@ -33,10 +36,56 @@ const POOL_SPIN_ITERS: usize = 64;
 const MAX_POOL_WORKERS: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
 pub enum OptLevel {
-    None,
-    Template,
-    Speed,
+    None = 0,
+    Template = 1,
+    Speed = 2,
+    Size = 3,
+    SizeMin = 4,
+}
+
+impl OptLevel {
+    pub const fn is_optimized(self) -> bool {
+        matches!(self, OptLevel::Speed | OptLevel::Size | OptLevel::SizeMin)
+    }
+
+    pub const fn is_size(self) -> bool {
+        matches!(self, OptLevel::Size | OptLevel::SizeMin)
+    }
+
+    pub const fn is_min_size(self) -> bool {
+        matches!(self, OptLevel::SizeMin)
+    }
+
+    pub const fn tag_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_tag_byte(tag: u8) -> Option<OptLevel> {
+        match tag {
+            0 => Some(OptLevel::None),
+            1 => Some(OptLevel::Template),
+            2 => Some(OptLevel::Speed),
+            3 => Some(OptLevel::Size),
+            4 => Some(OptLevel::SizeMin),
+            _ => None,
+        }
+    }
+
+    pub const fn default_function_align(self, target: Target) -> u64 {
+        if self.is_size() {
+            match target {
+                Target::X86_64Linux => COMPACT_FUNCTION_ALIGN_X86_64,
+                Target::Aarch64Darwin | Target::Aarch64Linux => COMPACT_FUNCTION_ALIGN_AARCH64,
+            }
+        } else {
+            match target {
+                Target::X86_64Linux => nanorust_x86_64::compile::FUNCTION_ALIGN_BYTES,
+                Target::Aarch64Darwin | Target::Aarch64Linux => nanorust_aarch64::compile::FUNCTION_ALIGN_BYTES,
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -206,7 +255,7 @@ impl X86Generator {
         });
         Ok(CompiledFunction {
             code: compiled.code,
-            align: nanorust_x86_64::compile::FUNCTION_ALIGN_BYTES,
+            align: opt.default_function_align(Target::X86_64Linux),
             relocs,
             cfi: compiled.cfi,
             call_sites: compiled.call_sites,
@@ -266,7 +315,7 @@ impl Aarch64Generator {
         }
         Ok(CompiledFunction {
             code: compiled.code,
-            align: nanorust_aarch64::compile::FUNCTION_ALIGN_BYTES,
+            align: opt.default_function_align(Target::Aarch64Linux),
             relocs,
             cfi: compiled.cfi,
             call_sites: compiled.call_sites,
@@ -684,9 +733,9 @@ pub fn compile_module_precompiled(
     verify_module(module).map_err(BackendError::Verify)?;
     let t1 = stats.then(Instant::now);
     let optimized;
-    let module = if opt == OptLevel::Speed {
+    let module = if opt.is_optimized() {
         let mut copy = module.clone();
-        nanorust_opt::optimize(&mut copy);
+        run_optimizer_single(&mut copy, opt);
         verify_module(&copy).map_err(BackendError::Verify)?;
         optimized = copy;
         &optimized
@@ -704,7 +753,8 @@ pub fn compile_module_precompiled(
     } else {
         (0, 0)
     };
-    let bytes = write_object_owned_with(module, target, compiled, precompiled)?;
+    let extra = size_marker_extra(target, opt);
+    let bytes = write_object_owned_for_opt(module, target, compiled, precompiled, false, opt, extra)?;
     if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
         let t4 = Instant::now();
         report_stats(
@@ -759,7 +809,7 @@ pub fn compile_module_threads(
     let stats = stats_enabled();
     let t0 = stats.then(Instant::now);
     let optimized;
-    let target_module = if opt == OptLevel::Speed {
+    let target_module = if opt.is_optimized() {
         let mut owned = module.clone();
         optimize_module_threads(&mut owned, opt, threads)?;
         optimized = owned;
@@ -779,18 +829,20 @@ pub fn compile_module_threads(
     } else {
         (0, 0)
     };
+    let extra = size_marker_extra(target, opt);
     let bytes = write_object_core(
         target_module,
         target,
         CompiledSlice::Owned(compiled),
         precompiled,
         false,
-        &[],
+        opt.is_optimized(),
+        extra,
         threads,
     )?;
     if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
         let t3 = Instant::now();
-        let (verify_ns, opt_ns) = if opt == OptLevel::Speed {
+        let (verify_ns, opt_ns) = if opt.is_optimized() {
             (0, (t1 - t0).as_nanos())
         } else {
             ((t1 - t0).as_nanos(), 0)
@@ -814,6 +866,35 @@ pub fn optimize_module_threads(module: &mut Module, opt: OptLevel, threads: usiz
     optimize_module_marked(module, opt, threads, &mut || {})
 }
 
+pub fn size_marker_extra(target: Target, opt: OptLevel) -> &'static [(&'static str, &'static [u8])] {
+    if opt.is_size() && target.format() == nanorust_object::Format::Elf {
+        &[(OPT_SIZE_SECTION, &[])]
+    } else {
+        &[]
+    }
+}
+
+fn opt_profile(opt: OptLevel) -> Option<nanorust_opt::OptProfile> {
+    match opt {
+        OptLevel::None | OptLevel::Template => None,
+        OptLevel::Speed => Some(nanorust_opt::OptProfile::Speed),
+        OptLevel::Size => Some(nanorust_opt::OptProfile::Size),
+        OptLevel::SizeMin => Some(nanorust_opt::OptProfile::SizeMin),
+    }
+}
+
+fn run_optimizer_single(module: &mut Module, opt: OptLevel) {
+    if let Some(profile) = opt_profile(opt) {
+        nanorust_opt::optimize_with_profile(module, profile);
+    }
+}
+
+fn run_optimizer_threads_marked(module: &mut Module, opt: OptLevel, threads: usize, after_inline: &mut dyn FnMut()) {
+    if let Some(profile) = opt_profile(opt) {
+        nanorust_opt::optimize_threads_marked_with_profile(module, threads, profile, after_inline);
+    }
+}
+
 pub fn optimize_module_marked(
     module: &mut Module,
     opt: OptLevel,
@@ -821,9 +902,9 @@ pub fn optimize_module_marked(
     after_inline: &mut dyn FnMut(),
 ) -> Result<(), BackendError> {
     nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
-    if opt == OptLevel::Speed {
+    if opt.is_optimized() {
         let plan = dedup::dedup_before_opt(module);
-        nanorust_opt::optimize_threads_marked(module, threads, after_inline);
+        run_optimizer_threads_marked(module, opt, threads, after_inline);
         dedup::restore_after_opt(module, plan);
         nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     }
@@ -831,9 +912,9 @@ pub fn optimize_module_marked(
 }
 
 pub fn optimize_module_unchecked(module: &mut Module, opt: OptLevel, threads: usize, after_inline: &mut dyn FnMut()) {
-    if opt == OptLevel::Speed {
+    if opt.is_optimized() {
         let plan = dedup::dedup_before_opt(module);
-        nanorust_opt::optimize_threads_marked(module, threads, after_inline);
+        run_optimizer_threads_marked(module, opt, threads, after_inline);
         dedup::restore_after_opt(module, plan);
     }
 }
@@ -853,9 +934,9 @@ pub fn compile_module_in_place(
         nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     }
     let t1 = stats.then(Instant::now);
-    if opt == OptLevel::Speed {
+    if opt.is_optimized() {
         let plan = dedup::dedup_before_opt(module);
-        nanorust_opt::optimize_threads(module, threads);
+        run_optimizer_threads_marked(module, opt, threads, &mut || {});
         dedup::restore_after_opt(module, plan);
         if verify {
             nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
@@ -876,7 +957,17 @@ pub fn compile_module_in_place(
     } else {
         (0, 0)
     };
-    let bytes = write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, false, &[], threads)?;
+    let extra = size_marker_extra(target, opt);
+    let bytes = write_object_core(
+        module,
+        target,
+        CompiledSlice::Owned(compiled),
+        precompiled,
+        false,
+        opt.is_optimized(),
+        extra,
+        threads,
+    )?;
     if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
         let t4 = Instant::now();
         report_stats(
@@ -902,7 +993,16 @@ pub fn generate_module_threads(
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
     let compiled = generate_functions_threads(module, target, opt, threads)?;
-    write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, false, &[], threads)
+    write_object_core(
+        module,
+        target,
+        CompiledSlice::Owned(compiled),
+        precompiled,
+        false,
+        opt.is_optimized(),
+        &[],
+        threads,
+    )
 }
 
 #[repr(align(128))]
@@ -1135,9 +1235,9 @@ fn compile_module_inner(
 ) -> Result<Vec<u8>, BackendError> {
     verify_module(module).map_err(BackendError::Verify)?;
     let optimized;
-    let module = if opt == OptLevel::Speed {
+    let module = if opt.is_optimized() {
         let mut copy = module.clone();
-        nanorust_opt::optimize(&mut copy);
+        run_optimizer_single(&mut copy, opt);
         verify_module(&copy).map_err(BackendError::Verify)?;
         optimized = copy;
         &optimized
@@ -1154,7 +1254,8 @@ fn compile_module_inner(
         check_code(&function.name, &code)?;
         compiled.push(Some(code));
     }
-    write_object_owned_with(module, target, compiled, precompiled)
+    let extra = size_marker_extra(target, opt);
+    write_object_owned_for_opt(module, target, compiled, precompiled, false, opt, extra)
 }
 
 pub fn write_object(module: &Module, target: Target, compiled: &[Option<CompiledFunction>]) -> Result<Vec<u8>, BackendError> {
@@ -1397,7 +1498,28 @@ pub fn write_object_owned_extra(
     merged: bool,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
-    write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, merged, extra, 1)
+    write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, merged, false, extra, 1)
+}
+
+pub fn write_object_owned_for_opt(
+    module: &Module,
+    target: Target,
+    compiled: Vec<Option<CompiledFunction>>,
+    precompiled: &BTreeMap<String, Precompiled>,
+    merged: bool,
+    opt: OptLevel,
+    extra: &[(&str, &[u8])],
+) -> Result<Vec<u8>, BackendError> {
+    write_object_core(
+        module,
+        target,
+        CompiledSlice::Owned(compiled),
+        precompiled,
+        merged,
+        opt.is_optimized(),
+        extra,
+        1,
+    )
 }
 
 pub fn write_object_extra(
@@ -1408,7 +1530,37 @@ pub fn write_object_extra(
     merged: bool,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
-    write_object_core(module, target, CompiledSlice::Borrowed(compiled), precompiled, merged, extra, 1)
+    write_object_core(
+        module,
+        target,
+        CompiledSlice::Borrowed(compiled),
+        precompiled,
+        merged,
+        false,
+        extra,
+        1,
+    )
+}
+
+pub fn write_object_for_opt(
+    module: &Module,
+    target: Target,
+    compiled: &[Option<CompiledFunction>],
+    precompiled: &BTreeMap<String, Precompiled>,
+    merged: bool,
+    opt: OptLevel,
+    extra: &[(&str, &[u8])],
+) -> Result<Vec<u8>, BackendError> {
+    write_object_core(
+        module,
+        target,
+        CompiledSlice::Borrowed(compiled),
+        precompiled,
+        merged,
+        opt.is_optimized(),
+        extra,
+        1,
+    )
 }
 
 #[inline]
@@ -1431,6 +1583,11 @@ impl SendMutPtr {
 const ICF_MAX_ROUNDS: usize = 4;
 const ICF_STUB_MIN_BYTES: usize = 24;
 const ICF_STUB_MIN_BYTES_COLD: usize = 12;
+const ICF_STUB_MIN_BYTES_SIZE: usize = 8;
+
+fn is_mergeable_cstring(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes.last() == Some(&0) && !bytes[..bytes.len() - 1].contains(&0)
+}
 const ICF_ALLOC_PREFIX: &str = "__nanorust_alloc.";
 const ICF_EMPTY: u32 = u32::MAX;
 const COPY_JOB_COMPILED: u32 = u32::MAX;
@@ -1956,7 +2113,13 @@ fn run_object_icf(
                 continue;
             };
             let func = &module.funcs[f];
-            let min_bytes = if func.cold { ICF_STUB_MIN_BYTES_COLD } else { ICF_STUB_MIN_BYTES };
+            let min_bytes = if code.align <= COMPACT_FUNCTION_ALIGN_AARCH64 {
+                ICF_STUB_MIN_BYTES_SIZE
+            } else if func.cold {
+                ICF_STUB_MIN_BYTES_COLD
+            } else {
+                ICF_STUB_MIN_BYTES
+            };
             if code.code.len() < min_bytes {
                 continue;
             }
@@ -2024,21 +2187,43 @@ thread_local! {
     static OBJECT_SCRATCH: std::cell::RefCell<ObjectScratch> = const { std::cell::RefCell::new(ObjectScratch::new()) };
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_object_core(
     module: &Module,
     target: Target,
     compiled: CompiledSlice<'_>,
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
+    merge_strings: bool,
     extra: &[(&str, &[u8])],
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
     OBJECT_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
-            write_object_with_scratch(&mut scratch, module, target, compiled, precompiled, merged, extra, threads)
+            write_object_with_scratch(
+                &mut scratch,
+                module,
+                target,
+                compiled,
+                precompiled,
+                merged,
+                merge_strings,
+                extra,
+                threads,
+            )
         } else {
             let mut scratch = ObjectScratch::new();
-            write_object_with_scratch(&mut scratch, module, target, compiled, precompiled, merged, extra, threads)
+            write_object_with_scratch(
+                &mut scratch,
+                module,
+                target,
+                compiled,
+                precompiled,
+                merged,
+                merge_strings,
+                extra,
+                threads,
+            )
         }
     })
 }
@@ -2051,6 +2236,7 @@ fn write_object_with_scratch(
     mut compiled: CompiledSlice<'_>,
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
+    merge_strings: bool,
     extra: &[(&str, &[u8])],
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
@@ -2445,6 +2631,17 @@ fn write_object_with_scratch(
             (DataInit::Zeros(_), false, false) => (".rodata", SectionKind::ReadOnly),
             (DataInit::Bytes { .. }, false, true) => (".data", SectionKind::Data),
             (DataInit::Bytes { relocs, .. }, false, false) if !relocs.is_empty() => (".data.rel.ro", SectionKind::ReadOnlyRelocated),
+            (DataInit::Bytes { bytes, .. }, false, false)
+                if merge_strings
+                    && is_elf
+                    && data.section.is_none()
+                    && data.linkage == Linkage::Local
+                    && data.align <= 1
+                    && data.name.starts_with(ICF_ALLOC_PREFIX)
+                    && is_mergeable_cstring(bytes) =>
+            {
+                (".rodata.str1.1", SectionKind::ReadOnlyStrings)
+            }
             (DataInit::Bytes { .. }, false, false) => (".rodata", SectionKind::ReadOnly),
             (DataInit::Alias(_), _, _) => unreachable!(),
         };

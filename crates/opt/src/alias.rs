@@ -187,10 +187,6 @@ impl LoopMemoryBase {
 }
 
 impl Memory {
-    pub fn new(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
-        Memory::new_nc(module, body, cfg, noalias, &[])
-    }
-
     pub fn new_nc(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) -> Memory {
         let (slot_owner, escaped) = escapes_with_owners_nc(body, cfg, nocapture, &mut |_, _| {}, &mut |_, _| {});
         let has_noalias = noalias.iter().any(|x| x.is_some());
@@ -321,6 +317,9 @@ impl Memory {
         if sa != NO_OWNER && sb != NO_OWNER {
             if sa != sb {
                 return false;
+            }
+            if a.size == u32::MAX || b.size == u32::MAX {
+                return true;
             }
             if a.root == b.root {
                 return a.offset < b.offset + i64::from(b.size) && b.offset < a.offset + i64::from(a.size);

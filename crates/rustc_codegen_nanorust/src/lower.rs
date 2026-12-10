@@ -160,7 +160,7 @@ fn place_is_noop_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, place: Place<'tcx>) -
     !fx.mcx.type_needs_drop(mono_ty)
 }
 
-fn compute_empty_cleanup<'tcx>(fx: &mut FunctionCx<'_, 'tcx>) {
+fn compute_empty_cleanup<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, state: &mut Vec<u8>, path: &mut Vec<usize>) {
     let mir = fx.mir;
     fx.empty_cleanup.clear();
     if !mir.basic_blocks.iter().any(|data| data.is_cleanup) {
@@ -168,8 +168,8 @@ fn compute_empty_cleanup<'tcx>(fx: &mut FunctionCx<'_, 'tcx>) {
     }
     let n = mir.basic_blocks.len();
     fx.empty_cleanup.resize(n, false);
-    let mut state = vec![0u8; n];
-    let mut path: Vec<usize> = Vec::new();
+    state.clear();
+    state.resize(n, 0u8);
     for (bb, data) in mir.basic_blocks.iter_enumerated() {
         let start = bb.index();
         if !data.is_cleanup || state[start] != 0 {
@@ -204,7 +204,7 @@ fn compute_empty_cleanup<'tcx>(fx: &mut FunctionCx<'_, 'tcx>) {
             }
         };
         if result {
-            for &idx in &path {
+            for &idx in path.iter() {
                 state[idx] = 2;
                 fx.empty_cleanup[idx] = true;
             }
@@ -588,6 +588,9 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
     let mut cold = std::mem::take(&mut scratch.cold);
     let mut local_used = std::mem::take(&mut scratch.local_used);
     let mut field_checks = std::mem::take(&mut scratch.field_checks);
+    let mut cleanup_state = std::mem::take(&mut scratch.cleanup_state);
+    let mut cleanup_path = std::mem::take(&mut scratch.cleanup_path);
+    let mut slot_plan_scratch = std::mem::take(&mut scratch.slot_plan);
     let lcx = mcx.lcx;
     let mut fx = FunctionCx {
         mcx,
@@ -625,6 +628,9 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         &mut cold,
         &mut local_used,
         &mut field_checks,
+        &mut cleanup_state,
+        &mut cleanup_path,
+        &mut slot_plan_scratch,
     );
     let FunctionCx {
         mcx,
@@ -674,6 +680,9 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         call_args,
         call_values,
         switch_cases,
+        cleanup_state,
+        cleanup_path,
+        slot_plan: slot_plan_scratch,
     };
     result?;
     mcx_define(mcx, func, body.expect("ok result produced body"))?;
@@ -805,6 +814,9 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         cold: &mut Vec<bool>,
         local_used: &mut Vec<bool>,
         field_checks: &mut Vec<(Local, FieldIdx)>,
+        cleanup_state: &mut Vec<u8>,
+        cleanup_path: &mut Vec<usize>,
+        slot_plan_scratch: &mut SlotPlanScratch,
     ) -> R<()> {
         let mir = self.mir;
         let direct_args = mir.spread_arg.is_none() && matches!(self.instance.def, ty::InstanceKind::Item(_));
@@ -834,7 +846,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             }
         } else {
             if self.mcx.unwind {
-                compute_empty_cleanup(self);
+                compute_empty_cleanup(self, cleanup_state, cleanup_path);
             }
             compute_reachable(self, worklist, reachable);
         }
@@ -960,8 +972,8 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         }
         *const_stores_buf = stores.raw;
         *const_disqualified_buf = disqualified.raw;
-        let slot_plan = plan_stack_slots(self, &layouts, &needs_addr, local_used.as_slice(), reachable);
-        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used.as_slice(), &slot_plan);
+        plan_stack_slots(self, &layouts, &needs_addr, local_used.as_slice(), reachable, slot_plan_scratch);
+        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used.as_slice(), &slot_plan_scratch.plan);
         *layouts_buf = layouts.raw;
         *needs_addr_buf = needs_addr.raw;
         prelude_res?;
@@ -2197,6 +2209,7 @@ pub enum SlotKind {
     Shared(usize),
 }
 
+#[derive(Default)]
 pub struct StackSlotPlan {
     pub locals: Vec<SlotKind>,
     pub shared: Vec<(u64, u64)>,
@@ -2250,6 +2263,16 @@ impl BitSet256 {
             self.0[1] | other.0[1],
             self.0[2] | other.0[2],
             self.0[3] | other.0[3],
+        ])
+    }
+
+    #[inline]
+    fn and_not(self, other: BitSet256) -> BitSet256 {
+        BitSet256([
+            self.0[0] & !other.0[0],
+            self.0[1] & !other.0[1],
+            self.0[2] & !other.0[2],
+            self.0[3] & !other.0[3],
         ])
     }
 
@@ -2594,25 +2617,67 @@ fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
+#[derive(Default)]
+pub struct SlotPlanScratch {
+    pub plan: StackSlotPlan,
+    cands: Vec<Local>,
+    cand_of: Vec<u16>,
+    bb_uses: Vec<BitSet256>,
+    has_storage_live: Vec<bool>,
+    copies: Vec<(usize, usize)>,
+    succ_offsets: Vec<u32>,
+    succ_data: Vec<usize>,
+    parent: Vec<usize>,
+    class_count: Vec<u16>,
+    class_size: Vec<u64>,
+    class_align: Vec<u64>,
+    class_is_ret: Vec<bool>,
+    class_members_bits: Vec<BitSet256>,
+    borrow_gen: Vec<BitSet256>,
+    borrow_kill: Vec<BitSet256>,
+    borrow_in: Vec<BitSet256>,
+    borrow_out: Vec<BitSet256>,
+    val_use: Vec<BitSet256>,
+    val_kill: Vec<BitSet256>,
+    term_reads: Vec<BitSet256>,
+    term_call_norm: Vec<(u16, u32, u32)>,
+    val_live_in: Vec<BitSet256>,
+    val_live_out: Vec<BitSet256>,
+    copy_interfere: Vec<BitSet256>,
+    borrow_before: Vec<BitSet256>,
+    borrow_after: Vec<BitSet256>,
+    block_gen: Vec<BitSet256>,
+    block_kill: Vec<BitSet256>,
+    live_in: Vec<BitSet256>,
+    live_out: Vec<BitSet256>,
+    cand_root: Vec<usize>,
+    colorable: Vec<usize>,
+    root_slot: Vec<SlotKind>,
+    color_idx: Vec<usize>,
+    interfere: Vec<BitSet256>,
+    order: Vec<usize>,
+    color_members: Vec<BitSet256>,
+    color_group: Vec<usize>,
+}
+
 fn plan_stack_slots<'tcx>(
     fx: &FunctionCx<'_, 'tcx>,
     layouts: &IndexVec<Local, TyAndLayout<'tcx>>,
     needs_addr: &IndexVec<Local, bool>,
     local_used: &[bool],
     reachable: &[bool],
-) -> StackSlotPlan {
+    s: &mut SlotPlanScratch,
+) {
+    s.plan.locals.clear();
+    s.plan.shared.clear();
     let local_count = fx.mir.local_decls.len();
-    let empty = StackSlotPlan {
-        locals: Vec::new(),
-        shared: Vec::new(),
-    };
-    let mut cands: Vec<Local> = Vec::new();
+    s.cands.clear();
     let mut total_cand_bytes = 0u64;
     if matches!(fx.fn_abi.ret.mode, rustc_target::callconv::PassMode::Indirect { .. }) {
         let layout = layouts[RETURN_PLACE];
         if !layout.is_unsized() && layout.size.bytes() >= SLOT_COALESCE_MIN_BYTES {
             total_cand_bytes = total_cand_bytes.saturating_add(layout.size.bytes());
-            cands.push(RETURN_PLACE);
+            s.cands.push(RETURN_PLACE);
         }
     }
     for local in fx.mir.vars_and_temps_iter() {
@@ -2627,32 +2692,34 @@ fn plan_stack_slots<'tcx>(
             continue;
         }
         total_cand_bytes = total_cand_bytes.saturating_add(layout.size.bytes());
-        cands.push(local);
+        s.cands.push(local);
     }
-    if cands.len() < 2 || (fx.mcx.fast_debug && total_cand_bytes < 8192) {
-        return empty;
+    if s.cands.len() < 2 || (fx.mcx.fast_debug && total_cand_bytes < 8192) {
+        return;
     }
-    if cands.len() > SLOT_CANDIDATES_MAX {
-        cands.sort_by(|&a, &b| {
+    if s.cands.len() > SLOT_CANDIDATES_MAX {
+        s.cands.sort_by(|&a, &b| {
             layouts[b]
                 .size
                 .bytes()
                 .cmp(&layouts[a].size.bytes())
                 .then_with(|| a.index().cmp(&b.index()))
         });
-        cands.truncate(SLOT_CANDIDATES_MAX);
-        cands.sort_by_key(|l| l.index());
+        s.cands.truncate(SLOT_CANDIDATES_MAX);
+        s.cands.sort_by_key(|l| l.index());
     }
-    let n = cands.len();
-    let mut cand_of = vec![u16::MAX; local_count];
-    for (idx, &local) in cands.iter().enumerate() {
-        cand_of[local.index()] = idx as u16;
+    let n = s.cands.len();
+    s.cand_of.clear();
+    s.cand_of.resize(local_count, u16::MAX);
+    for (idx, &local) in s.cands.iter().enumerate() {
+        s.cand_of[local.index()] = idx as u16;
     }
     let block_count = fx.mir.basic_blocks.len();
-    let mut bb_uses: Vec<BitSet256> = vec![BitSet256::default(); block_count];
-    let mut has_storage_live = vec![false; n];
-    let mut copies: Vec<(usize, usize)> = Vec::new();
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+    s.bb_uses.clear();
+    s.bb_uses.resize(block_count, BitSet256::default());
+    s.has_storage_live.clear();
+    s.has_storage_live.resize(n, false);
+    s.copies.clear();
     for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
         let bi = bb.index();
         if !reachable[bi] {
@@ -2660,40 +2727,81 @@ fn plan_stack_slots<'tcx>(
         }
         for stmt in &data.statements {
             if let StatementKind::StorageLive(local) = stmt.kind {
-                let c = cand_of[local.index()];
+                let c = s.cand_of[local.index()];
                 if c != u16::MAX {
-                    has_storage_live[usize::from(c)] = true;
+                    s.has_storage_live[usize::from(c)] = true;
                 }
                 continue;
             }
-            let (reads, defs, _, copy_pair, is_noop) = stmt_effects(stmt, &cand_of);
+            let (reads, defs, _, copy_pair, is_noop) = stmt_effects(stmt, &s.cand_of);
             if !is_noop {
-                bb_uses[bi].or_assign(reads);
-                bb_uses[bi].or_assign(defs);
+                s.bb_uses[bi].or_assign(reads);
+                s.bb_uses[bi].or_assign(defs);
             }
             if let Some((dc, sc)) = copy_pair {
-                copies.push((dc, sc));
+                s.copies.push((dc, sc));
             }
         }
         let term = data.terminator();
-        let te = term_effects(term, &cand_of);
-        bb_uses[bi].or_assign(te.reads);
-        bb_uses[bi].or_assign(te.defs);
-        for succ in term.successors() {
-            let si_bb = succ.index();
-            if reachable[si_bb] {
-                succs[bi].push(si_bb);
-            }
+        let te = term_effects(term, &s.cand_of);
+        s.bb_uses[bi].or_assign(te.reads);
+        s.bb_uses[bi].or_assign(te.defs);
+    }
+    let mut color_cand_count = 0usize;
+    for (i, &l) in s.cands.iter().enumerate() {
+        if s.has_storage_live[i] && l != RETURN_PLACE && layouts[l].size.bytes() >= SLOT_COLOR_MIN_BYTES {
+            color_cand_count += 1;
         }
     }
-    let mut parent: Vec<usize> = (0..n).collect();
-    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    let class_size: Vec<u64> = cands.iter().map(|&l| layouts[l].size.bytes()).collect();
-    let mut class_align: Vec<u64> = cands.iter().map(|&l| layouts[l].align.bytes()).collect();
-    let class_is_ret: Vec<bool> = cands.iter().map(|&l| l == RETURN_PLACE).collect();
-    if !copies.is_empty() {
-        let mut borrow_gen = vec![BitSet256::default(); block_count];
-        let mut borrow_kill = vec![BitSet256::default(); block_count];
+    if s.copies.is_empty() && color_cand_count < 2 {
+        return;
+    }
+    s.succ_offsets.clear();
+    s.succ_offsets.reserve(block_count + 1);
+    s.succ_data.clear();
+    s.succ_offsets.push(0);
+    for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+        let bi = bb.index();
+        if reachable[bi] {
+            for succ in data.terminator().successors() {
+                let si_bb = succ.index();
+                if reachable[si_bb] {
+                    s.succ_data.push(si_bb);
+                }
+            }
+        }
+        s.succ_offsets.push(s.succ_data.len() as u32);
+    }
+    s.parent.clear();
+    s.parent.extend(0..n);
+    s.class_count.clear();
+    s.class_count.resize(n, 1);
+    s.class_size.clear();
+    s.class_size.extend(s.cands.iter().map(|&l| layouts[l].size.bytes()));
+    s.class_align.clear();
+    s.class_align.extend(s.cands.iter().map(|&l| layouts[l].align.bytes()));
+    s.class_is_ret.clear();
+    s.class_is_ret.extend(s.cands.iter().map(|&l| l == RETURN_PLACE));
+    s.class_members_bits.clear();
+    s.class_members_bits.reserve(n);
+    for i in 0..n {
+        let mut bits = BitSet256::default();
+        bits.set(i);
+        s.class_members_bits.push(bits);
+    }
+    if !s.copies.is_empty() {
+        s.borrow_gen.clear();
+        s.borrow_gen.resize(block_count, BitSet256::default());
+        s.borrow_kill.clear();
+        s.borrow_kill.resize(block_count, BitSet256::default());
+        s.val_use.clear();
+        s.val_use.resize(block_count, BitSet256::default());
+        s.val_kill.clear();
+        s.val_kill.resize(block_count, BitSet256::default());
+        s.term_reads.clear();
+        s.term_reads.resize(block_count, BitSet256::default());
+        s.term_call_norm.clear();
+        s.term_call_norm.resize(block_count, (u16::MAX, u32::MAX, u32::MAX));
         for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
             let bi = bb.index();
             if !reachable[bi] {
@@ -2702,7 +2810,7 @@ fn plan_stack_slots<'tcx>(
             let mut bgen = BitSet256::default();
             let mut bkill = BitSet256::default();
             for stmt in &data.statements {
-                let (gen_c, kill_c) = stmt_borrow_change(stmt, &cand_of, &has_storage_live);
+                let (gen_c, kill_c) = stmt_borrow_change(stmt, &s.cand_of, &s.has_storage_live);
                 if let Some(c) = gen_c {
                     bgen.set(c);
                     bkill.clear(c);
@@ -2712,7 +2820,8 @@ fn plan_stack_slots<'tcx>(
                     bkill.set(c);
                 }
             }
-            if let TerminatorKind::InlineAsm { operands, .. } = &data.terminator().kind {
+            let term = data.terminator();
+            if let TerminatorKind::InlineAsm { operands, .. } = &term.kind {
                 for op in operands {
                     let place = match op {
                         mir::InlineAsmOperand::Out { place: Some(p), .. } | mir::InlineAsmOperand::InOut { out_place: Some(p), .. } => {
@@ -2723,7 +2832,7 @@ fn plan_stack_slots<'tcx>(
                     if let Some(p) = place
                         && !place_is_deref(p)
                     {
-                        let c = cand_of[p.local.index()];
+                        let c = s.cand_of[p.local.index()];
                         if c != u16::MAX {
                             bgen.set(usize::from(c));
                             bkill.clear(usize::from(c));
@@ -2731,11 +2840,35 @@ fn plan_stack_slots<'tcx>(
                     }
                 }
             }
-            borrow_gen[bi] = bgen;
-            borrow_kill[bi] = bkill;
+            s.borrow_gen[bi] = bgen;
+            s.borrow_kill[bi] = bkill;
+            let te = term_effects(term, &s.cand_of);
+            s.term_reads[bi] = te.reads;
+            if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
+                let nb = target.filter(|b| reachable[b.index()]).map_or(u32::MAX, |b| b.index() as u32);
+                let cb = match unwind {
+                    UnwindAction::Cleanup(cb) if reachable[cb.index()] => cb.index() as u32,
+                    _ => u32::MAX,
+                };
+                s.term_call_norm[bi] = (kill_d as u16, nb, cb);
+            }
+            let mut blk_use = BitSet256::default();
+            let mut blk_kill = BitSet256::default();
+            for stmt in data.statements.iter().rev() {
+                let (reads, _, full_kill, _, _) = stmt_effects(stmt, &s.cand_of);
+                if let Some(d) = full_kill {
+                    blk_use.clear(d);
+                    blk_kill.set(d);
+                }
+                blk_use.or_assign(reads);
+            }
+            s.val_use[bi] = blk_use;
+            s.val_kill[bi] = blk_kill;
         }
-        let mut borrow_in = vec![BitSet256::default(); block_count];
-        let mut borrow_out = vec![BitSet256::default(); block_count];
+        s.borrow_in.clear();
+        s.borrow_in.resize(block_count, BitSet256::default());
+        s.borrow_out.clear();
+        s.borrow_out.resize(block_count, BitSet256::default());
         let mut changed = true;
         while changed {
             changed = false;
@@ -2743,27 +2876,32 @@ fn plan_stack_slots<'tcx>(
                 if !reachable[bi] {
                     continue;
                 }
-                let bin = borrow_in[bi];
-                let bgen = borrow_gen[bi];
-                let bkill = borrow_kill[bi];
+                let bin = s.borrow_in[bi];
+                let bgen = s.borrow_gen[bi];
+                let bkill = s.borrow_kill[bi];
                 let cur = BitSet256([
                     (bin.0[0] & !bkill.0[0]) | bgen.0[0],
                     (bin.0[1] & !bkill.0[1]) | bgen.0[1],
                     (bin.0[2] & !bkill.0[2]) | bgen.0[2],
                     (bin.0[3] & !bkill.0[3]) | bgen.0[3],
                 ]);
-                if cur != borrow_out[bi] {
-                    borrow_out[bi] = cur;
-                    for &s in &succs[bi] {
-                        if borrow_in[s].or_assign(cur) {
+                if cur != s.borrow_out[bi] {
+                    s.borrow_out[bi] = cur;
+                    let start = s.succ_offsets[bi] as usize;
+                    let end = s.succ_offsets[bi + 1] as usize;
+                    for idx in start..end {
+                        let succ = s.succ_data[idx];
+                        if s.borrow_in[succ].or_assign(cur) {
                             changed = true;
                         }
                     }
                 }
             }
         }
-        let mut val_live_in = vec![BitSet256::default(); block_count];
-        let mut val_live_out = vec![BitSet256::default(); block_count];
+        s.val_live_in.clear();
+        s.val_live_in.resize(block_count, BitSet256::default());
+        s.val_live_out.clear();
+        s.val_live_out.resize(block_count, BitSet256::default());
         let mut val_changed = true;
         while val_changed {
             val_changed = false;
@@ -2771,93 +2909,78 @@ fn plan_stack_slots<'tcx>(
                 if !reachable[bi] {
                     continue;
                 }
-                let data = &fx.mir.basic_blocks[BasicBlock::from_usize(bi)];
-                let term = data.terminator();
-                let te = term_effects(term, &cand_of);
                 let mut out = BitSet256::default();
-                for &s in &succs[bi] {
-                    out.or_assign(val_live_in[s]);
+                let start = s.succ_offsets[bi] as usize;
+                let end = s.succ_offsets[bi + 1] as usize;
+                for idx in start..end {
+                    out.or_assign(s.val_live_in[s.succ_data[idx]]);
                 }
-                val_live_out[bi] = out;
-                let mut cur = if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
+                s.val_live_out[bi] = out;
+                let (kill_d, nb, cb) = s.term_call_norm[bi];
+                let after_term = if kill_d != u16::MAX {
                     let mut live_before = BitSet256::default();
-                    if let Some(nb) = target
-                        && reachable[nb.index()]
-                    {
-                        let mut norm = val_live_in[nb.index()];
-                        norm.clear(kill_d);
+                    if nb != u32::MAX {
+                        let mut norm = s.val_live_in[nb as usize];
+                        norm.clear(usize::from(kill_d));
                         live_before.or_assign(norm);
                     }
-                    if let UnwindAction::Cleanup(cb) = unwind
-                        && reachable[cb.index()]
-                    {
-                        live_before.or_assign(val_live_in[cb.index()]);
+                    if cb != u32::MAX {
+                        live_before.or_assign(s.val_live_in[cb as usize]);
                     }
                     live_before
                 } else {
                     out
                 };
-                cur.or_assign(te.reads);
-                for stmt in data.statements.iter().rev() {
-                    let (reads, _, full_kill, _, _) = stmt_effects(stmt, &cand_of);
-                    if let Some(d) = full_kill {
-                        cur.clear(d);
-                    }
-                    cur.or_assign(reads);
-                }
-                if cur != val_live_in[bi] {
-                    val_live_in[bi] = cur;
+                let cur = s.val_use[bi].union(after_term.union(s.term_reads[bi]).and_not(s.val_kill[bi]));
+                if cur != s.val_live_in[bi] {
+                    s.val_live_in[bi] = cur;
                     val_changed = true;
                 }
             }
         }
-        let mut copy_interfere = vec![BitSet256::default(); n];
-        let mut borrow_before: Vec<BitSet256> = Vec::new();
-        let mut borrow_after: Vec<BitSet256> = Vec::new();
+        s.copy_interfere.clear();
+        s.copy_interfere.resize(n, BitSet256::default());
         for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
             let bi = bb.index();
             if !reachable[bi] {
                 continue;
             }
             let stmt_count = data.statements.len();
-            borrow_before.clear();
-            borrow_after.clear();
-            borrow_before.reserve(stmt_count);
-            borrow_after.reserve(stmt_count);
-            let mut cur_borrow = borrow_in[bi];
+            s.borrow_before.clear();
+            s.borrow_after.clear();
+            s.borrow_before.reserve(stmt_count);
+            s.borrow_after.reserve(stmt_count);
+            let mut cur_borrow = s.borrow_in[bi];
             for stmt in &data.statements {
-                borrow_before.push(cur_borrow);
-                let (gen_c, kill_c) = stmt_borrow_change(stmt, &cand_of, &has_storage_live);
+                s.borrow_before.push(cur_borrow);
+                let (gen_c, kill_c) = stmt_borrow_change(stmt, &s.cand_of, &s.has_storage_live);
                 if let Some(c) = gen_c {
                     cur_borrow.set(c);
                 }
                 if let Some(c) = kill_c {
                     cur_borrow.clear(c);
                 }
-                borrow_after.push(cur_borrow);
+                s.borrow_after.push(cur_borrow);
             }
             let borrow_at_term = cur_borrow;
             let term = data.terminator();
-            let te = term_effects(term, &cand_of);
-            let out = val_live_out[bi];
+            let te = term_effects(term, &s.cand_of);
+            let out = s.val_live_out[bi];
             if !te.is_noop_cfg {
                 let all_live = out.union(te.reads).union(te.defs).union(borrow_at_term);
-                te.defs.for_each_bit(|d| add_interference_edges(&mut copy_interfere, d, all_live));
-                borrow_at_term.for_each_bit(|b| add_interference_edges(&mut copy_interfere, b, all_live));
+                te.defs.for_each_bit(|d| add_interference_edges(&mut s.copy_interfere, d, all_live));
+                borrow_at_term.for_each_bit(|b| add_interference_edges(&mut s.copy_interfere, b, all_live));
             }
-            let mut cur_val = if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
+            let (kill_d, nb, cb) = s.term_call_norm[bi];
+            let mut cur_val = if kill_d != u16::MAX {
                 let mut live_before = BitSet256::default();
-                if let Some(nb) = target
-                    && reachable[nb.index()]
-                {
-                    let mut norm = val_live_in[nb.index()];
-                    norm.clear(kill_d);
+                if nb != u32::MAX {
+                    let mut norm = s.val_live_in[nb as usize];
+                    norm.clear(usize::from(kill_d));
                     live_before.or_assign(norm);
                 }
-                if let UnwindAction::Cleanup(cb) = unwind
-                    && reachable[cb.index()]
-                {
-                    live_before.or_assign(val_live_in[cb.index()]);
+                if cb != u32::MAX {
+                    live_before.or_assign(s.val_live_in[cb as usize]);
                 }
                 live_before
             } else {
@@ -2865,18 +2988,18 @@ fn plan_stack_slots<'tcx>(
             };
             cur_val.or_assign(te.reads);
             for (si, stmt) in data.statements.iter().enumerate().rev() {
-                let (reads, defs, full_kill, copy_pair, is_noop) = stmt_effects(stmt, &cand_of);
+                let (reads, defs, full_kill, copy_pair, is_noop) = stmt_effects(stmt, &s.cand_of);
                 if !is_noop {
                     if let Some((dc, sc)) = copy_pair {
-                        let mut other_live = cur_val.union(borrow_after[si]);
+                        let mut other_live = cur_val.union(s.borrow_after[si]);
                         other_live.clear(dc);
                         other_live.clear(sc);
-                        add_interference_edges(&mut copy_interfere, dc, other_live);
+                        add_interference_edges(&mut s.copy_interfere, dc, other_live);
                     } else {
-                        let all_borrow = borrow_before[si].union(borrow_after[si]);
+                        let all_borrow = s.borrow_before[si].union(s.borrow_after[si]);
                         let all_live = cur_val.union(reads).union(defs).union(all_borrow);
-                        defs.for_each_bit(|d| add_interference_edges(&mut copy_interfere, d, all_live));
-                        all_borrow.for_each_bit(|b| add_interference_edges(&mut copy_interfere, b, all_live));
+                        defs.for_each_bit(|d| add_interference_edges(&mut s.copy_interfere, d, all_live));
+                        all_borrow.for_each_bit(|b| add_interference_edges(&mut s.copy_interfere, b, all_live));
                     }
                 }
                 if let Some(d) = full_kill {
@@ -2885,143 +3008,149 @@ fn plan_stack_slots<'tcx>(
                 cur_val.or_assign(reads);
             }
         }
-        let mut class_members_bits: Vec<BitSet256> = (0..n)
-            .map(|i| {
-                let mut bits = BitSet256::default();
-                bits.set(i);
-                bits
-            })
-            .collect();
-        let mut class_interfere = copy_interfere;
-        for &(dc, sc) in &copies {
-            let rd = uf_find(&mut parent, dc);
-            let rs = uf_find(&mut parent, sc);
-            if rd == rs || class_size[rd] != class_size[rs] {
+        for i in 0..s.copies.len() {
+            let (dc, sc) = s.copies[i];
+            let rd = uf_find(&mut s.parent, dc);
+            let rs = uf_find(&mut s.parent, sc);
+            if rd == rs || s.class_size[rd] != s.class_size[rs] {
                 continue;
             }
-            if class_is_ret[rs] || (class_is_ret[rd] && class_align[rs] > class_align[rd]) {
+            if s.class_is_ret[rs] || (s.class_is_ret[rd] && s.class_align[rs] > s.class_align[rd]) {
                 continue;
             }
-            if class_interfere[rd].intersects(class_members_bits[rs]) {
+            if s.copy_interfere[rd].intersects(s.class_members_bits[rs]) {
                 continue;
             }
-            let src_members = std::mem::take(&mut members[rs]);
-            members[rd].extend(src_members);
-            let src_bits = class_members_bits[rs];
-            let src_interfere = class_interfere[rs];
-            class_members_bits[rd].or_assign(src_bits);
-            class_interfere[rd].or_assign(src_interfere);
-            class_align[rd] = class_align[rd].max(class_align[rs]);
-            parent[rs] = rd;
+            s.class_count[rd] = s.class_count[rd].saturating_add(s.class_count[rs]);
+            s.class_count[rs] = 0;
+            let src_bits = s.class_members_bits[rs];
+            let src_interfere = s.copy_interfere[rs];
+            s.class_members_bits[rd].or_assign(src_bits);
+            s.copy_interfere[rd].or_assign(src_interfere);
+            s.class_align[rd] = s.class_align[rd].max(s.class_align[rs]);
+            s.parent[rs] = rd;
         }
     }
     let mut always_live = BitSet256::default();
-    for (i, &has_live) in has_storage_live.iter().enumerate() {
+    for (i, &has_live) in s.has_storage_live.iter().enumerate() {
         if !has_live {
             always_live.set(i);
         }
     }
-    let mut block_gen = vec![BitSet256::default(); block_count];
-    let mut block_kill = vec![BitSet256::default(); block_count];
-    for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
-        let bi = bb.index();
-        if !reachable[bi] {
+    s.cand_root.clear();
+    s.cand_root.resize(n, 0);
+    for i in 0..n {
+        s.cand_root[i] = uf_find(&mut s.parent, i);
+    }
+    s.colorable.clear();
+    for root in 0..n {
+        if s.cand_root[root] != root || s.class_is_ret[root] || s.class_size[root] < SLOT_COLOR_MIN_BYTES {
             continue;
         }
-        let mut bgen = BitSet256::default();
-        let mut kill = BitSet256::default();
-        for stmt in &data.statements {
-            match stmt.kind {
-                StatementKind::StorageLive(l) => {
-                    let c = cand_of[l.index()];
-                    if c != u16::MAX {
-                        let ci = usize::from(c);
-                        bgen.set(ci);
-                        kill.clear(ci);
-                    }
-                }
-                StatementKind::StorageDead(l) => {
-                    let c = cand_of[l.index()];
-                    if c != u16::MAX && !always_live.get(usize::from(c)) {
-                        let ci = usize::from(c);
-                        bgen.clear(ci);
-                        kill.set(ci);
-                    }
-                }
-                _ => {}
-            }
+        if s.class_members_bits[root].intersects(always_live) {
+            continue;
         }
-        block_gen[bi] = bgen;
-        block_kill[bi] = kill;
+        s.colorable.push(root);
     }
-    let mut live_in = vec![BitSet256::default(); block_count];
-    let mut live_out = vec![BitSet256::default(); block_count];
-    live_in[START_BLOCK.index()] = always_live;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in 0..block_count {
+    s.root_slot.clear();
+    s.root_slot.resize(n, SlotKind::Default);
+    for root in 0..n {
+        if s.cand_root[root] != root {
+            continue;
+        }
+        if s.class_is_ret[root] {
+            if s.class_count[root] >= 2 {
+                s.root_slot[root] = SlotKind::AliasReturn;
+            }
+            continue;
+        }
+        if s.class_count[root] >= 2 && !s.colorable.contains(&root) {
+            let group = s.plan.shared.len();
+            s.plan.shared.push((s.class_size[root], s.class_align[root]));
+            s.root_slot[root] = SlotKind::Shared(group);
+        }
+    }
+    if s.colorable.len() >= 2 {
+        s.block_gen.clear();
+        s.block_gen.resize(block_count, BitSet256::default());
+        s.block_kill.clear();
+        s.block_kill.resize(block_count, BitSet256::default());
+        for (bb, data) in fx.mir.basic_blocks.iter_enumerated() {
+            let bi = bb.index();
             if !reachable[bi] {
                 continue;
             }
-            let lin = live_in[bi];
-            let bgen = block_gen[bi];
-            let kill = block_kill[bi];
-            let cur = BitSet256([
-                ((lin.0[0] | always_live.0[0]) & !kill.0[0]) | bgen.0[0],
-                ((lin.0[1] | always_live.0[1]) & !kill.0[1]) | bgen.0[1],
-                ((lin.0[2] | always_live.0[2]) & !kill.0[2]) | bgen.0[2],
-                ((lin.0[3] | always_live.0[3]) & !kill.0[3]) | bgen.0[3],
-            ]);
-            if cur != live_out[bi] {
-                live_out[bi] = cur;
-                for &s in &succs[bi] {
-                    if live_in[s].or_assign(cur) {
-                        changed = true;
+            let mut bgen = BitSet256::default();
+            let mut kill = BitSet256::default();
+            for stmt in &data.statements {
+                match stmt.kind {
+                    StatementKind::StorageLive(l) => {
+                        let c = s.cand_of[l.index()];
+                        if c != u16::MAX {
+                            let ci = usize::from(c);
+                            bgen.set(ci);
+                            kill.clear(ci);
+                        }
+                    }
+                    StatementKind::StorageDead(l) => {
+                        let c = s.cand_of[l.index()];
+                        if c != u16::MAX && !always_live.get(usize::from(c)) {
+                            let ci = usize::from(c);
+                            bgen.clear(ci);
+                            kill.set(ci);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            s.block_gen[bi] = bgen;
+            s.block_kill[bi] = kill;
+        }
+        s.live_in.clear();
+        s.live_in.resize(block_count, BitSet256::default());
+        s.live_out.clear();
+        s.live_out.resize(block_count, BitSet256::default());
+        s.live_in[START_BLOCK.index()] = always_live;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for bi in 0..block_count {
+                if !reachable[bi] {
+                    continue;
+                }
+                let lin = s.live_in[bi];
+                let bgen = s.block_gen[bi];
+                let kill = s.block_kill[bi];
+                let cur = BitSet256([
+                    ((lin.0[0] | always_live.0[0]) & !kill.0[0]) | bgen.0[0],
+                    ((lin.0[1] | always_live.0[1]) & !kill.0[1]) | bgen.0[1],
+                    ((lin.0[2] | always_live.0[2]) & !kill.0[2]) | bgen.0[2],
+                    ((lin.0[3] | always_live.0[3]) & !kill.0[3]) | bgen.0[3],
+                ]);
+                if cur != s.live_out[bi] {
+                    s.live_out[bi] = cur;
+                    let start = s.succ_offsets[bi] as usize;
+                    let end = s.succ_offsets[bi + 1] as usize;
+                    for idx in start..end {
+                        let succ = s.succ_data[idx];
+                        if s.live_in[succ].or_assign(cur) {
+                            changed = true;
+                        }
                     }
                 }
             }
         }
-    }
-    let mut cand_root = vec![0usize; n];
-    for (i, slot) in cand_root.iter_mut().enumerate() {
-        *slot = uf_find(&mut parent, i);
-    }
-    let mut colorable: Vec<usize> = Vec::new();
-    for root in 0..n {
-        if cand_root[root] != root || class_is_ret[root] || class_size[root] < SLOT_COLOR_MIN_BYTES {
-            continue;
+        s.color_idx.clear();
+        s.color_idx.resize(n, usize::MAX);
+        for (idx, &root) in s.colorable.iter().enumerate() {
+            s.color_idx[root] = idx;
         }
-        if members[root].iter().any(|&m| always_live.get(m)) {
-            continue;
-        }
-        colorable.push(root);
-    }
-    let mut shared: Vec<(u64, u64)> = Vec::new();
-    let mut root_slot: Vec<SlotKind> = vec![SlotKind::Default; n];
-    for root in 0..n {
-        if cand_root[root] != root {
-            continue;
-        }
-        if class_is_ret[root] {
-            if members[root].len() >= 2 {
-                root_slot[root] = SlotKind::AliasReturn;
-            }
-            continue;
-        }
-        if members[root].len() >= 2 && !colorable.contains(&root) {
-            let group = shared.len();
-            shared.push((class_size[root], class_align[root]));
-            root_slot[root] = SlotKind::Shared(group);
-        }
-    }
-    if colorable.len() >= 2 {
-        let mut color_idx = vec![usize::MAX; n];
-        for (idx, &root) in colorable.iter().enumerate() {
-            color_idx[root] = idx;
-        }
-        let k = colorable.len();
-        let mut interfere = vec![BitSet256::default(); k];
+        let k = s.colorable.len();
+        s.interfere.clear();
+        s.interfere.resize(k, BitSet256::default());
+        let color_idx = &s.color_idx;
+        let cand_root = &s.cand_root;
+        let interfere = &mut s.interfere;
         let mut add_clique = |bits: BitSet256| {
             let mut active = BitSet256::default();
             for (w, &word) in bits.0.iter().enumerate() {
@@ -3051,20 +3180,20 @@ fn plan_stack_slots<'tcx>(
             if !reachable[bi] {
                 continue;
             }
-            let mut cur = live_in[bi];
+            let mut cur = s.live_in[bi];
             cur.or_assign(always_live);
             add_clique(cur);
             for stmt in &data.statements {
                 match stmt.kind {
                     StatementKind::StorageLive(l) => {
-                        let c = cand_of[l.index()];
+                        let c = s.cand_of[l.index()];
                         if c != u16::MAX {
                             cur.set(usize::from(c));
                             add_clique(cur);
                         }
                     }
                     StatementKind::StorageDead(l) => {
-                        let c = cand_of[l.index()];
+                        let c = s.cand_of[l.index()];
                         if c != u16::MAX && !always_live.get(usize::from(c)) {
                             cur.clear(usize::from(c));
                         }
@@ -3073,26 +3202,30 @@ fn plan_stack_slots<'tcx>(
                 }
             }
             let mut with_uses = cur;
-            with_uses.or_assign(bb_uses[bi]);
+            with_uses.or_assign(s.bb_uses[bi]);
             add_clique(with_uses);
         }
-        let mut order: Vec<usize> = (0..k).collect();
-        order.sort_by(|&a, &b| {
+        s.order.clear();
+        s.order.extend(0..k);
+        let class_size = &s.class_size;
+        let colorable = &s.colorable;
+        s.order.sort_by(|&a, &b| {
             class_size[colorable[b]]
                 .cmp(&class_size[colorable[a]])
                 .then_with(|| colorable[a].cmp(&colorable[b]))
         });
-        let mut color_members: Vec<BitSet256> = Vec::new();
-        let mut color_group: Vec<usize> = Vec::new();
-        for ci in order {
-            let root = colorable[ci];
+        s.color_members.clear();
+        s.color_group.clear();
+        for i in 0..s.order.len() {
+            let ci = s.order[i];
+            let root = s.colorable[ci];
             let mut chosen = None;
-            for (color, members_bits) in color_members.iter_mut().enumerate() {
-                if !interfere[ci].intersects(*members_bits) {
+            for (color, members_bits) in s.color_members.iter_mut().enumerate() {
+                if !s.interfere[ci].intersects(*members_bits) {
                     members_bits.set(ci);
-                    let group = color_group[color];
-                    shared[group].0 = shared[group].0.max(class_size[root]);
-                    shared[group].1 = shared[group].1.max(class_align[root]);
+                    let group = s.color_group[color];
+                    s.plan.shared[group].0 = s.plan.shared[group].0.max(s.class_size[root]);
+                    s.plan.shared[group].1 = s.plan.shared[group].1.max(s.class_align[root]);
                     chosen = Some(group);
                     break;
                 }
@@ -3100,31 +3233,30 @@ fn plan_stack_slots<'tcx>(
             let group = match chosen {
                 Some(group) => group,
                 None => {
-                    let group = shared.len();
-                    shared.push((class_size[root], class_align[root]));
+                    let group = s.plan.shared.len();
+                    s.plan.shared.push((s.class_size[root], s.class_align[root]));
                     let mut bits = BitSet256::default();
                     bits.set(ci);
-                    color_members.push(bits);
-                    color_group.push(group);
+                    s.color_members.push(bits);
+                    s.color_group.push(group);
                     group
                 }
             };
-            root_slot[root] = SlotKind::Shared(group);
+            s.root_slot[root] = SlotKind::Shared(group);
         }
-    } else if colorable.len() == 1 {
-        let root = colorable[0];
-        if members[root].len() >= 2 {
-            let group = shared.len();
-            shared.push((class_size[root], class_align[root]));
-            root_slot[root] = SlotKind::Shared(group);
+    } else if s.colorable.len() == 1 {
+        let root = s.colorable[0];
+        if s.class_count[root] >= 2 {
+            let group = s.plan.shared.len();
+            s.plan.shared.push((s.class_size[root], s.class_align[root]));
+            s.root_slot[root] = SlotKind::Shared(group);
         }
     }
-    let mut locals = vec![SlotKind::Default; local_count];
-    for (idx, &local) in cands.iter().enumerate() {
-        let kind = root_slot[cand_root[idx]];
+    s.plan.locals.resize(local_count, SlotKind::Default);
+    for (idx, &local) in s.cands.iter().enumerate() {
+        let kind = s.root_slot[s.cand_root[idx]];
         if kind != SlotKind::Default && local != RETURN_PLACE {
-            locals[local.index()] = kind;
+            s.plan.locals[local.index()] = kind;
         }
     }
-    StackSlotPlan { locals, shared }
 }

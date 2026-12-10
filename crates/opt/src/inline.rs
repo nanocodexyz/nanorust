@@ -25,7 +25,7 @@ pub const INLINE_SCC_MEMBERS_MAX: usize = 16;
 pub const INLINE_SCC_SITES_MAX: usize = 4;
 pub const INLINE_COLD_INSTS_MAX: usize = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
-pub const CALLER_INSTS_MAX: usize = 3_000;
+pub const CALLER_INSTS_MAX: usize = 2_400;
 pub const CALLER_ALWAYS_INSTS_MAX: usize = 10_000;
 pub const CALLER_GROWTH_FACTOR: usize = 3;
 pub const CALLER_GROWTH_SLACK: usize = 500;
@@ -60,14 +60,26 @@ fn block_cost(body: &Body, block: Block) -> u32 {
         let insts = &body.blocks[block.index()].insts;
         if insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Trap | InstData::Unreachable) {
             0
-        } else if raw <= 5 {
+        } else if raw <= 6 {
             raw.min(INLINE_COLD_BLOCK_COST_MAX)
+        } else if raw <= 18 {
+            INLINE_COLD_BLOCK_COST_MAX
         } else {
-            raw
+            raw / 3
         }
     } else {
         raw
     }
+}
+
+fn hot_insts(body: &Body) -> usize {
+    let mut total = 0usize;
+    for &block in &body.layout {
+        if !is_cold_block(body, block) {
+            total += body.blocks[block.index()].insts.len();
+        }
+    }
+    total
 }
 
 pub fn cost(body: &Body) -> u32 {
@@ -610,6 +622,39 @@ fn has_any_call(body: &Body) -> bool {
     false
 }
 
+fn hot_call_count(body: &Body) -> u32 {
+    let mut count = 0u32;
+    for &block in &body.layout {
+        if is_cold_block(body, block) {
+            continue;
+        }
+        for &inst in &body.blocks[block.index()].insts {
+            if matches!(
+                body.insts[inst.index()],
+                InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
+            ) {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn has_loop(body: &Body) -> bool {
+    if body.layout.len() <= 1 {
+        return false;
+    }
+    let cfg = crate::cfg::borrow_cfg(body);
+    for &header in &cfg.rpo {
+        for &pred in cfg.preds(header) {
+            if cfg.dominates(header, pred) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_tail_call(body: &Body) -> bool {
     for &block in &body.layout {
         if let Some(term) = body.terminator(block)
@@ -651,11 +696,13 @@ fn calls_self(body: &Body, func: FuncId) -> bool {
     false
 }
 
-fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> u32 {
-    let mut count = 0u32;
+fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> (u32, u32) {
+    let mut hot = 0u32;
+    let mut cold = 0u32;
     for &block in &body.layout {
+        let block_cold = is_cold_block(body, block);
         for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+            let unwinds = match body.insts[inst.index()] {
                 InstData::Call {
                     callee: Callee::Direct(func),
                     ..
@@ -667,11 +714,7 @@ fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> u32 {
                 | InstData::Invoke {
                     callee: Callee::Direct(func),
                     ..
-                } => {
-                    if !nounwind.get(func.index()).copied().unwrap_or(false) {
-                        count = count.saturating_add(1);
-                    }
-                }
+                } => !nounwind.get(func.index()).copied().unwrap_or(false),
                 InstData::Call {
                     callee: Callee::Indirect(_),
                     ..
@@ -683,14 +726,19 @@ fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> u32 {
                 | InstData::Invoke {
                     callee: Callee::Indirect(_),
                     ..
-                } => {
-                    count = count.saturating_add(1);
+                } => true,
+                _ => false,
+            };
+            if unwinds {
+                if block_cold {
+                    cold = cold.saturating_add(1);
+                } else {
+                    hot = hot.saturating_add(1);
                 }
-                _ => {}
             }
         }
     }
-    count
+    (hot, cold)
 }
 
 fn has_unwind(body: &Body) -> bool {
@@ -1001,38 +1049,56 @@ fn indirect_calls(body: &Body) -> usize {
     count
 }
 
-fn loop_blocks(body: &Body) -> Vec<bool> {
-    let mut in_loop = vec![false; body.blocks.len()];
+fn loop_block_sizes(body: &Body) -> Vec<u32> {
+    let mut loop_size = vec![0u32; body.blocks.len()];
     if body.layout.len() <= 1 || !has_direct_call(body) {
-        return in_loop;
+        return loop_size;
     }
     let cfg = crate::cfg::borrow_cfg(body);
+    let mut visited = vec![false; body.blocks.len()];
+    let mut members: Vec<Block> = Vec::new();
     let mut work: Vec<Block> = Vec::new();
     for &header in &cfg.rpo {
-        let mut has_latch = false;
+        members.clear();
+        work.clear();
         for &pred in cfg.preds(header) {
             if cfg.dominates(header, pred) {
-                has_latch = true;
                 work.push(pred);
             }
         }
-        if !has_latch {
+        if work.is_empty() {
             continue;
         }
-        in_loop[header.index()] = true;
+        visited[header.index()] = true;
+        members.push(header);
         while let Some(block) = work.pop() {
-            if in_loop[block.index()] {
+            if visited[block.index()] {
                 continue;
             }
-            in_loop[block.index()] = true;
+            visited[block.index()] = true;
+            members.push(block);
             for &pred in cfg.preds(block) {
-                if !in_loop[pred.index()] {
+                if !visited[pred.index()] {
                     work.push(pred);
                 }
             }
         }
+        let mut lsize = 0u32;
+        for &b in &members {
+            if !is_cold_block(body, b) {
+                lsize = lsize.saturating_add(body.blocks[b.index()].insts.len() as u32);
+            }
+        }
+        let lsize = lsize.max(1);
+        for &b in &members {
+            visited[b.index()] = false;
+            let slot = &mut loop_size[b.index()];
+            if *slot == 0 || lsize < *slot {
+                *slot = lsize;
+            }
+        }
     }
-    in_loop
+    loop_size
 }
 
 fn signature_inlinable(module: &Module, callee: FuncId) -> bool {
@@ -1051,6 +1117,10 @@ pub type EarlyMut<'a> = &'a mut dyn FnMut(&Module, FuncId, &mut Body, &[bool]);
 pub type EarlySync<'a> = &'a (dyn Fn(&Module, FuncId, &mut Body, &[bool]) + Sync);
 
 pub fn run(module: &mut Module, early: EarlyMut<'_>) {
+    run_with_profile(module, crate::OptProfile::Speed, early);
+}
+
+pub fn run_with_profile(module: &mut Module, profile: crate::OptProfile, early: EarlyMut<'_>) {
     let graph = call_graph(module);
     let resume = resume_func(module);
     let nounwind = compute_nounwind(module);
@@ -1086,7 +1156,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
                 base: &base,
                 scc: &scc_snap,
             };
-            let (_, inlined_devirt) = inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind);
+            let (_, inlined_devirt) = inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind, profile);
             let ind_before = indirect_calls(&body);
             early(module, func, &mut body, &nounwind);
             if inlined_devirt || (ind_before > 0 && indirect_calls(&body) < ind_before) {
@@ -1113,7 +1183,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
                 costs: &costs,
                 devirt: &devirt_flags,
             };
-            let (changed, _) = inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind);
+            let (changed, _) = inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind, profile);
             if changed {
                 let ind_before = indirect_calls(&body);
                 early(module, func, &mut body, &nounwind);
@@ -1135,7 +1205,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
 
 type SccMembers = Vec<(FuncId, Option<Body>)>;
 
-pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
+pub fn run_parallel_with_profile(module: &mut Module, threads: usize, profile: crate::OptProfile, early: EarlySync<'_>) {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     assert!(threads >= 1);
     let graph = call_graph(module);
@@ -1253,7 +1323,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                     let Some(body) = body else {
                         continue;
                     };
-                    let (_, inlined_devirt) = inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind);
+                    let (_, inlined_devirt) = inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind, profile);
                     let ind_before = indirect_calls(body);
                     early(shared, *func, body, &nounwind);
                     if inlined_devirt || (ind_before > 0 && indirect_calls(body) < ind_before) {
@@ -1332,7 +1402,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 let Some(mut body) = shared.funcs[func.index()].body.clone() else {
                     continue;
                 };
-                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind).0 {
+                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind, profile).0 {
                     let ind_before = indirect_calls(&body);
                     early(shared, func, &mut body, &nounwind);
                     let more = ind_before > 0 && indirect_calls(&body) < ind_before;
@@ -1372,6 +1442,7 @@ fn inline_into(
     body: &mut Body,
     resume: Option<FuncId>,
     nounwind: &[bool],
+    profile: crate::OptProfile,
 ) -> (bool, bool) {
     simplify_invokes(body, resume, nounwind);
     if !has_direct_call(body) {
@@ -1381,12 +1452,21 @@ fn inline_into(
     let mut did_inline = false;
     let mut inlined_devirt = false;
     let original = crate::util::placed_insts(body);
-    let budget = (original * CALLER_GROWTH_FACTOR)
-        .max(original + CALLER_GROWTH_SLACK)
-        .min(CALLER_INSTS_MAX);
+    let caller_max = match profile {
+        crate::OptProfile::Speed => CALLER_INSTS_MAX,
+        crate::OptProfile::Size => 1_200,
+        crate::OptProfile::SizeMin => 800,
+    };
+    let growth_slack = match profile {
+        crate::OptProfile::Speed => CALLER_GROWTH_SLACK,
+        crate::OptProfile::Size => 200,
+        crate::OptProfile::SizeMin => 120,
+    };
+    let budget = (original * CALLER_GROWTH_FACTOR).max(original + growth_slack).min(caller_max);
     let mut size = original;
+    let mut caller_slots = slot_bytes(body);
     let mut reachable = reachable_blocks(body);
-    let mut in_loop = loop_blocks(body);
+    let mut loop_sizes = loop_block_sizes(body);
     let mut scc_inlined = 0usize;
     let mut work: Vec<Block> = Vec::with_capacity(body.layout.len());
     for &b in body.layout.iter().rev() {
@@ -1395,12 +1475,12 @@ fn inline_into(
         }
     }
     for &b in body.layout.iter().rev() {
-        if !body.blocks[b.index()].cold && !in_loop.get(b.index()).copied().unwrap_or(false) {
+        if !body.blocks[b.index()].cold && loop_sizes.get(b.index()).copied().unwrap_or(0) == 0 {
             work.push(b);
         }
     }
     for &b in body.layout.iter().rev() {
-        if !body.blocks[b.index()].cold && in_loop.get(b.index()).copied().unwrap_or(false) {
+        if !body.blocks[b.index()].cold && loop_sizes.get(b.index()).copied().unwrap_or(0) > 0 {
             work.push(b);
         }
     }
@@ -1434,7 +1514,7 @@ fn inline_into(
                 position += 1;
                 continue;
             }
-            let block_in_loop = in_loop.get(block.index()).copied().unwrap_or(false);
+            let block_loop_size = loop_sizes.get(block.index()).copied().unwrap_or(0);
             if !should_inline(
                 module,
                 graph,
@@ -1447,7 +1527,10 @@ fn inline_into(
                 resume,
                 nounwind,
                 body.blocks[block.index()].cold,
-                block_in_loop,
+                block_loop_size,
+                size,
+                caller_slots,
+                profile,
                 body,
                 &args,
             ) {
@@ -1456,7 +1539,10 @@ fn inline_into(
             }
             let callee_body = source.body(callee).expect("inlinable callee has a body");
             let added = crate::util::placed_insts(callee_body);
-            let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always {
+            let added_hot = hot_insts(callee_body);
+            let callee_cost = source.cost(callee);
+            let tiny_callee = added_hot <= 12 && callee_cost <= 14;
+            let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always || tiny_callee {
                 CALLER_ALWAYS_INSTS_MAX
             } else {
                 budget
@@ -1466,6 +1552,7 @@ fn inline_into(
                 continue;
             }
             size += added;
+            caller_slots = caller_slots.saturating_add(slot_bytes(callee_body));
             if same_scc {
                 scc_inlined += 1;
             }
@@ -1483,10 +1570,14 @@ fn inline_into(
                     reachable.resize(cont.index() + 1, false);
                 }
                 reachable[cont.index()] = true;
-                if cont.index() >= in_loop.len() {
-                    in_loop.resize(cont.index() + 1, false);
+                if cont.index() >= loop_sizes.len() {
+                    loop_sizes.resize(cont.index() + 1, 0);
                 }
-                in_loop[cont.index()] = block_in_loop;
+                loop_sizes[cont.index()] = if block_loop_size > 0 {
+                    block_loop_size.saturating_add(added_hot as u32)
+                } else {
+                    0
+                };
                 work.push(cont);
             }
             break;
@@ -1553,10 +1644,14 @@ fn should_inline(
     resume: Option<FuncId>,
     nounwind: &[bool],
     cold: bool,
-    in_loop: bool,
+    caller_loop_size: u32,
+    caller_size: usize,
+    caller_slots: u32,
+    profile: crate::OptProfile,
     caller_body: &Body,
     args: &[Value],
 ) -> bool {
+    let in_loop = caller_loop_size > 0;
     if callee == caller || !signature_inlinable(module, callee) {
         return false;
     }
@@ -1581,6 +1676,7 @@ fn should_inline(
         return false;
     }
     let total_insts = crate::util::placed_insts(callee_body);
+    let callee_hot = hot_insts(callee_body);
     if (callee_function.cold || crate::cfgopt::is_cold_symbol(&callee_function.name))
         && callee_function.inline != nanorust_ir::InlineHint::Always
         && (total_insts > INLINE_COLD_INSTS_MAX || has_any_call(callee_body))
@@ -1594,20 +1690,34 @@ fn should_inline(
     let sites = graph.sites[callee.index()];
     let single = sites == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
     let invoke_penalty = if is_invoke {
-        let unwind_calls = count_unwinding_calls(callee_body, nounwind);
-        if !single && !in_loop && unwind_calls >= 3 && callee_function.inline != nanorust_ir::InlineHint::Always {
+        let (hot_unwind, cold_unwind) = count_unwinding_calls(callee_body, nounwind);
+        if !single && !in_loop && hot_unwind >= 3 && callee_function.inline != nanorust_ir::InlineHint::Always {
             return false;
         }
-        unwind_calls.saturating_mul(INLINE_INVOKE_CALL_PENALTY)
+        hot_unwind
+            .saturating_mul(INLINE_INVOKE_CALL_PENALTY)
+            .saturating_add(cold_unwind.min(2).saturating_mul(4))
     } else {
         0
     };
     let cost = raw_cost.saturating_add(invoke_penalty);
     if same_scc {
-        let scc_limit = if in_loop { INLINE_SCC_LOOP_COST_MAX } else { INLINE_SCC_COST_MAX };
+        let scc_limit = match profile {
+            crate::OptProfile::Speed => {
+                if in_loop {
+                    INLINE_SCC_LOOP_COST_MAX
+                } else {
+                    INLINE_SCC_COST_MAX
+                }
+            }
+            crate::OptProfile::Size => 28,
+            crate::OptProfile::SizeMin => 14,
+        };
         return cost <= scc_limit;
     }
     let callee_slots = slot_bytes(callee_body);
+    let callee_hot_calls = hot_call_count(callee_body);
+    let callee_has_hot_call = callee_hot_calls > 0;
     let caller_is_drop = caller_function.name.contains("drop_in_place")
         || caller_function.name.contains("drop_glue")
         || caller_function.name.contains("Dying")
@@ -1632,22 +1742,85 @@ fn should_inline(
         || callee_function.name.contains("invalid_length")
         || callee_function.name.contains("peek_error")
         || callee_function.name.contains("parse_escape");
-    let slow_drop_or_sort = slow_cold_helper || (callee_is_drop && !caller_is_drop);
-    if slow_drop_or_sort
+    if slow_cold_helper
         && callee_function.inline != nanorust_ir::InlineHint::Always
-        && total_insts > if in_loop { 40 } else { 20 }
+        && total_insts > if in_loop { 32 } else { 20 }
         && has_any_call(callee_body)
     {
         return false;
     }
+    if callee_is_drop && !caller_is_drop && callee_function.inline != nanorust_ir::InlineHint::Always {
+        match profile {
+            crate::OptProfile::Size | crate::OptProfile::SizeMin => {
+                if has_any_call(callee_body) && total_insts > 16 {
+                    return false;
+                }
+            }
+            crate::OptProfile::Speed => {
+                let bloated_drop = if in_loop {
+                    (callee_hot_calls >= 2 && total_insts > 72) || total_insts > 110
+                } else {
+                    (callee_hot_calls >= 2 && total_insts > 48) || total_insts > 72
+                };
+                if bloated_drop && has_any_call(callee_body) {
+                    return false;
+                }
+            }
+        }
+    }
     let recursive_caller = graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller);
-    if !in_loop
-        && (!single || recursive_caller)
-        && callee_function.inline != nanorust_ir::InlineHint::Always
-        && callee_slots >= 256
-        && slot_bytes(caller_body).saturating_add(callee_slots) > 640
-    {
-        return false;
+    if callee_function.inline != nanorust_ir::InlineHint::Always {
+        if in_loop {
+            if callee_slots >= 64 && caller_slots.saturating_add(callee_slots) > 256 && (!single || callee_slots >= 128) {
+                return false;
+            }
+        } else if (!single || recursive_caller)
+            && callee_slots >= 96
+            && caller_slots.saturating_add(callee_slots) > 448
+            && (!single || caller_slots.saturating_add(callee_slots) > 640)
+        {
+            return false;
+        }
+    }
+    let callee_has_loop = has_loop(callee_body);
+    if callee_function.inline != nanorust_ir::InlineHint::Always {
+        match profile {
+            crate::OptProfile::Size => {
+                if callee_has_loop && (!single || cost > 80) {
+                    return false;
+                }
+            }
+            crate::OptProfile::SizeMin => {
+                if callee_has_loop && (!single || cost > 48) {
+                    return false;
+                }
+            }
+            crate::OptProfile::Speed => {
+                if in_loop && callee_has_loop {
+                    if !single && cost > 60 {
+                        return false;
+                    }
+                    if single && caller_loop_size > 32 && cost > 160 {
+                        return false;
+                    }
+                }
+                if in_loop {
+                    let next_loop = caller_loop_size.saturating_add(callee_hot as u32);
+                    if !single && caller_loop_size > 140 && callee_hot > 24 && next_loop > 280 {
+                        return false;
+                    }
+                    if next_loop > 360 && callee_hot > 36 {
+                        return false;
+                    }
+                }
+                if caller_size > 1_600 && (cost > 36 || callee_hot > 24 || callee_has_loop) {
+                    return false;
+                }
+                if caller_size > 900 && callee_has_loop && cost > 48 {
+                    return false;
+                }
+            }
+        }
     }
     let has_slot_arg = args.iter().any(|&a| {
         matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))
@@ -1661,67 +1834,102 @@ fn should_inline(
         && args
             .first()
             .is_some_and(|&a| matches!(crate::alias::root_of(caller_body, a, 0).0, crate::alias::Root::Slot(_)));
-    let callee_has_call = has_any_call(callee_body);
-    if !single && !in_loop {
-        let inst_cap = match callee_function.inline {
-            nanorust_ir::InlineHint::None => Some(if sites >= 6 { 64 } else { INLINE_MULTI_SITE_INSTS_MAX }),
-            nanorust_ir::InlineHint::Hint => Some(if sites >= 8 { 96 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
-            nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
-        };
-        if let Some(cap) = inst_cap {
-            let eff_cap = if has_sret_slot_arg && sites < 6 { cap + 64 } else { cap };
-            if total_insts > eff_cap {
+    if profile == crate::OptProfile::Speed {
+        if !single && !in_loop {
+            let inst_cap = match callee_function.inline {
+                nanorust_ir::InlineHint::None => Some(if sites >= 6 { 64 } else { INLINE_MULTI_SITE_INSTS_MAX }),
+                nanorust_ir::InlineHint::Hint => Some(if sites >= 8 { 96 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
+                nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
+            };
+            if let Some(cap) = inst_cap {
+                let eff_cap = if has_sret_slot_arg && sites < 6 { cap + 64 } else { cap };
+                if callee_hot > eff_cap {
+                    return false;
+                }
+            }
+            if callee_slots >= 128 && recursive_caller {
                 return false;
             }
-        }
-        if callee_slots >= 128 && (graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller)) {
-            return false;
-        }
-    } else if !single && in_loop && sites >= 4 && callee_has_call {
-        let loop_cap = match callee_function.inline {
-            nanorust_ir::InlineHint::None => Some(110),
-            nanorust_ir::InlineHint::Hint => Some(180),
-            nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
-        };
-        if let Some(cap) = loop_cap
-            && total_insts > cap
-        {
-            return false;
+        } else if !single && in_loop && sites >= 4 && callee_has_hot_call {
+            let loop_cap = match callee_function.inline {
+                nanorust_ir::InlineHint::None => Some(110),
+                nanorust_ir::InlineHint::Hint => Some(180),
+                nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
+            };
+            if let Some(cap) = loop_cap
+                && callee_hot > cap
+            {
+                return false;
+            }
         }
     }
     let base_limit = match callee_function.inline {
         nanorust_ir::InlineHint::Always => INLINE_ALWAYS_COST_MAX,
-        nanorust_ir::InlineHint::Hint => INLINE_HINT_COST_MAX,
-        nanorust_ir::InlineHint::None => INLINE_COST_MAX,
+        nanorust_ir::InlineHint::Hint => match profile {
+            crate::OptProfile::Speed => INLINE_HINT_COST_MAX,
+            crate::OptProfile::Size => 36,
+            crate::OptProfile::SizeMin => 18,
+        },
+        nanorust_ir::InlineHint::None => match profile {
+            crate::OptProfile::Speed => INLINE_COST_MAX,
+            crate::OptProfile::Size => 22,
+            crate::OptProfile::SizeMin => 12,
+        },
         nanorust_ir::InlineHint::Never => return false,
     };
-    let limit = if in_loop {
-        if !single && sites >= 6 && callee_has_call && callee_function.inline != nanorust_ir::InlineHint::Always {
-            base_limit
-        } else if callee_function.inline == nanorust_ir::InlineHint::Hint && !single && callee_has_call {
-            base_limit.saturating_add(60)
-        } else {
-            base_limit.saturating_mul(2)
+    let mut limit = match profile {
+        crate::OptProfile::Size | crate::OptProfile::SizeMin => base_limit,
+        crate::OptProfile::Speed => {
+            if in_loop {
+                if !single && sites >= 6 && callee_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
+                    base_limit
+                } else if callee_function.inline == nanorust_ir::InlineHint::Hint && !single && callee_has_hot_call {
+                    base_limit.saturating_add(60)
+                } else {
+                    base_limit.saturating_mul(2)
+                }
+            } else if !single && sites >= 6 && callee_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
+                base_limit.saturating_mul(2) / 3
+            } else {
+                base_limit
+            }
         }
-    } else if !single && sites >= 6 && callee_function.inline != nanorust_ir::InlineHint::Always {
-        base_limit.saturating_mul(2) / 3
-    } else {
-        base_limit
     };
+    let mut single_limit = match profile {
+        crate::OptProfile::Size => 120,
+        crate::OptProfile::SizeMin => 80,
+        crate::OptProfile::Speed => {
+            if in_loop && has_slot_arg {
+                INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX
+            } else if in_loop {
+                INLINE_SINGLE_SITE_LOOP_COST_MAX
+            } else if has_slot_arg {
+                INLINE_SINGLE_SITE_SLOT_COST_MAX
+            } else {
+                INLINE_SINGLE_SITE_COST_MAX
+            }
+        }
+    };
+    if callee_has_loop {
+        single_limit = single_limit.min(160);
+    }
+    if profile == crate::OptProfile::Speed && callee_function.inline != nanorust_ir::InlineHint::Always {
+        if caller_size > 1_100 {
+            limit /= 2;
+            single_limit = single_limit.min(120);
+        } else if caller_size > 600 {
+            limit = (limit * 3) / 4;
+            single_limit = single_limit.min(260);
+        }
+    }
     if cost <= limit {
         return true;
     }
-    let single_limit = if in_loop && has_slot_arg {
-        INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX
-    } else if in_loop {
-        INLINE_SINGLE_SITE_LOOP_COST_MAX
-    } else if has_slot_arg {
-        INLINE_SINGLE_SITE_SLOT_COST_MAX
-    } else {
-        INLINE_SINGLE_SITE_COST_MAX
-    };
     if single && cost <= single_limit {
         return true;
+    }
+    if profile != crate::OptProfile::Speed {
+        return false;
     }
     let sret_bonus = if has_sret_slot_arg { INLINE_SRET_SLOT_BONUS } else { 0 };
     cost <= limit.saturating_mul(INLINE_SITE_COST_FACTOR).saturating_add(sret_bonus)

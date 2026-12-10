@@ -156,6 +156,7 @@ impl LocalAllocator {
             }
         }
         out.edits.clear();
+        out.remat_defs.clear();
         out.spill_slots = 0;
         out.used = PRegSet::EMPTY;
         out.operand_starts.clear();

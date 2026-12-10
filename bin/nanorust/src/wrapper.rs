@@ -1652,7 +1652,7 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
         .outputs
         .iter()
         .map(|output| output.name.as_str())
-        .filter(|name| !name.ends_with(RECORD_EXTENSION))
+        .filter(|name| !name.ends_with(RECORD_EXTENSION) && !name.ends_with(".dwo"))
         .collect();
     if names != stored {
         return Err(format!("stored outputs {stored:?} are not {names:?}"));
@@ -3814,15 +3814,18 @@ fn alloc_shim_object(syslib: &Path) -> Result<Vec<u8>, String> {
             body: Some(builder.finish()),
         });
     }
-    module.datas.push(nanorust_ir::Data {
+    let sig = nanorust_ir::Signature::new(&[], &[]);
+    let mut builder = nanorust_ir::FunctionBuilder::new(&sig);
+    builder.ret(&[]);
+    module.funcs.push(nanorust_ir::Function {
         name: format!("{prefix}35___rust_no_alloc_shim_is_unstable_v2"),
+        sig,
         linkage: nanorust_ir::Linkage::Export,
         visibility: nanorust_ir::Visibility::Default,
-        align: 1,
-        mutable: false,
-        tls: false,
-        section: None,
-        init: Some(nanorust_ir::DataInit::Zeros(1)),
+        target_features: 0,
+        inline: nanorust_ir::InlineHint::None,
+        cold: false,
+        body: Some(builder.finish()),
     });
     let obj = nanorust_front::patch::compile_object(&module)?;
     let _ = ALLOC_SHIM_CACHE.set((syslib.to_path_buf(), obj.clone()));

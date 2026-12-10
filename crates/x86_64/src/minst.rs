@@ -751,6 +751,35 @@ fn gpr_bit(p: PReg) -> u16 {
 
 impl MInst {
     #[inline]
+    pub(crate) fn preserves_flags(&self) -> bool {
+        match self {
+            MInst::Copy { .. }
+            | MInst::Load { .. }
+            | MInst::Store { .. }
+            | MInst::FloatLoad { .. }
+            | MInst::FloatStore { .. }
+            | MInst::VectorLoad { .. }
+            | MInst::VectorStore { .. }
+            | MInst::Lea { .. }
+            | MInst::Lea32 { .. }
+            | MInst::Extend { .. }
+            | MInst::FloatZero { .. }
+            | MInst::MovToXmm { .. }
+            | MInst::MovFromXmm { .. }
+            | MInst::CvtIntToFloat { .. }
+            | MInst::CvtFloatToInt { .. }
+            | MInst::CvtFloatToFloat { .. }
+            | MInst::Sse { .. }
+            | MInst::Logic { .. }
+            | MInst::CmpScalar { .. }
+            | MInst::Punpcklqdq { .. }
+            | MInst::Movhlps { .. } => true,
+            MInst::MovImm { imm, .. } => *imm != 0,
+            _ => false,
+        }
+    }
+
+    #[inline]
     pub fn instantiate(&mut self, pregs: &[PReg]) {
         if pregs.is_empty() {
             return;
@@ -1160,6 +1189,22 @@ impl MachInst for MInst {
 
     fn has_table_targets(&self) -> bool {
         matches!(self, MInst::JumpTable { .. })
+    }
+
+    fn is_rematerializable(&self) -> bool {
+        matches!(
+            self,
+            MInst::MovImm { dst: Reg::Virtual(_), .. }
+                | MInst::FloatZero { dst: Reg::Virtual(_) }
+                | MInst::Lea {
+                    dst: Reg::Virtual(_),
+                    src: Amode::Slot { .. }
+                        | Amode::Symbol {
+                            access: SymbolAccess::Direct,
+                            ..
+                        },
+                }
+        )
     }
 
     fn is_terminator(&self) -> bool {

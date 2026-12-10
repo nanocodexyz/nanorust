@@ -736,7 +736,7 @@ pub fn compile_owned_with_mono(
     let mut stats = Stats::default();
     let mut preopt_pending: Vec<Option<(Key, Vec<SymbolRef>, bool)>> = Vec::new();
     let mut preopt_hits: Vec<crate::monoprelower::MonoHit> = Vec::new();
-    if opt == OptLevel::Speed {
+    if opt.is_optimized() {
         let pre_pinned = prepare_prelowered_hits_for_opt(module, &mono_hits);
         if verify {
             nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
@@ -830,7 +830,7 @@ pub fn compile_owned_with_mono(
             let func = FuncId::new(index);
             let key = keyer.key(module, func, &context);
             let pentry = preopt_pending.get(index).and_then(Option::as_ref);
-            let allow_mono = opt != OptLevel::Speed || pentry.is_some_and(|(_, _, eligible)| *eligible);
+            let allow_mono = !opt.is_optimized() || pentry.is_some_and(|(_, _, eligible)| *eligible);
             let mkey = if allow_mono {
                 miss_keys.get(index).copied().flatten()
             } else {
@@ -883,7 +883,7 @@ pub fn compile_owned_with_mono(
             }
             stats.misses += 1;
             store.missed(key, &function.name);
-            if verify && opt != OptLevel::Speed {
+            if verify && !opt.is_optimized() {
                 nanorust_ir::verify_function(module, func).map_err(BackendError::Verify)?;
             }
             let code = generator.compile_function(module, func, opt)?;
@@ -962,7 +962,7 @@ pub fn compile_owned_with_mono(
                                 let func = FuncId::new(index);
                                 let key = keyer.key(shared_module, func, &context);
                                 let pentry = preopt_pending.get(index).and_then(Option::as_ref);
-                                let allow_mono = opt != OptLevel::Speed || pentry.is_some_and(|(_, _, eligible)| *eligible);
+                                let allow_mono = !opt.is_optimized() || pentry.is_some_and(|(_, _, eligible)| *eligible);
                                 let mkey = if allow_mono {
                                     miss_keys.get(index).copied().flatten()
                                 } else {
@@ -1017,7 +1017,7 @@ pub fn compile_owned_with_mono(
                                 local_stats.misses += 1;
                                 store.missed(key, &function.name);
                                 if verify
-                                    && opt != OptLevel::Speed
+                                    && !opt.is_optimized()
                                     && let Err(err) = nanorust_ir::verify_function(shared_module, func)
                                 {
                                     done.push((index, Err(BackendError::Verify(err)), fnid));
@@ -1134,13 +1134,14 @@ pub fn compile_owned_with_mono(
         ids.sort_by_key(|id| id.func);
     }
     crate::driver::apply_func_aligns(module, &mut compiled, func_aligns);
-    let result = if with_ids && !ids.is_empty() {
-        let mut fnid_bytes = Vec::new();
+    let mut fnid_bytes = Vec::new();
+    let mut extra: Vec<(&str, &[u8])> = Vec::with_capacity(2);
+    if with_ids && !ids.is_empty() {
         encode_fnids(module, &mut ids, &mut fnid_bytes);
-        nanorust_backend::write_object_owned_extra(module, target, compiled, precompiled, false, &[(FNID_SECTION, &fnid_bytes)])
-    } else {
-        nanorust_backend::write_object_owned_with(module, target, compiled, precompiled)
-    };
+        extra.push((FNID_SECTION, &fnid_bytes));
+    }
+    extra.extend_from_slice(nanorust_backend::size_marker_extra(target, opt));
+    let result = nanorust_backend::write_object_owned_for_opt(module, target, compiled, precompiled, false, opt, &extra);
     if let Some(clock) = clock
         && let Some(Some(config)) = CONFIG.get()
         && let Some(path) = &config.stats_path
@@ -1157,7 +1158,7 @@ pub fn compile_owned_with_mono(
     result
 }
 
-const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v6";
+const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v7";
 const PREOPT_CALLEES_MAX: usize = 256;
 const PREOPT_DATA_MAX: usize = 256;
 const PREOPT_DATA_BYTES_MAX: usize = 64 * 1024;
@@ -1355,7 +1356,7 @@ pub fn preopt_prepare(
     pre_pinned: &[usize],
     threads: usize,
 ) -> PreoptPlan {
-    if opt != OptLevel::Speed || !preopt_enabled() || store.null || module.funcs.is_empty() {
+    if !opt.is_optimized() || !preopt_enabled() || store.null || module.funcs.is_empty() {
         return PreoptPlan {
             hits: Vec::new(),
             pending: Vec::new(),
@@ -1530,6 +1531,7 @@ pub fn preopt_prepare(
                                 Target::Aarch64Darwin => 2,
                                 Target::Aarch64Linux => 3,
                             });
+                            digest.u8(opt.tag_byte());
                             digest.u8(u8::from(resume_present));
                             seen_funcs.clear();
                             seen_datas.clear();
@@ -2070,7 +2072,7 @@ pub fn generate_with_preopt(
             stats.misses += 1;
             store.missed(key, &function.name);
             if verify
-                && opt != OptLevel::Speed
+                && !opt.is_optimized()
                 && let Err(err) = nanorust_ir::verify_function(module, func)
             {
                 failure = Some(BackendError::Verify(err));
@@ -2221,7 +2223,7 @@ pub fn generate_with_preopt(
                                 local_stats.misses += 1;
                                 store.missed(key, &function.name);
                                 if verify
-                                    && opt != OptLevel::Speed
+                                    && !opt.is_optimized()
                                     && let Err(err) = nanorust_ir::verify_function(module, func)
                                 {
                                     done.push((index, Err(BackendError::Verify(err))));

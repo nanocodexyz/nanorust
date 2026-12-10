@@ -1,0 +1,41 @@
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+func f0 "touch" import default c (ptr, i64) -> (i64)
+func f1 "clobber" import default c (i64) -> (i64)
+
+; CHECK: file format elf64-x86-64
+; CHECK-LABEL: <remat_stack_addr_and_const>:
+; CHECK: leaq 0x10(%rsp), %rdi
+; CHECK: movl $0x2a, %esi
+; CHECK: callq
+; CHECK: leaq 0x10(%rsp), %rdi
+; CHECK: movl $0x2a, %esi
+; CHECK: callq
+; CHECK: retq
+func f2 "remat_stack_addr_and_const" export default c (i64) -> (i64) {
+    ss0 = slot 16 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = iconst.i64 42
+    v3 = call f0(v1, v2)
+    v4 = call f0(v1, v2)
+    v5 = iadd.i64 v3, v4
+    v6 = iadd.i64 v5, v0
+    return v6
+}
+
+; CHECK-LABEL: <reuse_spill_slots_across_phases>:
+; CHECK: subq $0x18, %rsp
+; CHECK: callq
+; CHECK: callq
+; CHECK: retq
+func f3 "reuse_spill_slots_across_phases" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f1(v0)
+    v3 = iadd.i64 v2, v0
+    v4 = call f1(v1)
+    v5 = iadd.i64 v4, v3
+    v6 = iadd.i64 v5, v1
+    return v6
+}
