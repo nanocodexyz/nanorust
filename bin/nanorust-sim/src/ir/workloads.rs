@@ -3,11 +3,14 @@ use crate::ir::native;
 use crate::toolchain::run_command;
 use crate::{Stats, Violation};
 use nanorust_backend::OptLevel;
-use nanorust_ir::{Kernel, Module, parse_module, print_module, verify_module};
+use nanorust_ir::{Kernel, Module, Type, parse_module, print_module, verify_module};
 use nanorust_object::Target;
 use nanorust_sim_core::Check;
 use std::process::Command;
 use std::time::Duration;
+
+const KERNEL_TAKEN: u64 = 0x5a;
+const KERNEL_NOT_TAKEN: u64 = 0xa5;
 
 fn native_violation(seed: u64, kind: &str, detail: String, module: &Module) -> Violation {
     Violation {
@@ -983,20 +986,61 @@ pub fn kernel_module() -> String {
             .collect();
         let first = info.operands.len();
         let results: Vec<String> = (0..info.results.len()).map(|index| format!("v{}", first + index)).collect();
-        for (index, ty) in info.results.iter().enumerate() {
-            text.push_str(&format!(
-                "func f{id} \"{}\" export default c ({}) -> ({ty}) {{\nblock0({}):\n    {} = kernel.{kernel} {}\n    return {}\n}}\n",
-                kernel_function_name(*kernel, index),
+        let head = |id: usize, name: &str, ty: Type| {
+            format!(
+                "func f{id} \"{name}\" export default c ({}) -> ({ty}) {{\nblock0({}):\n",
                 params.join(", "),
-                block.join(", "),
-                results.join(", "),
-                args.join(", "),
-                results[index],
-            ));
+                block.join(", ")
+            )
+        };
+        let call = format!("    {} = kernel.{kernel} {}\n", results.join(", "), args.join(", "));
+        for (index, ty) in info.results.iter().enumerate() {
+            text.push_str(&head(id, &kernel_function_name(*kernel, index), *ty));
+            text.push_str(&call);
+            text.push_str(&format!("    return {}\n}}\n", results[index]));
             id += 1;
         }
+        if info.results != [Type::I8] {
+            continue;
+        }
+        let flag = &results[0];
+        let (taken, other) = (format!("v{}", first + 1), format!("v{}", first + 2));
+        text.push_str(&head(id, &kernel_branch_name(*kernel), Type::I64));
+        text.push_str(&call);
+        text.push_str(&format!(
+            "    brif {flag}, block1, block2\nblock1:\n    {taken} = iconst.i64 {KERNEL_TAKEN}\n    return {taken}\nblock2:\n    {other} = iconst.i64 {KERNEL_NOT_TAKEN}\n    return {other}\n}}\n"
+        ));
+        id += 1;
+        let picked = format!("v{}", first + 3);
+        text.push_str(&head(id, &kernel_select_name(*kernel), Type::I64));
+        text.push_str(&format!(
+            "    {taken} = iconst.i64 {KERNEL_TAKEN}\n    {other} = iconst.i64 {KERNEL_NOT_TAKEN}\n"
+        ));
+        text.push_str(&call);
+        text.push_str(&format!(
+            "    {picked} = select.i64 {flag}, {taken}, {other}\n    return {picked}\n}}\n"
+        ));
+        id += 1;
     }
     text
+}
+
+fn kernel_branch_name(kernel: Kernel) -> String {
+    format!("{}_br", kernel.name().replace('.', "_"))
+}
+
+fn kernel_select_name(kernel: Kernel) -> String {
+    format!("{}_sel", kernel.name().replace('.', "_"))
+}
+
+fn kernel_function_names(kernel: Kernel) -> Vec<String> {
+    let info = kernel.info();
+    let mut names: Vec<String> = (0..info.results.len()).map(|result| kernel_function_name(kernel, result)).collect();
+    if info.results == [Type::I8] {
+        names.push(kernel_branch_name(kernel));
+        names.push(kernel_select_name(kernel));
+    }
+    names
 }
 
 fn kernel_inputs(kernel: Kernel, seed: u64) -> Vec<Vec<u128>> {
@@ -1050,9 +1094,9 @@ pub fn check_kernels(seed: u64, settings: &crate::programs::Settings, stats: &mu
     let mut calls = Vec::new();
     for kernel in Kernel::ALL {
         let inputs = kernel_inputs(*kernel, seed);
-        for result in 0..kernel.info().results.len() {
+        for name in kernel_function_names(*kernel) {
             for input in &inputs {
-                calls.push((kernel_function_name(*kernel, result), input.clone()));
+                calls.push((name.clone(), input.clone()));
             }
         }
     }

@@ -712,7 +712,11 @@ impl Lower<'_> {
     }
 
     fn overflow_fuses(&self, inst: IrInst) -> bool {
-        let flag = self.resolve(self.body.inst_results(inst)[1]);
+        self.flag_feeds_next(self.body.inst_results(inst)[1])
+    }
+
+    fn flag_feeds_next(&self, flag: Value) -> bool {
+        let flag = self.resolve(flag);
         if self.use_count(flag) != 1 {
             return false;
         }
@@ -4098,7 +4102,7 @@ impl Lower<'_> {
                     );
                 }
                 let signed = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelLtSigned);
-                self.kernel_flag(results[0], if signed { Cond::Lt } else { Cond::Lo });
+                self.kernel_flag(inst, results[0], if signed { Cond::Lt } else { Cond::Lo });
             }
             Kernel::U256Eq => {
                 let b = limbs(&operands, KERNEL_LIMBS);
@@ -4116,7 +4120,7 @@ impl Lower<'_> {
                     };
                     self.op(inst, &[use_(a[index]), use_(b[index])]);
                 }
-                self.kernel_flag(results[0], Cond::Eq);
+                self.kernel_flag(inst, results[0], Cond::Eq);
             }
             Kernel::U256IsZero => {
                 let low = self.int();
@@ -4131,7 +4135,7 @@ impl Lower<'_> {
                 let any = self.int();
                 self.logic(LogicOp::Orr, Size::X, any, low, high);
                 self.cmp_imm(Size::X, any, 0);
-                self.kernel_flag(results[0], Cond::Eq);
+                self.kernel_flag(inst, results[0], Cond::Eq);
             }
             Kernel::U256Shl => self.kernel_shl(limbs(&results, 0), a, operands[KERNEL_LIMBS]),
             Kernel::U256Shr | Kernel::U256Sar => {
@@ -4248,7 +4252,14 @@ impl Lower<'_> {
         self.op(inst, &[def(dst), use_(src)]);
     }
 
-    fn kernel_flag(&mut self, dst: VReg, cond: Cond) {
+    fn kernel_flag(&mut self, kernel: IrInst, dst: VReg, cond: Cond) {
+        let flag = self.body.inst_results(kernel)[0];
+        if self.flag_feeds_next(flag) {
+            let inverted = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelFusedFlagInverted);
+            let value = self.resolve(flag);
+            self.flag_conds[value] = Some(if inverted { cond.invert() } else { cond });
+            return;
+        }
         let inst = Inst::CondSel {
             op: CselOp::Csinc,
             size: Size::W,

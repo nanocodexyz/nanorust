@@ -82,6 +82,7 @@ pub enum Canary {
     Aarch64KernelIsZeroSkipsLimb,
     Aarch64KernelShiftKeepsWide,
     Aarch64KernelSarFillsZero,
+    Aarch64KernelFusedFlagInverted,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -318,6 +319,7 @@ impl Canary {
         Canary::Aarch64KernelIsZeroSkipsLimb,
         Canary::Aarch64KernelShiftKeepsWide,
         Canary::Aarch64KernelSarFillsZero,
+        Canary::Aarch64KernelFusedFlagInverted,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -534,6 +536,7 @@ impl Canary {
             Canary::Aarch64KernelIsZeroSkipsLimb => "aarch64-kernel-is-zero-skips-limb",
             Canary::Aarch64KernelShiftKeepsWide => "aarch64-kernel-shift-keeps-wide",
             Canary::Aarch64KernelSarFillsZero => "aarch64-kernel-sar-fills-zero",
+            Canary::Aarch64KernelFusedFlagInverted => "aarch64-kernel-fused-flag-inverted",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -777,6 +780,7 @@ impl Canary {
             | Canary::Aarch64KernelIsZeroSkipsLimb
             | Canary::Aarch64KernelShiftKeepsWide
             | Canary::Aarch64KernelSarFillsZero
+            | Canary::Aarch64KernelFusedFlagInverted
             | Canary::RegallocEdgeMoveCycle
             | Canary::RegallocRematLiveRangeSplit
             | Canary::AllocatorReloadKeepsClobbered => Check::Native,

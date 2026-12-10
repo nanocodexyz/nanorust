@@ -229,3 +229,33 @@ block0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
     store v12, [v0 + 24] align 8
     return
 }
+
+; CHECK-LABEL: <_is_zero_branch256>:
+; CHECK: orr [[LOW:x[0-9]+]], x0, x1
+; CHECK-NEXT: orr [[HIGH:x[0-9]+]], x2, x3
+; CHECK-NEXT: orr [[ANY:x[0-9]+]], [[LOW]], [[HIGH]]
+; CHECK-NEXT: cmp [[ANY]], #0x0
+; CHECK-NEXT: b.eq
+func f8 "is_zero_branch256" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64):
+    v9 = kernel.u256.is_zero v1, v2, v3, v4
+    brif v9, block1, block2
+block1:
+    return v5
+block2:
+    return v6
+}
+
+; CHECK-LABEL: <_lt_select256>:
+; CHECK: cmp x0, x4
+; CHECK-NEXT: sbcs xzr, x1, x5
+; CHECK-NEXT: sbcs xzr, x2, x6
+; CHECK-NEXT: sbcs xzr, x3, x7
+; CHECK-NEXT: csel x0, {{x[0-9]+}}, {{x[0-9]+}}, lo
+; CHECK-NEXT: ret
+func f9 "lt_select256" export default c (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64):
+    v11 = kernel.u256.lt v1, v2, v3, v4, v5, v6, v7, v8
+    v12 = select.i64 v11, v9, v10
+    return v12
+}
