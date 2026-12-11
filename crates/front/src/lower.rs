@@ -746,7 +746,7 @@ impl<'a> Lower<'a> {
         let drop_in_place = self.world.lang_def("drop_glue").or_else(|| self.world.lang_def("drop_in_place"));
         let args = self.world.tys.tuple(&[ty]);
         let has_ext_mono = drop_in_place.is_some_and(|d| self.world.ext_mono(d, args).is_some());
-        if !has_ext_mono && state.depth < 4 && state.budget > 0 && !state.visiting.contains(&ty) {
+        if !has_ext_mono && state.depth < 8 && state.budget > 0 && !state.visiting.contains(&ty) {
             state.budget -= 1;
             state.visiting.push(ty);
             let handled = self.drop_glue_inline(addr, ty, kind, state)?;
@@ -3093,6 +3093,13 @@ impl<'a> Lower<'a> {
                     }
                     return self.construct(ty, def, &fields);
                 }
+                if values.len() == 2
+                    && self.world.tys.kind(ty) == K::Adt
+                    && self.world.lang_def("RangeInclusive") == Some(self.world.tys.a(ty))
+                    && let Some(val) = self.try_lower_range_inclusive_new(values[0], values[1], ty, expr)?
+                {
+                    return Ok(val);
+                }
                 let args = self.node_args(expr);
                 let abi = self.abi_for(def, args, expr)?;
                 self.call_args(&abi, &values, ty)
@@ -3122,7 +3129,7 @@ impl<'a> Lower<'a> {
                 let children = self.src.children(expr);
                 let has_label = children.iter().any(|child| self.src.kind(*child) == N::Label);
                 if has_label {
-                    let mut block = *children.iter().filter(|c| self.src.kind(**c) != N::Label).last().expect("block");
+                    let mut block = *children.iter().rfind(|c| self.src.kind(**c) != N::Label).expect("block");
                     if self.src.kind(block) == N::ExprBlock {
                         block = *self.src.children(block).last().expect("block");
                     }
@@ -9167,7 +9174,6 @@ impl<'a> Lower<'a> {
                 .map(|&(d, _)| d)
                 .ok_or(Error::Unsupported("Vec::push", expr))?;
             let push_args = self.world.tys.tuple(&vec_args);
-            let push_abi = self.abi_for(push_def, push_args, expr)?;
             let vec_val = if !is_set && let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], col_vec_ty, expr)? {
                 inlined
             } else {
@@ -9183,7 +9189,16 @@ impl<'a> Lower<'a> {
             let vec_addr = self.place_addr(vec_place, col_vec_ty, expr)?;
             let vec_ref = self.world.tys.reference(col_vec_ty, true);
             let push_ret_ty = if is_set { Tys::BOOL } else { Tys::UNIT };
-            Some((vec_place, vec_addr, vec_ref, push_abi, col_vec_ty, col_elem_ty, push_ret_ty))
+            Some((
+                vec_place,
+                vec_addr,
+                vec_ref,
+                push_def,
+                push_args,
+                col_vec_ty,
+                col_elem_ty,
+                push_ret_ty,
+            ))
         } else {
             None
         };
@@ -9208,7 +9223,6 @@ impl<'a> Lower<'a> {
                 .first()
                 .map(|&(d, _)| d)
                 .ok_or(Error::Unsupported("String::push", expr))?;
-            let push_abi = self.abi_for(push_def, Tys::UNIT, expr)?;
             let sval = if let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], ret_ty, expr)? {
                 inlined
             } else {
@@ -9218,7 +9232,7 @@ impl<'a> Lower<'a> {
             let splace = self.spill(sval, ret_ty)?;
             let saddr = self.place_addr(splace, ret_ty, expr)?;
             let sref = self.world.tys.reference(ret_ty, true);
-            Some((splace, saddr, sref, push_abi, is_char))
+            Some((splace, saddr, sref, push_def, is_char))
         } else {
             None
         };
@@ -9629,14 +9643,18 @@ impl<'a> Lower<'a> {
                     self.b.jump(header, &[]);
                 }
                 41 => {
-                    let (_, vec_addr, vec_ref, push_abi, _, _, _) = vec_state.as_ref().unwrap();
-                    let _ = self.call_args(push_abi, &[(V::Scalar(*vec_addr), *vec_ref), (cur_val, out_item_ty)], Tys::UNIT)?;
+                    let (_, vec_addr, vec_ref, push_def, push_args, _, _, push_ret_ty) = *vec_state.as_ref().unwrap();
+                    let call_vals = [(V::Scalar(vec_addr), vec_ref), (cur_val, out_item_ty)];
+                    if self.try_lower_std_method(push_def, &call_vals, push_ret_ty, expr)?.is_none() {
+                        let push_abi = self.abi_for(push_def, push_args, expr)?;
+                        let _ = self.call_args(&push_abi, &call_vals, push_ret_ty)?;
+                    }
                     if !self.dead() {
                         self.b.jump(header, &[]);
                     }
                 }
                 63 => {
-                    let (_, vec_addr, vec_ref, push_abi, col_vec_ty, col_elem_ty, push_ret_ty) = vec_state.as_ref().unwrap();
+                    let (_, vec_addr, vec_ref, push_def, push_args, col_vec_ty, col_elem_ty, push_ret_ty) = *vec_state.as_ref().unwrap();
                     let item_adt = self.world.tys.a(cur_ty);
                     let ok_v = self
                         .adt_variant_by_name(item_adt, "Ok")
@@ -9656,8 +9674,12 @@ impl<'a> Lower<'a> {
                     }
                     self.b.switch_to_block(ok_bb);
                     let ok_f = self.project_field(ip, cur_ty, ok_v, 0, expr)?;
-                    let ok_val = self.read(ok_f, *col_elem_ty)?;
-                    let _ = self.call_args(push_abi, &[(V::Scalar(*vec_addr), *vec_ref), (ok_val, *col_elem_ty)], *push_ret_ty)?;
+                    let ok_val = self.read(ok_f, col_elem_ty)?;
+                    let call_vals = [(V::Scalar(vec_addr), vec_ref), (ok_val, col_elem_ty)];
+                    if self.try_lower_std_method(push_def, &call_vals, push_ret_ty, expr)?.is_none() {
+                        let push_abi = self.abi_for(push_def, push_args, expr)?;
+                        let _ = self.call_args(&push_abi, &call_vals, push_ret_ty)?;
+                    }
                     if !self.dead() {
                         self.b.jump(header, &[]);
                     }
@@ -9672,16 +9694,16 @@ impl<'a> Lower<'a> {
                     if let Some(d) = dest {
                         self.store(d, ev, ret_ty)?;
                     }
-                    if self.needs_drop(*col_vec_ty)? {
+                    if self.needs_drop(col_vec_ty)? {
                         let pad = self.cleanup_pad()?;
-                        self.drop_glue(*vec_addr, *col_vec_ty, pad)?;
+                        self.drop_glue(vec_addr, col_vec_ty, pad)?;
                     }
                     let one = self.b.iconst(Type::I8, 1);
                     self.b.def_var(collect_failed.unwrap(), one);
                     self.b.jump(exit, &[]);
                 }
                 64 => {
-                    let (_, vec_addr, vec_ref, push_abi, col_vec_ty, col_elem_ty, push_ret_ty) = vec_state.as_ref().unwrap();
+                    let (_, vec_addr, vec_ref, push_def, push_args, col_vec_ty, col_elem_ty, push_ret_ty) = *vec_state.as_ref().unwrap();
                     let item_adt = self.world.tys.a(cur_ty);
                     let some_v_in = self
                         .adt_variant_by_name(item_adt, "Some")
@@ -9697,8 +9719,12 @@ impl<'a> Lower<'a> {
                     }
                     self.b.switch_to_block(some_bb);
                     let sf = self.project_field(ip, cur_ty, some_v_in, 0, expr)?;
-                    let sval = self.read(sf, *col_elem_ty)?;
-                    let _ = self.call_args(push_abi, &[(V::Scalar(*vec_addr), *vec_ref), (sval, *col_elem_ty)], *push_ret_ty)?;
+                    let sval = self.read(sf, col_elem_ty)?;
+                    let call_vals = [(V::Scalar(vec_addr), vec_ref), (sval, col_elem_ty)];
+                    if self.try_lower_std_method(push_def, &call_vals, push_ret_ty, expr)?.is_none() {
+                        let push_abi = self.abi_for(push_def, push_args, expr)?;
+                        let _ = self.call_args(&push_abi, &call_vals, push_ret_ty)?;
+                    }
                     if !self.dead() {
                         self.b.jump(header, &[]);
                     }
@@ -9711,23 +9737,31 @@ impl<'a> Lower<'a> {
                     if let Some(d) = dest {
                         self.store(d, nv, ret_ty)?;
                     }
-                    if self.needs_drop(*col_vec_ty)? {
+                    if self.needs_drop(col_vec_ty)? {
                         let pad = self.cleanup_pad()?;
-                        self.drop_glue(*vec_addr, *col_vec_ty, pad)?;
+                        self.drop_glue(vec_addr, col_vec_ty, pad)?;
                     }
                     let one = self.b.iconst(Type::I8, 1);
                     self.b.def_var(collect_failed.unwrap(), one);
                     self.b.jump(exit, &[]);
                 }
                 42 => {
-                    let (_, saddr, sref, push_abi, is_char) = str_state.as_ref().unwrap();
-                    if *is_char {
-                        let _ = self.call_args(push_abi, &[(V::Scalar(*saddr), *sref), (cur_val, Tys::CHAR)], Tys::UNIT)?;
+                    let (_, saddr, sref, push_def, is_char) = *str_state.as_ref().unwrap();
+                    if is_char {
+                        let call_vals = [(V::Scalar(saddr), sref), (cur_val, Tys::CHAR)];
+                        if self.try_lower_std_method(push_def, &call_vals, Tys::UNIT, expr)?.is_none() {
+                            let push_abi = self.abi_for(push_def, Tys::UNIT, expr)?;
+                            let _ = self.call_args(&push_abi, &call_vals, Tys::UNIT)?;
+                        }
                         if !self.dead() {
                             self.b.jump(header, &[]);
                         }
                     } else if self.world.tys.kind(cur_ty) == K::Ref && self.world.tys.inner(cur_ty) == Tys::STR {
-                        let _ = self.call_args(push_abi, &[(V::Scalar(*saddr), *sref), (cur_val, cur_ty)], Tys::UNIT)?;
+                        let call_vals = [(V::Scalar(saddr), sref), (cur_val, cur_ty)];
+                        if self.try_lower_std_method(push_def, &call_vals, Tys::UNIT, expr)?.is_none() {
+                            let push_abi = self.abi_for(push_def, Tys::UNIT, expr)?;
+                            let _ = self.call_args(&push_abi, &call_vals, Tys::UNIT)?;
+                        }
                         if !self.dead() {
                             self.b.jump(header, &[]);
                         }
@@ -9748,7 +9782,11 @@ impl<'a> Lower<'a> {
                             let cref = self.world.tys.reference(cur_ty, false);
                             self.call_args(&dabi, &[(V::Scalar(sa), cref)], str_ref)?
                         };
-                        let _ = self.call_args(push_abi, &[(V::Scalar(*saddr), *sref), (sv, str_ref)], Tys::UNIT)?;
+                        let call_vals = [(V::Scalar(saddr), sref), (sv, str_ref)];
+                        if self.try_lower_std_method(push_def, &call_vals, Tys::UNIT, expr)?.is_none() {
+                            let push_abi = self.abi_for(push_def, Tys::UNIT, expr)?;
+                            let _ = self.call_args(&push_abi, &call_vals, Tys::UNIT)?;
+                        }
                         if self.needs_drop(cur_ty)? {
                             let pad = self.cleanup_pad()?;
                             self.drop_glue(sa, cur_ty, pad)?;
@@ -10094,7 +10132,7 @@ impl<'a> Lower<'a> {
             40 => Ok(V::Scalar(self.b.use_var(count_var.unwrap()))),
             41 => self.read(vec_state.unwrap().0, ret_ty),
             63 | 64 => {
-                let (vec_place, _, _, _, col_vec_ty, _, _) = vec_state.unwrap();
+                let (vec_place, _, _, _, _, col_vec_ty, _, _) = vec_state.unwrap();
                 let failed = self.b.use_var(collect_failed.unwrap());
                 let zero = self.b.iconst(Type::I8, 0);
                 let is_ok = self.b.icmp(IntCC::Eq, failed, zero);

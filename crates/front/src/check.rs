@@ -5973,6 +5973,22 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
+                if name_text == "contains"
+                    && args.len() == 1
+                    && k == K::Adt
+                    && matches!(
+                        self.world.name(self.world.tys.a(s)),
+                        "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive"
+                    )
+                    && self.world.tys.args_of(s).len() == 1
+                {
+                    let elem = self.world.tys.arg(s, 0);
+                    let arg_s = self.shallow(self.t.ty(args[0]));
+                    if self.world.tys.kind(arg_s).is_ref() {
+                        let item_ty = self.shallow(self.world.tys.inner(arg_s));
+                        let _ = self.unify(elem, item_ty);
+                    }
+                }
                 self.apply_def_projections(method, &generic);
                 let tuple = self.world.tys.tuple(&generic);
                 self.set_res(expr, Res::Def(method));

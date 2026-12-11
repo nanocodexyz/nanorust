@@ -4172,7 +4172,9 @@ pub fn try_live_patch(
             for &next in &dependents[node] {
                 if !visited[next] {
                     visited[next] = true;
-                    sub_dirty.insert(next);
+                    if all_dirty.contains(&next) {
+                        sub_dirty.insert(next);
+                    }
                     stack.push(next);
                 }
             }

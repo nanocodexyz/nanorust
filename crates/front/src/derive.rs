@@ -499,14 +499,14 @@ fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &Generic
                     s
                 }
                 FieldsShape::Named(fs) => {
-                    let mut s = format!("__f.write_str(\"{name} {{{{ \")?; ");
+                    let mut s = format!("__f.write_str(\"{name} {{ \")?; ");
                     for (i, f) in fs.iter().enumerate() {
                         if i > 0 {
                             s.push_str("__f.write_str(\", \")?; ");
                         }
                         s.push_str(&format!("__f.write_str(\"{f}: \")?; core::fmt::Debug::fmt(&self.{f}, __f)?; "));
                     }
-                    s.push_str("__f.write_str(\" }}\")");
+                    s.push_str("__f.write_str(\" }\")");
                     s
                 }
             };
@@ -832,14 +832,14 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                     }
                     FieldsShape::Named(fs) => {
                         let pats: Vec<String> = fs.iter().map(|f| format!("{f}: __f_{f}")).collect();
-                        let mut body = format!("__f.write_str(\"{} {{{{ \")?; ", v.name);
+                        let mut body = format!("__f.write_str(\"{} {{ \")?; ", v.name);
                         for (i, f) in fs.iter().enumerate() {
                             if i > 0 {
                                 body.push_str("__f.write_str(\", \")?; ");
                             }
                             body.push_str(&format!("__f.write_str(\"{f}: \")?; core::fmt::Debug::fmt(__f_{f}, __f)?; "));
                         }
-                        body.push_str("__f.write_str(\" }}\")");
+                        body.push_str("__f.write_str(\" }\")");
                         arms.push(format!("Self::{} {{ {} }} => {{ {body} }}", v.name, pats.join(", ")));
                     }
                 }
