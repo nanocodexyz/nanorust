@@ -11,6 +11,7 @@ crate-type = ["dylib"]
 nanorust-sim-core = { path = "../sim-core" }
 nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
+nanorust-kernel-bodies = { path = "../kernel-bodies" }
 nanorust-backend = { path = "../backend" }
 nanorust-opt = { path = "../opt" }
 nanorust-fncache = { path = "../fncache" }

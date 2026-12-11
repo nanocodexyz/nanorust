@@ -1065,6 +1065,39 @@ fn kernel_inputs(kernel: Kernel, seed: u64) -> Vec<Vec<u128>> {
     let words: [[u64; 4]; 3] = [[0, 0, 0, 1], word, [r | 1, max, 0, q | sign]];
     let wide = |limbs: &[u64]| limbs.iter().map(|limb| u128::from(*limb)).collect::<Vec<u128>>();
     let info = kernel.info();
+    if kernel == Kernel::U256DivRem {
+        let mixed = r ^ q;
+        let divisions: [([u64; 4], [u64; 4]); 24] = [
+            (word, [0, 0, 0, 0]),
+            ([1, 0, 0, 0], [2, 0, 0, 0]),
+            ([max, 0, 0, 0], [7, 0, 0, 0]),
+            (word, [1, 0, 0, 0]),
+            (word, [0, 1, 0, 0]),
+            (word, [0, 1 << 32, 0, 0]),
+            ([max, max, max, max], [0, 0, 0, sign]),
+            ([r, q, 0, 0], [q | 1, 0, 0, 0]),
+            ([r, q, mixed, 0], [r | 3, 0, 0, 0]),
+            (word, [max, 0, 0, 0]),
+            (word, [r | 3, 1, 0, 0]),
+            ([r, q, mixed, 0], [r, q | 3, 0, 0]),
+            ([r, q, 0, 0], [r | 3, 1, 0, 0]),
+            (word, [r, q, 5, 0]),
+            ([r, q, mixed | 1, 0], [r, q, 1, 0]),
+            ([max, max, max, max], [max, max, max, max]),
+            ([max, max, max, max], [3, 0, 0, 1]),
+            ([max, max, max, max], [max, 0, 0, 0]),
+            (word, top),
+            ([0xb3eb_2c02_a0f7_d36a, 0, 0, 0x27f0_3eb1_53d0_9d2b], [0x800_0000, 1, 0, 1]),
+            ([0xbb46_a71b_d6b2_d7e6, 1, sign, 0x6341_22a5_ed46_1931], [sign, 0, sign, 0]),
+            ([0, 0, 0, sign - 1], [0x4_0000_0000, 0, sign - 1, 0]),
+            ([max, 0, 0, sign - 1], [0x0e31_7d74_b7d6_f52a, 0, sign - 1, 0]),
+            ([q, r, mixed, max], [mixed | sign, 0, 0, 0]),
+        ];
+        return divisions
+            .iter()
+            .map(|(a, b)| wide(&[a.as_slice(), b.as_slice()].concat()))
+            .collect();
+    }
     if kernel.is_shift() {
         let mut amounts = super::generate::KERNEL_SHIFT_EDGES.to_vec();
         amounts.push(r % 512);

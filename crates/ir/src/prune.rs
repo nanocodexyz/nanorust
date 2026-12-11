@@ -1,6 +1,7 @@
 use crate::entity::{DataId, FuncId};
 use crate::hash::FastSet;
 use crate::inst::{Callee, InstData};
+use crate::kernel::Kernel;
 use crate::module::{Linkage, Module, SymbolRef};
 use nanorust_index::{DenseBitSet, IndexVec};
 use std::cell::RefCell;
@@ -96,6 +97,10 @@ pub fn internalize_and_prune_with(
             }
         }
     }
+    let bodies: Vec<(Kernel, FuncId)> = Kernel::ALL
+        .iter()
+        .filter_map(|kernel| Some((*kernel, module.func_by_name(kernel.info().body?)?)))
+        .collect();
     while let Some(item) = scratch.work.pop() {
         match item {
             SymbolRef::Func(func) => {
@@ -122,6 +127,14 @@ pub fn internalize_and_prune_with(
                             {
                                 live_func_count += 1;
                                 scratch.work.push(SymbolRef::Func(*func));
+                            }
+                        }
+                        InstData::Kernel { kernel, .. } => {
+                            if let Some(&(_, func)) = bodies.iter().find(|(used, _)| used == kernel)
+                                && scratch.live_funcs.insert(func)
+                            {
+                                live_func_count += 1;
+                                scratch.work.push(SymbolRef::Func(func));
                             }
                         }
                         _ => {}

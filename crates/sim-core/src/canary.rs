@@ -83,6 +83,10 @@ pub enum Canary {
     Aarch64KernelShiftKeepsWide,
     Aarch64KernelSarFillsZero,
     Aarch64KernelFusedFlagInverted,
+    KernelDivSkipsAddBack,
+    KernelDivSaturatedDigitLow,
+    KernelDivPowerMaskKeepsBit,
+    KernelDivWordRemainderUnshifted,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -320,6 +324,10 @@ impl Canary {
         Canary::Aarch64KernelShiftKeepsWide,
         Canary::Aarch64KernelSarFillsZero,
         Canary::Aarch64KernelFusedFlagInverted,
+        Canary::KernelDivSkipsAddBack,
+        Canary::KernelDivSaturatedDigitLow,
+        Canary::KernelDivPowerMaskKeepsBit,
+        Canary::KernelDivWordRemainderUnshifted,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -537,6 +545,10 @@ impl Canary {
             Canary::Aarch64KernelShiftKeepsWide => "aarch64-kernel-shift-keeps-wide",
             Canary::Aarch64KernelSarFillsZero => "aarch64-kernel-sar-fills-zero",
             Canary::Aarch64KernelFusedFlagInverted => "aarch64-kernel-fused-flag-inverted",
+            Canary::KernelDivSkipsAddBack => "kernel-div-skips-add-back",
+            Canary::KernelDivSaturatedDigitLow => "kernel-div-saturated-digit-low",
+            Canary::KernelDivPowerMaskKeepsBit => "kernel-div-power-mask-keeps-bit",
+            Canary::KernelDivWordRemainderUnshifted => "kernel-div-word-remainder-unshifted",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -781,6 +793,10 @@ impl Canary {
             | Canary::Aarch64KernelShiftKeepsWide
             | Canary::Aarch64KernelSarFillsZero
             | Canary::Aarch64KernelFusedFlagInverted
+            | Canary::KernelDivSkipsAddBack
+            | Canary::KernelDivSaturatedDigitLow
+            | Canary::KernelDivPowerMaskKeepsBit
+            | Canary::KernelDivWordRemainderUnshifted
             | Canary::RegallocEdgeMoveCycle
             | Canary::RegallocRematLiveRangeSplit
             | Canary::AllocatorReloadKeepsClobbered => Check::Native,

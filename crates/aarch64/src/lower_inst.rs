@@ -8,8 +8,8 @@ use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, use_, v, x};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{
-    AbiParam, AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, Inst as IrInst, InstData, IntCC, Kernel, OverflowOp, RmwOp, SymbolRef,
-    Type, UnaryOp, Value,
+    AbiParam, AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, Inst as IrInst, InstData, IntCC, Kernel, KernelInfo, Lowering, OverflowOp,
+    RmwOp, SymbolRef, Type, UnaryOp, Value,
 };
 
 fn int_cond(cond: IntCC) -> Cond {
@@ -4063,6 +4063,9 @@ impl Lower<'_> {
     fn lower_kernel(&mut self, inst: IrInst, kernel: Kernel, args: &[Value]) -> Lowered<()> {
         let info = kernel.info();
         assert_eq!(args.len(), info.operands.len(), "kernel {kernel} operand count");
+        if info.aarch64 == Some(Lowering::Call) {
+            return self.kernel_call(inst, info, args);
+        }
         let mut operands = Vec::with_capacity(args.len());
         for arg in args {
             operands.push(self.get_one(*arg)?);
@@ -4141,8 +4144,17 @@ impl Lower<'_> {
             Kernel::U256Shr | Kernel::U256Sar => {
                 self.kernel_shift_right(kernel == Kernel::U256Sar, limbs(&results, 0), a, operands[KERNEL_LIMBS])
             }
+            Kernel::U256DivRem => unreachable!("kernel {kernel} is lowered to a call"),
         }
         Ok(())
+    }
+
+    fn kernel_call(&mut self, inst: IrInst, info: KernelInfo, args: &[Value]) -> Lowered<()> {
+        let body = info.body.expect("call kernels name their body");
+        let params: Vec<AbiParam> = info.operands.iter().map(|ty| AbiParam::new(*ty)).collect();
+        let returns: Vec<AbiParam> = info.results.iter().map(|ty| AbiParam::new(*ty)).collect();
+        let target = CallTarget::Symbol(self.extern_symbol(body));
+        self.emit_call_parts(target, &params, &returns, None, args, Some(inst), crate::minst::LANDING_PAD_NONE)
     }
 
     fn kernel_carry_chain(&mut self, op: AddOp, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], b: [VReg; KERNEL_LIMBS], canary: bool) {

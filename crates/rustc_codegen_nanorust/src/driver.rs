@@ -121,10 +121,11 @@ impl rustc_codegen_ssa::traits::ModuleBufferMethods for NanoBuffer {
 
 fn new_module(
     tcx: TyCtxt<'_>,
-    module: Module,
+    mut module: Module,
     precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
 ) -> NanoModule {
     let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
+    nanorust_kernel_bodies::add_used(&mut module);
     static TIER_TEMPLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DUMP_IR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     static LOWER_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

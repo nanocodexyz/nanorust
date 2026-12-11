@@ -49,7 +49,9 @@ pub fn targets() -> Vec<Target> {
 }
 
 pub fn compile_for(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<u8>, NativeError> {
-    match compile_module(module, target, opt) {
+    let mut module = module.clone();
+    nanorust_kernel_bodies::add_used(&mut module);
+    match compile_module(&module, target, opt) {
         Ok(bytes) => Ok(bytes),
         Err(BackendError::Unsupported { what, .. }) => Err(NativeError::Unsupported(what)),
         Err(error) => Err(NativeError::Failed(error.to_string())),
@@ -61,8 +63,10 @@ pub fn compile_merged(module: &Module, target: Target) -> Result<Vec<u8>, Native
         BackendError::Unsupported { what, .. } => NativeError::Unsupported(what),
         error => NativeError::Failed(error.to_string()),
     };
-    let compiled = nanorust_backend::generate_functions_threads(module, target, OptLevel::None, 1).map_err(fail)?;
-    nanorust_backend::write_object_sections(module, target, &compiled, &std::collections::BTreeMap::new(), true).map_err(fail)
+    let mut module = module.clone();
+    nanorust_kernel_bodies::add_used(&mut module);
+    let compiled = nanorust_backend::generate_functions_threads(&module, target, OptLevel::None, 1).map_err(fail)?;
+    nanorust_backend::write_object_sections(&module, target, &compiled, &std::collections::BTreeMap::new(), true).map_err(fail)
 }
 
 fn c_type(ty: Type) -> &'static str {

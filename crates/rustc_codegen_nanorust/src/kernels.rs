@@ -1,6 +1,6 @@
 use crate::lower::{FunctionCx, R};
 use crate::place::{CPlace, CValue};
-use nanorust_ir::{Block, KERNEL_CRATE, Kernel, MemFlags, Type};
+use nanorust_ir::{Block, KERNEL_CRATE, Kernel, Lowering, MemFlags, Type};
 use rustc_abi::ExternAbi;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::Operand;
@@ -39,11 +39,11 @@ pub fn kernel_of(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Kernel> {
     let path = tcx.def_path(def_id).to_string_no_crate_verbose();
     let kernel = Kernel::from_path(path.strip_prefix("::")?)?;
     let info = kernel.info();
-    let expansion = info.aarch64?;
-    if !expansion
-        .features
-        .iter()
-        .all(|feature| tcx.sess.internal_target_features.contains(&Symbol::intern(feature)))
+    if let Lowering::Expand(expansion) = info.aarch64?
+        && !expansion
+            .features
+            .iter()
+            .all(|feature| tcx.sess.internal_target_features.contains(&Symbol::intern(feature)))
     {
         return None;
     }

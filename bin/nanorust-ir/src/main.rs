@@ -55,7 +55,8 @@ fn codegen(target: &str, input: &str, output: &str) -> Result<(), Box<dyn Error>
         "aarch64-apple-darwin" => Target::Aarch64Darwin,
         _ => return Err(format!("unsupported target: {target}").into()),
     };
-    let module = read_module(input)?;
+    let mut module = read_module(input)?;
+    nanorust_kernel_bodies::add_used(&mut module);
     nanorust_backend::set_full_tier(true);
     let object = nanorust_backend::compile_module(&module, target, OptLevel::None)?;
     fs::write(output, object).map_err(|error| format!("{output}: {error}"))?;

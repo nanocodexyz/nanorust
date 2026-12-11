@@ -154,6 +154,7 @@ version = "0.1.0"
 dependencies = [
  "nanorust-backend",
  "nanorust-ir",
+ "nanorust-kernel-bodies",
  "nanorust-opt",
 ]
 
@@ -181,6 +182,14 @@ dependencies = [
  "nanorust-jit",
  "nanorust-sim-core",
  "nanorust-template",
+]
+
+[[package]]
+name = "nanorust-kernel-bodies"
+version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
+ "nanorust-sim-core",
 ]
 
 [[package]]
@@ -256,6 +265,7 @@ dependencies = [
  "nanorust-index",
  "nanorust-interp",
  "nanorust-ir",
+ "nanorust-kernel-bodies",
  "nanorust-link",
  "nanorust-lto",
  "nanorust-object",
@@ -325,6 +335,7 @@ dependencies = [
  "nanorust-front",
  "nanorust-index",
  "nanorust-ir",
+ "nanorust-kernel-bodies",
  "nanorust-lto",
  "nanorust-opt",
  "nanorust-sim-core",

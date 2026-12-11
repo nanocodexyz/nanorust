@@ -5,6 +5,15 @@
 
 use nanorust_kernels::u256;
 
+// CHECK-LABEL: func {{f[0-9]+}} "div_rem_words"
+// CHECK: = kernel.u256.div_rem v
+// CHECK-NOT: call
+// CHECK: return
+#[unsafe(no_mangle)]
+pub extern "C" fn div_rem_words(out: &mut [u64; 8], a: &[u64; 4], b: &[u64; 4]) {
+    *out = u256::div_rem(*a, *b);
+}
+
 // CHECK-LABEL: func {{f[0-9]+}} "eq_words"
 // CHECK: = kernel.u256.eq v
 // CHECK-NOT: call
@@ -76,3 +85,7 @@ pub extern "C" fn shr_words(out: &mut [u64; 4], a: &[u64; 4], shift: u64) {
 pub extern "C" fn sub_words(out: &mut [u64; 4], a: &[u64; 4], b: &[u64; 4]) {
     *out = u256::sub(*a, *b);
 }
+
+// CHECK-LABEL: func {{f[0-9]+}} "__nanorust_kernel_u256_div_rem" weak hidden c ({{(i64, ){7}i64}}) -> ({{(i64, ){7}i64}}) inline_never {
+// CHECK: udiv.i64
+// CHECK: umulhi.i64

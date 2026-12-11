@@ -258,6 +258,7 @@ pub fn generate(seed: u64) -> Generated {
             exports.push(id);
         }
     }
+    nanorust_kernel_bodies::add_used(&mut module);
     Generated { module, exports }
 }
 
