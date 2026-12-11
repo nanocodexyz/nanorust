@@ -19,7 +19,7 @@ const R_AARCH64_TSTBR14: u32 = 279;
 const R_AARCH64_CONDBR19: u32 = 280;
 const R_AARCH64_JUMP26: u32 = 282;
 const R_AARCH64_CALL26: u32 = 283;
-const REFINE_ROUNDS_MAX: usize = 12;
+const REFINE_ROUNDS_MAX: usize = 16;
 const ICF_SHARDS: usize = 64;
 
 fn canonical_reloc_kind(machine: u16, kind: u32) -> u32 {

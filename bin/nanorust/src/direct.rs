@@ -1154,6 +1154,18 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     type Before = (Option<nanorust::sha256::Digest>, Option<nanorust::sha256::Digest>);
     let mut before: BTreeMap<usize, Before> = BTreeMap::new();
     let mut body_only_units: BTreeSet<usize> = BTreeSet::new();
+    if only_rs_changed {
+        for &idx in &root_dirty {
+            let unit = &units.units[idx];
+            if unit_is_rlib_only(unit)
+                && !unit.build_script()
+                && !dependents[idx].is_empty()
+                && unit_source_body_only(unit, &changes, debug)
+            {
+                body_only_units.insert(idx);
+            }
+        }
+    }
     let mut failure: Option<i32> = None;
     let scheduled: Result<(), String> = std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel::<(usize, Option<Option<i32>>)>();
