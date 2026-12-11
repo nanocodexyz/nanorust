@@ -1389,6 +1389,21 @@ impl Folder<'_> {
         {
             return self.replace(body, inst, inner_arg);
         }
+        if op == UnaryOp::Bswap
+            && let Some(InstData::Binary {
+                op: BinaryOp::Ishl,
+                args: [shifted, amount],
+            }) = def_data(body, arg)
+            && iconst_of(body, amount).map(|imm| imm & body.value_type(amount).mask()) == Some(u128::from(ty.bits() - 8))
+            && let Some(InstData::Cast {
+                op: CastOp::Zext,
+                arg: byte,
+                ..
+            }) = def_data(body, shifted)
+            && body.value_type(byte) == Type::I8
+        {
+            return self.replace(body, inst, shifted);
+        }
         Action::Keep
     }
 
