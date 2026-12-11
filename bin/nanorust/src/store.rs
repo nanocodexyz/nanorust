@@ -580,15 +580,15 @@ pub fn temporary_name(hint: &str) -> String {
 }
 
 fn create_temp_file(parent: &Path, hint: &str, mode: u32) -> io::Result<(PathBuf, fs::File)> {
-    let mut created_dir = false;
+    let mut mkdir_attempts = 0u32;
     for _ in 0..16 {
         let temporary = parent.join(temporary_name(hint));
         match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary) {
             Ok(file) => return Ok((temporary, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !created_dir => {
-                fs::create_dir_all(parent)?;
-                created_dir = true;
+            Err(error) if error.kind() == io::ErrorKind::NotFound && mkdir_attempts < 3 => {
+                mkdir_attempts += 1;
+                let _ = fs::create_dir_all(parent);
             }
             Err(error) => return Err(error),
         }
@@ -609,7 +609,7 @@ fn hard_link_unsupported(error: &io::Error) -> bool {
 }
 
 pub fn commit_immutable(temporary: &Path, target: &Path, executable: bool) -> io::Result<()> {
-    let mut created_dir = false;
+    let mut mkdir_attempts = 0u32;
     loop {
         match fs::hard_link(temporary, target) {
             Ok(()) => {
@@ -623,22 +623,34 @@ pub fn commit_immutable(temporary: &Path, target: &Path, executable: bool) -> io
                 }
                 return Ok(());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !created_dir => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && mkdir_attempts < 3 => {
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                    created_dir = true;
+                    let _ = fs::create_dir_all(parent);
+                    mkdir_attempts += 1;
                     continue;
                 }
                 let _ = fs::remove_file(temporary);
                 return Err(error);
             }
-            Err(error) if hard_link_unsupported(&error) => {
-                let outcome = fs::rename(temporary, target);
-                if outcome.is_err() {
-                    let _ = fs::remove_file(temporary);
+            Err(error) if hard_link_unsupported(&error) => match fs::rename(temporary, target) {
+                Ok(()) => return Ok(()),
+                Err(rename_err) if rename_err.kind() == io::ErrorKind::NotFound && mkdir_attempts < 3 => {
+                    if let Some(parent) = target.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match fs::rename(temporary, target) {
+                        Ok(()) => return Ok(()),
+                        Err(_) => {
+                            let _ = fs::remove_file(temporary);
+                            return Err(rename_err);
+                        }
+                    }
                 }
-                return outcome;
-            }
+                Err(err) => {
+                    let _ = fs::remove_file(temporary);
+                    return Err(err);
+                }
+            },
             Err(error) => {
                 let _ = fs::remove_file(temporary);
                 return Err(error);

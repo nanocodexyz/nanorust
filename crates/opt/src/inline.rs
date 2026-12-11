@@ -10,7 +10,7 @@ pub const INLINE_ALWAYS_COST_MAX: u32 = 4_000;
 pub const INLINE_SITE_COST_FACTOR: u32 = 2;
 pub const INLINE_SLOT_ARG_BONUS: u32 = 20;
 pub const INLINE_SRET_SLOT_BONUS: u32 = 56;
-pub const INLINE_CONST_ARG_BONUS: u32 = 24;
+pub const INLINE_CONST_ARG_BONUS: u32 = 36;
 pub const INLINE_FUNC_ARG_BONUS: u32 = 40;
 pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 360;
 pub const INLINE_SINGLE_SITE_SLOT_COST_MAX: u32 = 480;
@@ -208,6 +208,106 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value], max_bonus_div: u32) -
         .saturating_add(INLINE_FUNC_ARG_BONUS.saturating_mul(func_args))
         .min(total / max_bonus_div.max(1));
     total.saturating_sub(bonus)
+}
+
+fn site_hot_insts(callee: &Body, caller: &Body, args: &[Value]) -> usize {
+    let entry = callee.entry();
+    let known: Vec<Option<u128>> = args.iter().map(|arg| crate::util::iconst_of(caller, *arg)).collect();
+    if known.iter().all(|k| k.is_none()) {
+        return hot_insts(callee);
+    }
+    let lookup = |value: Value| -> Option<u128> {
+        match callee.values[value.index()].def {
+            ValueDef::Param(block, index) if block == entry => known.get(index as usize).copied().flatten(),
+            _ => crate::util::iconst_of(callee, value),
+        }
+    };
+    let eval_inner = |value: Value| -> Option<u128> {
+        lookup(value).or_else(|| match crate::util::def_data(callee, value) {
+            Some(InstData::Cast { op, to, arg }) => {
+                let v = lookup(arg)?;
+                let from = callee.value_type(arg);
+                match op {
+                    nanorust_ir::CastOp::Zext => Some(v & from.mask()),
+                    nanorust_ir::CastOp::Trunc => Some(v & to.mask()),
+                    _ => None,
+                }
+            }
+            Some(InstData::Binary { op, args }) => {
+                let (a, b) = (lookup(args[0])?, lookup(args[1])?);
+                let mask = callee.value_type(args[0]).mask();
+                match op {
+                    nanorust_ir::BinaryOp::Iadd => Some(a.wrapping_add(b) & mask),
+                    nanorust_ir::BinaryOp::Isub => Some(a.wrapping_sub(b) & mask),
+                    nanorust_ir::BinaryOp::Band => Some((a & b) & mask),
+                    nanorust_ir::BinaryOp::Bor => Some((a | b) & mask),
+                    nanorust_ir::BinaryOp::Bxor => Some((a ^ b) & mask),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    };
+    let eval = |value: Value| -> Option<u128> {
+        eval_inner(value).or_else(|| match crate::util::def_data(callee, value) {
+            Some(InstData::Icmp { cond, args }) => {
+                let (a, b) = (eval_inner(args[0])?, eval_inner(args[1])?);
+                Some(u128::from(crate::fold::eval_icmp(callee.value_type(args[0]), cond, a, b)))
+            }
+            Some(InstData::Select { args }) => {
+                let c = eval_inner(args[0])?;
+                if c != 0 { eval_inner(args[1]) } else { eval_inner(args[2]) }
+            }
+            _ => None,
+        })
+    };
+    let mut seen = vec![false; callee.blocks.len()];
+    let mut work: Vec<Block> = vec![entry];
+    seen[entry.index()] = true;
+    let mut total = 0usize;
+    while let Some(block) = work.pop() {
+        if !is_cold_block(callee, block) {
+            total += callee.blocks[block.index()].insts.len();
+        }
+        let Some(term) = callee.terminator(block) else { continue };
+        let mut push = |call: BlockCall| {
+            let target = callee.block_calls[call.index()].block;
+            if !seen[target.index()] {
+                seen[target.index()] = true;
+                work.push(target);
+            }
+        };
+        match callee.insts[term.index()] {
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } => match eval(cond) {
+                Some(imm) => push(if imm != 0 { then_dest } else { else_dest }),
+                None => {
+                    push(then_dest);
+                    push(else_dest);
+                }
+            },
+            InstData::Switch { arg, table } => {
+                let data = &callee.jump_tables[table.index()];
+                match lookup(arg) {
+                    Some(key) => push(match data.cases.binary_search_by_key(&key, |case| case.0) {
+                        Ok(index) => data.cases[index].1,
+                        Err(_) => data.default,
+                    }),
+                    None => {
+                        for case in &data.cases {
+                            push(case.1);
+                        }
+                        push(data.default);
+                    }
+                }
+            }
+            _ => crate::cfg::for_each_successor(callee, term, &mut push),
+        }
+    }
+    total
 }
 
 pub fn resume_func(module: &Module) -> Option<FuncId> {
@@ -1576,12 +1676,19 @@ fn inline_into(
                     .first()
                     .is_some_and(|&a| matches!(crate::alias::root_of(body, a, 0).0, crate::alias::Root::Slot(_)));
             let large_sret_wrapper = single_local && sret_slot_arg && added_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !has_loop(callee_body);
+            let const_arg_count = args.iter().filter(|a| crate::util::iconst_of(body, **a).is_some()).count();
+            let const_folded_callee = const_arg_count > 0
+                && module.func(callee).inline != nanorust_ir::InlineHint::Never
+                && !has_loop(callee_body)
+                && site_hot_insts(callee_body, body, &args) <= INLINE_BIG_CALLER_HOT_MAX;
             let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always
                 || tiny_callee
                 || (profile.is_size() && single_local && added_hot <= 800 && slot_bytes(callee_body) <= 384)
             {
                 CALLER_ALWAYS_INSTS_MAX
             } else if small_loop_callee || large_sret_wrapper {
+                (original + INLINE_BIG_CALLER_GROWTH).min(CALLER_ALWAYS_INSTS_MAX)
+            } else if const_folded_callee {
                 (original + INLINE_BIG_CALLER_GROWTH).min(CALLER_ALWAYS_INSTS_MAX)
             } else {
                 budget
@@ -1852,6 +1959,12 @@ fn should_inline(
             return false;
         }
     }
+    let const_args = args.iter().filter(|a| crate::util::iconst_of(caller_body, **a).is_some()).count();
+    let eff_hot = if const_args > 0 {
+        site_hot_insts(callee_body, caller_body, args)
+    } else {
+        callee_hot
+    };
     if callee_function.inline != nanorust_ir::InlineHint::Always {
         match profile {
             crate::OptProfile::Size => {
@@ -1882,10 +1995,11 @@ fn should_inline(
                         return false;
                     }
                 }
+                let const_folded_small = const_args > 0 && eff_hot <= INLINE_BIG_CALLER_HOT_MAX && !callee_has_loop;
                 let small_callee_bypass = !callee_has_loop
                     && cost <= INLINE_BIG_CALLER_COST_MAX
                     && callee_hot <= INLINE_BIG_CALLER_HOT_MAX
-                    && (in_loop || has_slot_arg || has_sret_slot_arg);
+                    && (in_loop || has_slot_arg || has_sret_slot_arg || const_folded_small);
                 if caller_size > 2_000 && (cost > 48 || callee_hot > 32 || callee_has_loop) && !small_callee_bypass {
                     return false;
                 }
@@ -1904,7 +2018,7 @@ fn should_inline(
             };
             if let Some(cap) = inst_cap {
                 let eff_cap = if has_sret_slot_arg && sites < 6 { cap + 80 } else { cap };
-                if callee_hot > eff_cap {
+                if eff_hot > eff_cap {
                     return false;
                 }
             }
@@ -1918,7 +2032,7 @@ fn should_inline(
                 nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
             };
             if let Some(cap) = loop_cap
-                && callee_hot > cap
+                && eff_hot > cap
             {
                 return false;
             }
@@ -1968,18 +2082,24 @@ fn should_inline(
             base_limit.saturating_add(arg_bonus).saturating_add(small_bonus)
         }
         crate::OptProfile::Speed => {
+            let const_fold_bonus = if const_args > 0 && eff_hot < callee_hot {
+                let saved = callee_hot - eff_hot;
+                (saved as u32).min(base_limit / 2)
+            } else {
+                0
+            };
             if in_loop {
                 if !single && sites >= 6 && callee_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
-                    base_limit
+                    base_limit.saturating_add(const_fold_bonus)
                 } else if callee_function.inline == nanorust_ir::InlineHint::Hint && !single && callee_has_hot_call {
-                    base_limit.saturating_add(60)
+                    base_limit.saturating_add(60).saturating_add(const_fold_bonus)
                 } else {
-                    base_limit.saturating_mul(2)
+                    base_limit.saturating_mul(2).saturating_add(const_fold_bonus)
                 }
             } else if !single && sites >= 6 && callee_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
-                base_limit.saturating_mul(2) / 3
+                (base_limit.saturating_mul(2) / 3).saturating_add(const_fold_bonus)
             } else {
-                base_limit
+                base_limit.saturating_add(const_fold_bonus)
             }
         }
     };
@@ -2007,10 +2127,11 @@ fn should_inline(
         single_limit = single_limit.min(loop_single_cap);
     }
     if profile == crate::OptProfile::Speed && callee_function.inline != nanorust_ir::InlineHint::Always {
+        let const_folded_small2 = const_args > 0 && eff_hot <= INLINE_BIG_CALLER_HOT_MAX && !callee_has_loop;
         let big_caller_small_bypass = !callee_has_loop
             && cost <= INLINE_BIG_CALLER_COST_MAX
             && callee_hot <= INLINE_BIG_CALLER_HOT_MAX
-            && (in_loop || has_slot_arg || has_sret_slot_arg);
+            && (in_loop || has_slot_arg || has_sret_slot_arg || const_folded_small2);
         if caller_size > 1_600 && !big_caller_small_bypass {
             limit /= 2;
             single_limit = single_limit.min(180);

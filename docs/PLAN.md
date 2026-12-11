@@ -70,12 +70,18 @@ Landed in Cycle 10 (pending 96-core re-measure):
 4. **Early body-only cutoff & ICF convergence (`bin/nanorust/src/direct.rs`, `crates/link/src/icf.rs`):** pre-compute `body_only_units` for `root_dirty` rlib-only units before scheduling; raise `REFINE_ROUNDS_MAX` `12 -> 16`.
 5. **Lock-free CAS primitives & `crates/front` coverage (`bin/nanorust/src/{store.rs,shard.rs}`, `crates/fncache/src/compile.rs`):** Linux `DirFd + statx` lock-free `has_blob`, `owners_batch` & `group_by_owner`, `RecordStore::get_batch`/`put_batch`, and 3 end-to-end `c10_front_*` UI tests.
 
-Active targets for Cycle 11:
-1. **Issue `#39` closeout:** fix the `c61ffbd` `sha512_rounds` (`1.88x`) & `keccak` (`4,640M -> <= 3,674M`) inlining/codegen regression, close `vqtbl1q_u8` (`22x -> <= 1.5x`), and wire remaining narrowing/widening NEON ops (`vmovn_u16`, `vmovl_u8`, `vcombine_u8`, `vget_high_u8`).
-2. **Break `<= 1.00x` release runtime geomean:** cut the measured `+28.4%` instructions, `+31.8%` branches, and `+31.1%` L1-icache misses on `nanocode-sim --seeds 0..16` via `crates/opt` + `crates/x86_64` code density, cold panic outlining, redundant move/branch elimination, and regalloc spill reduction.
-3. **Fix 4 debug `nc_build::cli::tests` failures (`50/54 -> 54/54`):** root-cause and fix the unoptimized (`-O0` / `crates/template`) memory fault on `State::from_json(&state.to_json())`.
-4. **Mega-repo body edits `< 25 ms` & 15-file `nanocode` release size `<= 0.75x`:** eliminate body-edit rebuild cascades (`alloy-core` `1450 ms`, `alloy` `878 ms`, `nanocode` `806 ms`, `foundry` `546 ms`, `tempo` `511 ms`) and close the 15-file `nanocode` release size gap (`1289.9 vs 627.3 MiB`).
-5. **Fix 982-crate `foundry` concurrent CAS (`1 not cacheable`) & scale `crates/front`:** keep `--workspace` restores 100% on the `11 ms` worktree fastpath at `N=8/16/32/64` with race-free fallback builds, wire batch CAS APIs, and expand `NANORUST_NO_RUSTC=1` real-crate compilation.
+Landed in Cycle 11 (pending 96-core re-measure):
+1. **AArch64 NEON narrowing/widening/shuffle fast paths (`crates/rustc_codegen_nanorust/src/simd.rs`):** V128 fast paths in `simd_cast` and `simd_shuffle` for narrowing (`vmovn_u16`/`vmovn_u32` -> `uzp1`), unsigned widening (`vmovl_u8`/`vmovl_u16` -> vector `tbl`/`orr`), `vcombine_u8`, `vget_high_u8`/`vget_low_u8`, and general 128->128 shuffles, with bounds-safe sub-8B loads/stores and ELF & Mach-O FileCheck coverage.
+2. **Const-arg aware multi-site inlining (`crates/opt/src/inline.rs`):** `site_hot_insts()` folds reachable hot instructions under constant call arguments and applies `eff_hot` across multi-site caps, big-caller bypasses, Speed-profile bonus, and caller growth caps so `sha512`/`keccak` round helpers and constant-length slice helpers inline across 80+ sites.
+3. **Linker release size reductions (`crates/link/src/image.rs`):** auto-enable `ICF=Safe` (with LSDA dedup) for non-incremental `gc_sections` builds without explicit `--icf`, and strip unexported non-function global data symbols from `.symtab` in non-incremental builds.
+4. **Concurrent CAS hardening, batch fncache I/O, and `crates/front` labeled blocks (`bin/nanorust/src/store.rs`, `crates/fncache/src/compile.rs`, `crates/front/src/{check.rs,lower.rs}`):** retry `create_dir_all` on `ENOENT` races in `create_temp_file`/`commit_immutable`, prefetch/flush function-cache groups via `get_batch`/`put_batch`, and support labeled block expressions (`'label: { break 'label v }`) with `continue` rejection.
+
+Active targets for Cycle 12:
+1. **Break `<= 1.00x` release runtime geomean:** cut the `+28.4%` instructions, `+31.8%` dynamic branches, and `+31.1%` L1-icache misses on `nanocode-sim --seeds 0..16` via cold panic/unwind outlining, branchless `cmov`/select, redundant move/zext elimination, and regalloc spill reduction in `crates/opt` + `crates/x86_64`.
+2. **Mega-repo body edits `< 25 ms`:** trace and eliminate body-edit rebuild cascades (`alloy-core` `1450 ms`, `alloy` `878 ms`, `nanocode` `806 ms`, `foundry` `546 ms`, `tempo` `511 ms`) in `bin/nanorust/src/{direct.rs,fastpath.rs,incremental.rs,neutral.rs}`.
+3. **Fix 982-crate `foundry` concurrent CAS (`1 not cacheable`):** identify and cache the single uncacheable unit in `foundry --workspace` so concurrent `N=8/16/32/64` restores stay 100% on the `11 ms` worktree fastpath, and make fallback builds race-free.
+4. **Remaining Issue `#39` NEON ops & `vqtbl1q_u8` throughput:** wire `vqdmulhq_s16`, `vqtbx1q_u8`, `vabdq_u8`, `vpmaxq_u8`/`vpminq_u8`, `vaddvq_u8`/`vmaxvq_u8`/`vminvq_u8`, `vqmovn_u16`, `vld2q_u8`, and inspect `vqtbl1q_u8` loop codegen.
+5. **Debug `nc_build::cli::tests` (`50/54 -> 54/54`) & `crates/front` external-crate scaling:** capture exact crash diagnostics from the 96-core test run on `nc_build` (passes 31/31 locally) and expand `NANORUST_NO_RUSTC=1` crate coverage.
 
 ### Build Wall-Clock & Artifact Sizes (`0a18f7e`, `--runs 2`, `LLVM / nanorust`)
 

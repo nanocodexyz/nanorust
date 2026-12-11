@@ -1,5 +1,5 @@
 use crate::lower::{FunctionCx, R, unsupported};
-use crate::place::{CPlace, CValue, CValueInner};
+use crate::place::{CPlace, CValue, CValueInner, is_simd128};
 use nanorust_ir::{
     ArmOp, BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, VectorShiftOp, X86Op,
 };
@@ -269,6 +269,195 @@ pub fn lower_simd<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Spann
         return dest.write_cvalue(fx, value);
     }
     lower_simd_lanes(fx, name, args, values, dest)
+}
+
+fn narrow_shuffle_mask(src_bytes: u32, dst_bytes: u32, count: u64) -> Option<[u8; 16]> {
+    if dst_bytes >= src_bytes || dst_bytes == 0 || src_bytes == 0 {
+        return None;
+    }
+    let result_bytes = count * u64::from(dst_bytes);
+    if result_bytes > 16 {
+        return None;
+    }
+    let mut mask = [0u8; 16];
+    for lane in 0..count as usize {
+        for b in 0..dst_bytes as usize {
+            mask[lane * dst_bytes as usize + b] = (lane * src_bytes as usize + b) as u8;
+        }
+    }
+    for i in result_bytes as usize..16 {
+        mask[i] = mask[i % result_bytes as usize];
+    }
+    Some(mask)
+}
+
+fn widen_shuffle_mask(src_bytes: u32, dst_bytes: u32, count: u64) -> Option<[u8; 16]> {
+    if src_bytes >= dst_bytes || src_bytes == 0 || dst_bytes == 0 {
+        return None;
+    }
+    let result_bytes = count * u64::from(dst_bytes);
+    if result_bytes > 16 {
+        return None;
+    }
+    let mut mask = [0u8; 16];
+    for lane in 0..count as usize {
+        for b in 0..dst_bytes as usize {
+            if b < src_bytes as usize {
+                mask[lane * dst_bytes as usize + b] = (lane * src_bytes as usize + b) as u8;
+            } else {
+                mask[lane * dst_bytes as usize + b] = 16;
+            }
+        }
+    }
+    Some(mask)
+}
+
+fn cast_v128<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    a: &Lanes<'tcx>,
+    out: &Lanes<'tcx>,
+    values: &[CValue<'tcx>],
+    dest: CPlace<'tcx>,
+) -> R<bool> {
+    if a.ty.is_float() || out.ty.is_float() || a.count != out.count || a.count == 0 {
+        return Ok(false);
+    }
+    let src_total = a.count * a.bytes;
+    let dst_total = out.count * out.bytes;
+    if a.bytes > out.bytes && src_total == 16 && dst_total <= 8 && is_simd128(fx.tcx, values[0].layout) {
+        let Some(dst_ty) = Type::int_of_bytes(dst_total as u32) else {
+            return Ok(false);
+        };
+        let Some(mask) = narrow_shuffle_mask(a.bytes as u32, out.bytes as u32, a.count) else {
+            return Ok(false);
+        };
+        let src = v128(fx, values[0])?;
+        let shuffled = fx.b.shuffle(src, src, mask);
+        if dst_total == 8 {
+            let lo = fx.b.extract_lane(VLanes::I64x2, shuffled, 0);
+            let (ptr, _) = dest.addr()?;
+            fx.b.store(MemFlags::aligned(1), lo, ptr, 0);
+        } else {
+            let lo = fx.b.extract_lane(VLanes::I32x4, shuffled, 0);
+            let (ptr, _) = dest.addr()?;
+            let narrow = fx.convert_int(lo, dst_ty, false)?;
+            fx.b.store(MemFlags::aligned(1), narrow, ptr, 0);
+        }
+        return Ok(true);
+    }
+    if a.bytes < out.bytes && dst_total == 16 && src_total <= 8 && !signed(a.elem) && is_simd128(fx.tcx, dest.layout) {
+        let Some(src_ty) = Type::int_of_bytes(src_total as u32) else {
+            return Ok(false);
+        };
+        let Some(mask) = widen_shuffle_mask(a.bytes as u32, out.bytes as u32, a.count) else {
+            return Ok(false);
+        };
+        let src_v = if is_simd128(fx.tcx, values[0].layout) {
+            v128(fx, values[0])?
+        } else {
+            let (ptr, _) = values[0].force_stack(fx)?;
+            let lo = if src_total == 8 {
+                fx.b.load(Type::I64, MemFlags::aligned(1), ptr, 0)
+            } else {
+                let raw = fx.b.load(src_ty, MemFlags::aligned(1), ptr, 0);
+                fx.convert_int(raw, Type::I64, false)?
+            };
+            let zero64 = fx.b.iconst(Type::I64, 0);
+            let vec = fx.b.splat(VLanes::I64x2, lo);
+            fx.b.insert_lane(VLanes::I64x2, vec, zero64, 1)
+        };
+        let zero = fx.b.iconst(Type::I8, 0);
+        let zeros = fx.b.splat(VLanes::I8x16, zero);
+        let result = fx.b.shuffle(src_v, zeros, mask);
+        dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn shuffle_v128<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    a: &Lanes<'tcx>,
+    b: &Lanes<'tcx>,
+    out: &Lanes<'tcx>,
+    indices: &[u32],
+    values: &[CValue<'tcx>],
+    dest: CPlace<'tcx>,
+) -> R<bool> {
+    if a.bytes != b.bytes || a.bytes != out.bytes || a.bytes == 0 {
+        return Ok(false);
+    }
+    let a_total = a.count * a.bytes;
+    let b_total = b.count * b.bytes;
+    let out_total = out.count * out.bytes;
+    if a_total == 8 && b_total == 8 && out_total == 16 && is_simd128(fx.tcx, dest.layout) {
+        let sequential = indices.len() as u64 == a.count + b.count && indices.iter().enumerate().all(|(i, &idx)| idx == i as u32);
+        if sequential {
+            let (a_ptr, _) = values[0].force_stack(fx)?;
+            let lo = fx.b.load(Type::I64, MemFlags::aligned(1), a_ptr, 0);
+            let (b_ptr, _) = values[1].force_stack(fx)?;
+            let hi = fx.b.load(Type::I64, MemFlags::aligned(1), b_ptr, 0);
+            let vec = fx.b.splat(VLanes::I64x2, lo);
+            let result = fx.b.insert_lane(VLanes::I64x2, vec, hi, 1);
+            dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+            return Ok(true);
+        }
+    }
+    if a_total == 16 && out_total == 8 && is_simd128(fx.tcx, values[0].layout) {
+        let is_low = indices.len() as u64 == out.count && indices.iter().enumerate().all(|(i, &idx)| idx == i as u32);
+        let is_high =
+            indices.len() as u64 == out.count && indices.iter().enumerate().all(|(i, &idx)| idx == (i as u64 + a.count / 2) as u32);
+        if is_low {
+            let src = v128(fx, values[0])?;
+            let lo = fx.b.extract_lane(VLanes::I64x2, src, 0);
+            let (ptr, _) = dest.addr()?;
+            fx.b.store(MemFlags::aligned(1), lo, ptr, 0);
+            return Ok(true);
+        }
+        if is_high {
+            let src = v128(fx, values[0])?;
+            let hi = fx.b.extract_lane(VLanes::I64x2, src, 1);
+            let (ptr, _) = dest.addr()?;
+            fx.b.store(MemFlags::aligned(1), hi, ptr, 0);
+            return Ok(true);
+        }
+    }
+    if a_total == 16
+        && b_total == 16
+        && out_total == 16
+        && is_simd128(fx.tcx, values[0].layout)
+        && is_simd128(fx.tcx, values[1].layout)
+        && is_simd128(fx.tcx, dest.layout)
+        && indices.len() == 16 / out.bytes as usize
+    {
+        let elem_bytes = out.bytes as usize;
+        let total_a_lanes = a.count;
+        let mut byte_mask = [0u8; 16];
+        let mut ok = true;
+        for (i, &idx) in indices.iter().enumerate() {
+            let idx = idx as u64;
+            if idx >= total_a_lanes * 2 {
+                ok = false;
+                break;
+            }
+            let (src_offset, base) = if idx < total_a_lanes {
+                (idx * a.bytes, 0u8)
+            } else {
+                ((idx - total_a_lanes) * b.bytes, 16u8)
+            };
+            for byte in 0..elem_bytes {
+                byte_mask[i * elem_bytes + byte] = base + (src_offset as usize + byte) as u8;
+            }
+        }
+        if ok {
+            let lhs = v128(fx, values[0])?;
+            let rhs = v128(fx, values[1])?;
+            let result = fx.b.shuffle(lhs, rhs, byte_mask);
+            dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn lower_simd_lanes<'tcx>(
@@ -571,6 +760,9 @@ fn lower_simd_lanes<'tcx>(
             let a = lanes_of(fx, values[0])?;
             let b = lanes_of(fx, values[1])?;
             let out = dest_lanes(fx, dest)?;
+            if shuffle_v128(fx, &a, &b, &out, &indices, &values, dest)? {
+                return Ok(());
+            }
             for (position, source) in indices.iter().enumerate() {
                 let source = u64::from(*source);
                 let value = if source < a.count {
@@ -587,6 +779,9 @@ fn lower_simd_lanes<'tcx>(
         "simd_cast" | "simd_as" => {
             let a = lanes_of(fx, values[0])?;
             let out = dest_lanes(fx, dest)?;
+            if cast_v128(fx, &a, &out, &values, dest)? {
+                return Ok(());
+            }
             let (from_signed, to_signed) = (signed(a.elem), signed(out.elem));
             for index in 0..a.count {
                 let x = load_lane(fx, &a, index);

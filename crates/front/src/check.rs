@@ -2876,14 +2876,45 @@ impl<'a> Cx<'a> {
             }
             N::ExprPath => self.check_path_expr(expr),
             N::ExprBlock | N::ExprConstBlock => {
-                if self.src.children(expr).iter().any(|child| self.src.kind(*child) == N::Label) {
-                    return unsupported("labeled block", expr);
+                let children = self.src.children(expr);
+                let has_label = children.iter().any(|child| self.src.kind(*child) == N::Label);
+                if has_label {
+                    let (label, rest) = self.split_label(&children);
+                    let mut block = rest[0];
+                    if self.src.kind(block) == N::ExprBlock {
+                        block = *self.src.children(block).last().expect("block");
+                    }
+                    let var = match expect {
+                        Expect::Has(e) => e,
+                        _ => self.fresh(K::Var),
+                    };
+                    self.loops.push(LoopCx {
+                        label,
+                        ty: var,
+                        breaks: false,
+                        is_loop: true,
+                        is_block: true,
+                    });
+                    let saved = self.diverges;
+                    let body_ty = self.check_block(block, expect)?;
+                    let cx = self.loops.pop().expect("loop");
+                    if cx.breaks {
+                        if !self.diverges {
+                            self.coerce(block, body_ty, var)?;
+                        }
+                        self.diverges = false;
+                        Ok(var)
+                    } else {
+                        self.diverges = saved || self.diverges;
+                        Ok(body_ty)
+                    }
+                } else {
+                    let mut block = *children.last().expect("block");
+                    if self.src.kind(block) == N::ExprBlock {
+                        block = *self.src.children(block).last().expect("block");
+                    }
+                    self.check_block(block, expect)
                 }
-                let mut block = *self.src.children(expr).last().expect("block");
-                if self.src.kind(block) == N::ExprBlock {
-                    block = *self.src.children(block).last().expect("block");
-                }
-                self.check_block(block, expect)
             }
             N::ExprTuple => {
                 let elems = self.src.children(expr);
@@ -3333,6 +3364,9 @@ impl<'a> Cx<'a> {
                 let children = self.src.children(expr);
                 let (label, _) = self.split_label(&children);
                 let target = self.find_loop(label, expr)?;
+                if self.loops[target].is_block {
+                    return type_error("continue cannot target a labeled block", expr);
+                }
                 self.set_res(expr, Res::Field(target as u32));
                 Ok(Tys::NEVER)
             }

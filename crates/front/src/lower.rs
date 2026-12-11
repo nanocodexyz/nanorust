@@ -3119,16 +3119,51 @@ impl<'a> Lower<'a> {
                 })
             }
             N::ExprBlock | N::ExprConstBlock => {
-                let mut block = *self.src.children(expr).last().expect("block");
-                if self.src.kind(block) == N::ExprBlock {
-                    block = *self.src.children(block).last().expect("block");
+                let children = self.src.children(expr);
+                let has_label = children.iter().any(|child| self.src.kind(*child) == N::Label);
+                if has_label {
+                    let mut block = *children.iter().filter(|c| self.src.kind(**c) != N::Label).last().expect("block");
+                    if self.src.kind(block) == N::ExprBlock {
+                        block = *self.src.children(block).last().expect("block");
+                    }
+                    let exit = self.b.create_block();
+                    let dest = self.dest(ty)?;
+                    let dummy_cont = self.b.create_block();
+                    self.loops.push(LoopTarget {
+                        depth: self.scopes.len(),
+                        brk: exit,
+                        cont: dummy_cont,
+                        dest: dest.map(|place| (place, ty)),
+                    });
+                    let value = self.lower_block(block)?;
+                    if !self.dead() {
+                        if let Some((place, dest_ty)) = dest.map(|p| (p, ty)) {
+                            self.store(place, value, dest_ty)?;
+                        }
+                        self.b.jump(exit, &[]);
+                    }
+                    self.loops.pop();
+                    self.b.switch_to_block(exit);
+                    if self.world.tys.kind(ty) == K::Never {
+                        self.b.unreachable();
+                        return Ok(V::Zst);
+                    }
+                    match dest {
+                        Some(place) => self.read(place, ty),
+                        None => Ok(V::Zst),
+                    }
+                } else {
+                    let mut block = *children.last().expect("block");
+                    if self.src.kind(block) == N::ExprBlock {
+                        block = *self.src.children(block).last().expect("block");
+                    }
+                    let value = self.lower_block(block)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    let block_ty = self.node_ty(block);
+                    self.apply_value_adj(block, value, block_ty)
                 }
-                let value = self.lower_block(block)?;
-                if self.dead() {
-                    return Ok(V::Zst);
-                }
-                let block_ty = self.node_ty(block);
-                self.apply_value_adj(block, value, block_ty)
             }
             N::ExprTuple => {
                 let elems = self.src.children(expr);

@@ -501,6 +501,12 @@ impl<'l, 'a> Image<'l, 'a> {
             (crate::args::Icf::Safe, true, true)
         } else if size_opt && self.linker.options.gc_sections && !self.linker.options.icf_explicit {
             (crate::args::Icf::Safe, true, false)
+        } else if !incremental
+            && self.linker.options.gc_sections
+            && !self.linker.options.icf_explicit
+            && self.linker.options.icf == crate::args::Icf::None
+        {
+            (crate::args::Icf::Safe, true, false)
         } else {
             (self.linker.options.icf, !incremental && self.linker.options.gc_sections, false)
         };
@@ -2246,12 +2252,12 @@ impl<'l, 'a> Image<'l, 'a> {
                         continue;
                     }
                     let unexported = all_syms[id as usize].flags & EXPORT == 0 && !self.linker.options.export_dynamic;
-                    if (vis == elf::STV_HIDDEN
-                        || vis == elf::STV_INTERNAL
-                        || (unexported && (self.growth.text == 0 || self.linker.is_member(file.file))))
-                        && sym.kind() != elf::STT_FUNC
-                        && strip_anon
-                    {
+                    let hidden_or_internal = vis == elf::STV_HIDDEN || vis == elf::STV_INTERNAL;
+                    let priv_scope = hidden_or_internal || (unexported && (self.growth.text == 0 || self.linker.is_member(file.file)));
+                    if priv_scope && self.growth.text == 0 && unexported && sym.kind() != elf::STT_FUNC {
+                        continue;
+                    }
+                    if priv_scope && sym.kind() != elf::STT_FUNC && strip_anon {
                         let name = file.symbol_name(&sym);
                         if name.starts_with(b"anon.")
                             || name.starts_with(b"str.")

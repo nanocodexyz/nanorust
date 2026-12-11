@@ -388,18 +388,29 @@ pub fn compile_module(
     }
 
     let mut compiled: Vec<Option<CompiledFunction>> = vec![None; module.funcs.len()];
+    let group_keys: Vec<Key> = batch.groups.iter().map(|g| g.key).collect();
+    let mut prefetch_bufs: Vec<Vec<u8>> = (0..group_keys.len()).map(|_| Vec::new()).collect();
+    let prefetch_hits = store.get_batch(&group_keys, &mut prefetch_bufs);
+    let mut pending_puts: Vec<(Key, Vec<u8>)> = Vec::new();
     nanorust_backend::with_pooled_generator(target, 0, true, |gen_ref| {
         LOCAL_WORKER_SCRATCH.with(|cell| -> Result<(), BackendError> {
             let mut scratch = cell.borrow_mut();
             let (ref_lookup, record) = &mut *scratch;
-            for group in &batch.groups {
+            for (gid, group) in batch.groups.iter().enumerate() {
                 let primary = &batch.entries[group.primary];
                 let primary_refs = &batch.refs_pool[primary.refs_start as usize..primary.refs_end as usize];
                 let dups = &batch.dups[group.dups_start as usize..group.dups_end as usize];
                 let group_len = 1 + dups.len() as u32;
                 stats.functions += group_len;
 
-                if store.get(group.key, record) {
+                let cache_hit = if prefetch_hits[gid] {
+                    record.clear();
+                    record.extend_from_slice(&prefetch_bufs[gid]);
+                    true
+                } else {
+                    false
+                };
+                if cache_hit {
                     match decode_view(group.key, record).and_then(|view| {
                         let code = view.materialize(primary_refs)?;
                         Ok((view, code))
@@ -443,7 +454,7 @@ pub fn compile_module(
                     encode(group.key, &code, |symbol| ref_lookup.lookup(symbol), record)
                 };
                 if encoded_ok {
-                    store.put(group.key, record);
+                    pending_puts.push((group.key, record.clone()));
                 } else {
                     stats.unencodable += group_len;
                 }
@@ -463,6 +474,10 @@ pub fn compile_module(
             Ok(())
         })
     })?;
+    if !pending_puts.is_empty() {
+        let batch_items: Vec<(Key, &[u8])> = pending_puts.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        store.put_batch(&batch_items);
+    }
 
     if !identities {
         return nanorust_backend::write_object_owned_for_opt(module, target, compiled, precompiled, false, context.opt, &[]);
