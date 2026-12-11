@@ -8266,26 +8266,29 @@ impl<'a> Lower<'a> {
                     let eb_place = self.project_field_any(Place::Mem(b_ptr, None), tuple_ty, NONE, i as u32, expr)?;
                     let ea_ptr = self.place_addr(ea_place, ety, expr)?;
                     let eb_ptr = self.place_addr(eb_place, ety, expr)?;
-                    let ord_v = if let Some(cdef) = cmp_def {
-                        let ref_e = self.world.tys.reference(ety, false);
-                        let cargs = self.world.tys.tuple(&[ety]);
-                        if let Ok(abi) = self.abi_for(cdef, cargs, expr) {
-                            let v = self.call_args(&abi, &[(V::Scalar(ea_ptr), ref_e), (V::Scalar(eb_ptr), ref_e)], ret_ty)?;
+                    let ref_e = self.world.tys.reference(ety, false);
+                    let ord_v =
+                        if let Some(v) = self.try_inline_cmp((V::Scalar(ea_ptr), ref_e), (V::Scalar(eb_ptr), ref_e), ret_ty, expr)? {
                             self.scalar(v, ret_ty)?
+                        } else if let Some(cdef) = cmp_def {
+                            let cargs = self.world.tys.tuple(&[ety]);
+                            if let Ok(abi) = self.abi_for(cdef, cargs, expr) {
+                                let v = self.call_args(&abi, &[(V::Scalar(ea_ptr), ref_e), (V::Scalar(eb_ptr), ref_e)], ret_ty)?;
+                                self.scalar(v, ret_ty)?
+                            } else {
+                                let va = self.read(Place::Mem(ea_ptr, None), ety)?;
+                                let vb = self.read(Place::Mem(eb_ptr, None), ety)?;
+                                let lt = self.compare_ord_values(vb, va, ety, expr)?;
+                                let gt = self.compare_ord_values(va, vb, ety, expr)?;
+                                self.b.binary(BinaryOp::Isub, gt, lt)
+                            }
                         } else {
                             let va = self.read(Place::Mem(ea_ptr, None), ety)?;
                             let vb = self.read(Place::Mem(eb_ptr, None), ety)?;
                             let lt = self.compare_ord_values(vb, va, ety, expr)?;
                             let gt = self.compare_ord_values(va, vb, ety, expr)?;
                             self.b.binary(BinaryOp::Isub, gt, lt)
-                        }
-                    } else {
-                        let va = self.read(Place::Mem(ea_ptr, None), ety)?;
-                        let vb = self.read(Place::Mem(eb_ptr, None), ety)?;
-                        let lt = self.compare_ord_values(vb, va, ety, expr)?;
-                        let gt = self.compare_ord_values(va, vb, ety, expr)?;
-                        self.b.binary(BinaryOp::Isub, gt, lt)
-                    };
+                        };
                     if self.dead() {
                         break;
                     }
@@ -8338,9 +8341,13 @@ impl<'a> Lower<'a> {
         let aa = self.place_addr(pa, ty, expr)?;
         let ab = self.place_addr(pb, ty, expr)?;
         let rty = self.world.tys.reference(ty, false);
-        let args_t = self.world.tys.tuple(&[ty]);
-        let abi = self.abi_for(cmp_fn, args_t, expr)?;
-        let ord_val = self.call_args(&abi, &[(V::Scalar(aa), rty), (V::Scalar(ab), rty)], ord_ty)?;
+        let ord_val = if let Some(inlined) = self.try_inline_cmp((V::Scalar(aa), rty), (V::Scalar(ab), rty), ord_ty, expr)? {
+            inlined
+        } else {
+            let args_t = self.world.tys.tuple(&[ty]);
+            let abi = self.abi_for(cmp_fn, args_t, expr)?;
+            self.call_args(&abi, &[(V::Scalar(aa), rty), (V::Scalar(ab), rty)], ord_ty)?
+        };
         let op = self.spill(ord_val, ord_ty)?;
         Ok(self
             .variant_test(op, ord_ty, greater_v)?
@@ -8565,17 +8572,21 @@ impl<'a> Lower<'a> {
             if self.dead() {
                 return Ok(V::Zst);
             }
-            let ord_trait = self.world.path_def("core::cmp::Ord").ok_or(Error::Unsupported("Ord", expr))?;
-            let cmp_fn = self
-                .world
-                .trait_method(ord_trait, "cmp")
-                .ok_or(Error::Unsupported("Ord::cmp", expr))?;
             let kp = self.spill(kv, kty)?;
             let kaddr = self.place_addr(kp, kty, expr)?;
             let kref = self.world.tys.reference(kty, false);
-            let args_t = self.world.tys.tuple(&[kty]);
-            let abi = self.abi_for(cmp_fn, args_t, expr)?;
-            let o = self.call_args(&abi, &[(V::Scalar(kaddr), kref), (tref_val, tref_ty)], ord_ty)?;
+            let o = if let Some(inlined) = self.try_inline_cmp((V::Scalar(kaddr), kref), (tref_val, tref_ty), ord_ty, expr)? {
+                inlined
+            } else {
+                let ord_trait = self.world.path_def("core::cmp::Ord").ok_or(Error::Unsupported("Ord", expr))?;
+                let cmp_fn = self
+                    .world
+                    .trait_method(ord_trait, "cmp")
+                    .ok_or(Error::Unsupported("Ord::cmp", expr))?;
+                let args_t = self.world.tys.tuple(&[kty]);
+                let abi = self.abi_for(cmp_fn, args_t, expr)?;
+                self.call_args(&abi, &[(V::Scalar(kaddr), kref), (tref_val, tref_ty)], ord_ty)?
+            };
             if self.needs_drop(kty)? {
                 let pad = self.cleanup_pad()?;
                 self.drop_glue(kaddr, kty, pad)?;
@@ -10204,7 +10215,11 @@ impl<'a> Lower<'a> {
             return self.lower_iter_pipeline(60, expr, &[], Tys::UNIT, pat, body);
         }
         let iter_ty = self.node_ty(iter);
-        if matches!(self.t.res(expr), Res::Builtin) {
+        if matches!(self.t.res(expr), Res::Builtin)
+            && (self.world.tys.kind(iter_ty) != K::Array
+                || !self.needs_drop(self.world.tys.inner(iter_ty))?
+                || self.world.for_types(iter_ty).is_none())
+        {
             return self.lower_for_builtin(expr, pat, iter, iter_ty, body);
         }
         if let Some(res) = self.try_lower_for_range_or_vec(expr, pat, iter, iter_ty, body)? {
@@ -10571,6 +10586,34 @@ impl<'a> Lower<'a> {
         }
         self.scopes.pop_discard();
         self.b.switch_to_block(exit);
+        if !by_ref && self.needs_drop(elem_ty)? {
+            let drop_head = self.b.create_block();
+            let drop_body = self.b.create_block();
+            let drop_done = self.b.create_block();
+            self.b.jump(drop_head, &[]);
+            self.b.switch_to_block(drop_head);
+            let rem = self.b.use_var(idx_var);
+            let more_drop = self.b.icmp(IntCC::Ult, rem, len_val);
+            self.b.brif(more_drop, drop_body, &[], drop_done, &[]);
+            self.b.switch_to_block(drop_body);
+            let one_d = self.b.iconst(Type::I64, 1);
+            let next_rem = self.b.binary(BinaryOp::Iadd, rem, one_d);
+            self.b.def_var(idx_var, next_rem);
+            let elem_addr_d = if elem_lay.size == 0 {
+                base_ptr
+            } else {
+                let es = self.b.iconst(Type::I64, elem_lay.size as u128);
+                let off = self.b.binary(BinaryOp::Imul, rem, es);
+                let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
+                self.b.binary(BinaryOp::Iadd, base_ptr, off_p)
+            };
+            let pad = self.cleanup_pad()?;
+            self.drop_glue(elem_addr_d, elem_ty, pad)?;
+            if !self.dead() {
+                self.b.jump(drop_head, &[]);
+            }
+            self.b.switch_to_block(drop_done);
+        }
         Ok(V::Zst)
     }
 

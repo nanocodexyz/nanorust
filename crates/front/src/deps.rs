@@ -2512,7 +2512,13 @@ impl World {
     }
 
     pub fn lang_def(&mut self, name: &str) -> Option<u32> {
-        let hash = *self.ext.lang.get(name)?;
+        let hash = self.ext.lang.get(name).copied().or_else(|| match name {
+            "eq" => self.trait_hash_of("core::cmp::PartialEq"),
+            "partial_ord" => self.trait_hash_of("core::cmp::PartialOrd"),
+            "ord" => self.trait_hash_of("core::cmp::Ord"),
+            "clone" => self.trait_hash_of("core::clone::Clone"),
+            _ => None,
+        })?;
         self.def_for_hash(hash)
     }
 

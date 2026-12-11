@@ -5076,6 +5076,32 @@ impl<'a> Cx<'a> {
     }
 
     fn overloaded_cmp(&mut self, expr: u32, lang_key: &'static str, trait_path: &'static str, name: &'static str, l: Ty, r: Ty) -> R<Ty> {
+        if matches!(name, "eq" | "ne") && (self.has_unresolved(l) || self.has_unresolved(r)) {
+            let mut ul = self.shallow(l);
+            while self.world.tys.kind(ul).is_ref() {
+                ul = self.shallow(self.world.tys.inner(ul));
+            }
+            let mut ur = self.shallow(r);
+            while self.world.tys.kind(ur).is_ref() {
+                ur = self.shallow(self.world.tys.inner(ur));
+            }
+            let vec_def = self.world.prelude_def("Vec", true);
+            let seq_elem = |w: &World, t: Ty| -> Option<Ty> {
+                match w.tys.kind(t) {
+                    K::Slice | K::Array => Some(w.tys.inner(t)),
+                    K::Adt if Some(w.tys.a(t)) == vec_def && !w.tys.args_of(t).is_empty() => Some(w.tys.arg(t, 0)),
+                    _ => None,
+                }
+            };
+            if let (Some(el), Some(er)) = (seq_elem(self.world, ul), seq_elem(self.world, ur))
+                && (self.has_unresolved(el) || self.has_unresolved(er))
+            {
+                let snap = self.snapshot();
+                if !self.unify(el, er) {
+                    self.rollback(snap);
+                }
+            }
+        }
         let lz = self.zonk(l);
         let rz = self.zonk(r);
         if self.has_unresolved(lz) || self.has_unresolved(rz) {
