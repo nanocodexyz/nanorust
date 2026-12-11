@@ -365,6 +365,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     println!("{}", testverify::verify_rust_unwind()?);
     println!("{}", testverify::verify_elf_real_world()?);
     println!("{}", testverify::verify_real_crate_runner_and_index()?);
+    println!("{}", testverify::verify_deep_stack_parallel()?);
     Ok(())
 }
 

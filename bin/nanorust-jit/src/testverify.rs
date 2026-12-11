@@ -1772,3 +1772,105 @@ stderr: {}",
         idx_warm.stats().indexed_symbols
     ))
 }
+
+pub fn verify_deep_stack_parallel() -> Result<String, String> {
+    let started = Instant::now();
+    let dir = std::env::temp_dir().join("nanorust-jit-verify-deepstack");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir deepstack: {e}"))?;
+    let Some(toolchain) = rust_toolchain(&dir) else {
+        let _ = fs::remove_dir_all(&dir);
+        return Ok("JIT_DEEP_STACK_PAR_SKIPPED reason=no_rustc".to_string());
+    };
+    let Some(libstd_so) = toolchain.libstd_so.as_ref() else {
+        let _ = fs::remove_dir_all(&dir);
+        return Ok("JIT_DEEP_STACK_PAR_SKIPPED reason=no_libstd_so".to_string());
+    };
+    let src = dir.join("deep_stack.rs");
+    let objs_dir = dir.join("objs");
+    fs::create_dir_all(&objs_dir).map_err(|e| format!("mkdir deepstack objs: {e}"))?;
+    let mut code = String::from(
+        r#"
+fn recurse_deep(depth: usize, acc: u64) -> u64 {
+    let buf = [acc; 64];
+    if depth == 0 {
+        return buf.iter().copied().fold(0u64, u64::wrapping_add).wrapping_add(acc);
+    }
+    let mid = recurse_deep(depth - 1, acc.wrapping_add(1));
+    let extra = [mid; 32];
+    extra.iter().copied().fold(0u64, u64::wrapping_add).wrapping_add(mid)
+}
+"#,
+    );
+    for idx in 0..16usize {
+        let depth = 80 + idx * 5;
+        code.push_str(&format!(
+            r#"#[test]
+fn deep_stack_worker_{idx:02}() {{
+    let result = recurse_deep({depth}, {idx} as u64 + 1);
+    assert!(result > 0);
+}}
+"#
+        ));
+    }
+    fs::write(&src, code).map_err(|e| format!("write deep_stack.rs: {e}"))?;
+    let compile = Command::new(&toolchain.rustc)
+        .current_dir(&dir)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "deep_stack",
+            "--test",
+            "-C",
+            "prefer-dynamic",
+            "--emit=obj",
+            "-C",
+            "opt-level=0",
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=2",
+            "--out-dir",
+        ])
+        .arg(&objs_dir)
+        .arg(&src)
+        .output()
+        .map_err(|e| format!("rustc deep_stack: {e}"))?;
+    if !compile.status.success() {
+        return Err(format!("rustc deep_stack failed: {}", String::from_utf8_lossy(&compile.stderr)));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let run = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&objs_dir)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--test-threads", "8", "--all"])
+        .output()
+        .map_err(|e| format!("run-tests deep_stack: {e}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "run-tests deep_stack_parallel failed (worker stack overflow?):
+stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    let out = String::from_utf8_lossy(&run.stdout);
+    expect(
+        out.contains("test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"),
+        || {
+            format!(
+                "deep_stack_parallel: expected 16 passed:
+{out}"
+            )
+        },
+    )?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(format!(
+        "JIT_DEEP_STACK_PAR_OK tests=16 threads=8 total_ms={:.2}",
+        started.elapsed().as_secs_f64() * 1e3
+    ))
+}

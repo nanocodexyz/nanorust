@@ -830,6 +830,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         }
     }
 
+    #[inline]
     pub fn monomorphize_ty(&mut self, ty: Ty<'tcx>) -> Ty<'tcx> {
         if !ty.flags().intersects(MONO_FLAGS) {
             return ty;
@@ -837,6 +838,11 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         if let Some(&cached) = self.mono_tys.get(&ty) {
             return cached;
         }
+        self.monomorphize_ty_slow(ty)
+    }
+
+    #[inline(never)]
+    fn monomorphize_ty_slow(&mut self, ty: Ty<'tcx>) -> Ty<'tcx> {
         let mono = if !ty.flags().intersects(INSTANTIATE_FLAGS) {
             self.mcx.erase_ty(ty)
         } else {

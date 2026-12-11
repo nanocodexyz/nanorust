@@ -20,7 +20,7 @@ pub fn classify(linker: &mut Linker) {
             }
             let section = object.sections[index];
             if section.flags & elf::SHF_ALLOC == 0 {
-                object.state[index] = if object.name_is(index as u32, b".rustc") {
+                object.state[index] = if linker.options.shared && object.name_is(index as u32, b".rustc") {
                     STATE_LIVE
                 } else {
                     STATE_IGNORED

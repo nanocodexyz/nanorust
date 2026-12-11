@@ -1472,12 +1472,12 @@ fn inline_into(
     let original = crate::util::placed_insts(body);
     let caller_max = match profile {
         crate::OptProfile::Speed => CALLER_INSTS_MAX,
-        crate::OptProfile::Size => 1_200,
+        crate::OptProfile::Size => 1_800,
         crate::OptProfile::SizeMin => 800,
     };
     let growth_slack = match profile {
         crate::OptProfile::Speed => CALLER_GROWTH_SLACK,
-        crate::OptProfile::Size => 200,
+        crate::OptProfile::Size => 360,
         crate::OptProfile::SizeMin => 120,
     };
     let budget = (original * CALLER_GROWTH_FACTOR).max(original + growth_slack).min(caller_max);
@@ -1564,7 +1564,7 @@ fn inline_into(
                 graph.sites[callee.index()] == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
             let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always
                 || tiny_callee
-                || (profile.is_size() && single_local && added_hot <= 600 && slot_bytes(callee_body) <= 256)
+                || (profile.is_size() && single_local && added_hot <= 800 && slot_bytes(callee_body) <= 384)
             {
                 CALLER_ALWAYS_INSTS_MAX
             } else {
@@ -1733,7 +1733,13 @@ fn should_inline(
                     INLINE_SCC_COST_MAX
                 }
             }
-            crate::OptProfile::Size => 28,
+            crate::OptProfile::Size => {
+                if in_loop {
+                    80
+                } else {
+                    56
+                }
+            }
             crate::OptProfile::SizeMin => 14,
         };
         return cost <= scc_limit;
@@ -1774,7 +1780,12 @@ fn should_inline(
     }
     if callee_is_drop && !caller_is_drop && callee_function.inline != nanorust_ir::InlineHint::Always {
         match profile {
-            crate::OptProfile::Size | crate::OptProfile::SizeMin => {
+            crate::OptProfile::Size => {
+                if has_any_call(callee_body) && total_insts > 40 {
+                    return false;
+                }
+            }
+            crate::OptProfile::SizeMin => {
                 if has_any_call(callee_body) && total_insts > 16 {
                     return false;
                 }
@@ -1821,7 +1832,7 @@ fn should_inline(
     if callee_function.inline != nanorust_ir::InlineHint::Always {
         match profile {
             crate::OptProfile::Size => {
-                if callee_has_loop && (!single || cost > 400) {
+                if callee_has_loop && (!single || cost > 520) {
                     return false;
                 }
             }
@@ -1890,12 +1901,12 @@ fn should_inline(
         nanorust_ir::InlineHint::Always => INLINE_ALWAYS_COST_MAX,
         nanorust_ir::InlineHint::Hint => match profile {
             crate::OptProfile::Speed => INLINE_HINT_COST_MAX,
-            crate::OptProfile::Size => 24,
+            crate::OptProfile::Size => 100,
             crate::OptProfile::SizeMin => 12,
         },
         nanorust_ir::InlineHint::None => match profile {
             crate::OptProfile::Speed => INLINE_COST_MAX,
-            crate::OptProfile::Size => 18,
+            crate::OptProfile::Size => 44,
             crate::OptProfile::SizeMin => 10,
         },
         nanorust_ir::InlineHint::Never => return false,
@@ -1903,20 +1914,22 @@ fn should_inline(
     let mut limit = match profile {
         crate::OptProfile::Size => {
             let arg_bonus = (args.len() as u32).min(6);
-            let small_bonus = if !callee_has_loop && callee_hot_calls <= 1 && callee_hot <= 16 {
-                6
+            let small_bonus = if !callee_has_loop && callee_hot_calls <= 1 && callee_hot <= 20 {
+                12
             } else {
                 0
             };
-            let loop_bonus = if in_loop && !callee_has_loop && (!callee_has_hot_call || sites <= 4) && callee_hot <= 28 {
-                16
+            let loop_bonus = if in_loop && !callee_has_loop && (!callee_has_hot_call || sites <= 4) && callee_hot <= 40 {
+                32
             } else {
                 0
             };
+            let leaf_bonus = if !callee_has_hot_call && callee_hot <= 32 { 10 } else { 0 };
             base_limit
                 .saturating_add(arg_bonus)
                 .saturating_add(small_bonus)
                 .saturating_add(loop_bonus)
+                .saturating_add(leaf_bonus)
         }
         crate::OptProfile::SizeMin => {
             let arg_bonus = (args.len() as u32).min(4);
@@ -1944,7 +1957,7 @@ fn should_inline(
         }
     };
     let mut single_limit = match profile {
-        crate::OptProfile::Size => 600,
+        crate::OptProfile::Size => 800,
         crate::OptProfile::SizeMin => 400,
         crate::OptProfile::Speed => {
             if in_loop && has_slot_arg {
@@ -1961,7 +1974,7 @@ fn should_inline(
     if callee_has_loop {
         let loop_single_cap = match profile {
             crate::OptProfile::Speed => 160,
-            crate::OptProfile::Size => 400,
+            crate::OptProfile::Size => 520,
             crate::OptProfile::SizeMin => 240,
         };
         single_limit = single_limit.min(loop_single_cap);
@@ -1983,7 +1996,7 @@ fn should_inline(
     }
     let (sret_bonus, max_bonus_div) = match profile {
         crate::OptProfile::Speed => (if has_sret_slot_arg { INLINE_SRET_SLOT_BONUS } else { 0 }, 2),
-        crate::OptProfile::Size => (if has_sret_slot_arg { 16 } else { 0 }, 5),
+        crate::OptProfile::Size => (if has_sret_slot_arg { 32 } else { 0 }, 3),
         crate::OptProfile::SizeMin => (if has_sret_slot_arg { 6 } else { 0 }, 8),
     };
     cost <= limit.saturating_mul(INLINE_SITE_COST_FACTOR).saturating_add(sret_bonus)

@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime};
 
 pub const THREADS_MAX: usize = 64;
 pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
-const VALIDATE_CHUNK_ITEMS: usize = 64;
+const VALIDATE_CHUNK_ITEMS: usize = 256;
 const STAGE_FILES_CONCURRENT_MAX: usize = 48;
 const SNAPSHOT_HISTORY_MAX: usize = 64;
 const OUTPUT_STAMP_PLAIN: Stamp = Stamp {

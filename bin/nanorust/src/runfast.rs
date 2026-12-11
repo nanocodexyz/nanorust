@@ -3339,15 +3339,11 @@ fn try_run_jit_crate(args: &[String], subcommand: usize, no_store: bool, forced:
                 save_jit_session(&item.pkg, &session, &item.session_dir, &item.cur_stamps);
             }
             let running_banner = if !parsed.quiet && !parsed.json {
-                let bin_name = match &item.pkg.kind {
-                    JitTargetKind::Lib => item.pkg.lib_crate_name.as_str(),
-                    JitTargetKind::Bin(name) | JitTargetKind::IntegrationTest(name) => name.as_str(),
-                };
                 Some(format!(
                     "{} ({}/debug/deps/{})",
                     item.pkg.display_label,
                     item.pkg.target_dir.display(),
-                    bin_name
+                    item.pkg.crate_name
                 ))
             } else {
                 None

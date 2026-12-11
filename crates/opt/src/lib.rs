@@ -507,8 +507,9 @@ fn late(
     if !is_cold {
         if cyc {
             changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
-            if !size_opt {
-                for _ in 0..3 {
+            {
+                let unroll_rounds = if size_opt { 1 } else { 3 };
+                for _ in 0..unroll_rounds {
                     if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
                         break;
                     }
@@ -557,20 +558,21 @@ fn late(
                     changed = true;
                     loop_changed = true;
                 }
-                if !loop_xformed {
-                    for _ in 0..3 {
-                        if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-                            break;
-                        }
-                        early(
-                            module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, profile,
-                        );
-                        step_ro(module, body, Pass::Cond, observer, noalias, readonly);
-                        loop_xformed = true;
-                        changed = true;
-                        loop_changed = true;
-                        cyc = has_cycle(body);
+            }
+            if !loop_xformed {
+                let unroll_rounds = if size_opt { 1 } else { 3 };
+                for _ in 0..unroll_rounds {
+                    if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                        break;
                     }
+                    early(
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, profile,
+                    );
+                    step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+                    loop_xformed = true;
+                    changed = true;
+                    loop_changed = true;
+                    cyc = has_cycle(body);
                 }
             }
             let hoisted = step_facts(module, body, Pass::Licm, observer, noalias, readonly, nocapture);
@@ -590,13 +592,13 @@ fn late(
                         loop_xformed = true;
                         changed = true;
                     }
-                    if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-                        early(
-                            module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, profile,
-                        );
-                        step_ro(module, body, Pass::Cond, observer, noalias, readonly);
-                        changed = true;
-                    }
+                }
+                if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                    early(
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, profile,
+                    );
+                    step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+                    changed = true;
                 }
             }
         }
@@ -624,7 +626,7 @@ fn late(
         }
         dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
-        if !size_opt && loop_changed && body.blocks.len() <= 1024 && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
+        if loop_changed && body.blocks.len() <= 1024 && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
             if step_ro(module, body, Pass::Cond, observer, noalias, readonly) {

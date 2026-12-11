@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 use nanorust_backend::{OptLevel, Target};
 use nanorust_fncache::{Key, KeyContext, Keyer, SALT_BYTES, StreamDigest, digest};
 use nanorust_ir::{DataInit, FuncId, Module, SymbolRef, Type};
@@ -3077,19 +3079,22 @@ impl<'a> ElfTestSuite<'a> {
             for _ in 0..spawn_workers {
                 let cursor = &cursor;
                 let slots = &slots;
-                scope.spawn(move || {
-                    loop {
-                        let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                        if pos >= rem.len() {
-                            break;
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                            if pos >= rem.len() {
+                                break;
+                            }
+                            let idx = rem[pos];
+                            let outcome = Self::run_one(module, &tests[idx], &test_symbols[idx], test_abis[idx]);
+                            if let Ok(mut guard) = slots[pos].lock() {
+                                *guard = Some(outcome);
+                            }
                         }
-                        let idx = rem[pos];
-                        let outcome = Self::run_one(module, &tests[idx], &test_symbols[idx], test_abis[idx]);
-                        if let Ok(mut guard) = slots[pos].lock() {
-                            *guard = Some(outcome);
-                        }
-                    }
-                });
+                    })
+                    .expect("spawn test worker");
             }
             loop {
                 let pos = cursor.fetch_add(1, Ordering::Relaxed);

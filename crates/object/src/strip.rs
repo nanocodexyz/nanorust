@@ -136,7 +136,9 @@ fn should_drop_section(name: &[u8], sh: &Shdr, options: StripOptions) -> bool {
         return false;
     }
     if options.strip_bitcode
-        && (matches!(name, b".nanorust.ir" | b".llvmbc" | b".llvmcmd" | b".nanorust.opt.size") || sh.kind == SHT_LLVM_CALL_GRAPH_PROFILE)
+        && (matches!(name, b".nanorust.ir" | b".llvmbc" | b".llvmcmd" | b".nanorust.opt.size" | b".rustc")
+            || sh.kind == SHT_LLVM_CALL_GRAPH_PROFILE
+            || sh.kind == SHT_LLVM_ADDRSIG)
     {
         return true;
     }

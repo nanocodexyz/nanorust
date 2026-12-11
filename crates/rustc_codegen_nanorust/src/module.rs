@@ -101,10 +101,16 @@ thread_local! {
     static QUERY_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[inline]
 pub fn query<T>(run: impl FnOnce() -> T) -> T {
     if !crate::driver::components() {
         return run();
     }
+    query_timed(run)
+}
+
+#[inline(never)]
+fn query_timed<T>(run: impl FnOnce() -> T) -> T {
     let start = std::time::Instant::now();
     let value = run();
     let spent = start.elapsed().as_nanos() as u64;
@@ -142,6 +148,7 @@ impl<K: Eq + std::hash::Hash, V> Default for ShardedMap<K, V> {
 }
 
 impl<K: Eq + std::hash::Hash, V: Clone> ShardedMap<K, V> {
+    #[inline]
     fn shard(&self, key: &K) -> usize {
         use std::hash::Hasher;
         let mut h = FxHasher::default();
@@ -149,6 +156,7 @@ impl<K: Eq + std::hash::Hash, V: Clone> ShardedMap<K, V> {
         ((h.finish() >> 48) as usize) & (CACHE_SHARDS - 1)
     }
 
+    #[inline]
     pub fn get(&self, key: &K) -> Option<V> {
         let map = self.shards[self.shard(key)]
             .lock()
@@ -156,6 +164,7 @@ impl<K: Eq + std::hash::Hash, V: Clone> ShardedMap<K, V> {
         map.get(key).cloned()
     }
 
+    #[inline]
     pub fn insert(&self, key: K, value: V) {
         let idx = self.shard(&key);
         let mut map = self.shards[idx].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -273,7 +282,8 @@ fn is_trivially_sized<'tcx>(ty: Ty<'tcx>) -> bool {
         | ty::Closure(..)
         | ty::CoroutineClosure(..)
         | ty::Coroutine(..)
-        | ty::CoroutineWitness(..) => true,
+        | ty::CoroutineWitness(..)
+        | ty::Foreign(..) => true,
         ty::Tuple(fields) => fields.last().is_none_or(|&last| is_trivially_sized(last)),
         ty::Adt(def, _) => def.is_enum() || def.is_union() || (def.is_struct() && def.non_enum_variant().fields.is_empty()),
         _ => false,
@@ -1091,6 +1101,7 @@ impl<'tcx> ModuleCx<'tcx> {
         }
     }
 
+    #[inline]
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
         self.cached_query(
             |c| &mut c.fn_abis,
@@ -1120,6 +1131,7 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn field_layout(&self, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>, index: usize) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
         match *layout.ty.kind() {
             ty::Tuple(elems) if index < elems.len() => return self.layout_of(elems[index]),
@@ -1206,6 +1218,7 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn layout_of(&self, ty: Ty<'tcx>) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
         if let Some(index) = prim_layout_index(ty)
             && let Some(layout) = self.prim_layouts[index]
@@ -1299,6 +1312,7 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn has_metadata(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Bool
@@ -1319,7 +1333,9 @@ impl<'tcx> ModuleCx<'tcx> {
             ty::Str | ty::Slice(_) | ty::Dynamic(..) => return true,
             ty::Foreign(_) => return false,
             ty::Tuple(fields) if fields.last().is_none_or(|&last| is_trivially_sized(last)) => return false,
-            ty::Adt(def, _) if def.is_enum() || def.is_union() => return false,
+            ty::Adt(def, _) if def.is_enum() || def.is_union() || (def.is_struct() && def.non_enum_variant().fields.is_empty()) => {
+                return false;
+            }
             _ => {}
         }
         if let Some(layout) = self.cache.borrow_mut().layouts.get(&ty, self.dep_epoch, self.tcx, self.incremental)
@@ -1345,6 +1361,7 @@ impl<'tcx> ModuleCx<'tcx> {
         self.local_query(|c| &mut c.vtables, (ty, trait_ref), || self.tcx.vtable_allocation((ty, trait_ref)))
     }
 
+    #[inline]
     pub fn fn_attr_summary(&self, def: InstanceKind<'tcx>) -> FnAttrSummary {
         self.cached_query(
             |c| &mut c.attrs,
@@ -1364,6 +1381,7 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn codegen_fn_attrs(&self, def_id: DefId) -> &'tcx CodegenFnAttrs {
         self.cached_query(|c| &mut c.fn_attrs, |s| &s.fn_attrs, def_id, || self.tcx.codegen_fn_attrs(def_id))
     }
@@ -1383,16 +1401,21 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn instance_mir(&self, def: InstanceKind<'tcx>) -> &'tcx rustc_middle::mir::Body<'tcx> {
         self.cached_query(|c| &mut c.instance_mirs, |s| &s.instance_mirs, def, || self.tcx.instance_mir(def))
     }
 
+    #[inline]
     pub fn erase_ty(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
         if !ty.flags().intersects(ERASE_REGION_FLAGS) {
             return ty;
         }
-        if let Some(&found) = self.cache.borrow().erased_tys.get(&ty) {
-            return found;
+        {
+            let cache = self.cache.borrow();
+            if let Some(&found) = cache.erased_tys.get(&ty) {
+                return found;
+            }
         }
         let found = query(|| self.tcx.erase_and_anonymize_regions(ty));
         self.cache.borrow_mut().erased_tys.insert(ty, found);
@@ -1439,6 +1462,7 @@ impl<'tcx> ModuleCx<'tcx> {
         self.local_query(|c| &mut c.item_names, def_id, || self.tcx.item_name(def_id))
     }
 
+    #[inline]
     pub fn type_needs_drop(&self, ty: Ty<'tcx>) -> bool {
         match *ty.kind() {
             ty::Bool
@@ -1643,6 +1667,7 @@ impl<'tcx> ModuleCx<'tcx> {
         }
     }
 
+    #[inline]
     pub fn eval_const(&self, value: rustc_middle::mir::Const<'tcx>, span: Span) -> Option<ConstValue> {
         match value {
             rustc_middle::mir::Const::Val(v, _) => Some(v),
@@ -1784,6 +1809,7 @@ impl<'tcx> ModuleCx<'tcx> {
         Ok(id)
     }
 
+    #[inline]
     pub fn symbol_name_str(&self, instance: Instance<'tcx>) -> &'tcx str {
         self.cached_query(|c| &mut c.symbols, |s| &s.symbols, instance, || self.tcx.symbol_name(instance).name)
     }
