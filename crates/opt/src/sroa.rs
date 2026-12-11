@@ -3314,3 +3314,244 @@ fn mark_stored(body: &Body, a: &mut Analysis, promotable: &[bool]) {
         }
     }
 }
+
+pub fn coalesce_large_copy_slots(body: &mut Body, sret: Option<Value>) -> bool {
+    if body.slots.is_empty() {
+        return false;
+    }
+    let slot_count = body.slots.len();
+    let mut addr_of: Vec<Option<(u32, i64)>> = vec![None; body.values.len()];
+    let mut escaped: Vec<bool> = vec![false; slot_count];
+    let mut sret_derived: Vec<bool> = vec![false; body.values.len()];
+    if let Some(sv) = sret {
+        if sv.index() < sret_derived.len() {
+            sret_derived[sv.index()] = true;
+        }
+    }
+    for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            let data = body.insts[inst.index()];
+            match data {
+                InstData::StackAddr { slot, offset } => {
+                    let res = body.inst_results(inst)[0];
+                    addr_of[res.index()] = Some((slot.0, i64::from(offset)));
+                }
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [a, b],
+                } => {
+                    let res = body.inst_results(inst)[0];
+                    if let Some((s, o)) = addr_of[a.index()] {
+                        if let Some(imm) = iconst_of(body, b) {
+                            addr_of[res.index()] = Some((s, o.wrapping_add(Type::Ptr.sign_extend(imm) as i64)));
+                        } else {
+                            escaped[s as usize] = true;
+                        }
+                    } else if let Some((s, o)) = addr_of[b.index()] {
+                        if let Some(imm) = iconst_of(body, a) {
+                            addr_of[res.index()] = Some((s, o.wrapping_add(Type::Ptr.sign_extend(imm) as i64)));
+                        } else {
+                            escaped[s as usize] = true;
+                        }
+                    }
+                    if sret_derived.get(a.index()).copied().unwrap_or(false) || sret_derived.get(b.index()).copied().unwrap_or(false) {
+                        if let Some(&r) = body.inst_results(inst).first() {
+                            if r.index() < sret_derived.len() {
+                                sret_derived[r.index()] = true;
+                            }
+                        }
+                    }
+                }
+                InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: [a, b],
+                } => {
+                    let res = body.inst_results(inst)[0];
+                    if let Some((s, o)) = addr_of[a.index()] {
+                        if let Some(imm) = iconst_of(body, b) {
+                            addr_of[res.index()] = Some((s, o.wrapping_sub(Type::Ptr.sign_extend(imm) as i64)));
+                        } else {
+                            escaped[s as usize] = true;
+                        }
+                    }
+                }
+                InstData::Cast {
+                    op: CastOp::Bitcast,
+                    to: Type::Ptr | Type::I64,
+                    arg,
+                } => {
+                    if let Some(entry) = addr_of[arg.index()] {
+                        let res = body.inst_results(inst)[0];
+                        addr_of[res.index()] = Some(entry);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            let data = body.insts[inst.index()];
+            match data {
+                InstData::Store { args, .. } => {
+                    if let Some((s, _)) = addr_of[args[0].index()] {
+                        escaped[s as usize] = true;
+                    }
+                }
+                InstData::Call { args, .. } | InstData::Invoke { args, .. } => {
+                    let list = body.list(args);
+                    for (idx, &v) in list.iter().enumerate() {
+                        if let Some((s, _)) = addr_of[v.index()] {
+                            if idx != 0 {
+                                escaped[s as usize] = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    struct CopyInfo {
+        src_slot: u32,
+        dst_slot: Option<u32>,
+        dst_off: i64,
+        block_idx: usize,
+        inst: Inst,
+    }
+    let mut candidates: Vec<CopyInfo> = Vec::new();
+    for (bi, &block) in body.layout.iter().enumerate() {
+        for &inst in &body.blocks[block.index()].insts {
+            if let InstData::Memcpy { args: [dst, src, len_val] } = body.insts[inst.index()] {
+                let len_opt = iconst_of(body, len_val).and_then(|l| u64::try_from(l).ok());
+                let Some(len) = len_opt else { continue };
+                let Some((src_slot, src_off)) = addr_of[src.index()] else {
+                    continue;
+                };
+                if src_off != 0 || escaped[src_slot as usize] {
+                    continue;
+                }
+                let slot_size = body.slots[src_slot as usize].size;
+                if len != u64::from(slot_size) || slot_size < 256 {
+                    continue;
+                }
+                let is_sret = sret.is_some_and(|_| sret_derived.get(dst.index()).copied().unwrap_or(false));
+                let dst_slot_info = addr_of[dst.index()];
+                if !is_sret && dst_slot_info.is_none() {
+                    continue;
+                }
+                candidates.push(CopyInfo {
+                    src_slot,
+                    dst_slot: dst_slot_info.map(|(s, _)| s),
+                    dst_off: dst_slot_info.map_or(0, |(_, o)| o),
+                    block_idx: bi,
+                    inst,
+                });
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let n_blocks = body.blocks.len();
+    let mut changed = false;
+    for cand in &candidates {
+        let cand_block = body.layout[cand.block_idx];
+        let mut slot_read_after = false;
+        let insts = &body.blocks[cand_block.index()].insts;
+        let mut past_copy = false;
+        for &inst in insts {
+            if inst == cand.inst {
+                past_copy = true;
+                continue;
+            }
+            if !past_copy {
+                continue;
+            }
+            if large_slot_accessed_as_read(body, &addr_of, inst, cand.src_slot) {
+                slot_read_after = true;
+                break;
+            }
+        }
+        if slot_read_after {
+            continue;
+        }
+        let mut visited = vec![false; n_blocks];
+        visited[cand_block.index()] = true;
+        crate::cfg::for_each_successor_block(body, cand_block, |succ| {
+            if !visited[succ.index()] {
+                visited[succ.index()] = true;
+                let mut stack = vec![succ];
+                while let Some(b) = stack.pop() {
+                    for &inst in &body.blocks[b.index()].insts {
+                        if large_slot_accessed_as_read(body, &addr_of, inst, cand.src_slot) {
+                            slot_read_after = true;
+                        }
+                    }
+                    if !slot_read_after {
+                        crate::cfg::for_each_successor_block(body, b, |s| {
+                            if !visited[s.index()] {
+                                visited[s.index()] = true;
+                                stack.push(s);
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        if slot_read_after {
+            continue;
+        }
+        let Some(ds) = cand.dst_slot else { continue };
+        if ds == cand.src_slot {
+            continue;
+        }
+        let dst_align = body.slots[ds as usize].align;
+        let src_align = body.slots[cand.src_slot as usize].align;
+        if dst_align < src_align {
+            continue;
+        }
+        let slot_size = body.slots[cand.src_slot as usize].size;
+        if cand.dst_off < 0
+            || (cand.dst_off as u64)
+                .checked_add(u64::from(slot_size))
+                .is_none_or(|end| end > u64::from(body.slots[ds as usize].size))
+        {
+            continue;
+        }
+        let off_delta = cand.dst_off;
+        for inst_data in body.insts.iter_mut() {
+            if let InstData::StackAddr { slot, offset } = inst_data {
+                if slot.0 == cand.src_slot {
+                    let new_offset = i64::from(*offset) + off_delta;
+                    if let Ok(new_off_i32) = i32::try_from(new_offset) {
+                        *slot = StackSlot(ds);
+                        *offset = new_off_i32;
+                    }
+                }
+            }
+        }
+        body.blocks[cand_block.index()].insts.retain(|&i| i != cand.inst);
+        changed = true;
+    }
+    if changed {
+        crate::dce::run(body);
+    }
+    changed
+}
+
+fn large_slot_accessed_as_read(body: &Body, addr_of: &[Option<(u32, i64)>], inst: Inst, slot: u32) -> bool {
+    let data = body.insts[inst.index()];
+    match data {
+        InstData::Load { addr, .. } => addr_of.get(addr.index()).and_then(|a| *a).is_some_and(|(s, _)| s == slot),
+        InstData::Memcpy { args: [_, src, _] } => addr_of.get(src.index()).and_then(|a| *a).is_some_and(|(s, _)| s == slot),
+        InstData::Memmove { args: [_, src, _] } => addr_of.get(src.index()).and_then(|a| *a).is_some_and(|(s, _)| s == slot),
+        InstData::Call { args, .. } | InstData::Invoke { args, .. } => {
+            let list = body.list(args);
+            list.iter()
+                .skip(1)
+                .any(|&v| addr_of.get(v.index()).and_then(|a| *a).is_some_and(|(s, _)| s == slot))
+        }
+        _ => false,
+    }
+}

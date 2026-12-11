@@ -1180,6 +1180,84 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             }
             Ok(false)
         }
+        ("rbit", ["v8i8"]) => {
+            if values.len() != 1 {
+                return Ok(false);
+            }
+            let v = load_v64(fx, values[0])?;
+            let r = fx.b.arm(ArmOp::Rbit8, &[v]);
+            write_v64(fx, dest, r)?;
+            Ok(true)
+        }
+        ("clz", [vector]) => {
+            let Some(shape) = int_shape(vector) else {
+                return Ok(false);
+            };
+            if values.len() != 1 || shape.ty == Type::I64 {
+                return Ok(false);
+            }
+            let arm = match shape.ty {
+                Type::I8 => ArmOp::Clz8,
+                Type::I16 => ArmOp::Clz16,
+                _ => ArmOp::Clz32,
+            };
+            if shape.count * u64::from(shape.ty.bytes()) == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                let v = crate::simd::v128(fx, values[0])?;
+                let r = fx.b.arm(arm, &[v]);
+                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                return Ok(true);
+            }
+            if shape.count * u64::from(shape.ty.bytes()) == 8 && dest.layout.size.bytes() == 8 {
+                let v = load_v64(fx, values[0])?;
+                let r = fx.b.arm(arm, &[v]);
+                write_v64(fx, dest, r)?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("fsqrt", [vector]) => {
+            let Some(shape) = shape(vector) else {
+                return Ok(false);
+            };
+            if values.len() != 1 || !shape.ty.is_float() {
+                return Ok(false);
+            }
+            let arm = match shape.ty {
+                Type::F32 => ArmOp::Fsqrt32,
+                _ => ArmOp::Fsqrt64,
+            };
+            if shape.count * u64::from(shape.ty.bytes()) == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                let v = crate::simd::v128(fx, values[0])?;
+                let r = fx.b.arm(arm, &[v]);
+                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ("fmla", [vector]) => {
+            let Some(shape) = shape(vector) else {
+                return Ok(false);
+            };
+            if values.len() != 3 || !shape.ty.is_float() {
+                return Ok(false);
+            }
+            let arm = match shape.ty {
+                Type::F32 => ArmOp::Fmla32,
+                _ => ArmOp::Fmla64,
+            };
+            if shape.count * u64::from(shape.ty.bytes()) == 16
+                && values.iter().all(|v| is_simd128(fx.tcx, v.layout))
+                && is_simd128(fx.tcx, dest.layout)
+            {
+                let a = crate::simd::v128(fx, values[0])?;
+                let b = crate::simd::v128(fx, values[1])?;
+                let c = crate::simd::v128(fx, values[2])?;
+                let r = fx.b.arm(arm, &[a, b, c]);
+                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
         (_, [vector]) => {
             let Some(shape) = shape(vector) else {
                 return Ok(false);

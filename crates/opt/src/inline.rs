@@ -29,6 +29,10 @@ pub const CALLER_INSTS_MAX: usize = 3_200;
 pub const CALLER_ALWAYS_INSTS_MAX: usize = 10_000;
 pub const CALLER_GROWTH_FACTOR: usize = 4;
 pub const CALLER_GROWTH_SLACK: usize = 700;
+pub const INLINE_BIG_CALLER_COST_MAX: u32 = 100;
+pub const INLINE_BIG_CALLER_HOT_MAX: usize = 48;
+pub const INLINE_BIG_CALLER_GROWTH: usize = 1_600;
+pub const INLINE_LARGE_WRAPPER_HOT_MAX: usize = 200;
 
 fn inst_cost(body: &Body, inst: Inst) -> u32 {
     match body.insts[inst.index()] {
@@ -1562,11 +1566,23 @@ fn inline_into(
             let tiny_callee = added_hot <= 14 && callee_cost <= 16;
             let single_local =
                 graph.sites[callee.index()] == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
+            let small_loop_callee = block_loop_size > 0
+                && !has_loop(callee_body)
+                && callee_cost <= INLINE_BIG_CALLER_COST_MAX
+                && added_hot <= INLINE_BIG_CALLER_HOT_MAX;
+            let callee_has_sret = module.func(callee).sig.params.first().is_some_and(|p| p.kind == ParamKind::Sret);
+            let sret_slot_arg = callee_has_sret
+                && args
+                    .first()
+                    .is_some_and(|&a| matches!(crate::alias::root_of(body, a, 0).0, crate::alias::Root::Slot(_)));
+            let large_sret_wrapper = single_local && sret_slot_arg && added_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !has_loop(callee_body);
             let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always
                 || tiny_callee
                 || (profile.is_size() && single_local && added_hot <= 800 && slot_bytes(callee_body) <= 384)
             {
                 CALLER_ALWAYS_INSTS_MAX
+            } else if small_loop_callee || large_sret_wrapper {
+                (original + INLINE_BIG_CALLER_GROWTH).min(CALLER_ALWAYS_INSTS_MAX)
             } else {
                 budget
             };
@@ -1803,19 +1819,6 @@ fn should_inline(
         }
     }
     let recursive_caller = graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller);
-    if callee_function.inline != nanorust_ir::InlineHint::Always {
-        if in_loop {
-            if callee_slots >= 64 && caller_slots.saturating_add(callee_slots) > 256 && (!single || callee_slots >= 128) {
-                return false;
-            }
-        } else if (!single || recursive_caller)
-            && callee_slots >= 96
-            && caller_slots.saturating_add(callee_slots) > 448
-            && (!single || caller_slots.saturating_add(callee_slots) > 640)
-        {
-            return false;
-        }
-    }
     let has_slot_arg = args.iter().any(|&a| {
         matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))
             || matches!(
@@ -1829,6 +1832,26 @@ fn should_inline(
             .first()
             .is_some_and(|&a| matches!(crate::alias::root_of(caller_body, a, 0).0, crate::alias::Root::Slot(_)));
     let callee_has_loop = has_loop(callee_body);
+    if callee_function.inline != nanorust_ir::InlineHint::Always {
+        let thin_sret_wrapper =
+            single && has_sret_slot_arg && callee_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !callee_has_loop && !recursive_caller;
+        if in_loop {
+            if callee_slots >= 64
+                && caller_slots.saturating_add(callee_slots) > 256
+                && (!single || callee_slots >= 128)
+                && !thin_sret_wrapper
+            {
+                return false;
+            }
+        } else if (!single || recursive_caller)
+            && callee_slots >= 96
+            && caller_slots.saturating_add(callee_slots) > 448
+            && (!single || caller_slots.saturating_add(callee_slots) > 640)
+            && !thin_sret_wrapper
+        {
+            return false;
+        }
+    }
     if callee_function.inline != nanorust_ir::InlineHint::Always {
         match profile {
             crate::OptProfile::Size => {
@@ -1859,7 +1882,11 @@ fn should_inline(
                         return false;
                     }
                 }
-                if caller_size > 2_000 && (cost > 48 || callee_hot > 32 || callee_has_loop) {
+                let small_callee_bypass = !callee_has_loop
+                    && cost <= INLINE_BIG_CALLER_COST_MAX
+                    && callee_hot <= INLINE_BIG_CALLER_HOT_MAX
+                    && (in_loop || has_slot_arg || has_sret_slot_arg);
+                if caller_size > 2_000 && (cost > 48 || callee_hot > 32 || callee_has_loop) && !small_callee_bypass {
                     return false;
                 }
                 if caller_size > 1_200 && callee_has_loop && cost > 64 {
@@ -1980,10 +2007,14 @@ fn should_inline(
         single_limit = single_limit.min(loop_single_cap);
     }
     if profile == crate::OptProfile::Speed && callee_function.inline != nanorust_ir::InlineHint::Always {
-        if caller_size > 1_600 {
+        let big_caller_small_bypass = !callee_has_loop
+            && cost <= INLINE_BIG_CALLER_COST_MAX
+            && callee_hot <= INLINE_BIG_CALLER_HOT_MAX
+            && (in_loop || has_slot_arg || has_sret_slot_arg);
+        if caller_size > 1_600 && !big_caller_small_bypass {
             limit /= 2;
             single_limit = single_limit.min(180);
-        } else if caller_size > 900 {
+        } else if caller_size > 900 && !big_caller_small_bypass {
             limit = (limit * 3) / 4;
             single_limit = single_limit.min(360);
         }

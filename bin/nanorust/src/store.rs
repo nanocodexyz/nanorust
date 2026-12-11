@@ -1915,6 +1915,17 @@ impl Store {
     }
 
     pub fn has_blob(&self, digest: &Digest) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let blobs_dir = self.layout.root.join("blobs");
+            if let Some(bfd) = DirFd::open(&blobs_dir) {
+                let mut rel = [0u8; 68];
+                write_blob_rel_cstr(digest, &mut rel);
+                if let Some(st) = bfd.stat_cstr(&rel) {
+                    return st.is_file();
+                }
+            }
+        }
         self.layout.blob(digest).is_file()
     }
 

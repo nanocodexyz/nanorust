@@ -1,7 +1,7 @@
 use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::{CPlace, CValue, CValueInner};
 use nanorust_ir::{
-    BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, VectorShiftOp, X86Op,
+    ArmOp, BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, VectorShiftOp, X86Op,
 };
 use rustc_abi::BackendRepr;
 use rustc_middle::mir::interpret::GlobalAlloc;
@@ -3244,11 +3244,69 @@ fn try_wide_v128<'tcx>(
                     }
                 }
                 "simd_ctlz" => {
-                    for c in 0..src.chunks {
-                        out[c] = vctlz_chunk(fx, src.lanes, chunks[c]);
+                    let native_clz = if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                        match src.lanes {
+                            VLanes::I8x16 => Some(ArmOp::Clz8),
+                            VLanes::I16x8 => Some(ArmOp::Clz16),
+                            VLanes::I32x4 => Some(ArmOp::Clz32),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(arm) = native_clz {
+                        for c in 0..src.chunks {
+                            out[c] = fx.b.arm(arm, &[chunks[c]]);
+                        }
+                    } else {
+                        for c in 0..src.chunks {
+                            out[c] = vctlz_chunk(fx, src.lanes, chunks[c]);
+                        }
                     }
                 }
                 _ => unreachable!(),
+            }
+            store_v128_chunks(fx, dest, dst.chunks, &out)?;
+            return Ok(true);
+        }
+        "simd_fsqrt" if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => {
+            let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
+                return Ok(false);
+            };
+            if src != dst || !src.lanes.is_float() || values.len() != 1 {
+                return Ok(false);
+            }
+            let arm = match src.lanes {
+                VLanes::F32x4 => ArmOp::Fsqrt32,
+                VLanes::F64x2 => ArmOp::Fsqrt64,
+                _ => return Ok(false),
+            };
+            let chunks = load_v128_chunks(fx, *first, src.chunks)?;
+            let mut out = [Value::new(0); 4];
+            for c in 0..src.chunks {
+                out[c] = fx.b.arm(arm, &[chunks[c]]);
+            }
+            store_v128_chunks(fx, dest, dst.chunks, &out)?;
+            return Ok(true);
+        }
+        "simd_fma" | "simd_relaxed_fma" if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => {
+            let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
+                return Ok(false);
+            };
+            if src != dst || !src.lanes.is_float() || values.len() != 3 {
+                return Ok(false);
+            }
+            let arm = match src.lanes {
+                VLanes::F32x4 => ArmOp::Fmla32,
+                VLanes::F64x2 => ArmOp::Fmla64,
+                _ => return Ok(false),
+            };
+            let a_chunks = load_v128_chunks(fx, values[0], src.chunks)?;
+            let b_chunks = load_v128_chunks(fx, values[1], src.chunks)?;
+            let c_chunks = load_v128_chunks(fx, values[2], src.chunks)?;
+            let mut out = [Value::new(0); 4];
+            for c in 0..src.chunks {
+                out[c] = fx.b.arm(arm, &[a_chunks[c], b_chunks[c], c_chunks[c]]);
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
             return Ok(true);

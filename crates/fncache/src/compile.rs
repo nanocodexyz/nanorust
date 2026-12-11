@@ -10,6 +10,17 @@ pub trait RecordStore {
     fn get(&self, key: Key, out: &mut Vec<u8>) -> bool;
     fn put(&self, key: Key, bytes: &[u8]);
     fn missed(&self, _key: Key, _symbol: &str) {}
+
+    fn get_batch(&self, keys: &[Key], outputs: &mut [Vec<u8>]) -> Vec<bool> {
+        assert_eq!(keys.len(), outputs.len());
+        keys.iter().zip(outputs.iter_mut()).map(|(key, out)| self.get(*key, out)).collect()
+    }
+
+    fn put_batch(&self, items: &[(Key, &[u8])]) {
+        for (key, bytes) in items {
+            self.put(*key, bytes);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]

@@ -625,6 +625,7 @@ fn late(
         sroa::forward_slot_copies(module, body, noalias, nocapture)
             | sroa::elide_sret_copies(module, body, sret_val)
             | sroa::elide_slot_sret_copies(module, func, body)
+            | sroa::coalesce_large_copy_slots(body, sret_val)
     } else {
         false
     };
@@ -638,6 +639,7 @@ fn late(
         if sroa::forward_slot_copies(module, body, noalias, nocapture)
             | sroa::elide_sret_copies(module, body, sret_val)
             | sroa::elide_slot_sret_copies(module, func, body)
+            | sroa::coalesce_large_copy_slots(body, sret_val)
         {
             sroa::forward_slot_copies(module, body, noalias, nocapture);
         }

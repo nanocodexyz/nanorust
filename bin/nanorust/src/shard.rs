@@ -49,3 +49,41 @@ pub fn key_of(object: &Object) -> Digest {
         Object::Manifest(pre_key, _) => *pre_key,
     }
 }
+
+pub fn owners_batch(keys: &[Digest], servers: &[String]) -> Vec<usize> {
+    assert!(!servers.is_empty() && servers.len() <= SHARDS_MAX, "1 to {SHARDS_MAX} shards");
+    if servers.len() == 1 {
+        return vec![0; keys.len()];
+    }
+    let mut scores: Vec<Vec<u64>> = Vec::with_capacity(servers.len());
+    for server in servers {
+        let mut server_scores = Vec::with_capacity(keys.len());
+        for key in keys {
+            server_scores.push(score(server, key));
+        }
+        scores.push(server_scores);
+    }
+    let mut result = Vec::with_capacity(keys.len());
+    for key_idx in 0..keys.len() {
+        let mut best = 0usize;
+        let mut best_score = scores[0][key_idx];
+        for (srv_idx, server) in servers.iter().enumerate().skip(1) {
+            let candidate = scores[srv_idx][key_idx];
+            if candidate > best_score || (candidate == best_score && *server < servers[best]) {
+                best = srv_idx;
+                best_score = candidate;
+            }
+        }
+        result.push(best);
+    }
+    result
+}
+
+pub fn group_by_owner(keys: &[Digest], servers: &[String]) -> Vec<Vec<usize>> {
+    let owners = owners_batch(keys, servers);
+    let mut groups: Vec<Vec<usize>> = (0..servers.len()).map(|_| Vec::new()).collect();
+    for (idx, owner) in owners.iter().enumerate() {
+        groups[*owner].push(idx);
+    }
+    groups
+}

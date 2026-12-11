@@ -1,0 +1,431 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Verify that a small inline callee in a loop is inlined into a big caller
+; with 60+ match arms, even though the caller exceeds CALLER_INSTS_MAX.
+
+func f0 "xor_shift_u64x4" local default c (ptr noalias(32)) -> () inline {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = load.i64 [v0 + 8] align 8
+    v3 = load.i64 [v0 + 16] align 8
+    v4 = load.i64 [v0 + 24] align 8
+    v5 = iconst.i64 13
+    v6 = ishl.i64 v1, v5
+    v7 = bxor.i64 v1, v6
+    v8 = iconst.i64 7
+    v9 = ushr.i64 v7, v8
+    v10 = bxor.i64 v7, v9
+    v11 = iconst.i64 17
+    v12 = ishl.i64 v10, v11
+    v13 = bxor.i64 v10, v12
+    v14 = iadd.i64 v13, v2
+    v15 = iadd.i64 v3, v4
+    store v14, [v0 + 0] align 8
+    store v2, [v0 + 8] align 8
+    store v15, [v0 + 16] align 8
+    store v3, [v0 + 24] align 8
+    return
+}
+
+; CHECK-LABEL: func f1 "big_caller_with_loop"
+; CHECK-NOT: call f0
+; CHECK: return
+func f1 "big_caller_with_loop" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = iconst.i64 2
+    v3 = iconst.i64 3
+    v4 = iconst.i64 4
+    v50 = stack_addr ss0 + 0
+    store v1, [v50 + 0] align 8
+    store v2, [v50 + 8] align 8
+    store v3, [v50 + 16] align 8
+    store v4, [v50 + 24] align 8
+    v51 = iconst.i64 100
+    jump block1(v1, v2, v3, v4, v51)
+block1(v5: i64, v6: i64, v7: i64, v8: i64, v9: i64):
+    v10 = iconst.i64 0
+    v11 = icmp eq v9, v10
+    brif v11, block63, block2(v5, v6, v7, v8)
+block2(v100: i64, v101: i64, v102: i64, v103: i64):
+    store v100, [v50 + 0] align 8
+    store v101, [v50 + 8] align 8
+    store v102, [v50 + 16] align 8
+    store v103, [v50 + 24] align 8
+    call f0(v50)
+    v104 = load.i64 [v50 + 0] align 8
+    v105 = load.i64 [v50 + 8] align 8
+    v106 = load.i64 [v50 + 16] align 8
+    v107 = load.i64 [v50 + 24] align 8
+    v108 = iconst.i64 63
+    v109 = band.i64 v104, v108
+    v110 = isub.i64 v9, v1
+    switch v109, [1: block3, 2: block4, 3: block5, 4: block6, 5: block7, 6: block8, 7: block9, 8: block10, 9: block11, 10: block12, 11: block13, 12: block14, 13: block15, 14: block16, 15: block17, 16: block18, 17: block19, 18: block20, 19: block21, 20: block22, 21: block23, 22: block24, 23: block25, 24: block26, 25: block27, 26: block28, 27: block29, 28: block30, 29: block31, 30: block32, 31: block33, 32: block34, 33: block35, 34: block36, 35: block37, 36: block38, 37: block39, 38: block40, 39: block41, 40: block42, 41: block43, 42: block44, 43: block45, 44: block46, 45: block47, 46: block48, 47: block49, 48: block50, 49: block51, 50: block52, 51: block53, 52: block54, 53: block55, 54: block56, 55: block57, 56: block58, 57: block59, 58: block60, 59: block61, 60: block62], block62
+block3:
+    v204 = iconst.i64 7
+    v205 = iadd.i64 v5, v204
+    v206 = bxor.i64 v6, v205
+    v207 = iadd.i64 v7, v206
+    jump block1(v205, v206, v207, v8, v110)
+block4:
+    v208 = iconst.i64 14
+    v209 = iadd.i64 v5, v208
+    v210 = bxor.i64 v6, v209
+    v211 = iadd.i64 v7, v210
+    jump block1(v209, v210, v211, v8, v110)
+block5:
+    v212 = iconst.i64 21
+    v213 = iadd.i64 v5, v212
+    v214 = bxor.i64 v6, v213
+    v215 = iadd.i64 v7, v214
+    jump block1(v213, v214, v215, v8, v110)
+block6:
+    v216 = iconst.i64 28
+    v217 = iadd.i64 v5, v216
+    v218 = bxor.i64 v6, v217
+    v219 = iadd.i64 v7, v218
+    jump block1(v217, v218, v219, v8, v110)
+block7:
+    v220 = iconst.i64 35
+    v221 = iadd.i64 v5, v220
+    v222 = bxor.i64 v6, v221
+    v223 = iadd.i64 v7, v222
+    jump block1(v221, v222, v223, v8, v110)
+block8:
+    v224 = iconst.i64 42
+    v225 = iadd.i64 v5, v224
+    v226 = bxor.i64 v6, v225
+    v227 = iadd.i64 v7, v226
+    jump block1(v225, v226, v227, v8, v110)
+block9:
+    v228 = iconst.i64 49
+    v229 = iadd.i64 v5, v228
+    v230 = bxor.i64 v6, v229
+    v231 = iadd.i64 v7, v230
+    jump block1(v229, v230, v231, v8, v110)
+block10:
+    v232 = iconst.i64 56
+    v233 = iadd.i64 v5, v232
+    v234 = bxor.i64 v6, v233
+    v235 = iadd.i64 v7, v234
+    jump block1(v233, v234, v235, v8, v110)
+block11:
+    v236 = iconst.i64 63
+    v237 = iadd.i64 v5, v236
+    v238 = bxor.i64 v6, v237
+    v239 = iadd.i64 v7, v238
+    jump block1(v237, v238, v239, v8, v110)
+block12:
+    v240 = iconst.i64 70
+    v241 = iadd.i64 v5, v240
+    v242 = bxor.i64 v6, v241
+    v243 = iadd.i64 v7, v242
+    jump block1(v241, v242, v243, v8, v110)
+block13:
+    v244 = iconst.i64 77
+    v245 = iadd.i64 v5, v244
+    v246 = bxor.i64 v6, v245
+    v247 = iadd.i64 v7, v246
+    jump block1(v245, v246, v247, v8, v110)
+block14:
+    v248 = iconst.i64 84
+    v249 = iadd.i64 v5, v248
+    v250 = bxor.i64 v6, v249
+    v251 = iadd.i64 v7, v250
+    jump block1(v249, v250, v251, v8, v110)
+block15:
+    v252 = iconst.i64 91
+    v253 = iadd.i64 v5, v252
+    v254 = bxor.i64 v6, v253
+    v255 = iadd.i64 v7, v254
+    jump block1(v253, v254, v255, v8, v110)
+block16:
+    v256 = iconst.i64 98
+    v257 = iadd.i64 v5, v256
+    v258 = bxor.i64 v6, v257
+    v259 = iadd.i64 v7, v258
+    jump block1(v257, v258, v259, v8, v110)
+block17:
+    v260 = iconst.i64 105
+    v261 = iadd.i64 v5, v260
+    v262 = bxor.i64 v6, v261
+    v263 = iadd.i64 v7, v262
+    jump block1(v261, v262, v263, v8, v110)
+block18:
+    v264 = iconst.i64 112
+    v265 = iadd.i64 v5, v264
+    v266 = bxor.i64 v6, v265
+    v267 = iadd.i64 v7, v266
+    jump block1(v265, v266, v267, v8, v110)
+block19:
+    v268 = iconst.i64 119
+    v269 = iadd.i64 v5, v268
+    v270 = bxor.i64 v6, v269
+    v271 = iadd.i64 v7, v270
+    jump block1(v269, v270, v271, v8, v110)
+block20:
+    v272 = iconst.i64 126
+    v273 = iadd.i64 v5, v272
+    v274 = bxor.i64 v6, v273
+    v275 = iadd.i64 v7, v274
+    jump block1(v273, v274, v275, v8, v110)
+block21:
+    v276 = iconst.i64 133
+    v277 = iadd.i64 v5, v276
+    v278 = bxor.i64 v6, v277
+    v279 = iadd.i64 v7, v278
+    jump block1(v277, v278, v279, v8, v110)
+block22:
+    v280 = iconst.i64 140
+    v281 = iadd.i64 v5, v280
+    v282 = bxor.i64 v6, v281
+    v283 = iadd.i64 v7, v282
+    jump block1(v281, v282, v283, v8, v110)
+block23:
+    v284 = iconst.i64 147
+    v285 = iadd.i64 v5, v284
+    v286 = bxor.i64 v6, v285
+    v287 = iadd.i64 v7, v286
+    jump block1(v285, v286, v287, v8, v110)
+block24:
+    v288 = iconst.i64 154
+    v289 = iadd.i64 v5, v288
+    v290 = bxor.i64 v6, v289
+    v291 = iadd.i64 v7, v290
+    jump block1(v289, v290, v291, v8, v110)
+block25:
+    v292 = iconst.i64 161
+    v293 = iadd.i64 v5, v292
+    v294 = bxor.i64 v6, v293
+    v295 = iadd.i64 v7, v294
+    jump block1(v293, v294, v295, v8, v110)
+block26:
+    v296 = iconst.i64 168
+    v297 = iadd.i64 v5, v296
+    v298 = bxor.i64 v6, v297
+    v299 = iadd.i64 v7, v298
+    jump block1(v297, v298, v299, v8, v110)
+block27:
+    v300 = iconst.i64 175
+    v301 = iadd.i64 v5, v300
+    v302 = bxor.i64 v6, v301
+    v303 = iadd.i64 v7, v302
+    jump block1(v301, v302, v303, v8, v110)
+block28:
+    v304 = iconst.i64 182
+    v305 = iadd.i64 v5, v304
+    v306 = bxor.i64 v6, v305
+    v307 = iadd.i64 v7, v306
+    jump block1(v305, v306, v307, v8, v110)
+block29:
+    v308 = iconst.i64 189
+    v309 = iadd.i64 v5, v308
+    v310 = bxor.i64 v6, v309
+    v311 = iadd.i64 v7, v310
+    jump block1(v309, v310, v311, v8, v110)
+block30:
+    v312 = iconst.i64 196
+    v313 = iadd.i64 v5, v312
+    v314 = bxor.i64 v6, v313
+    v315 = iadd.i64 v7, v314
+    jump block1(v313, v314, v315, v8, v110)
+block31:
+    v316 = iconst.i64 203
+    v317 = iadd.i64 v5, v316
+    v318 = bxor.i64 v6, v317
+    v319 = iadd.i64 v7, v318
+    jump block1(v317, v318, v319, v8, v110)
+block32:
+    v320 = iconst.i64 210
+    v321 = iadd.i64 v5, v320
+    v322 = bxor.i64 v6, v321
+    v323 = iadd.i64 v7, v322
+    jump block1(v321, v322, v323, v8, v110)
+block33:
+    v324 = iconst.i64 217
+    v325 = iadd.i64 v5, v324
+    v326 = bxor.i64 v6, v325
+    v327 = iadd.i64 v7, v326
+    jump block1(v325, v326, v327, v8, v110)
+block34:
+    v328 = iconst.i64 224
+    v329 = iadd.i64 v5, v328
+    v330 = bxor.i64 v6, v329
+    v331 = iadd.i64 v7, v330
+    jump block1(v329, v330, v331, v8, v110)
+block35:
+    v332 = iconst.i64 231
+    v333 = iadd.i64 v5, v332
+    v334 = bxor.i64 v6, v333
+    v335 = iadd.i64 v7, v334
+    jump block1(v333, v334, v335, v8, v110)
+block36:
+    v336 = iconst.i64 238
+    v337 = iadd.i64 v5, v336
+    v338 = bxor.i64 v6, v337
+    v339 = iadd.i64 v7, v338
+    jump block1(v337, v338, v339, v8, v110)
+block37:
+    v340 = iconst.i64 245
+    v341 = iadd.i64 v5, v340
+    v342 = bxor.i64 v6, v341
+    v343 = iadd.i64 v7, v342
+    jump block1(v341, v342, v343, v8, v110)
+block38:
+    v344 = iconst.i64 252
+    v345 = iadd.i64 v5, v344
+    v346 = bxor.i64 v6, v345
+    v347 = iadd.i64 v7, v346
+    jump block1(v345, v346, v347, v8, v110)
+block39:
+    v348 = iconst.i64 259
+    v349 = iadd.i64 v5, v348
+    v350 = bxor.i64 v6, v349
+    v351 = iadd.i64 v7, v350
+    jump block1(v349, v350, v351, v8, v110)
+block40:
+    v352 = iconst.i64 266
+    v353 = iadd.i64 v5, v352
+    v354 = bxor.i64 v6, v353
+    v355 = iadd.i64 v7, v354
+    jump block1(v353, v354, v355, v8, v110)
+block41:
+    v356 = iconst.i64 273
+    v357 = iadd.i64 v5, v356
+    v358 = bxor.i64 v6, v357
+    v359 = iadd.i64 v7, v358
+    jump block1(v357, v358, v359, v8, v110)
+block42:
+    v360 = iconst.i64 280
+    v361 = iadd.i64 v5, v360
+    v362 = bxor.i64 v6, v361
+    v363 = iadd.i64 v7, v362
+    jump block1(v361, v362, v363, v8, v110)
+block43:
+    v364 = iconst.i64 287
+    v365 = iadd.i64 v5, v364
+    v366 = bxor.i64 v6, v365
+    v367 = iadd.i64 v7, v366
+    jump block1(v365, v366, v367, v8, v110)
+block44:
+    v368 = iconst.i64 294
+    v369 = iadd.i64 v5, v368
+    v370 = bxor.i64 v6, v369
+    v371 = iadd.i64 v7, v370
+    jump block1(v369, v370, v371, v8, v110)
+block45:
+    v372 = iconst.i64 301
+    v373 = iadd.i64 v5, v372
+    v374 = bxor.i64 v6, v373
+    v375 = iadd.i64 v7, v374
+    jump block1(v373, v374, v375, v8, v110)
+block46:
+    v376 = iconst.i64 308
+    v377 = iadd.i64 v5, v376
+    v378 = bxor.i64 v6, v377
+    v379 = iadd.i64 v7, v378
+    jump block1(v377, v378, v379, v8, v110)
+block47:
+    v380 = iconst.i64 315
+    v381 = iadd.i64 v5, v380
+    v382 = bxor.i64 v6, v381
+    v383 = iadd.i64 v7, v382
+    jump block1(v381, v382, v383, v8, v110)
+block48:
+    v384 = iconst.i64 322
+    v385 = iadd.i64 v5, v384
+    v386 = bxor.i64 v6, v385
+    v387 = iadd.i64 v7, v386
+    jump block1(v385, v386, v387, v8, v110)
+block49:
+    v388 = iconst.i64 329
+    v389 = iadd.i64 v5, v388
+    v390 = bxor.i64 v6, v389
+    v391 = iadd.i64 v7, v390
+    jump block1(v389, v390, v391, v8, v110)
+block50:
+    v392 = iconst.i64 336
+    v393 = iadd.i64 v5, v392
+    v394 = bxor.i64 v6, v393
+    v395 = iadd.i64 v7, v394
+    jump block1(v393, v394, v395, v8, v110)
+block51:
+    v396 = iconst.i64 343
+    v397 = iadd.i64 v5, v396
+    v398 = bxor.i64 v6, v397
+    v399 = iadd.i64 v7, v398
+    jump block1(v397, v398, v399, v8, v110)
+block52:
+    v400 = iconst.i64 350
+    v401 = iadd.i64 v5, v400
+    v402 = bxor.i64 v6, v401
+    v403 = iadd.i64 v7, v402
+    jump block1(v401, v402, v403, v8, v110)
+block53:
+    v404 = iconst.i64 357
+    v405 = iadd.i64 v5, v404
+    v406 = bxor.i64 v6, v405
+    v407 = iadd.i64 v7, v406
+    jump block1(v405, v406, v407, v8, v110)
+block54:
+    v408 = iconst.i64 364
+    v409 = iadd.i64 v5, v408
+    v410 = bxor.i64 v6, v409
+    v411 = iadd.i64 v7, v410
+    jump block1(v409, v410, v411, v8, v110)
+block55:
+    v412 = iconst.i64 371
+    v413 = iadd.i64 v5, v412
+    v414 = bxor.i64 v6, v413
+    v415 = iadd.i64 v7, v414
+    jump block1(v413, v414, v415, v8, v110)
+block56:
+    v416 = iconst.i64 378
+    v417 = iadd.i64 v5, v416
+    v418 = bxor.i64 v6, v417
+    v419 = iadd.i64 v7, v418
+    jump block1(v417, v418, v419, v8, v110)
+block57:
+    v420 = iconst.i64 385
+    v421 = iadd.i64 v5, v420
+    v422 = bxor.i64 v6, v421
+    v423 = iadd.i64 v7, v422
+    jump block1(v421, v422, v423, v8, v110)
+block58:
+    v424 = iconst.i64 392
+    v425 = iadd.i64 v5, v424
+    v426 = bxor.i64 v6, v425
+    v427 = iadd.i64 v7, v426
+    jump block1(v425, v426, v427, v8, v110)
+block59:
+    v428 = iconst.i64 399
+    v429 = iadd.i64 v5, v428
+    v430 = bxor.i64 v6, v429
+    v431 = iadd.i64 v7, v430
+    jump block1(v429, v430, v431, v8, v110)
+block60:
+    v432 = iconst.i64 406
+    v433 = iadd.i64 v5, v432
+    v434 = bxor.i64 v6, v433
+    v435 = iadd.i64 v7, v434
+    jump block1(v433, v434, v435, v8, v110)
+block61:
+    v436 = iconst.i64 413
+    v437 = iadd.i64 v5, v436
+    v438 = bxor.i64 v6, v437
+    v439 = iadd.i64 v7, v438
+    jump block1(v437, v438, v439, v8, v110)
+block62:
+    v440 = iconst.i64 420
+    v441 = iadd.i64 v5, v440
+    v442 = bxor.i64 v6, v441
+    v443 = iadd.i64 v7, v442
+    jump block1(v441, v442, v443, v8, v110)
+block63:
+    v501 = iadd.i64 v5, v6
+    v502 = iadd.i64 v501, v7
+    v503 = iadd.i64 v502, v8
+    return v503
+}
