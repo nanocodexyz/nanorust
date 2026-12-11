@@ -37,6 +37,7 @@ pub enum Canary {
     OptSroaCopy,
     OptNoAlias,
     OptFill,
+    OptClusterIgnoresOverlap,
     TemplateConstOffByOne,
     TemplateSlotEarlyReuse,
     TemplateKeepIgnoresUses,
@@ -280,6 +281,7 @@ impl Canary {
         Canary::OptSroaCopy,
         Canary::OptNoAlias,
         Canary::OptFill,
+        Canary::OptClusterIgnoresOverlap,
         Canary::TemplateConstOffByOne,
         Canary::TemplateSlotEarlyReuse,
         Canary::TemplateKeepIgnoresUses,
@@ -503,6 +505,7 @@ impl Canary {
             Canary::OptSroaCopy => "opt-sroa-copy",
             Canary::OptNoAlias => "opt-noalias",
             Canary::OptFill => "opt-fill",
+            Canary::OptClusterIgnoresOverlap => "opt-cluster-ignores-overlap",
             Canary::TemplateConstOffByOne => "template-const-off-by-one",
             Canary::TemplateSlotEarlyReuse => "template-slot-early-reuse",
             Canary::TemplateKeepIgnoresUses => "template-keep-ignores-uses",
@@ -719,6 +722,7 @@ impl Canary {
             | Canary::OptSroaCopy
             | Canary::OptNoAlias
             | Canary::OptFill
+            | Canary::OptClusterIgnoresOverlap
             | Canary::OptSroaAliasBounds
             | Canary::OptCopyFactCallArg
             | Canary::OptLoopUnrollVectorThread

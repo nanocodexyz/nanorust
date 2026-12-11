@@ -1,6 +1,7 @@
 mod alias;
 mod cfg;
 mod cfgopt;
+mod cluster;
 mod compact;
 mod cond;
 mod dce;
@@ -60,6 +61,7 @@ pub enum Pass {
     Thread,
     Fill,
     Compact,
+    Cluster,
 }
 
 impl Pass {
@@ -76,6 +78,7 @@ impl Pass {
         Pass::Thread,
         Pass::Fill,
         Pass::Compact,
+        Pass::Cluster,
     ];
 
     pub fn name(self) -> &'static str {
@@ -92,6 +95,7 @@ impl Pass {
             Pass::Thread => "thread",
             Pass::Fill => "fill",
             Pass::Compact => "compact",
+            Pass::Cluster => "cluster",
         }
     }
 
@@ -150,6 +154,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
         Pass::Thread => cfgopt::thread_pass(body),
         Pass::Fill => fill::run(body),
         Pass::Compact => compact::run(body),
+        Pass::Cluster => cluster::run(body),
         Pass::Inline => false,
     }
 }
@@ -482,6 +487,7 @@ fn late(
         if single_changed {
             step_ro(module, body, Pass::Compact, observer, noalias, readonly);
         }
+        step_ro(module, body, Pass::Cluster, observer, noalias, readonly);
         return;
     }
     let is_cold = module.func(func).cold;
@@ -627,6 +633,7 @@ fn late(
     if post_changed {
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
+    step_ro(module, body, Pass::Cluster, observer, noalias, readonly);
 }
 
 pub fn optimize(module: &mut Module) {

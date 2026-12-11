@@ -1,0 +1,35 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%t.nir" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <_swap_words>:
+; CHECK-NEXT: add x9, x0, x1, lsl #5
+; CHECK-NEXT: ldp q16, q17, [x9, #-0x60]
+; CHECK-NEXT: ldp q18, q19, [x9, #-0x20]
+; CHECK-NEXT: stp q18, q19, [x9, #-0x60]
+; CHECK-NEXT: stp q16, q17, [x9, #-0x20]
+; CHECK-NEXT: ret
+func f0 "swap_words" export default c (ptr, i64) -> () {
+block0(v0: ptr, v1: i64):
+    v2 = bitcast.ptr v1
+    v3 = iconst.ptr 5
+    v4 = ishl.ptr v2, v3
+    v5 = iadd.ptr v0, v4
+    v6 = load.i64 [v5 + -32] align 1
+    v7 = load.i64 [v5 + -96] align 1
+    store v7, [v5 + -32] align 1
+    store v6, [v5 + -96] align 1
+    v8 = load.i64 [v5 + -24] align 1
+    v9 = load.i64 [v5 + -88] align 1
+    store v9, [v5 + -24] align 1
+    store v8, [v5 + -88] align 1
+    v10 = load.i64 [v5 + -16] align 1
+    v11 = load.i64 [v5 + -80] align 1
+    store v11, [v5 + -16] align 1
+    store v10, [v5 + -80] align 1
+    v12 = load.i64 [v5 + -8] align 1
+    v13 = load.i64 [v5 + -72] align 1
+    store v13, [v5 + -8] align 1
+    store v12, [v5 + -72] align 1
+    return
+}
