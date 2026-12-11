@@ -1962,7 +1962,10 @@ impl World {
                 if !self.match_ty(impl_self, self_ty, &mut binds) {
                     continue;
                 }
-                let impl_args = self.impl_trait.get(&imp).map(|(_, a)| a.clone()).unwrap_or_default();
+                let mut impl_args = self.impl_trait.get(&imp).map(|(_, a)| a.clone()).unwrap_or_default();
+                if impl_args.is_empty() && args.len() == 2 && self.trait_defaults_rhs_to_self(trait_def) {
+                    impl_args.push(impl_self);
+                }
                 if impl_args.len() + 1 != args.len() || !impl_args.iter().zip(&args[1..]).all(|(a, b)| self.match_ty(*a, *b, &mut binds)) {
                     continue;
                 }
@@ -2682,6 +2685,34 @@ impl World {
         }
     }
 
+    fn trait_defaults_rhs_to_self(&self, trait_def: u32) -> bool {
+        matches!(
+            self.path(trait_def).as_str(),
+            "core::cmp::PartialEq"
+                | "core::cmp::PartialOrd"
+                | "core::ops::arith::Add"
+                | "core::ops::arith::Sub"
+                | "core::ops::arith::Mul"
+                | "core::ops::arith::Div"
+                | "core::ops::arith::Rem"
+                | "core::ops::bit::BitAnd"
+                | "core::ops::bit::BitOr"
+                | "core::ops::bit::BitXor"
+                | "core::ops::bit::Shl"
+                | "core::ops::bit::Shr"
+                | "core::ops::arith::AddAssign"
+                | "core::ops::arith::SubAssign"
+                | "core::ops::arith::MulAssign"
+                | "core::ops::arith::DivAssign"
+                | "core::ops::arith::RemAssign"
+                | "core::ops::bit::BitAndAssign"
+                | "core::ops::bit::BitOrAssign"
+                | "core::ops::bit::BitXorAssign"
+                | "core::ops::bit::ShlAssign"
+                | "core::ops::bit::ShrAssign"
+        )
+    }
+
     pub fn resolve_trait_call(&mut self, method: u32, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
         let trait_def = self.def_parent[method as usize];
         if trait_def == NONE || self.kind(trait_def) != DefKind::Trait || args.is_empty() {
@@ -2708,7 +2739,10 @@ impl World {
             if !self.match_ty(impl_self, self_ty, &mut binds) {
                 continue;
             }
-            let impl_args = self.impl_trait.get(&imp).map(|(_, args)| args.clone()).unwrap_or_default();
+            let mut impl_args = self.impl_trait.get(&imp).map(|(_, args)| args.clone()).unwrap_or_default();
+            if impl_args.is_empty() && trait_args.len() == 2 && self.trait_defaults_rhs_to_self(trait_def) {
+                impl_args.push(impl_self);
+            }
             if impl_args.len() + 1 != trait_args.len()
                 || !impl_args
                     .iter()

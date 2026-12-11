@@ -8808,7 +8808,6 @@ impl<'a> Lower<'a> {
             .and_then(|d| self.world.trait_method(d, "next"))
             .ok_or(Error::Unsupported("Iterator::next", expr))?;
         let next_args = self.world.tys.tuple(&[iter_ty]);
-        let next_abi = self.abi_for(next_method, next_args, expr)?;
         let iter_ref = self.world.tys.reference(iter_ty, true);
         let iter_place = self.spill(iter_val, iter_ty)?;
         let iter_addr = self.place_addr(iter_place, iter_ty, expr)?;
@@ -8860,7 +8859,12 @@ impl<'a> Lower<'a> {
         let exit = self.b.create_block();
         self.b.jump(header, &[]);
         self.b.switch_to_block(header);
-        let next_val = self.call_args(&next_abi, &[(V::Scalar(iter_addr), iter_ref)], opt_ty)?;
+        let next_val = if let Some(v) = self.try_lower_std_method(next_method, &[(V::Scalar(iter_addr), iter_ref)], opt_ty, expr)? {
+            v
+        } else {
+            let next_abi = self.abi_for(next_method, next_args, expr)?;
+            self.call_args(&next_abi, &[(V::Scalar(iter_addr), iter_ref)], opt_ty)?
+        };
         let next_place = self.spill(next_val, opt_ty)?;
         if let Some(cond) = self.variant_test(next_place, opt_ty, some_v)? {
             self.b.brif(cond, body, &[], exit, &[]);
@@ -9019,14 +9023,19 @@ impl<'a> Lower<'a> {
         let raw_base_ty = self.adjusted_ty(chain.base);
         let iter_val = if chain.into_iter_def != NONE {
             let held = self.hold_temp(base_val, raw_base_ty)?;
-            let into_args = self.world.tys.tuple(&[raw_base_ty]);
-            let into_abi = self.abi_for(chain.into_iter_def, into_args, expr)?;
             let released: Vec<Value> = match held {
                 V::Mem(addr) => vec![addr],
                 _ => Vec::new(),
             };
-            self.release_held(&released);
-            let v = self.call_args(&into_abi, &[(held, raw_base_ty)], base_iter_ty)?;
+            let v = if let Some(inlined) = self.try_lower_std_method(chain.into_iter_def, &[(held, raw_base_ty)], base_iter_ty, expr)? {
+                self.release_held(&released);
+                inlined
+            } else {
+                let into_args = self.world.tys.tuple(&[raw_base_ty]);
+                let into_abi = self.abi_for(chain.into_iter_def, into_args, expr)?;
+                self.release_held(&released);
+                self.call_args(&into_abi, &[(held, raw_base_ty)], base_iter_ty)?
+            };
             if self.dead() {
                 return Ok(V::Zst);
             }
@@ -9064,6 +9073,25 @@ impl<'a> Lower<'a> {
             let z = self.b.iconst(Type::I64, 0);
             self.b.def_var(idx_v, z);
             (Some((ptr, len, elem_ty, by_ref, idx_v)), None)
+        } else if let Some((ptr_off, end_off, elem_ty, _)) = self.slice_iter_offsets(base_iter_ty)? {
+            let iter_place = self.spill(iter_val, base_iter_ty)?;
+            let base_addr = self.place_addr(iter_place, base_iter_ty, expr)?;
+            let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), base_addr, ptr_off as i32);
+            let end_or_len = self.b.load(Type::Ptr, MemFlags::aligned(8), base_addr, end_off as i32);
+            let elem_lay = self.lay(elem_ty)?;
+            let len = if elem_lay.size == 0 {
+                self.b.cast(CastOp::Bitcast, Type::I64, end_or_len)
+            } else {
+                let end_i = self.b.cast(CastOp::Bitcast, Type::I64, end_or_len);
+                let ptr_i = self.b.cast(CastOp::Bitcast, Type::I64, ptr);
+                let diff = self.b.binary(BinaryOp::Isub, end_i, ptr_i);
+                let es = self.b.iconst(Type::I64, elem_lay.size as u128);
+                self.b.binary(BinaryOp::Udiv, diff, es)
+            };
+            let idx_v = self.b.declare_var(Type::I64);
+            let z = self.b.iconst(Type::I64, 0);
+            self.b.def_var(idx_v, z);
+            (Some((ptr, len, elem_ty, true, idx_v)), None)
         } else {
             let base_opt_ty = self.world.tys.adt(opt_def, &[base_item_ty]);
             let next_method = self
@@ -9072,12 +9100,11 @@ impl<'a> Lower<'a> {
                 .and_then(|d| self.world.trait_method(d, "next"))
                 .ok_or(Error::Unsupported("Iterator::next", expr))?;
             let next_args = self.world.tys.tuple(&[base_iter_ty]);
-            let next_abi = self.abi_for(next_method, next_args, expr)?;
             let iter_ref = self.world.tys.reference(base_iter_ty, true);
             let iter_place = self.spill(iter_val, base_iter_ty)?;
             let iter_addr = self.place_addr(iter_place, base_iter_ty, expr)?;
             let iter_drop = self.needs_drop(base_iter_ty)?;
-            (None, Some((next_abi, iter_addr, iter_ref, base_opt_ty, iter_drop)))
+            (None, Some((next_method, next_args, iter_addr, iter_ref, base_opt_ty, iter_drop)))
         };
 
         let mut stage_vars: Vec<Option<(Variable, Option<Value>)>> = Vec::with_capacity(chain.stages.len());
@@ -9380,16 +9407,22 @@ impl<'a> Lower<'a> {
                 self.read(Place::Mem(eptr, None), elem_ty)?
             }
         } else {
-            let (next_abi, iter_addr, iter_ref, base_opt_ty, _) = next_info.as_ref().unwrap();
-            let next_val = self.call_args(next_abi, &[(V::Scalar(*iter_addr), *iter_ref)], *base_opt_ty)?;
-            let next_place = self.spill(next_val, *base_opt_ty)?;
-            if let Some(cond) = self.variant_test(next_place, *base_opt_ty, some_v)? {
+            let &(next_method, next_args, iter_addr, iter_ref, base_opt_ty, _) = next_info.as_ref().unwrap();
+            let next_val =
+                if let Some(v) = self.try_lower_std_method(next_method, &[(V::Scalar(iter_addr), iter_ref)], base_opt_ty, expr)? {
+                    v
+                } else {
+                    let next_abi = self.abi_for(next_method, next_args, expr)?;
+                    self.call_args(&next_abi, &[(V::Scalar(iter_addr), iter_ref)], base_opt_ty)?
+                };
+            let next_place = self.spill(next_val, base_opt_ty)?;
+            if let Some(cond) = self.variant_test(next_place, base_opt_ty, some_v)? {
                 self.b.brif(cond, body, &[], exit, &[]);
             } else {
                 self.b.jump(body, &[]);
             }
             self.b.switch_to_block(body);
-            let ep = self.project_field_any(next_place, *base_opt_ty, some_v, 0, expr)?;
+            let ep = self.project_field_any(next_place, base_opt_ty, some_v, 0, expr)?;
             self.read(ep, base_item_ty)?
         };
 
@@ -10051,7 +10084,7 @@ impl<'a> Lower<'a> {
         }
 
         self.b.switch_to_block(exit);
-        if let Some((_, iter_addr, _, _, iter_drop)) = next_info
+        if let Some((_, _, iter_addr, _, _, iter_drop)) = next_info
             && iter_drop
         {
             let pad = self.cleanup_pad()?;

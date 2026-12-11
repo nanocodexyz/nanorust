@@ -258,6 +258,17 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                     dead[i] = true;
                     any_dead = true;
                 }
+                MInst::Copy { dst: Reg::Virtual(v), .. }
+                | MInst::MovImm { dst: Reg::Virtual(v), .. }
+                | MInst::Lea { dst: Reg::Virtual(v), .. }
+                | MInst::Lea32 { dst: Reg::Virtual(v), .. }
+                | MInst::Extend { dst: Reg::Virtual(v), .. }
+                    if use_count[v.index()] == 0 =>
+                {
+                    dead[i] = true;
+                    any_dead = true;
+                    continue;
+                }
                 MInst::Copy {
                     class,
                     dst: Reg::Virtual(v1),
@@ -278,14 +289,6 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                         any_dead = true;
                     }
                 }
-                MInst::Extend { dst: Reg::Virtual(v), .. } => {
-                    let vi = v.index();
-                    if use_count[vi] == 0 {
-                        dead[i] = true;
-                        any_dead = true;
-                        continue;
-                    }
-                }
                 MInst::Setcc {
                     cond,
                     dst: Reg::Virtual(v),
@@ -296,26 +299,32 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                         any_dead = true;
                         continue;
                     }
-                    if def_count[vi] != 1 || use_count[vi] != 1 {
-                        continue;
-                    }
                     chain.clear();
                     chain.push(i);
                     let mut cur_v = v;
                     let mut cur_w = Width::W8;
+                    let mut cur_cond = cond;
+                    let mut seen_defs: u32 = 1;
+                    let mut seen_uses: u32 = 0;
+                    let mut clobbered_flags = false;
                     let mut j = i + 1;
                     while j < end {
                         if dead[j] {
                             j += 1;
                             continue;
                         }
+                        let cur_idx = cur_v.index();
+                        let cur_final_use = def_count[cur_idx] == seen_defs && use_count[cur_idx] == seen_uses + 1;
+                        let mut invert_cmp = false;
                         match func.insts[j] {
                             MInst::Copy {
                                 class: RegClass::Int,
                                 dst: Reg::Virtual(d),
                                 src: Reg::Virtual(s),
-                            } if s == cur_v && def_count[d.index()] == 1 && use_count[d.index()] == 1 => {
+                            } if s == cur_v && cur_final_use => {
                                 cur_v = d;
+                                seen_defs = 1;
+                                seen_uses = 0;
                                 chain.push(j);
                                 j += 1;
                                 continue;
@@ -326,9 +335,31 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                                 to,
                                 dst: Reg::Virtual(d),
                                 src: Reg::Virtual(s),
-                            } if s == cur_v && def_count[d.index()] == 1 && use_count[d.index()] == 1 => {
+                            } if s == cur_v && cur_final_use => {
                                 cur_v = d;
                                 cur_w = to;
+                                seen_defs = 1;
+                                seen_uses = 0;
+                                chain.push(j);
+                                j += 1;
+                                continue;
+                            }
+                            MInst::AluImm {
+                                op: op @ (AluOp::Xor | AluOp::And),
+                                width,
+                                dst: Reg::Virtual(d),
+                                imm: 1,
+                            } if d == cur_v
+                                && (width == Width::W8 || width == cur_w)
+                                && def_count[cur_idx] > seen_defs
+                                && use_count[cur_idx] > seen_uses + 1 =>
+                            {
+                                seen_defs += 1;
+                                seen_uses += 1;
+                                if op == AluOp::Xor {
+                                    cur_cond = cur_cond.invert();
+                                }
+                                clobbered_flags = true;
                                 chain.push(j);
                                 j += 1;
                                 continue;
@@ -337,15 +368,29 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                                 width,
                                 left: Reg::Virtual(l),
                                 right: Reg::Virtual(r),
-                            } if l == cur_v && r == cur_v && (width == Width::W8 || width == cur_w) => {}
+                            } if l == cur_v && r == cur_v && cur_final_use && (width == Width::W8 || width == cur_w) => {}
+                            MInst::TestImm {
+                                width,
+                                left: Reg::Virtual(l),
+                                imm: 1,
+                            } if l == cur_v && cur_final_use && (width == Width::W8 || width == cur_w) => {}
                             MInst::AluImm {
                                 op: AluOp::Cmp,
                                 width,
                                 dst: Reg::Virtual(d),
-                                imm: 0,
-                            } if d == cur_v && (width == Width::W8 || width == cur_w) => {}
+                                imm,
+                            } if d == cur_v && cur_final_use && (imm == 0 || imm == 1) && (width == Width::W8 || width == cur_w) => {
+                                invert_cmp = imm == 1;
+                            }
                             _ => {
-                                if func.insts[j].preserves_flags() && !inst_touches_vreg(&func.insts[j], cur_v, &mut ops) {
+                                let reads_flags = matches!(
+                                    func.insts[j],
+                                    MInst::Jcc { .. } | MInst::Cmov { .. } | MInst::CmovMem { .. } | MInst::Setcc { .. }
+                                );
+                                if func.insts[j].preserves_flags()
+                                    && !(clobbered_flags && reads_flags)
+                                    && !inst_touches_vreg(&func.insts[j], cur_v, &mut ops)
+                                {
                                     j += 1;
                                     continue;
                                 }
@@ -353,20 +398,21 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                             }
                         }
                         if j + 1 < end {
+                            let eff_cond = if invert_cmp { cur_cond.invert() } else { cur_cond };
                             let flags_ok = flags_dead_from(&func.insts, j + 2, end);
                             let fused = match &mut func.insts[j + 1] {
                                 MInst::Jcc { cond: jc, .. } if matches!(*jc, Cond::E | Cond::Ne) => {
-                                    *jc = if *jc == Cond::Ne { cond } else { cond.invert() };
+                                    *jc = if *jc == Cond::Ne { eff_cond } else { eff_cond.invert() };
                                     true
                                 }
                                 MInst::Cmov { cond: cc, .. } | MInst::CmovMem { cond: cc, .. }
                                     if matches!(*cc, Cond::E | Cond::Ne) && flags_ok =>
                                 {
-                                    *cc = if *cc == Cond::Ne { cond } else { cond.invert() };
+                                    *cc = if *cc == Cond::Ne { eff_cond } else { eff_cond.invert() };
                                     true
                                 }
                                 MInst::Setcc { cond: sc, .. } if matches!(*sc, Cond::E | Cond::Ne) && flags_ok => {
-                                    *sc = if *sc == Cond::Ne { cond } else { cond.invert() };
+                                    *sc = if *sc == Cond::Ne { eff_cond } else { eff_cond.invert() };
                                     true
                                 }
                                 _ => false,
