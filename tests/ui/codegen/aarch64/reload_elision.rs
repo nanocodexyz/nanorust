@@ -7,8 +7,8 @@
 // CHECK-NEXT: cbnz [[COUNT]],
 // CHECK: ret
 // CHECK: ldr [[BASE:x[0-9]+]], [sp]{{$}}
-// CHECK-NEXT: add {{x[0-9]+}}, [[BASE]], [[INDEX:x[0-9]+]], lsl #3
-// CHECK-NEXT: ldr x0, {{\[}}[[BASE]], [[INDEX]], lsl #3]
+// CHECK-NEXT: add [[ADDR:x[0-9]+]], [[BASE]], {{x[0-9]+}}, lsl #3
+// CHECK-NEXT: ldr x0, {{\[}}[[ADDR]]{{\]}}
 // CHECK-NEXT: bl
 
 #![no_std]

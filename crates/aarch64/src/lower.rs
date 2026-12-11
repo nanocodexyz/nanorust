@@ -3837,6 +3837,9 @@ impl<'a> Lower<'a> {
             return None;
         }
         let addr = self.resolve(addr);
+        if self.use_counts[addr] != 1 {
+            return None;
+        }
         let ValueDef::Result(add, 0) = self.body.values[addr].def else {
             return None;
         };
@@ -3850,7 +3853,6 @@ impl<'a> Lower<'a> {
         if self.const_of(args[0]).is_some() || self.const_of(args[1]).is_some() {
             return None;
         }
-        let single = self.use_counts[addr] == 1;
         let bytes = u128::from(ty.bytes());
         for (base, index) in [(args[0], args[1]), (args[1], args[0])] {
             let index = self.resolve(index);
@@ -3879,8 +3881,8 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 if let Some(inner) = scaled_inner {
-                    let scale_single = single && self.use_counts[index] == 1;
-                    let mut absorbed = [single.then_some(add), scale_single.then_some(scale_inst), None];
+                    let scale_single = self.use_counts[index] == 1;
+                    let mut absorbed = [Some(add), scale_single.then_some(scale_inst), None];
                     if let Some((w, extend, cast_inst)) = self.extend_index_i32(inner) {
                         if scale_single && self.use_counts[self.resolve(inner)] == 1 {
                             absorbed[2] = Some(cast_inst);
@@ -3903,13 +3905,13 @@ impl<'a> Lower<'a> {
                 }
             }
             if let Some((w, extend, cast_inst)) = self.extend_index_i32(index) {
-                let cast_single = single && self.use_counts[index] == 1;
+                let cast_single = self.use_counts[index] == 1;
                 return Some(IndexPlan {
                     base,
                     index: w,
                     extend,
                     shift: false,
-                    absorbed: [single.then_some(add), cast_single.then_some(cast_inst), None],
+                    absorbed: [Some(add), cast_single.then_some(cast_inst), None],
                 });
             }
         }
@@ -3918,7 +3920,7 @@ impl<'a> Lower<'a> {
             index: args[1],
             extend: IndexExtend::Lsl,
             shift: false,
-            absorbed: [single.then_some(add), None, None],
+            absorbed: [Some(add), None, None],
         })
     }
 
