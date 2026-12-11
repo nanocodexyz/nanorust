@@ -840,7 +840,7 @@ fn simple_jump_arm(
     }
     let insts = &body.blocks[block.index()].insts;
     let (term, rest) = insts.split_last()?;
-    if rest.len() > 5 {
+    if rest.len() > 3 {
         return None;
     }
     let mut loads = 0usize;
@@ -887,7 +887,7 @@ fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_sing
                 return false;
             }
             diffs += 1;
-            if diffs > 4 {
+            if diffs > 2 {
                 return false;
             }
             last_pair = Some((va, vb));
@@ -1143,7 +1143,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && !body.blocks[eb.index()].cold
         {
             let e_args = body.list(ec.args).to_vec();
-            let allow_any = (*t_loads == 0 && *t_len <= 3) || (*t_len > 0 && is_bool_diff(body, t_args, &e_args));
+            let allow_any = (*t_loads == 0 && *t_len <= 1) || (*t_len > 0 && is_bool_diff(body, t_args, &e_args));
             if selects_ok(body, cond, t_args, &e_args, allow_any) {
                 emit_select_jump(body, block, [Some(tb), None], cond, eb, t_args, &e_args);
                 consumed[tb.index()] = true;
@@ -1157,7 +1157,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && !body.blocks[tb.index()].cold
         {
             let t_args = body.list(tc.args).to_vec();
-            let allow_any = (*e_loads == 0 && *e_len <= 3) || (*e_len > 0 && is_bool_diff(body, &t_args, e_args));
+            let allow_any = (*e_loads == 0 && *e_len <= 1) || (*e_len > 0 && is_bool_diff(body, &t_args, e_args));
             if selects_ok(body, cond, &t_args, e_args, allow_any) {
                 emit_select_jump(body, block, [None, Some(eb)], cond, tb, &t_args, e_args);
                 consumed[eb.index()] = true;
@@ -1170,10 +1170,20 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && t_target == e_target
             && t_target != block
             && !body.blocks[t_target.index()].cold
-            && t_len + e_len <= 10
+            && t_len + e_len <= 6
         {
-            let allow_any =
-                (t_loads == 0 && e_loads == 0 && t_len + e_len <= 6) || (t_len + e_len > 0 && is_bool_diff(body, &t_args, &e_args));
+            let const_only = |b: Block| {
+                body.blocks[b.index()]
+                    .insts
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .all(|&i| matches!(body.insts[i.index()], InstData::Iconst { .. } | InstData::Fconst { .. }))
+            };
+            let allow_any = (t_loads == 0
+                && e_loads == 0
+                && ((t_len <= 1 && e_len <= 1) || (t_len <= 2 && e_len <= 2 && const_only(tb) && const_only(eb))))
+                || (t_len + e_len > 0 && is_bool_diff(body, &t_args, &e_args));
             if selects_ok(body, cond, &t_args, &e_args, allow_any) {
                 emit_select_jump(body, block, [Some(tb), Some(eb)], cond, t_target, &t_args, &e_args);
                 consumed[tb.index()] = true;

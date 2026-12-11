@@ -1963,20 +1963,24 @@ impl<'a> Cx<'a> {
                 let by_ref_kw = self.src.tok(self.src.lo(pat)) == T::KwRef;
                 let mutable_kw = (self.src.lo(pat)..token).any(|tok| self.src.tok(tok) == T::KwMut);
                 let name = self.sym(self.src.ident(token));
-                let (by_ref, mutable, ty) = if by_ref_kw {
+                let (by_ref, mutable, ty, sub_mode) = if by_ref_kw {
                     let by_ref = if mutable_kw { 2 } else { 1 };
-                    (by_ref, false, self.world.tys.reference(expected, mutable_kw))
+                    (by_ref, false, self.world.tys.reference(expected, mutable_kw), mode)
                 } else if mode != 0 {
                     if mutable_kw {
-                        return unsupported("mut binding under a default binding mode", pat);
+                        if self.world.needs_drop(expected) == Some(true) {
+                            return unsupported("mut binding under a default binding mode", pat);
+                        }
+                        (0, true, expected, 0)
+                    } else {
+                        (mode, false, self.world.tys.reference(expected, mode == 2), mode)
                     }
-                    (mode, false, self.world.tys.reference(expected, mode == 2))
                 } else {
-                    (0, mutable_kw, expected)
+                    (0, mutable_kw, expected, mode)
                 };
                 if let Some(sub) = self.src.children(pat).first().copied() {
                     let prev_locals = self.t.locals.len();
-                    self.check_pat(sub, expected, mode)?;
+                    self.check_pat(sub, expected, sub_mode)?;
                     if by_ref == 0 && self.world.needs_drop(expected) != Some(false) {
                         let sub_all_copy = self.t.locals[prev_locals..]
                             .iter()
@@ -2092,9 +2096,7 @@ impl<'a> Cx<'a> {
                     }
                     var
                 };
-                if mode != 0 {
-                    return unsupported("reference pattern under a default binding mode", pat);
-                }
+                let _ = mode;
                 self.check_pat(inner, pointee, 0)
             }
             N::PatOr => {

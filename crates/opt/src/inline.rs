@@ -1677,10 +1677,11 @@ fn inline_into(
                     .is_some_and(|&a| matches!(crate::alias::root_of(body, a, 0).0, crate::alias::Root::Slot(_)));
             let large_sret_wrapper = single_local && sret_slot_arg && added_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !has_loop(callee_body);
             let const_arg_count = args.iter().filter(|a| crate::util::iconst_of(body, **a).is_some()).count();
-            let const_folded_callee = const_arg_count > 0
-                && module.func(callee).inline != nanorust_ir::InlineHint::Never
-                && !has_loop(callee_body)
-                && site_hot_insts(callee_body, body, &args) <= INLINE_BIG_CALLER_HOT_MAX;
+            let const_folded_callee =
+                const_arg_count > 0 && module.func(callee).inline != nanorust_ir::InlineHint::Never && !has_loop(callee_body) && {
+                    let eff = site_hot_insts(callee_body, body, &args);
+                    eff <= INLINE_BIG_CALLER_HOT_MAX && eff + 6 <= added_hot
+                };
             let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always
                 || tiny_callee
                 || (profile.is_size() && single_local && added_hot <= 800 && slot_bytes(callee_body) <= 384)
@@ -1995,7 +1996,8 @@ fn should_inline(
                         return false;
                     }
                 }
-                let const_folded_small = const_args > 0 && eff_hot <= INLINE_BIG_CALLER_HOT_MAX && !callee_has_loop;
+                let const_folded_small =
+                    const_args > 0 && eff_hot <= INLINE_BIG_CALLER_HOT_MAX && !callee_has_loop && eff_hot + 6 <= callee_hot;
                 let small_callee_bypass = !callee_has_loop
                     && cost <= INLINE_BIG_CALLER_COST_MAX
                     && callee_hot <= INLINE_BIG_CALLER_HOT_MAX
@@ -2127,7 +2129,7 @@ fn should_inline(
         single_limit = single_limit.min(loop_single_cap);
     }
     if profile == crate::OptProfile::Speed && callee_function.inline != nanorust_ir::InlineHint::Always {
-        let const_folded_small2 = const_args > 0 && eff_hot <= INLINE_BIG_CALLER_HOT_MAX && !callee_has_loop;
+        let const_folded_small2 = const_args > 0 && eff_hot <= INLINE_BIG_CALLER_HOT_MAX && !callee_has_loop && eff_hot + 6 <= callee_hot;
         let big_caller_small_bypass = !callee_has_loop
             && cost <= INLINE_BIG_CALLER_COST_MAX
             && callee_hot <= INLINE_BIG_CALLER_HOT_MAX

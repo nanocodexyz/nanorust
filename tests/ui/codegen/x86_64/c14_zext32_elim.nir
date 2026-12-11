@@ -1,0 +1,23 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; Verify that a 32-bit ALU result used directly by a branch avoids a redundant
+; movl (zero-extend) since 32-bit ops implicitly zero-extend to 64 on x86-64.
+
+; CHECK-LABEL: <add32_then_branch>:
+; CHECK: addl
+; CHECK-NOT: movl
+; CHECK: jne
+; CHECK: retq
+func f0 "add32_then_branch" export default c (i32, i32) -> (i32) {
+block0(v0: i32, v1: i32):
+    v2 = iadd.i32 v0, v1
+    v3 = iconst.i32 0
+    v4 = icmp eq v2, v3
+    brif v4, block1, block2
+block1:
+    v5 = iconst.i32 42
+    return v5
+block2:
+    return v2
+}

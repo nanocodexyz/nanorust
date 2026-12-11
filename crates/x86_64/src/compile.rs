@@ -278,6 +278,14 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                         any_dead = true;
                     }
                 }
+                MInst::Extend { dst: Reg::Virtual(v), .. } => {
+                    let vi = v.index();
+                    if use_count[vi] == 0 {
+                        dead[i] = true;
+                        any_dead = true;
+                        continue;
+                    }
+                }
                 MInst::Setcc {
                     cond,
                     dst: Reg::Virtual(v),

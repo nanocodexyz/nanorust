@@ -2290,6 +2290,9 @@ impl<'l, 'a> Image<'l, 'a> {
                     if !matches!(kind, elf::STT_NOTYPE | elf::STT_OBJECT | elf::STT_FUNC | elf::STT_TLS) {
                         continue;
                     }
+                    if kind != elf::STT_FUNC && self.growth.text == 0 {
+                        continue;
+                    }
                     let raw = elf::u16_at(symtab, at + 6) as u32;
                     let shndx = if raw == elf::SHN_XINDEX && has_shndx {
                         elf::u32_at(shndx_table, symbol as usize * 4)

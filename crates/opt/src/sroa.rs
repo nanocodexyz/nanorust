@@ -772,7 +772,8 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
             scratch.extend_from_slice(&out);
             out.clear();
             for inst in scratch.iter().copied() {
-                if let Some(&res) = body.inst_results(inst).first()
+                if any_sel_rewrite
+                    && let Some(&res) = body.inst_results(inst).first()
                     && let Some((rs, _)) = sel_derived.get(res.index()).copied().flatten()
                     && rewrite_sel[rs.index()]
                 {
@@ -786,7 +787,8 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
                         offset,
                         addr: ptr,
                     } if !flags.volatile => {
-                        if let Some((rs, delta)) = sel_derived.get(ptr.index()).copied().flatten()
+                        if any_sel_rewrite
+                            && let Some((rs, delta)) = sel_derived.get(ptr.index()).copied().flatten()
                             && rewrite_sel[rs.index()]
                             && let Some(SelectStackAddr { cond, s1, o1, s2, o2 }) = sel_info[rs.index()]
                         {

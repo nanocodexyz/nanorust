@@ -12947,22 +12947,36 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let adj = self.t.adj(pat);
-        let mut place = place;
-        let mut ty = ty;
-        for _ in 0..adj.derefs {
-            let value = self.read(place, ty)?;
-            let pointee = self.world.tys.inner(ty);
-            place = match value {
-                V::Scalar(ptr) => Place::Mem(ptr, None),
-                V::Pair(ptr, meta) => Place::Mem(ptr, Some(meta)),
-                _ => return unsupported("pattern deref", pat),
-            };
-            let lay = self.lay(pointee)?;
-            if lay.size == 0 && lay.repr != Repr::Unsized {
-                place = Place::Zst;
+        if adj.derefs > 0 {
+            let mut place = place;
+            let mut ty = ty;
+            for _ in 0..adj.derefs {
+                let value = self.read(place, ty)?;
+                let pointee = self.world.tys.inner(ty);
+                place = match value {
+                    V::Scalar(ptr) => Place::Mem(ptr, None),
+                    V::Pair(ptr, meta) => Place::Mem(ptr, Some(meta)),
+                    _ => return unsupported("pattern deref", pat),
+                };
+                let lay = self.lay(pointee)?;
+                if lay.size == 0 && lay.repr != Repr::Unsized {
+                    place = Place::Zst;
+                }
+                ty = pointee;
             }
-            ty = pointee;
+            let prev_move = self.allow_pat_move;
+            let prev_wild = self.drop_wild_in_pat;
+            self.allow_pat_move = false;
+            self.drop_wild_in_pat = false;
+            let res = self.test_pat_inner(pat, place, ty, fail);
+            self.allow_pat_move = prev_move;
+            self.drop_wild_in_pat = prev_wild;
+            return res;
         }
+        self.test_pat_inner(pat, place, ty, fail)
+    }
+
+    fn test_pat_inner(&mut self, pat: u32, place: Place, ty: Ty, fail: Block) -> R<()> {
         match self.src.kind(pat) {
             N::PatWild | N::PatRest => {
                 if !self.pat_test_only
@@ -13308,7 +13322,14 @@ impl<'a> Lower<'a> {
                     V::Pair(ptr, meta) => Place::Mem(ptr, Some(meta)),
                     _ => return unsupported("reference pattern", pat),
                 };
-                self.test_pat(inner, inner_place, pointee, fail)
+                let prev_move = self.allow_pat_move;
+                let prev_wild = self.drop_wild_in_pat;
+                self.allow_pat_move = false;
+                self.drop_wild_in_pat = false;
+                let res = self.test_pat(inner, inner_place, pointee, fail);
+                self.allow_pat_move = prev_move;
+                self.drop_wild_in_pat = prev_wild;
+                res
             }
             N::PatSlice => {
                 let elems = self.src.children(pat);

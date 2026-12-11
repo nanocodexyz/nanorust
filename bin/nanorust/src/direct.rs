@@ -1174,15 +1174,15 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     type Before = (Option<nanorust::sha256::Digest>, Option<nanorust::sha256::Digest>);
     let mut before: BTreeMap<usize, Before> = BTreeMap::new();
     let mut body_only_units: BTreeSet<usize> = BTreeSet::new();
+    let mut body_only_checked: BTreeSet<usize> = BTreeSet::new();
     if only_rs_changed {
         for &idx in &root_dirty {
             let unit = &units.units[idx];
-            if unit_is_rlib_only(unit)
-                && !unit.build_script()
-                && !dependents[idx].is_empty()
-                && unit_source_body_only(unit, &changes, debug)
-            {
-                body_only_units.insert(idx);
+            if unit_is_rlib_only(unit) && !unit.build_script() && !dependents[idx].is_empty() {
+                body_only_checked.insert(idx);
+                if unit_source_body_only(unit, &changes, debug) {
+                    body_only_units.insert(idx);
+                }
             }
         }
     }
@@ -1235,7 +1235,11 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     } else {
                         (None, None)
                     };
-                    if can_cutoff && root_dirty.contains(&index) && unit_source_body_only(unit, &changes, debug) {
+                    if can_cutoff
+                        && root_dirty.contains(&index)
+                        && !body_only_checked.contains(&index)
+                        && unit_source_body_only(unit, &changes, debug)
+                    {
                         body_only_units.insert(index);
                     }
                     before.insert(index, digests);
@@ -1699,7 +1703,18 @@ fn unit_source_body_only(unit: &Unit, changes: &[String], debug: bool) -> bool {
         .argv
         .iter()
         .find_map(|arg| arg.strip_prefix("-Cincremental=").or_else(|| arg.strip_prefix("incremental=")));
-    let session_dir = incremental.and_then(|dir| crate::fastpath::latest_session(Path::new(dir), &inv.crate_name));
+    let session_dir = incremental.and_then(|dir| {
+        let inc_path = PathBuf::from(resolve(dir, &unit.cwd));
+        crate::fastpath::latest_session(&inc_path, &inv.crate_name).or_else(|| {
+            let key_file = inc_path.join(format!("{}.seed-key", inv.crate_name));
+            let hex = fs::read_to_string(&key_file).ok()?;
+            let key = nanorust::sha256::Digest::from_hex(hex.trim())?;
+            let store_path = crate::config::Config::from_env().store?;
+            let store = crate::store::Store::open_existing(&store_path).ok()?;
+            let ok = crate::incremental::seed_by_key(&store, &key, &inc_path, &inv.crate_name).ok()?;
+            ok.then(|| crate::fastpath::latest_session(&inc_path, &inv.crate_name)).flatten()
+        })
+    });
     let syntax_path = session_dir.map(|dir| dir.join(crate::fastpath::SYNTAX_TABLE));
     let old_syntax = syntax_path.and_then(|p| fs::read(p).ok());
     let old_rec = match old_syntax

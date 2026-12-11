@@ -1,0 +1,53 @@
+; RUN: %nanorust-ir opt --pass sroa "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Regression test for stale thread-local sel_derived in SROA_PRE_SCRATCH:
+; first() creates a Select of two stack_addrs at a high value index;
+; second() has fewer values, no Select of stack_addrs, and a stack_addr == 0 null check.
+; Running sroa across both functions in one module must not panic with index out of bounds.
+
+; CHECK-LABEL: func f0 "first"
+func f0 "first" export default c (i8, i64, i64) -> (i64) {
+    ss0 = slot 8 align 8
+    ss1 = slot 8 align 8
+block0(v0: i8, v1: i64, v2: i64):
+    v3 = stack_addr ss0 + 0
+    v4 = stack_addr ss1 + 0
+    store v1, [v3 + 0] align 8
+    store v2, [v4 + 0] align 8
+    v5 = iconst.i64 1
+    v6 = iadd.i64 v1, v5
+    v7 = iadd.i64 v6, v5
+    v8 = iadd.i64 v7, v5
+    v9 = iadd.i64 v8, v5
+    v10 = iadd.i64 v9, v5
+    v11 = iadd.i64 v10, v5
+    v12 = iadd.i64 v11, v5
+    v13 = iadd.i64 v12, v5
+    v14 = iadd.i64 v13, v5
+    v15 = iadd.i64 v14, v5
+    v16 = iconst.i8 0
+    v17 = icmp ne v0, v16
+    v18 = select.ptr v17, v3, v4
+    v19 = load.i64 [v18 + 0] align 8
+    v20 = iadd.i64 v19, v15
+    return v20
+}
+
+; CHECK-LABEL: func f1 "second"
+; CHECK: return
+func f1 "second" export default c (i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    store v0, [v1 + 0] align 8
+    v2 = iconst.ptr 0
+    v3 = icmp eq v1, v2
+    brif v3, block1, block2
+block1:
+    v5 = iconst.i64 0
+    return v5
+block2:
+    v4 = load.i64 [v1 + 0] align 8
+    return v4
+}
