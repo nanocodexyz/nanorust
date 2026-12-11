@@ -504,7 +504,7 @@ impl<'l, 'a> Image<'l, 'a> {
         } else {
             (self.linker.options.icf, !incremental && self.linker.options.gc_sections, false)
         };
-        self.merge = MergeTable::build(self.linker);
+        self.merge = MergeTable::build(self.linker, incremental);
         mark("merge");
         self.icf = icf::fold(self.linker, self.frames, icf_mode, dedup_lsdas, skip_direct, &self.merge);
         mark("icf");

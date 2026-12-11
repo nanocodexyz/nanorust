@@ -164,45 +164,87 @@ impl Lower<'_> {
         );
     }
 
-    fn wide_logic_half(&mut self, op: BinaryOp, logic: LogicOp, logic_imm: LogicImmOp, dst: VReg, a: VReg, b: VReg, half_imm: Option<u64>) {
-        if let Some(imm) = half_imm {
-            match (op, imm == 0, imm == u64::MAX) {
-                (BinaryOp::Band, true, _) => {
-                    self.mov_imm(dst, 0, Size::X);
-                    return;
-                }
-                (BinaryOp::Band, _, true) | (BinaryOp::Bor, true, _) | (BinaryOp::Bxor, true, _) => {
-                    self.copy(RegClass::Int, dst, a);
-                    return;
-                }
-                (BinaryOp::Bor, _, true) => {
-                    self.mov_imm(dst, u64::MAX, Size::X);
-                    return;
-                }
-                (BinaryOp::Bxor, _, true) => {
-                    self.rr(
-                        Inst::Logical {
-                            op: LogicOp::Orn,
-                            size: Size::X,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: x(1),
-                            shift: Shift::Lsl,
-                            amount: 0,
-                        },
-                        dst,
-                        a,
-                    );
-                    return;
-                }
-                _ => {}
-            }
-            if logical_immediate(imm, Size::X).is_some() {
-                self.logic_imm(logic_imm, Size::X, dst, a, imm);
+    fn wide_logic_const_half(&mut self, op: BinaryOp, logic: LogicOp, logic_imm: LogicImmOp, dst: VReg, a: VReg, imm: u64) {
+        match (op, imm == 0, imm == u64::MAX) {
+            (BinaryOp::Band, true, _) => {
+                self.mov_imm(dst, 0, Size::X);
                 return;
             }
+            (BinaryOp::Band, _, true) | (BinaryOp::Bor, true, _) | (BinaryOp::Bxor, true, _) => {
+                self.copy(RegClass::Int, dst, a);
+                return;
+            }
+            (BinaryOp::Bor, _, true) => {
+                self.mov_imm(dst, u64::MAX, Size::X);
+                return;
+            }
+            (BinaryOp::Bxor, _, true) => {
+                self.rr(
+                    Inst::Logical {
+                        op: LogicOp::Orn,
+                        size: Size::X,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: x(1),
+                        shift: Shift::Lsl,
+                        amount: 0,
+                    },
+                    dst,
+                    a,
+                );
+                return;
+            }
+            _ => {}
         }
+        if logical_immediate(imm, Size::X).is_some() {
+            self.logic_imm(logic_imm, Size::X, dst, a, imm);
+            return;
+        }
+        let b = self.imm_reg(imm, Size::X);
         self.logic(logic, Size::X, dst, a, b);
+    }
+
+    fn carry_opt(&mut self, op: AddOp, flags: bool, dst: Option<VReg>, a: Option<VReg>, b: Option<VReg>) {
+        let mut ops_buf = [def(VReg(0)); 3];
+        let mut len = 0usize;
+        let rd = match dst {
+            Some(reg) => {
+                let slot = x(len);
+                ops_buf[len] = def(reg);
+                len += 1;
+                slot
+            }
+            None => Hw::ZR,
+        };
+        let rn = match a {
+            Some(reg) => {
+                let slot = x(len);
+                ops_buf[len] = use_(reg);
+                len += 1;
+                slot
+            }
+            None => Hw::ZR,
+        };
+        let rm = match b {
+            Some(reg) => {
+                let slot = x(len);
+                ops_buf[len] = use_(reg);
+                len += 1;
+                slot
+            }
+            None => Hw::ZR,
+        };
+        self.op(
+            Inst::AddCarry {
+                op,
+                flags,
+                size: Size::X,
+                rd,
+                rn,
+                rm,
+            },
+            &ops_buf[..len],
+        );
     }
 
     fn add3(&mut self, op: AddOp, flags: bool, size: Size, dst: VReg, a: VReg, b: VReg) {
@@ -399,36 +441,56 @@ impl Lower<'_> {
     pub fn compare(&mut self, cond: IntCC, left: Value, right: Value) -> Lowered<Cond> {
         let ty = self.value_type(left);
         if ty == Type::I128 {
+            let left_zero_hi = self.wide_high_is_zero(left, 0);
+            let right_zero_hi = self.wide_high_is_zero(right, 0);
             let (alo, ahi) = self.get_two(left)?;
             let (blo, bhi) = self.get_two(right)?;
             if matches!(cond, IntCC::Eq | IntCC::Ne) {
                 self.cmp_rr(Size::X, alo, blo);
-                let inst = Inst::CondCmp {
-                    negate: false,
-                    size: Size::X,
-                    rn: x(0),
-                    operand: crate::inst::CcmpOperand::Reg(x(1)),
-                    nzcv: 0,
-                    cond: Cond::Eq,
-                };
-                self.op(inst, &[use_(ahi), use_(bhi)]);
+                match (left_zero_hi, right_zero_hi) {
+                    (true, true) => {}
+                    (false, true) => {
+                        let inst = Inst::CondCmp {
+                            negate: false,
+                            size: Size::X,
+                            rn: x(0),
+                            operand: crate::inst::CcmpOperand::Imm(0),
+                            nzcv: 0,
+                            cond: Cond::Eq,
+                        };
+                        self.op(inst, &[use_(ahi)]);
+                    }
+                    (true, false) => {
+                        let inst = Inst::CondCmp {
+                            negate: false,
+                            size: Size::X,
+                            rn: x(0),
+                            operand: crate::inst::CcmpOperand::Imm(0),
+                            nzcv: 0,
+                            cond: Cond::Eq,
+                        };
+                        self.op(inst, &[use_(bhi)]);
+                    }
+                    (false, false) => {
+                        let inst = Inst::CondCmp {
+                            negate: false,
+                            size: Size::X,
+                            rn: x(0),
+                            operand: crate::inst::CcmpOperand::Reg(x(1)),
+                            nzcv: 0,
+                            cond: Cond::Eq,
+                        };
+                        self.op(inst, &[use_(ahi), use_(bhi)]);
+                    }
+                }
                 return Ok(int_cond(cond));
             }
-            let (cond, alo, ahi, blo, bhi) = match cond {
-                IntCC::Sle | IntCC::Sgt | IntCC::Ule | IntCC::Ugt => (swap_cc(cond), blo, bhi, alo, ahi),
-                other => (other, alo, ahi, blo, bhi),
+            let (cond, alo, ahi, a_zero, blo, bhi, b_zero) = match cond {
+                IntCC::Sle | IntCC::Sgt | IntCC::Ule | IntCC::Ugt => (swap_cc(cond), blo, bhi, right_zero_hi, alo, ahi, left_zero_hi),
+                other => (other, alo, ahi, left_zero_hi, blo, bhi, right_zero_hi),
             };
             self.cmp_rr(Size::X, alo, blo);
-            let scratch = self.int();
-            let inst = Inst::AddCarry {
-                op: AddOp::Sub,
-                flags: true,
-                size: Size::X,
-                rd: x(0),
-                rn: x(1),
-                rm: x(2),
-            };
-            self.op(inst, &[def(scratch), use_(ahi), use_(bhi)]);
+            self.carry_opt(AddOp::Sub, true, None, (!a_zero).then_some(ahi), (!b_zero).then_some(bhi));
             return Ok(int_cond(cond));
         }
         let size = size_of(ty);
@@ -831,6 +893,36 @@ impl Lower<'_> {
             InstData::Select { args } => self.lower_select(inst, args),
             InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
             InstData::Load { ty, offset, addr, .. } => {
+                if let Some(Fused::WideSwap { a, off_a, b, off_b, bytes }) = self.fused_of(inst) {
+                    if bytes == 32 {
+                        let a0 = self.float();
+                        let a1 = self.float();
+                        let b0 = self.float();
+                        let b1 = self.float();
+                        let addr_a0 = self.mem_addr(a, i64::from(off_a))?;
+                        let addr_a1 = self.mem_addr(a, i64::from(off_a) + 16)?;
+                        let addr_b0 = self.mem_addr(b, i64::from(off_b))?;
+                        let addr_b1 = self.mem_addr(b, i64::from(off_b) + 16)?;
+                        self.mem(MemOp::LdrQ, a0, addr_a0);
+                        self.mem(MemOp::LdrQ, a1, addr_a1);
+                        self.mem(MemOp::LdrQ, b0, addr_b0);
+                        self.mem(MemOp::LdrQ, b1, addr_b1);
+                        self.mem(MemOp::StrQ, b0, addr_a0);
+                        self.mem(MemOp::StrQ, b1, addr_a1);
+                        self.mem(MemOp::StrQ, a0, addr_b0);
+                        self.mem(MemOp::StrQ, a1, addr_b1);
+                    } else {
+                        let a0 = self.float();
+                        let b0 = self.float();
+                        let addr_a0 = self.mem_addr(a, i64::from(off_a))?;
+                        let addr_b0 = self.mem_addr(b, i64::from(off_b))?;
+                        self.mem(MemOp::LdrQ, a0, addr_a0);
+                        self.mem(MemOp::LdrQ, b0, addr_b0);
+                        self.mem(MemOp::StrQ, b0, addr_a0);
+                        self.mem(MemOp::StrQ, a0, addr_b0);
+                    }
+                    return Ok(());
+                }
                 if let Some(Fused::WideCopyLoad { addr, offset }) = self.fused_of(inst) {
                     let address = self.mem_addr(addr, i64::from(offset))?;
                     let dst = self.float();
@@ -1912,7 +2004,8 @@ impl Lower<'_> {
                 | Fused::Ld1r { .. }
                 | Fused::CombineLanes64 { .. }
                 | Fused::InsertLaneFromVec { .. }
-                | Fused::DupLane { .. } => unreachable!("handled outside scalar lower_binary"),
+                | Fused::DupLane { .. }
+                | Fused::WideSwap { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(
@@ -2272,8 +2365,21 @@ impl Lower<'_> {
                         _ => {}
                     }
                     let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
-                    let value = ty.sign_extend(imm) as u64 & width_mask;
-                    if logical_immediate(value, size).is_some() {
+                    let sext = ty.sign_extend(imm) as u64 & width_mask;
+                    let candidate = if logical_immediate(low, size).is_some() {
+                        Some(low)
+                    } else if logical_immediate(sext, size).is_some() {
+                        Some(sext)
+                    } else if ty == Type::I8 {
+                        let rep = low * 0x0101_0101;
+                        logical_immediate(rep, size).map(|_| rep)
+                    } else if ty == Type::I16 {
+                        let rep = low * 0x0001_0001;
+                        logical_immediate(rep, size).map(|_| rep)
+                    } else {
+                        None
+                    };
+                    if let Some(value) = candidate {
                         self.logic_imm(logic_imm, size, dst, a, value);
                         return Ok(());
                     }
@@ -2640,6 +2746,8 @@ impl Lower<'_> {
                 let raw = self.get_one(src)?;
                 let ty = self.value_type(src);
                 (self.extended(raw, ty, false, Size::X), None)
+            } else if a_zero_hi && let Some(imm) = self.const_of(a) {
+                (self.imm_reg(imm as u64, Size::X), None)
             } else {
                 let (lo, hi) = self.get_two(a)?;
                 (lo, (!a_zero_hi).then_some(hi))
@@ -2648,6 +2756,8 @@ impl Lower<'_> {
                 let raw = self.get_one(src)?;
                 let ty = self.value_type(src);
                 (self.extended(raw, ty, false, Size::X), None)
+            } else if b_zero_hi && let Some(imm) = self.const_of(b) {
+                (self.imm_reg(imm as u64, Size::X), None)
             } else {
                 let (lo, hi) = self.get_two(b)?;
                 (lo, (!b_zero_hi).then_some(hi))
@@ -2688,8 +2798,8 @@ impl Lower<'_> {
             self.carry3(AddOp::Sub, false, dhi, mhi, uhi);
             return Ok(());
         }
-        let (alo, ahi) = self.get_two(args[0])?;
         if op.is_shift() {
+            let (alo, ahi) = self.get_two(args[0])?;
             if let Some(imm) = self.const_of(args[1]) {
                 self.lower_wide_shift_const(op, alo, ahi, (imm & 127) as u8, dlo, dhi);
                 return Ok(());
@@ -2731,20 +2841,137 @@ impl Lower<'_> {
             }
             return Ok(());
         }
-        let (blo, bhi) = self.get_two(args[1])?;
+        let args = if matches!(
+            op,
+            BinaryOp::Iadd | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
+        ) && self.const_of(args[1]).is_none()
+            && self.const_of(args[0]).is_some()
+        {
+            [args[1], args[0]]
+        } else {
+            args
+        };
+        let a_zero_hi = self.wide_high_is_zero(args[0], 0);
+        let b_zero_hi = self.wide_high_is_zero(args[1], 0);
         match op {
-            BinaryOp::Iadd => {
-                self.add3(AddOp::Add, true, Size::X, dlo, alo, blo);
-                self.carry3(AddOp::Add, false, dhi, ahi, bhi);
-            }
-            BinaryOp::Isub => {
-                self.add3(AddOp::Sub, true, Size::X, dlo, alo, blo);
-                self.carry3(AddOp::Sub, false, dhi, ahi, bhi);
+            BinaryOp::Iadd | BinaryOp::Isub => {
+                let add = if op == BinaryOp::Iadd { AddOp::Add } else { AddOp::Sub };
+                let (alo, ahi) = self.get_two(args[0])?;
+                if let Some(imm) = self.const_of(args[1]) {
+                    let lo = imm as u64;
+                    let hi = (imm >> 64) as u64;
+                    if lo == 0 {
+                        self.copy(RegClass::Int, dlo, alo);
+                        if hi == 0 {
+                            if a_zero_hi {
+                                self.mov_imm(dhi, 0, Size::X);
+                            } else {
+                                self.copy(RegClass::Int, dhi, ahi);
+                            }
+                        } else if a_zero_hi {
+                            let res = if op == BinaryOp::Iadd { hi } else { hi.wrapping_neg() };
+                            self.mov_imm(dhi, res, Size::X);
+                        } else if hi < 4096 {
+                            self.rr(
+                                Inst::AddImm {
+                                    op: add,
+                                    flags: false,
+                                    size: Size::X,
+                                    rd: x(0),
+                                    rn: x(1),
+                                    imm12: hi as u16,
+                                    shift12: false,
+                                },
+                                dhi,
+                                ahi,
+                            );
+                        } else if hi & 0xfff == 0 && (hi >> 12) < 4096 {
+                            self.rr(
+                                Inst::AddImm {
+                                    op: add,
+                                    flags: false,
+                                    size: Size::X,
+                                    rd: x(0),
+                                    rn: x(1),
+                                    imm12: (hi >> 12) as u16,
+                                    shift12: true,
+                                },
+                                dhi,
+                                ahi,
+                            );
+                        } else {
+                            let bhi = self.imm_reg(hi, Size::X);
+                            self.add3(add, false, Size::X, dhi, ahi, bhi);
+                        }
+                    } else {
+                        if lo < 4096 {
+                            self.rr(
+                                Inst::AddImm {
+                                    op: add,
+                                    flags: true,
+                                    size: Size::X,
+                                    rd: x(0),
+                                    rn: x(1),
+                                    imm12: lo as u16,
+                                    shift12: false,
+                                },
+                                dlo,
+                                alo,
+                            );
+                        } else if lo & 0xfff == 0 && (lo >> 12) < 4096 {
+                            self.rr(
+                                Inst::AddImm {
+                                    op: add,
+                                    flags: true,
+                                    size: Size::X,
+                                    rd: x(0),
+                                    rn: x(1),
+                                    imm12: (lo >> 12) as u16,
+                                    shift12: true,
+                                },
+                                dlo,
+                                alo,
+                            );
+                        } else {
+                            let blo = self.imm_reg(lo, Size::X);
+                            self.add3(add, true, Size::X, dlo, alo, blo);
+                        }
+                        let a_hi_opt = (!a_zero_hi).then_some(ahi);
+                        let b_hi_opt = if hi == 0 { None } else { Some(self.imm_reg(hi, Size::X)) };
+                        let (rn_opt, rm_opt) = if op == BinaryOp::Iadd && a_hi_opt.is_none() && b_hi_opt.is_some() {
+                            (b_hi_opt, None)
+                        } else {
+                            (a_hi_opt, b_hi_opt)
+                        };
+                        self.carry_opt(add, false, Some(dhi), rn_opt, rm_opt);
+                    }
+                } else {
+                    let (blo, bhi) = self.get_two(args[1])?;
+                    self.add3(add, true, Size::X, dlo, alo, blo);
+                    let a_hi_opt = (!a_zero_hi).then_some(ahi);
+                    let b_hi_opt = (!b_zero_hi).then_some(bhi);
+                    let (rn_opt, rm_opt) = if op == BinaryOp::Iadd && a_hi_opt.is_none() && b_hi_opt.is_some() {
+                        (b_hi_opt, None)
+                    } else {
+                        (a_hi_opt, b_hi_opt)
+                    };
+                    self.carry_opt(add, false, Some(dhi), rn_opt, rm_opt);
+                }
             }
             BinaryOp::Imul => {
-                let a_zero_hi = self.wide_high_is_zero(args[0], 0);
-                let b_zero_hi = self.wide_high_is_zero(args[1], 0);
-                self.lower_wide_mul_parts(alo, (!a_zero_hi).then_some(ahi), blo, (!b_zero_hi).then_some(bhi), dlo, dhi);
+                let (alo, ahi) = if a_zero_hi && let Some(imm) = self.const_of(args[0]) {
+                    (self.imm_reg(imm as u64, Size::X), None)
+                } else {
+                    let (lo, hi) = self.get_two(args[0])?;
+                    (lo, (!a_zero_hi).then_some(hi))
+                };
+                let (blo, bhi) = if b_zero_hi && let Some(imm) = self.const_of(args[1]) {
+                    (self.imm_reg(imm as u64, Size::X), None)
+                } else {
+                    let (lo, hi) = self.get_two(args[1])?;
+                    (lo, (!b_zero_hi).then_some(hi))
+                };
+                self.lower_wide_mul_parts(alo, ahi, blo, bhi, dlo, dhi);
             }
             BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
                 let (logic, logic_imm) = match op {
@@ -2752,11 +2979,31 @@ impl Lower<'_> {
                     BinaryOp::Bor => (LogicOp::Orr, LogicImmOp::Orr),
                     _ => (LogicOp::Eor, LogicImmOp::Eor),
                 };
-                let imm = self.const_of(args[1]);
-                let lo_imm = imm.map(|v| v as u64);
-                let hi_imm = imm.map(|v| (v >> 64) as u64);
-                self.wide_logic_half(op, logic, logic_imm, dlo, alo, blo, lo_imm);
-                self.wide_logic_half(op, logic, logic_imm, dhi, ahi, bhi, hi_imm);
+                let (alo, ahi) = self.get_two(args[0])?;
+                if let Some(imm) = self.const_of(args[1]) {
+                    let lo_imm = imm as u64;
+                    let hi_imm = (imm >> 64) as u64;
+                    self.wide_logic_const_half(op, logic, logic_imm, dlo, alo, lo_imm);
+                    if a_zero_hi {
+                        match op {
+                            BinaryOp::Band => self.mov_imm(dhi, 0, Size::X),
+                            BinaryOp::Bor | BinaryOp::Bxor => self.mov_imm(dhi, hi_imm, Size::X),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        self.wide_logic_const_half(op, logic, logic_imm, dhi, ahi, hi_imm);
+                    }
+                } else {
+                    let (blo, bhi) = self.get_two(args[1])?;
+                    self.logic(logic, Size::X, dlo, alo, blo);
+                    match (op, a_zero_hi, b_zero_hi) {
+                        (BinaryOp::Band, true, _) | (BinaryOp::Band, _, true) => self.mov_imm(dhi, 0, Size::X),
+                        (BinaryOp::Bor | BinaryOp::Bxor, true, true) => self.mov_imm(dhi, 0, Size::X),
+                        (BinaryOp::Bor | BinaryOp::Bxor, false, true) => self.copy(RegClass::Int, dhi, ahi),
+                        (BinaryOp::Bor | BinaryOp::Bxor, true, false) => self.copy(RegClass::Int, dhi, bhi),
+                        _ => self.logic(logic, Size::X, dhi, ahi, bhi),
+                    }
+                }
             }
             _ => unreachable!("handled above"),
         }
@@ -2853,8 +3100,17 @@ impl Lower<'_> {
                     return Ok(());
                 }
             };
+            let a_zero_hi = self.wide_high_is_zero(args[0], 0);
+            let b_zero_hi = self.wide_high_is_zero(args[1], 0);
             self.add3(add, true, Size::X, dlo, alo, blo);
-            self.carry3(add, true, dhi, ahi, bhi);
+            let a_hi_opt = (!a_zero_hi).then_some(ahi);
+            let b_hi_opt = (!b_zero_hi).then_some(bhi);
+            let (rn_opt, rm_opt) = if add == AddOp::Add && a_hi_opt.is_none() && b_hi_opt.is_some() {
+                (b_hi_opt, None)
+            } else {
+                (a_hi_opt, b_hi_opt)
+            };
+            self.carry_opt(add, true, Some(dhi), rn_opt, rm_opt);
             self.cset(flag, cond);
             return Ok(());
         }

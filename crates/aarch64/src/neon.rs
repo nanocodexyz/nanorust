@@ -432,9 +432,15 @@ pub enum Op2 {
     Clz,
     Uqxtn,
     Fsqrt,
+    Uaddlp,
+    Saddlp,
+    Fmaxnmv,
+    Fminnmv,
+    Fmaxv,
+    Fminv,
 }
 
-pub const OPS2: [Op2; 18] = [
+pub const OPS2: [Op2; 24] = [
     Op2::Not,
     Op2::Neg,
     Op2::CmltZero,
@@ -453,6 +459,12 @@ pub const OPS2: [Op2; 18] = [
     Op2::Clz,
     Op2::Uqxtn,
     Op2::Fsqrt,
+    Op2::Uaddlp,
+    Op2::Saddlp,
+    Op2::Fmaxnmv,
+    Op2::Fminnmv,
+    Op2::Fmaxv,
+    Op2::Fminv,
 ];
 
 impl Op2 {
@@ -464,6 +476,7 @@ impl Op2 {
         const PAIR: [Arr; 1] = [Arr::D2];
         const NO_D: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
         const FLOATS: [Arr; 3] = [Arr::S2, Arr::S4, Arr::D2];
+        const F32X4: [Arr; 1] = [Arr::S4];
         match self {
             Op2::Not | Op2::Rbit => &BYTES,
             Op2::Neg | Op2::CmltZero => &ARRANGEMENTS,
@@ -472,8 +485,9 @@ impl Op2 {
             Op2::AddpScalar => &PAIR,
             Op2::Umaxv | Op2::Smaxv | Op2::Uminv | Op2::Sminv => &ACROSS_NO_B8,
             Op2::Uaddlv | Op2::Saddlv => &ACROSS,
-            Op2::Clz => &NO_D,
+            Op2::Clz | Op2::Uaddlp | Op2::Saddlp => &NO_D,
             Op2::Fsqrt => &FLOATS,
+            Op2::Fmaxnmv | Op2::Fminnmv | Op2::Fmaxv | Op2::Fminv => &F32X4,
         }
     }
 
@@ -505,6 +519,12 @@ impl Op2 {
                     let sz = u32::from(arr.elem == Elem::D);
                     arr.q() | (1 << 29) | (sz << 22) | 0x0ea1_f800
                 }
+                Op2::Uaddlp => arr.q() | size | 0x2e20_2800,
+                Op2::Saddlp => arr.q() | size | 0x0e20_2800,
+                Op2::Fmaxnmv => 0x6e30_c800,
+                Op2::Fminnmv => 0x6eb0_c800,
+                Op2::Fmaxv => 0x6e30_f800,
+                Op2::Fminv => 0x6eb0_f800,
             })
     }
 
@@ -548,6 +568,24 @@ impl Op2 {
             Op2::Rbit => format!("rbit {d}.{a}, {n}.{a}"),
             Op2::Clz => format!("clz {d}.{a}, {n}.{a}"),
             Op2::Fsqrt => format!("fsqrt {d}.{a}, {n}.{a}"),
+            Op2::Uaddlp => {
+                let dst = Arr {
+                    elem: arr.wide().elem,
+                    q: arr.q,
+                };
+                format!("uaddlp {d}.{}, {n}.{a}", dst.name())
+            }
+            Op2::Saddlp => {
+                let dst = Arr {
+                    elem: arr.wide().elem,
+                    q: arr.q,
+                };
+                format!("saddlp {d}.{}, {n}.{a}", dst.name())
+            }
+            Op2::Fmaxnmv => format!("fmaxnmv {}, {n}.4s", rd.vector_name('s')),
+            Op2::Fminnmv => format!("fminnmv {}, {n}.4s", rd.vector_name('s')),
+            Op2::Fmaxv => format!("fmaxv {}, {n}.4s", rd.vector_name('s')),
+            Op2::Fminv => format!("fminv {}, {n}.4s", rd.vector_name('s')),
         }
     }
 }
@@ -706,6 +744,14 @@ pub enum Neon {
         rd: Reg,
         rn: Reg,
         amount: u8,
+    },
+    Table {
+        len: u8,
+        tbx: bool,
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
     },
 }
 
@@ -954,6 +1000,19 @@ impl Neon {
                 let immhb = bits + amount;
                 Ok(0x2f00_5400 | arr.q() | (immhb << 16) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
             }
+            Neon::Table { len, tbx, arr, rd, rn, rm } => {
+                arr.check(matches!(arr, Arr::B8 | Arr::B16), "table arrangement")?;
+                if !(1..=4).contains(&len) {
+                    return out_of_range("table length", u32::from(len));
+                }
+                Ok(0x0e00_0000
+                    | arr.q()
+                    | (vr(rm, "index")? << 16)
+                    | (u32::from(len - 1) << 13)
+                    | (u32::from(tbx) << 12)
+                    | (vr(rn, "table")? << 5)
+                    | vr(rd, "destination")?)
+            }
         }
     }
 
@@ -1147,6 +1206,20 @@ impl Neon {
                 let a = arr.name();
                 format!("sli {}.{a}, {}.{a}, #{amount}", rd.vector_name('v'), rn.vector_name('v'))
             }
+            Neon::Table { len, tbx, arr, rd, rn, rm } => {
+                let name = if tbx { "tbx" } else { "tbl" };
+                let a = arr.name();
+                let base = rn.number();
+                let mut regs = String::new();
+                for k in 0..len {
+                    if k > 0 {
+                        regs.push_str(", ");
+                    }
+                    let r = Reg::v((base + k) & 31);
+                    regs.push_str(&format!("{}.16b", r.vector_name('v')));
+                }
+                format!("{name} {}.{a}, {{ {regs} }}, {}.{a}", rd.vector_name('v'), rm.vector_name('v'))
+            }
         }
     }
 
@@ -1284,6 +1357,14 @@ impl Neon {
                 rn: g(rn),
                 amount,
             },
+            Neon::Table { len, tbx, arr, rd, rn, rm } => Neon::Table {
+                len,
+                tbx,
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
         }
     }
 
@@ -1292,7 +1373,7 @@ impl Neon {
         let g = |rng: &mut Rng| if rng.chance(1, 8) { Reg::ZR } else { Reg::x(rng.below(31) as u8) };
         let elem = |rng: &mut Rng| rng.pick(&[Elem::B, Elem::H, Elem::S, Elem::D]);
         let lanes = |rng: &mut Rng, elem: Elem| rng.below(u64::from(elem.lanes())) as u8;
-        match rng.below(14) {
+        match rng.below(15) {
             10 => match rng.below(8) {
                 0 => Neon::Aes {
                     op: rng.pick(&[AesOp::Aese, AesOp::Aesd, AesOp::Aesmc, AesOp::Aesimc]),
@@ -1351,6 +1432,14 @@ impl Neon {
                     rn: v(rng),
                     rm: v(rng),
                 },
+            },
+            14 => Neon::Table {
+                len: (1 + rng.below(4)) as u8,
+                tbx: rng.chance(1, 2),
+                arr: rng.pick(&[Arr::B8, Arr::B16]),
+                rd: v(rng),
+                rn: v(rng),
+                rm: v(rng),
             },
             11 => Neon::Crc32 {
                 bytes: rng.pick(&[1u8, 2, 4, 8]),

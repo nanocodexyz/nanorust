@@ -208,33 +208,19 @@ pub fn lower_intrinsic<'tcx>(
             let v = scalars(fx, &values)?;
             let elem = ptr_size(fx, 0);
             let count = fx.convert_int(v[2], Type::Ptr, false)?;
-            let const_count = match fx.b.body.values[fx.b.body.resolve(count).index()].def {
-                nanorust_ir::ValueDef::Result(inst, 0) => match fx.b.body.insts[inst.index()] {
-                    nanorust_ir::InstData::Iconst { imm, .. } => u64::try_from(imm).ok(),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if matches!(
-                fx.tcx.sess.target.arch,
-                rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
-            ) && let Some(c) = const_count
+            if let Some(c) = fx.const_u64(count)
                 && let Some(total) = c.checked_mul(elem)
-                && matches!(total, 16 | 32 | 64)
+                && emit_inline_copy(fx, v[0], v[1], total)
             {
-                let chunks = (total / 16) as usize;
-                let flags = MemFlags::aligned(1);
-                let mut loaded = [Value::new(0); 4];
-                for chunk in 0..chunks {
-                    loaded[chunk] = fx.b.load(Type::V128, flags, v[0], (chunk * 16) as i32);
-                }
-                for chunk in 0..chunks {
-                    fx.b.store(flags, loaded[chunk], v[1], (chunk * 16) as i32);
-                }
                 None
             } else {
-                let bytes = if elem == 1 {
+                let bytes = if elem == 0 {
+                    fx.b.iconst(Type::Ptr, 0)
+                } else if elem == 1 {
                     count
+                } else if elem.is_power_of_two() {
+                    let shift = fx.b.iconst(Type::Ptr, u128::from(elem.trailing_zeros()));
+                    fx.b.binary(BinaryOp::Ishl, count, shift)
                 } else {
                     let size = fx.b.iconst(Type::Ptr, u128::from(elem));
                     fx.b.binary(BinaryOp::Imul, count, size)
@@ -247,14 +233,39 @@ pub fn lower_intrinsic<'tcx>(
                 None
             }
         }
+        "typed_swap_nonoverlapping" => {
+            let elem_layout = fx.layout_of(generic.type_at(0));
+            let size = elem_layout.size.bytes();
+            let align = elem_layout.align.bytes();
+            if size == 0 {
+                let _ = operands(fx, args)?;
+                None
+            } else if size <= 64 {
+                let values = operands(fx, args)?;
+                let v = scalars(fx, &values)?;
+                emit_inline_swap(fx, v[0], v[1], size, align);
+                None
+            } else {
+                return Ok(Some(Instance::new_raw(instance.def_id(), instance.args)));
+            }
+        }
         "write_bytes" => {
             let values = operands(fx, args)?;
             let v = scalars(fx, &values)?;
             let elem = ptr_size(fx, 0);
             let count = fx.convert_int(v[2], Type::Ptr, false)?;
-            let size = fx.b.iconst(Type::Ptr, u128::from(elem));
-            let bytes = fx.b.binary(BinaryOp::Imul, count, size);
-            fx.b.memset(v[0], v[1], bytes);
+            if elem != 0 {
+                let bytes = if elem == 1 {
+                    count
+                } else if elem.is_power_of_two() {
+                    let shift = fx.b.iconst(Type::Ptr, u128::from(elem.trailing_zeros()));
+                    fx.b.binary(BinaryOp::Ishl, count, shift)
+                } else {
+                    let size = fx.b.iconst(Type::Ptr, u128::from(elem));
+                    fx.b.binary(BinaryOp::Imul, count, size)
+                };
+                fx.b.memset(v[0], v[1], bytes);
+            }
             None
         }
         "size_of_val" | "align_of_val" => {
@@ -492,20 +503,96 @@ pub fn lower_intrinsic<'tcx>(
         "raw_eq" | "compare_bytes" => {
             let values = operands(fx, args)?;
             let v = scalars(fx, &values)?;
-            let len = if name.as_str() == "raw_eq" {
-                let size = ptr_size(fx, 0);
-                fx.b.iconst(Type::Ptr, u128::from(size))
-            } else {
-                fx.convert_int(v[2], Type::Ptr, false)?
-            };
-            let memcmp = fx.mcx.lib_func("memcmp", &[Type::Ptr, Type::Ptr, Type::Ptr], &[Type::I32])?;
-            let compared = fx.b.call(memcmp, &[v[0], v[1], len], &[Type::I32])[0];
             if name.as_str() == "raw_eq" {
-                let zero = fx.b.iconst(Type::I32, 0);
-                Some(fx.b.icmp(IntCC::Eq, compared, zero))
+                let elem_layout = fx.layout_of(generic.type_at(0));
+                let size = elem_layout.size.bytes();
+                let align = elem_layout.align.bytes();
+                if size == 0 {
+                    Some(fx.b.iconst(Type::I8, 1))
+                } else if matches!(size, 1 | 2 | 4 | 8) {
+                    let load_ty = match size {
+                        1 => Type::I8,
+                        2 => Type::I16,
+                        4 => Type::I32,
+                        _ => Type::I64,
+                    };
+                    let flags = align_flags(align);
+                    let a = fx.b.load(load_ty, flags, v[0], 0);
+                    let b = fx.b.load(load_ty, flags, v[1], 0);
+                    Some(fx.b.icmp(IntCC::Eq, a, b))
+                } else if size == 16 {
+                    let flags0 = align_flags(align);
+                    let flags8 = align_flags(crate::place::offset_align(align, 8));
+                    let a0 = fx.b.load(Type::I64, flags0, v[0], 0);
+                    let b0 = fx.b.load(Type::I64, flags0, v[1], 0);
+                    let a1 = fx.b.load(Type::I64, flags8, v[0], 8);
+                    let b1 = fx.b.load(Type::I64, flags8, v[1], 8);
+                    let d0 = fx.b.binary(BinaryOp::Bxor, a0, b0);
+                    let d1 = fx.b.binary(BinaryOp::Bxor, a1, b1);
+                    let diff = fx.b.binary(BinaryOp::Bor, d0, d1);
+                    let zero = fx.b.iconst(Type::I64, 0);
+                    Some(fx.b.icmp(IntCC::Eq, diff, zero))
+                } else {
+                    let len = fx.b.iconst(Type::Ptr, u128::from(size));
+                    let memcmp = fx.mcx.lib_func("memcmp", &[Type::Ptr, Type::Ptr, Type::Ptr], &[Type::I32])?;
+                    let compared = fx.b.call(memcmp, &[v[0], v[1], len], &[Type::I32])[0];
+                    let zero = fx.b.iconst(Type::I32, 0);
+                    Some(fx.b.icmp(IntCC::Eq, compared, zero))
+                }
             } else {
+                let len = fx.convert_int(v[2], Type::Ptr, false)?;
+                let memcmp = fx.mcx.lib_func("memcmp", &[Type::Ptr, Type::Ptr, Type::Ptr], &[Type::I32])?;
+                let compared = fx.b.call(memcmp, &[v[0], v[1], len], &[Type::I32])[0];
                 Some(compared)
             }
+        }
+        "disjoint_bitor" => {
+            let values = operands(fx, args)?;
+            let v = scalars(fx, &values)?;
+            Some(fx.b.binary(BinaryOp::Bor, v[0], v[1]))
+        }
+        "unchecked_add" | "unchecked_sub" | "unchecked_mul" | "unchecked_div" | "unchecked_rem" | "unchecked_shl" | "unchecked_shr" => {
+            let values = operands(fx, args)?;
+            let v = scalars(fx, &values)?;
+            let signed = values[0].layout.ty.is_signed();
+            let op = match name.as_str() {
+                "unchecked_add" => BinaryOp::Iadd,
+                "unchecked_sub" => BinaryOp::Isub,
+                "unchecked_mul" => BinaryOp::Imul,
+                "unchecked_div" => {
+                    if signed {
+                        BinaryOp::Sdiv
+                    } else {
+                        BinaryOp::Udiv
+                    }
+                }
+                "unchecked_rem" => {
+                    if signed {
+                        BinaryOp::Srem
+                    } else {
+                        BinaryOp::Urem
+                    }
+                }
+                "unchecked_shl" => BinaryOp::Ishl,
+                _ => {
+                    if signed {
+                        BinaryOp::Sshr
+                    } else {
+                        BinaryOp::Ushr
+                    }
+                }
+            };
+            let rhs = if matches!(op, BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Ushr) {
+                let lhs_ty = fx.b.body.value_type(v[0]);
+                fx.convert_int(v[1], lhs_ty, false)?
+            } else {
+                v[1]
+            };
+            Some(fx.b.binary(op, v[0], rhs))
+        }
+        "is_val_statically_known" => {
+            let _ = operands(fx, args)?;
+            Some(fx.b.iconst(Type::I8, 0))
         }
         "select_unpredictable" => {
             let values = operands(fx, args)?;
@@ -737,23 +824,23 @@ fn float_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Span
         };
         return Ok(Some(fx.b.x86(op, &v, 0)));
     }
-    let suffix = if ty == Type::F32 { "f" } else { "" };
-    let (libm, arity): (&str, usize) = match base {
-        "sin" => ("sin", 1),
-        "cos" => ("cos", 1),
-        "tan" => ("tan", 1),
-        "exp" => ("exp", 1),
-        "exp2" => ("exp2", 1),
-        "log" => ("log", 1),
-        "log2" => ("log2", 1),
-        "log10" => ("log10", 1),
-        "round" => ("round", 1),
-        "pow" => ("pow", 2),
-        "fma" | "fmuladd" => ("fma", 3),
+    let is_f32 = ty == Type::F32;
+    let (libm, arity): (&'static str, usize) = match base {
+        "sin" => (if is_f32 { "sinf" } else { "sin" }, 1),
+        "cos" => (if is_f32 { "cosf" } else { "cos" }, 1),
+        "tan" => (if is_f32 { "tanf" } else { "tan" }, 1),
+        "exp" => (if is_f32 { "expf" } else { "exp" }, 1),
+        "exp2" => (if is_f32 { "exp2f" } else { "exp2" }, 1),
+        "log" => (if is_f32 { "logf" } else { "log" }, 1),
+        "log2" => (if is_f32 { "log2f" } else { "log2" }, 1),
+        "log10" => (if is_f32 { "log10f" } else { "log10" }, 1),
+        "round" => (if is_f32 { "roundf" } else { "round" }, 1),
+        "pow" => (if is_f32 { "powf" } else { "pow" }, 2),
+        "fma" | "fmuladd" => (if is_f32 { "fmaf" } else { "fma" }, 3),
         "powi" => {
             let values = operands(fx, args)?;
             let v = scalars(fx, &values)?;
-            let name = if ty == Type::F32 { "__powisf2" } else { "__powidf2" };
+            let name = if is_f32 { "__powisf2" } else { "__powidf2" };
             let func = fx.mcx.lib_func(name, &[ty, Type::I32], &[ty])?;
             return Ok(Some(fx.b.call(func, &v, &[ty])[0]));
         }
@@ -764,7 +851,79 @@ fn float_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Span
         return unsupported(format!("float intrinsic {name} arity"));
     }
     let v = scalars(fx, &values)?;
-    let params = vec![ty; arity];
-    let func = fx.mcx.lib_func(&format!("{libm}{suffix}"), &params, &[ty])?;
+    let params = [ty; 3];
+    let func = fx.mcx.lib_func(libm, &params[..arity], &[ty])?;
     Ok(Some(fx.b.call(func, &v, &[ty])[0]))
+}
+
+pub fn emit_inline_copy(fx: &mut FunctionCx<'_, '_>, src: Value, dst: Value, total: u64) -> bool {
+    if total == 0 {
+        return true;
+    }
+    if matches!(
+        fx.tcx.sess.target.arch,
+        rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
+    ) && matches!(total, 16 | 32 | 64)
+    {
+        let chunks = (total / 16) as usize;
+        let flags = MemFlags::aligned(1);
+        let mut loaded = [Value::new(0); 4];
+        for chunk in 0..chunks {
+            loaded[chunk] = fx.b.load(Type::V128, flags, src, (chunk * 16) as i32);
+        }
+        for chunk in 0..chunks {
+            fx.b.store(flags, loaded[chunk], dst, (chunk * 16) as i32);
+        }
+        return true;
+    }
+    false
+}
+
+pub fn emit_inline_swap(fx: &mut FunctionCx<'_, '_>, a: Value, b: Value, size: u64, align: u64) {
+    if size == 0 {
+        return;
+    }
+    let use_v128 = matches!(
+        fx.tcx.sess.target.arch,
+        rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
+    );
+    let mut chunks = [(Type::I8, 0i32, MemFlags::aligned(1)); 12];
+    let mut count = 0usize;
+    let mut off = 0u64;
+    while off < size {
+        let rem = size - off;
+        let (ty, step) = if use_v128 && rem >= 16 {
+            (Type::V128, 16)
+        } else if rem >= 8 {
+            (Type::I64, 8)
+        } else if rem >= 4 {
+            (Type::I32, 4)
+        } else if rem >= 2 {
+            (Type::I16, 2)
+        } else {
+            (Type::I8, 1)
+        };
+        let flags = align_flags(crate::place::offset_align(align, off));
+        chunks[count] = (ty, off as i32, flags);
+        count += 1;
+        off += step;
+    }
+    let mut vals_a = [Value::new(0); 12];
+    let mut vals_b = [Value::new(0); 12];
+    for i in 0..count {
+        let (ty, disp, flags) = chunks[i];
+        vals_a[i] = fx.b.load(ty, flags, a, disp);
+    }
+    for i in 0..count {
+        let (ty, disp, flags) = chunks[i];
+        vals_b[i] = fx.b.load(ty, flags, b, disp);
+    }
+    for i in 0..count {
+        let (_, disp, flags) = chunks[i];
+        fx.b.store(flags, vals_b[i], a, disp);
+    }
+    for i in 0..count {
+        let (_, disp, flags) = chunks[i];
+        fx.b.store(flags, vals_a[i], b, disp);
+    }
 }

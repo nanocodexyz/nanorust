@@ -14,7 +14,7 @@ pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const STACK_PROBE_PAGE_BYTES: u32 = 4096;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
-pub const LOOP_ALIGN_MAX_PAD: u32 = 7;
+pub const LOOP_ALIGN_MAX_PAD: u32 = 15;
 pub const VECTOR_CONSTANT_ALIGN_BYTES: u32 = 16;
 pub const TAIL_DUPLICATE_INSTS_MAX: u32 = 4;
 pub const FORWARDING_STEPS_MAX: u32 = 64;
@@ -10104,7 +10104,7 @@ pub fn emit_function(
     } else if !scratch.stencil {
         emitter.prologue(cfi);
     }
-    if !scratch.stencil && scratch.loop_heads.iter().any(|&h| h) {
+    if !scratch.stencil {
         let mut live_backedge = std::mem::take(&mut scratch.placed);
         refill(&mut live_backedge, func.blocks.len(), false);
         for &b in &order {
@@ -10127,25 +10127,28 @@ pub fn emit_function(
             match func.insts[blk.insts_end as usize - 1] {
                 MInst::Jmp { target } => {
                     let t = forward[target as usize] as usize;
-                    if scratch.loop_heads[t] && position[t] <= bpos {
+                    if !scratch.cold[t] && position[t] <= bpos {
                         live_backedge[t] = true;
                     }
                 }
                 MInst::Jcc { taken, not_taken, .. } => {
                     let t1 = forward[taken as usize] as usize;
                     let t2 = forward[not_taken as usize] as usize;
-                    if scratch.loop_heads[t1] && position[t1] <= bpos {
+                    if !scratch.cold[t1] && position[t1] <= bpos {
                         live_backedge[t1] = true;
                     }
-                    if scratch.loop_heads[t2] && position[t2] <= bpos {
+                    if !scratch.cold[t2] && position[t2] <= bpos {
                         live_backedge[t2] = true;
                     }
                 }
                 _ => {}
             }
         }
+        if scratch.loop_heads.len() < live_backedge.len() {
+            scratch.loop_heads.resize(live_backedge.len(), false);
+        }
         for (h, &live) in scratch.loop_heads.iter_mut().zip(live_backedge.iter()) {
-            *h &= live;
+            *h = live;
         }
         scratch.placed = live_backedge;
     }

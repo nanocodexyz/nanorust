@@ -237,7 +237,7 @@ fn environment_digests() -> (Digest, Digest) {
     for (name, value) in &variables {
         full.field("name", name.as_bytes());
         full.field("value", value.as_bytes());
-        if name != "CARGO_TARGET_DIR" {
+        if name != "CARGO_TARGET_DIR" && name != "NANORUST_HOME" && name != "NANORUST_STORE" {
             movable.field("name", name.as_bytes());
             movable.field("value", value.as_bytes());
         }
@@ -411,6 +411,123 @@ fn path_of(bytes: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(bytes))
 }
 
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn check_entry_stamp_cached(
+    raw: &[u8],
+    ws_prefix: &[u8],
+    cache: &mut crate::store::ParentFdCache<'_>,
+    cbuf: &mut Vec<u8>,
+    dir_raw: &mut Vec<u8>,
+    dir_spans: &mut Vec<(usize, usize)>,
+    recorded: Stamp,
+    ignore_times: bool,
+) -> (Stamp, bool) {
+    let rel = if raw.len() > ws_prefix.len() && raw.starts_with(ws_prefix) && raw[ws_prefix.len()] == b'/' {
+        &raw[ws_prefix.len() + 1..]
+    } else if raw == ws_prefix {
+        b"." as &[u8]
+    } else {
+        return check_entry_stamp(path_of(raw), recorded, ignore_times);
+    };
+    match cache.stat(rel, cbuf) {
+        Some(st) if st.is_dir() => {
+            if !ignore_times
+                && recorded != Stamp::ABSENT
+                && recorded.mtime != 0
+                && st.ino == recorded.inode
+                && st.mtime_ns == recorded.mtime
+                && st.ctime_ns == recorded.ctime
+            {
+                return (recorded, true);
+            }
+            let dir_rel = if rel == b"." { b"" as &[u8] } else { rel };
+            let Some(digest) = cache.listing_sha256(dir_rel, cbuf, dir_raw, dir_spans) else {
+                return check_entry_stamp(path_of(raw), recorded, ignore_times);
+            };
+            let current = Stamp {
+                size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
+                mtime: st.mtime_ns,
+                ctime: st.ctime_ns,
+                inode: st.ino,
+            };
+            let unchanged = current.size == recorded.size && current.inode == recorded.inode;
+            (current, unchanged)
+        }
+        Some(st) => {
+            let current = Stamp {
+                size: st.size,
+                mtime: st.mtime_ns,
+                ctime: st.ctime_ns,
+                inode: st.ino,
+            };
+            let unchanged = if ignore_times {
+                recorded.size == current.size && recorded.inode == current.inode
+            } else {
+                recorded.unchanged(current)
+            };
+            (current, unchanged)
+        }
+        None => {
+            let current = Stamp::ABSENT;
+            let unchanged = if ignore_times {
+                recorded.size == current.size && recorded.inode == current.inode
+            } else {
+                recorded.unchanged(current)
+            };
+            (current, unchanged)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stamp_cached(
+    raw: &[u8],
+    ws_prefix: &[u8],
+    cache: &mut crate::store::ParentFdCache<'_>,
+    cbuf: &mut Vec<u8>,
+    dir_raw: &mut Vec<u8>,
+    dir_spans: &mut Vec<(usize, usize)>,
+) -> (Stamp, bool) {
+    let rel = if raw.len() > ws_prefix.len() && raw.starts_with(ws_prefix) && raw[ws_prefix.len()] == b'/' {
+        &raw[ws_prefix.len() + 1..]
+    } else if raw == ws_prefix {
+        b"." as &[u8]
+    } else {
+        let p = path_of(raw);
+        let is_dir = p.is_dir();
+        return (stamp(p), is_dir);
+    };
+    match cache.stat(rel, cbuf) {
+        Some(st) if st.is_dir() => {
+            let dir_rel = if rel == b"." { b"" as &[u8] } else { rel };
+            if let Some(digest) = cache.listing_sha256(dir_rel, cbuf, dir_raw, dir_spans) {
+                return (
+                    Stamp {
+                        size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
+                        mtime: st.mtime_ns,
+                        ctime: st.ctime_ns,
+                        inode: st.ino,
+                    },
+                    true,
+                );
+            }
+            let p = path_of(raw);
+            (stamp(p), true)
+        }
+        Some(st) => (
+            Stamp {
+                size: st.size,
+                mtime: st.mtime_ns,
+                ctime: st.ctime_ns,
+                inode: st.ino,
+            },
+            false,
+        ),
+        None => (Stamp::ABSENT, false),
+    }
+}
+
 pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
     let clock = Instant::now();
     let Ok(bytes) = MappedBytes::open(&plan.path) else {
@@ -427,11 +544,48 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
     let neutral_enabled = crate::neutral::enabled();
     let ignore_times = nanorust_sim_core::armed(nanorust_sim_core::Canary::NoopIgnoresTimes);
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
+    #[cfg(target_os = "linux")]
+    let (ws_prefix_bytes, ws_fd) = {
+        use std::os::unix::ffi::OsStrExt;
+        let root_path = plan.worktree().map(|(ws, _, _)| ws.as_path()).unwrap_or(plan.cwd.as_path());
+        let raw_prefix = root_path.as_os_str().as_bytes();
+        let trimmed = raw_prefix.strip_suffix(b"/").unwrap_or(raw_prefix).to_vec();
+        let fd = if trimmed.len() > 1 {
+            crate::store::DirFd::open(root_path)
+        } else {
+            None
+        };
+        (trimmed, fd)
+    };
     let stale_rs: Vec<(usize, Stamp)> = if threads == 1 {
         let mut local_rs: Vec<(usize, Stamp)> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut cbuf: Vec<u8> = Vec::with_capacity(128);
+        #[cfg(target_os = "linux")]
+        let mut dir_raw: Vec<u8> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut dir_spans: Vec<(usize, usize)> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut cache = ws_fd.as_ref().map(crate::store::ParentFdCache::new);
         for index in 0..count {
             let raw = view.path(index);
             let recorded = view.stamp(index);
+            #[cfg(target_os = "linux")]
+            let (current, unchanged) = if let Some(ref mut c) = cache {
+                check_entry_stamp_cached(
+                    raw,
+                    &ws_prefix_bytes,
+                    c,
+                    &mut cbuf,
+                    &mut dir_raw,
+                    &mut dir_spans,
+                    recorded,
+                    ignore_times,
+                )
+            } else {
+                check_entry_stamp(path_of(raw), recorded, ignore_times)
+            };
+            #[cfg(not(target_os = "linux"))]
             let (current, unchanged) = check_entry_stamp(path_of(raw), recorded, ignore_times);
             if !unchanged {
                 let candidate =
@@ -459,13 +613,39 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
         std::thread::scope(|scope| {
             for part in 0..threads {
                 let (view, aborted, first_stale, stale_rs_box) = (&view, &aborted, &first_stale, &stale_rs_box);
+                #[cfg(target_os = "linux")]
+                let (ws_prefix_ref, ws_fd_ref) = (&ws_prefix_bytes, ws_fd.as_ref());
                 scope.spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    let mut cbuf: Vec<u8> = Vec::with_capacity(128);
+                    #[cfg(target_os = "linux")]
+                    let mut dir_raw: Vec<u8> = Vec::new();
+                    #[cfg(target_os = "linux")]
+                    let mut dir_spans: Vec<(usize, usize)> = Vec::new();
+                    #[cfg(target_os = "linux")]
+                    let mut cache = ws_fd_ref.map(crate::store::ParentFdCache::new);
                     for index in part * chunk..((part + 1) * chunk).min(count) {
                         if aborted.load(std::sync::atomic::Ordering::Relaxed) {
                             return;
                         }
                         let raw = view.path(index);
                         let recorded = view.stamp(index);
+                        #[cfg(target_os = "linux")]
+                        let (current, unchanged) = if let Some(ref mut c) = cache {
+                            check_entry_stamp_cached(
+                                raw,
+                                ws_prefix_ref,
+                                c,
+                                &mut cbuf,
+                                &mut dir_raw,
+                                &mut dir_spans,
+                                recorded,
+                                ignore_times,
+                            )
+                        } else {
+                            check_entry_stamp(path_of(raw), recorded, ignore_times)
+                        };
+                        #[cfg(not(target_os = "linux"))]
                         let (current, unchanged) = check_entry_stamp(path_of(raw), recorded, ignore_times);
                         if !unchanged {
                             let candidate = raw.ends_with(b".rs")
@@ -847,26 +1027,126 @@ pub fn record(
                 .map(Path::to_path_buf)
         })
         .or_else(|| plan.worktree().map(|(_, manifest, _)| crate::worktree::target_root(manifest)));
-    let mut entries: Vec<(String, Stamp)> = Vec::with_capacity(paths.len());
-    for path in paths {
-        let stamp = stamp(Path::new(&path));
-        let produced = target.as_ref().is_some_and(|target| Path::new(&path).starts_with(target));
-        if stamp != Stamp::ABSENT
-            && (stamp.mtime >= started_nanos || stamp.ctime >= started_nanos)
-            && !produced
-            && !Path::new(&path).is_dir()
-        {
-            return Err(format!("{path} changed while the build ran"));
-        }
-        let mut stamp = stamp;
-        if produced && stamp != Stamp::ABSENT {
-            stamp.ctime = journal::CTIME_ANY;
-            if path.ends_with(".d") {
-                stamp.mtime = journal::MTIME_ANY;
+    let path_vec: Vec<String> = paths.into_iter().collect();
+    let rec_threads = parallelism()
+        .min(STAT_THREADS_MAX)
+        .min(path_vec.len().div_ceil(STAT_CHUNK_MIN))
+        .max(1);
+    #[cfg(target_os = "linux")]
+    let (rec_ws_prefix, rec_ws_fd) = {
+        use std::os::unix::ffi::OsStrExt;
+        let root_path = plan.worktree().map(|(ws, _, _)| ws.as_path()).unwrap_or(cwd.as_path());
+        let raw_prefix = root_path.as_os_str().as_bytes();
+        let trimmed = raw_prefix.strip_suffix(b"/").unwrap_or(raw_prefix).to_vec();
+        let fd = if trimmed.len() > 1 {
+            crate::store::DirFd::open(root_path)
+        } else {
+            None
+        };
+        (trimmed, fd)
+    };
+    let target_ref = target.as_deref();
+    let mut stamps: Vec<Stamp> = vec![Stamp::ABSENT; path_vec.len()];
+    let changed_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    if rec_threads == 1 {
+        #[cfg(target_os = "linux")]
+        let mut cbuf: Vec<u8> = Vec::with_capacity(128);
+        #[cfg(target_os = "linux")]
+        let mut dir_raw: Vec<u8> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut dir_spans: Vec<(usize, usize)> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut cache = rec_ws_fd.as_ref().map(crate::store::ParentFdCache::new);
+        for (idx, path) in path_vec.iter().enumerate() {
+            #[cfg(target_os = "linux")]
+            let (mut s, is_dir) = if let Some(ref mut c) = cache {
+                stamp_cached(path.as_bytes(), &rec_ws_prefix, c, &mut cbuf, &mut dir_raw, &mut dir_spans)
+            } else {
+                let p = Path::new(path);
+                (stamp(p), p.is_dir())
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (mut s, is_dir) = {
+                let p = Path::new(path);
+                (stamp(p), p.is_dir())
+            };
+            let produced = target_ref.is_some_and(|t| Path::new(path).starts_with(t));
+            if s != Stamp::ABSENT && (s.mtime >= started_nanos || s.ctime >= started_nanos) && !produced && !is_dir {
+                return Err(format!("{path} changed while the build ran"));
             }
+            if produced && s != Stamp::ABSENT {
+                s.ctime = journal::CTIME_ANY;
+                if path.ends_with(".d") {
+                    s.mtime = journal::MTIME_ANY;
+                }
+            }
+            stamps[idx] = s;
         }
-        entries.push((path, stamp));
+    } else {
+        let chunk = path_vec.len().div_ceil(rec_threads);
+        std::thread::scope(|scope| {
+            let mut offset = 0usize;
+            for slice in stamps.chunks_mut(chunk) {
+                let start = offset;
+                let end = start + slice.len();
+                offset = end;
+                let (path_vec, changed_err, aborted) = (&path_vec, &changed_err, &aborted);
+                #[cfg(target_os = "linux")]
+                let (ws_prefix_ref, ws_fd_ref) = (&rec_ws_prefix, rec_ws_fd.as_ref());
+                scope.spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    let mut cbuf: Vec<u8> = Vec::with_capacity(128);
+                    #[cfg(target_os = "linux")]
+                    let mut dir_raw: Vec<u8> = Vec::new();
+                    #[cfg(target_os = "linux")]
+                    let mut dir_spans: Vec<(usize, usize)> = Vec::new();
+                    #[cfg(target_os = "linux")]
+                    let mut cache = ws_fd_ref.map(crate::store::ParentFdCache::new);
+                    for (local_i, path) in path_vec[start..end].iter().enumerate() {
+                        if aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        #[cfg(target_os = "linux")]
+                        let (mut s, is_dir) = if let Some(ref mut c) = cache {
+                            stamp_cached(path.as_bytes(), ws_prefix_ref, c, &mut cbuf, &mut dir_raw, &mut dir_spans)
+                        } else {
+                            let p = Path::new(path);
+                            (stamp(p), p.is_dir())
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let (mut s, is_dir) = {
+                            let p = Path::new(path);
+                            (stamp(p), p.is_dir())
+                        };
+                        let produced = target_ref.is_some_and(|t| Path::new(path).starts_with(t));
+                        if s != Stamp::ABSENT && (s.mtime >= started_nanos || s.ctime >= started_nanos) && !produced && !is_dir {
+                            if let Ok(mut slot) = changed_err.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(format!("{path} changed while the build ran"));
+                            }
+                            aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        if produced && s != Stamp::ABSENT {
+                            s.ctime = journal::CTIME_ANY;
+                            if path.ends_with(".d") {
+                                s.mtime = journal::MTIME_ANY;
+                            }
+                        }
+                        slice[local_i] = s;
+                    }
+                });
+            }
+        });
+        if let Ok(mut slot) = changed_err.into_inner()
+            && let Some(err) = slot.take()
+        {
+            return Err(err);
+        }
     }
+    let entries: Vec<(String, Stamp)> = path_vec.into_iter().zip(stamps).collect();
     let count = entries.len();
     let bytes = journal::encode(&plan.environment, &entries);
     crate::store::write_atomic(&plan.path, &bytes, 0o644).map_err(|error| error.to_string())?;

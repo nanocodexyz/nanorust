@@ -355,7 +355,16 @@ pub fn seed(store: &Store, lineage: &Lineage) -> Result<bool, StoreError> {
         copy_parallel(&jobs)?;
         let lock = staging.join(&record.lock);
         fs::write(&lock, b"").map_err(io_at(&lock))?;
-        fs::rename(&staging, &crate_directory).map_err(io_at(&crate_directory))
+        match fs::rename(&staging, &crate_directory) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if crate_directory.exists() && matches!(error.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty) =>
+            {
+                let _ = fs::remove_dir_all(&staging);
+                return Ok(());
+            }
+            Err(error) => Err(io_at(&crate_directory)(error)),
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
@@ -519,12 +528,7 @@ fn store_session(
             let res = (|| -> Result<(), StoreError> {
                 copy_file_fast(&path, &temporary).map_err(io_at(&path))?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
-                if fs::rename(&temporary, &blob).is_err() {
-                    let parent = blob.parent().expect("blob has a parent");
-                    fs::create_dir_all(parent).map_err(io_at(parent))?;
-                    fs::rename(&temporary, &blob).map_err(io_at(&blob))?;
-                }
-                Ok(())
+                crate::store::commit_immutable(&temporary, &blob, false).map_err(io_at(&blob))
             })();
             if res.is_err() {
                 let _ = fs::remove_file(&temporary);

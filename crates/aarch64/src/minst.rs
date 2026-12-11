@@ -9,7 +9,7 @@ pub const LANDING_PAD_NONE: u32 = u32::MAX;
 const PHYS_TAG: u32 = 0x8000_0000;
 
 #[inline(always)]
-fn pack_reg(reg: Reg) -> u32 {
+pub fn pack_reg(reg: Reg) -> u32 {
     match reg {
         Reg::Virtual(v) => {
             debug_assert!(v.0 < PHYS_TAG);
@@ -20,7 +20,7 @@ fn pack_reg(reg: Reg) -> u32 {
 }
 
 #[inline(always)]
-fn unpack_reg(raw: u32) -> Reg {
+pub fn unpack_reg(raw: u32) -> Reg {
     if raw & PHYS_TAG != 0 {
         Reg::Physical(PReg::from_index((raw & !PHYS_TAG) as usize))
     } else {
@@ -241,6 +241,14 @@ pub enum MInst {
         taken: u32,
         not_taken: u32,
     },
+    Table {
+        len: u8,
+        tbx: bool,
+        arr: crate::neon::Arr,
+        dst: Reg,
+        index: Reg,
+        table_base: u8,
+    },
     Ret {
         uses: PRegSet,
     },
@@ -373,6 +381,26 @@ impl MachInst for MInst {
             }
             MInst::CbzJump { rt, .. } | MInst::TbzJump { rt, .. } => {
                 operands.push(Operand { reg: rt, kind: Use });
+            }
+            MInst::Table {
+                len,
+                tbx,
+                dst,
+                index,
+                table_base,
+                ..
+            } => {
+                operands.push(Operand {
+                    reg: dst,
+                    kind: if tbx { Mod } else { Def },
+                });
+                operands.push(Operand { reg: index, kind: Use });
+                for k in 0..len {
+                    operands.push(Operand {
+                        reg: float_reg((table_base + k) & 31),
+                        kind: Use,
+                    });
+                }
             }
             MInst::Jump { .. } | MInst::CondJump { .. } | MInst::Trap => {}
         }

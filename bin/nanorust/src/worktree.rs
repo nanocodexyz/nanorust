@@ -1,7 +1,7 @@
 use crate::noop::{ListingScratch, Plan, listing_with_scratch, stamp, stamp_from_file_meta};
 #[cfg(target_os = "linux")]
-use crate::store::{DirFd, EEXIST, write_blob_rel_cstr};
-use crate::store::{HASH_STACK_BYTES, Store, copy_file_fast, temporary_name, write_atomic};
+use crate::store::{DirFd, EEXIST, ParentFdCache, write_blob_rel_cstr};
+use crate::store::{HASH_STACK_BYTES, Store, copy_file_fast, temporary_name, write_atomic, write_immutable_atomic};
 use nanorust::journal::{
     self, DepBundleRow, KIND_ABSENT, KIND_DIRECTORY, KIND_EXECUTABLE, KIND_EXTERNAL, KIND_FILE, KIND_OUTPUT, MappedBytes, Row, Stamp,
     TreeBundleView, row_group,
@@ -632,7 +632,7 @@ fn validate_opened_file(
         return (expected == EMPTY_DIGEST).then_some(current);
     }
     #[cfg(target_os = "linux")]
-    {
+    if current.size >= 262_144 {
         use std::os::unix::io::AsRawFd;
         unsafe { posix_fadvise(file.as_raw_fd(), 0, current.size as i64, POSIX_FADV_SEQUENTIAL) };
     }
@@ -1003,7 +1003,7 @@ pub fn record(
     let dir = snapshot_dir(store, key);
     let snap_path = dir.join(format!("{snap_hex}.nrw"));
     if !snap_path.is_file() {
-        write_atomic(&snap_path, &encoded, 0o644).map_err(|error| error.to_string())?;
+        write_immutable_atomic(&snap_path, &encoded, 0o644).map_err(|error| error.to_string())?;
     } else if let Ok(file) = fs::File::open(&snap_path) {
         let _ = file.set_modified(SystemTime::now());
     }
@@ -1115,17 +1115,48 @@ pub fn record_dep_bundle(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     Some(count)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ValidateScratch<'a> {
+    buffer: Vec<u8>,
+    scratch: PathBuf,
+    dir_scratch: ListingScratch,
+    #[cfg(target_os = "linux")]
+    ws_cache: Option<ParentFdCache<'a>>,
+    #[cfg(not(target_os = "linux"))]
+    _marker: std::marker::PhantomData<&'a ()>,
+    #[cfg(target_os = "linux")]
+    cbuf: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    dir_raw: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    dir_spans: Vec<(usize, usize)>,
+}
+
+impl<'a> ValidateScratch<'a> {
+    fn new(ws: &Path, extra_cap: usize, #[cfg(target_os = "linux")] ws_fd: Option<&'a DirFd>) -> Self {
+        Self {
+            buffer: Vec::new(),
+            scratch: PathBuf::with_capacity(ws.as_os_str().len() + extra_cap),
+            dir_scratch: ListingScratch::default(),
+            #[cfg(target_os = "linux")]
+            ws_cache: ws_fd.map(ParentFdCache::new),
+            #[cfg(not(target_os = "linux"))]
+            _marker: std::marker::PhantomData,
+            #[cfg(target_os = "linux")]
+            cbuf: Vec::with_capacity(128),
+            #[cfg(target_os = "linux")]
+            dir_raw: Vec::new(),
+            #[cfg(target_os = "linux")]
+            dir_spans: Vec::new(),
+        }
+    }
+}
+
 fn validate_and_stamp(
     view: &TreeBundleView<'_>,
     index: usize,
     ws: &Path,
-    #[cfg(target_os = "linux")] ws_fd: Option<&DirFd>,
     store: &Store,
-    buffer: &mut Vec<u8>,
-    scratch: &mut PathBuf,
-    #[cfg(target_os = "linux")] cbuf: &mut Vec<u8>,
-    dir_scratch: &mut ListingScratch,
+    vs: &mut ValidateScratch<'_>,
     fresh_ws: Option<&AtomicBool>,
 ) -> Option<Stamp> {
     use std::os::unix::ffi::OsStrExt;
@@ -1133,14 +1164,14 @@ fn validate_and_stamp(
     match view.kind(index) {
         KIND_FILE => {
             #[cfg(target_os = "linux")]
-            if let Some(dir) = ws_fd {
+            if let Some(ref mut cache) = vs.ws_cache {
                 let rel = view.path(index);
                 let recorded = view.stamp(index);
                 if fresh_ws.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    let file = dir.open_file(rel, cbuf)?;
-                    return validate_opened_file(file, recorded, view.digest(index), buffer, fresh_ws);
+                    let file = cache.open_file(rel, &mut vs.cbuf)?;
+                    return validate_opened_file(file, recorded, view.digest(index), &mut vs.buffer, fresh_ws);
                 }
-                if let Some(st) = dir.stat(rel, cbuf) {
+                if let Some(st) = cache.stat(rel, &mut vs.cbuf) {
                     if !st.is_file() {
                         return None;
                     }
@@ -1162,41 +1193,42 @@ fn validate_and_stamp(
                     {
                         flag.store(true, Ordering::Relaxed);
                     }
-                    let file = dir.open_file(rel, cbuf)?;
-                    return validate_opened_file(file, recorded, view.digest(index), buffer, fresh_ws);
+                    let file = cache.open_file(rel, &mut vs.cbuf)?;
+                    return validate_opened_file(file, recorded, view.digest(index), &mut vs.buffer, fresh_ws);
                 }
             }
-            push_rel_path(scratch, ws, view.path(index));
-            validate_file_stream(scratch, view.stamp(index), view.digest(index), buffer, fresh_ws)
+            push_rel_path(&mut vs.scratch, ws, view.path(index));
+            validate_file_stream(&vs.scratch, view.stamp(index), view.digest(index), &mut vs.buffer, fresh_ws)
         }
         KIND_DIRECTORY => {
             let recorded = view.stamp(index);
             #[cfg(target_os = "linux")]
-            if let Some(dir) = ws_fd
-                && let Some(st) = dir.stat(view.path(index), cbuf)
-            {
-                if !st.is_dir() {
-                    return None;
+            if let Some(ref mut cache) = vs.ws_cache {
+                let rel = view.path(index);
+                let stat_rel = if rel.is_empty() { b"." as &[u8] } else { rel };
+                if let Some(st) = cache.stat(stat_rel, &mut vs.cbuf) {
+                    if !st.is_dir() {
+                        return None;
+                    }
+                    if recorded != Stamp::ABSENT
+                        && recorded.mtime != 0
+                        && st.ino == recorded.inode
+                        && st.mtime_ns == recorded.mtime
+                        && st.ctime_ns == recorded.ctime
+                    {
+                        return Some(recorded);
+                    }
+                    let digest = cache.listing_sha256(rel, &mut vs.cbuf, &mut vs.dir_raw, &mut vs.dir_spans)?;
+                    return (digest == view.digest(index)).then_some(Stamp {
+                        size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
+                        mtime: st.mtime_ns,
+                        ctime: st.ctime_ns,
+                        inode: st.ino,
+                    });
                 }
-                if recorded != Stamp::ABSENT
-                    && recorded.mtime != 0
-                    && st.ino == recorded.inode
-                    && st.mtime_ns == recorded.mtime
-                    && st.ctime_ns == recorded.ctime
-                {
-                    return Some(recorded);
-                }
-                push_rel_path(scratch, ws, view.path(index));
-                let digest = listing_with_scratch(scratch, dir_scratch);
-                return (digest == view.digest(index)).then_some(Stamp {
-                    size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
-                    mtime: st.mtime_ns,
-                    ctime: st.ctime_ns,
-                    inode: st.ino,
-                });
             }
-            push_rel_path(scratch, ws, view.path(index));
-            let metadata = fs::metadata(&*scratch).ok()?;
+            push_rel_path(&mut vs.scratch, ws, view.path(index));
+            let metadata = fs::metadata(&vs.scratch).ok()?;
             if !metadata.is_dir() {
                 return None;
             }
@@ -1210,16 +1242,16 @@ fn validate_and_stamp(
             {
                 return Some(recorded);
             }
-            let digest = listing_with_scratch(scratch, dir_scratch);
+            let digest = listing_with_scratch(&vs.scratch, &mut vs.dir_scratch);
             (digest == view.digest(index)).then_some(stamp_from_dir_listing(&metadata, &digest))
         }
         KIND_ABSENT => {
             #[cfg(target_os = "linux")]
-            if let Some(dir) = ws_fd {
-                return (!dir.exists(view.path(index), cbuf)).then_some(Stamp::ABSENT);
+            if let Some(ref mut cache) = vs.ws_cache {
+                return (!cache.exists(view.path(index), &mut vs.cbuf)).then_some(Stamp::ABSENT);
             }
-            push_rel_path(scratch, ws, view.path(index));
-            (!scratch.exists()).then_some(Stamp::ABSENT)
+            push_rel_path(&mut vs.scratch, ws, view.path(index));
+            (!vs.scratch.exists()).then_some(Stamp::ABSENT)
         }
         KIND_EXTERNAL => {
             let path = Path::new(raw);
@@ -1258,26 +1290,13 @@ fn candidate_allows_stale(
     let Some(index) = view.find_in_group(group, stale_path) else {
         return true;
     };
-    let mut buffer = Vec::new();
-    let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + stale_path.len() + 8);
-    #[cfg(target_os = "linux")]
-    let mut cbuf = Vec::new();
-    let mut dir_scratch = ListingScratch::default();
-    validate_and_stamp(
-        view,
-        index,
+    let mut vs = ValidateScratch::new(
         ws,
+        stale_path.len() + 8,
         #[cfg(target_os = "linux")]
         ws_fd,
-        store,
-        &mut buffer,
-        &mut scratch,
-        #[cfg(target_os = "linux")]
-        &mut cbuf,
-        &mut dir_scratch,
-        None,
-    )
-    .is_some()
+    );
+    validate_and_stamp(view, index, ws, store, &mut vs, None).is_some()
 }
 
 fn collect_candidates(store: &Store, key: &str) -> Vec<(PathBuf, Option<PathBuf>)> {
@@ -1320,19 +1339,51 @@ fn collect_candidates(store: &Store, key: &str) -> Vec<(PathBuf, Option<PathBuf>
 
 pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str, hint: Option<&Path>) -> Option<String> {
     let clock = Instant::now();
-    let candidates = collect_candidates(store, key);
     #[cfg(target_os = "linux")]
     let ws_fd = DirFd::open(ws);
-    let multi = candidates.len() > 1;
     let mut stale_checks: Vec<(Vec<u8>, u8)> = Vec::new();
-    for (idx, (snap_path, legacy_neutral)) in candidates.iter().enumerate() {
+    let latest_path = fs::read_to_string(latest_pointer_path(store, key))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|hex| snapshot_dir(store, key).join(format!("{hex}.nrw")));
+    if let Some(ref snap_path) = latest_path
+        && let Ok(mapped) = MappedBytes::open(snap_path)
+        && let Some(view) = TreeBundleView::open(&mapped)
+    {
+        match restore_from_view(
+            plan,
+            store,
+            ws,
+            #[cfg(target_os = "linux")]
+            ws_fd.as_ref(),
+            manifest,
+            hint,
+            &view,
+            None,
+            false,
+            clock,
+        ) {
+            Ok(summary) => return Some(summary),
+            Err(Some((stale_path, stale_kind))) => {
+                stale_checks.push((stale_path, stale_kind));
+            }
+            Err(None) => {}
+        }
+    }
+    let candidates = collect_candidates(store, key);
+    let multi = candidates.len() > 1;
+    for (snap_path, legacy_neutral) in &candidates {
+        if latest_path.as_ref().is_some_and(|lp| lp == snap_path) {
+            continue;
+        }
         let Ok(mapped) = MappedBytes::open(snap_path) else {
             continue;
         };
         let Some(view) = TreeBundleView::open(&mapped) else {
             continue;
         };
-        if idx > 0
+        if !stale_checks.is_empty()
             && !stale_checks.iter().all(|(path, kind)| {
                 candidate_allows_stale(
                     &view,
@@ -1410,27 +1461,13 @@ fn restore_from_view(
                     return Err(Some((rel_bytes.to_vec(), kind)));
                 }
             }
-            let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + rel_bytes.len() + 8);
-            let mut buffer = Vec::new();
-            #[cfg(target_os = "linux")]
-            let mut cbuf = Vec::new();
-            let mut dir_scratch = ListingScratch::default();
-            if validate_and_stamp(
-                view,
-                index,
+            let mut vs = ValidateScratch::new(
                 ws,
+                rel_bytes.len() + 8,
                 #[cfg(target_os = "linux")]
                 ws_fd,
-                store,
-                &mut buffer,
-                &mut scratch,
-                #[cfg(target_os = "linux")]
-                &mut cbuf,
-                &mut dir_scratch,
-                None,
-            )
-            .is_none()
-            {
+            );
+            if validate_and_stamp(view, index, ws, store, &mut vs, None).is_none() {
                 return Err(Some((rel_bytes.to_vec(), kind)));
             }
         }
@@ -1577,26 +1614,14 @@ fn restore_from_view(
         let ws_range = view.ws_range();
         let ws_len = ws_range.len();
         if ws_len < 32 {
-            let mut buffer = Vec::new();
-            let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
-            #[cfg(target_os = "linux")]
-            let mut cbuf = Vec::new();
-            let mut dir_scratch = ListingScratch::default();
+            let mut vs = ValidateScratch::new(
+                ws,
+                128,
+                #[cfg(target_os = "linux")]
+                ws_fd,
+            );
             for index in ws_range {
-                let Some(current) = validate_and_stamp(
-                    view,
-                    index,
-                    ws,
-                    #[cfg(target_os = "linux")]
-                    ws_fd,
-                    store,
-                    &mut buffer,
-                    &mut scratch,
-                    #[cfg(target_os = "linux")]
-                    &mut cbuf,
-                    &mut dir_scratch,
-                    Some(&fresh_ws),
-                ) else {
+                let Some(current) = validate_and_stamp(view, index, ws, store, &mut vs, Some(&fresh_ws)) else {
                     if let Some(dir) = &local_stage_dir {
                         let _ = fs::remove_dir_all(dir);
                     }
@@ -1618,11 +1643,12 @@ fn restore_from_view(
                     let (ws_stale, ws_next, ws_first_stale, fresh_ws) = (&ws_stale, &ws_next, &ws_first_stale, &fresh_ws);
                     handles.push(scope.spawn(move || {
                         let mut local = Vec::new();
-                        let mut buffer = Vec::new();
-                        let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
-                        #[cfg(target_os = "linux")]
-                        let mut cbuf = Vec::new();
-                        let mut dir_scratch = ListingScratch::default();
+                        let mut vs = ValidateScratch::new(
+                            ws,
+                            128,
+                            #[cfg(target_os = "linux")]
+                            ws_fd,
+                        );
                         loop {
                             if ws_stale.load(Ordering::Relaxed) {
                                 break;
@@ -1636,20 +1662,7 @@ fn restore_from_view(
                                 if ws_stale.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                match validate_and_stamp(
-                                    view,
-                                    index,
-                                    ws,
-                                    #[cfg(target_os = "linux")]
-                                    ws_fd,
-                                    store,
-                                    &mut buffer,
-                                    &mut scratch,
-                                    #[cfg(target_os = "linux")]
-                                    &mut cbuf,
-                                    &mut dir_scratch,
-                                    Some(fresh_ws),
-                                ) {
+                                match validate_and_stamp(view, index, ws, store, &mut vs, Some(fresh_ws)) {
                                     Some(current) => local.push((index, current)),
                                     None => {
                                         if let Ok(mut slot) = ws_first_stale.lock()
@@ -1765,11 +1778,12 @@ fn restore_from_view(
             );
             valid_handles.push(scope.spawn(move || {
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
-                let mut buffer: Vec<u8> = Vec::new();
-                let mut scratch = PathBuf::with_capacity(ws.as_os_str().len() + 128);
-                #[cfg(target_os = "linux")]
-                let mut cbuf: Vec<u8> = Vec::new();
-                let mut dir_scratch = ListingScratch::default();
+                let mut vs = ValidateScratch::new(
+                    ws,
+                    128,
+                    #[cfg(target_os = "linux")]
+                    ws_fd,
+                );
                 let mut hashed = 0u64;
                 loop {
                     if stale.load(Ordering::Relaxed) {
@@ -1784,20 +1798,7 @@ fn restore_from_view(
                         if stale.load(Ordering::Relaxed) {
                             break;
                         }
-                        match validate_and_stamp(
-                            view,
-                            index,
-                            ws,
-                            #[cfg(target_os = "linux")]
-                            ws_fd,
-                            store,
-                            &mut buffer,
-                            &mut scratch,
-                            #[cfg(target_os = "linux")]
-                            &mut cbuf,
-                            &mut dir_scratch,
-                            Some(fresh_ws),
-                        ) {
+                        match validate_and_stamp(view, index, ws, store, &mut vs, Some(fresh_ws)) {
                             Some(current) => {
                                 if view.kind(index) == KIND_FILE {
                                     hashed += current.size;

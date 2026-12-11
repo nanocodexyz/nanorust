@@ -197,6 +197,52 @@ impl Lower<'_> {
                 self.set_pending_flag(flag_val, Cond::Ne);
                 return Ok(());
             }
+            if self.features & nanorust_ir::features::LZCNT == 0
+                && matches!(alu, AluOp::Sub | AluOp::Xor)
+                && matches!(ty, Type::I32 | Type::I64)
+            {
+                let top = if ty == Type::I64 { 63u128 } else { 31u128 };
+                let clz_val = match alu {
+                    AluOp::Sub if self.const_of(args[0]) == Some(top) => Some(args[1]),
+                    AluOp::Xor if self.const_of(args[0]) == Some(top) => Some(args[1]),
+                    AluOp::Xor if self.const_of(args[1]) == Some(top) => Some(args[0]),
+                    _ => None,
+                };
+                if let Some(clz_val) = clz_val
+                    && let nanorust_ir::ValueDef::Result(clz_inst, 0) = self.body.values[self.body.resolve(clz_val).index()].def
+                    && self.is_absorbed(clz_inst)
+                    && let InstData::Unary {
+                        op: nanorust_ir::UnaryOp::Clz,
+                        arg: clz_arg,
+                    } = self.body.insts[clz_inst.index()]
+                {
+                    let width = if ty == Type::I64 { Width::W64 } else { Width::W32 };
+                    let src = self.get_one(clz_arg)?;
+                    self.push(MInst::BitScan {
+                        op: crate::inst::BitCountOp::Bsr,
+                        width,
+                        dst: virt(dst),
+                        src: virt(src),
+                    });
+                    if !self.arg_proven_nonzero(clz_inst, clz_arg) {
+                        let zero_val = if alu == AluOp::Sub {
+                            if ty == Type::I64 { -1i64 } else { 0xffff_ffffi64 }
+                        } else if ty == Type::I64 {
+                            127i64
+                        } else {
+                            63i64
+                        };
+                        let fallback = self.imm_reg(zero_val);
+                        self.push(MInst::Cmov {
+                            cond: Cond::E,
+                            width,
+                            dst: virt(dst),
+                            src: virt(fallback),
+                        });
+                    }
+                    return Ok(());
+                }
+            }
             if alu == AluOp::Sub && self.const_of(args[0]) == Some(0) {
                 let rhs = self.get_one(args[1])?;
                 self.copy(RegClass::Int, dst, rhs);
@@ -216,7 +262,17 @@ impl Lower<'_> {
                 self.push_lea(op_width(ty), dst, Amode::base(virt(base), neg));
                 return Ok(());
             }
-            return self.alu_into(alu, op_width(ty), dst, left, right);
+            let alu_w = if ty == Type::I8
+                && matches!(alu, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
+                && self.imm32_of(right).is_none()
+                && (matches!(self.defining(left), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }))
+                    || matches!(self.defining(right), Some(InstData::Icmp { .. } | InstData::Fcmp { .. })))
+            {
+                Width::W8
+            } else {
+                op_width(ty)
+            };
+            return self.alu_into(alu, alu_w, dst, left, right);
         }
         match op {
             BinaryOp::Imul => self.lower_imul(ty, dst, args),

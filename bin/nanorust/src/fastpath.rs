@@ -1204,6 +1204,101 @@ const MAX_UPSTREAM_SHARDS: usize = 64;
 const MAX_UPSTREAM_FALLBACK_DIRS: usize = 2;
 const MAX_FALLBACK_DIR_SHARDS: usize = 24;
 
+fn scan_idents_into(text: &str, idents: &mut HashSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start >= 2
+                && let Ok(s) = std::str::from_utf8(&bytes[start..i])
+            {
+                idents.insert(s.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn collect_edited_idents(
+    changed_files: &[String],
+    parsed_cache: &HashMap<String, SourceFile>,
+    only_names: &std::collections::BTreeSet<&str>,
+) -> HashSet<String> {
+    let mut idents: HashSet<String> = HashSet::with_capacity(64);
+    for file_path in changed_files {
+        let norm = crate_table::normalize(file_path);
+        let owned: Option<String>;
+        let text: &str = if let Some(sf) = parsed_cache.get(&norm) {
+            sf.source.as_str()
+        } else if let Ok(s) = fs::read_to_string(&norm) {
+            owned = Some(s);
+            owned.as_deref().unwrap_or("")
+        } else {
+            continue;
+        };
+        let mut matched_any = false;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") || (trimmed.starts_with("pub(") && trimmed.contains(" use "))
+            {
+                scan_idents_into(trimmed, &mut idents);
+            }
+        }
+        let bytes = text.as_bytes();
+        for name in only_names {
+            if name.is_empty() {
+                continue;
+            }
+            let needle = format!("fn {name}");
+            let mut search_from = 0usize;
+            while let Some(rel) = text[search_from..].find(&needle) {
+                let hit = search_from + rel;
+                let after = hit + needle.len();
+                let prev_ok = hit == 0 || !(bytes[hit - 1].is_ascii_alphanumeric() || bytes[hit - 1] == b'_');
+                let next_ok = after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                search_from = after;
+                if !prev_ok || !next_ok {
+                    continue;
+                }
+                let Some(brace_rel) = text[after..].find('{') else {
+                    continue;
+                };
+                let brace_pos = after + brace_rel;
+                let mut depth = 0i32;
+                let mut pos = brace_pos;
+                while pos < bytes.len() {
+                    match bytes[pos] {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                pos += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    pos += 1;
+                }
+                scan_idents_into(&text[hit..pos.min(bytes.len())], &mut idents);
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            scan_idents_into(text, &mut idents);
+        }
+    }
+    idents
+}
+
+#[allow(dead_code)]
 fn collect_file_idents(changed_files: &[String], parsed_cache: &HashMap<String, SourceFile>) -> HashSet<String> {
     let mut idents: HashSet<String> = HashSet::with_capacity(128);
     for file_path in changed_files {
@@ -4296,36 +4391,61 @@ fn try_live_patch_root(
         if strings_off != crate_table::HEADER_BYTES + crate_table::FILE_BYTES * files_n + crate_table::ENTRY_BYTES * entries_n {
             return FastDiff::Fallback;
         }
-        let mut fi_by_path: HashMap<String, usize> = HashMap::with_capacity(files_n);
-        for fi in 0..files_n {
-            let (p, _, present) = old_rec.file(fi);
-            if present {
-                let abs = crate_table::normalize(&resolve_path(p, &root_unit.cwd));
-                fi_by_path.insert(abs, fi);
-                fi_by_path.insert(p.to_string(), fi);
-                if let Some(stripped) = p.strip_prefix("/nanorust/ws/") {
-                    fi_by_path.insert(stripped.to_string(), fi);
-                    fi_by_path.insert(crate_table::normalize(&resolve_path(stripped, &root_unit.cwd)), fi);
-                }
-                if let Some(stripped) = strip_ws_alias(p) {
-                    fi_by_path.insert(stripped.to_string(), fi);
-                    fi_by_path.insert(crate_table::normalize(&resolve_path(stripped, &root_unit.cwd)), fi);
-                }
-            }
-        }
         let root_dir = Path::new(&norm_root).parent().unwrap_or(Path::new(""));
-        let mut changed_fis: Vec<(usize, String)> = Vec::new();
-        let mut seen_fi: BTreeSet<usize> = BTreeSet::new();
+        let mut change_specs: Vec<(String, Option<String>, Option<&str>)> = Vec::with_capacity(changes.len());
         for changed_path in changes {
             let norm = crate_table::normalize(&resolve_path(changed_path, &root_unit.cwd));
             let rel = Path::new(&norm)
                 .strip_prefix(&root_unit.cwd)
                 .ok()
                 .map(|p| crate_table::normalize(&p.to_string_lossy()));
-            let found = fi_by_path
-                .get(&norm)
-                .copied()
-                .or_else(|| rel.as_deref().and_then(|r| fi_by_path.get(r).copied()));
+            let fname = Path::new(changed_path).file_name().and_then(|s| s.to_str());
+            change_specs.push((norm, rel, fname));
+        }
+        let mut matched_fi: Vec<Option<usize>> = vec![None; change_specs.len()];
+        let mut remaining = change_specs.len();
+        for fi in 0..files_n {
+            if remaining == 0 {
+                break;
+            }
+            let (p, _, present) = old_rec.file(fi);
+            if !present {
+                continue;
+            }
+            let p_fname = Path::new(p).file_name().and_then(|s| s.to_str());
+            if !change_specs
+                .iter()
+                .enumerate()
+                .any(|(ci, (_, _, fname))| matched_fi[ci].is_none() && *fname == p_fname)
+            {
+                continue;
+            }
+            let abs = crate_table::normalize(&resolve_path(p, &root_unit.cwd));
+            let ws_strip = p.strip_prefix("/nanorust/ws/");
+            let ws_abs = ws_strip.map(|st| crate_table::normalize(&resolve_path(st, &root_unit.cwd)));
+            let alias_strip = strip_ws_alias(p);
+            let alias_abs = alias_strip.map(|st| crate_table::normalize(&resolve_path(st, &root_unit.cwd)));
+            for (ci, (norm, rel, _)) in change_specs.iter().enumerate() {
+                if matched_fi[ci].is_some() {
+                    continue;
+                }
+                let matches_key = |key: &str| -> bool {
+                    key == abs
+                        || key == p
+                        || ws_strip == Some(key)
+                        || ws_abs.as_deref() == Some(key)
+                        || alias_strip == Some(key)
+                        || alias_abs.as_deref() == Some(key)
+                };
+                if matches_key(norm) || rel.as_deref().is_some_and(matches_key) {
+                    matched_fi[ci] = Some(fi);
+                    remaining -= 1;
+                }
+            }
+        }
+        let mut changed_fis: Vec<(usize, String)> = Vec::new();
+        let mut seen_fi: BTreeSet<usize> = BTreeSet::new();
+        for ((norm, _, _), found) in change_specs.into_iter().zip(matched_fi) {
             if let Some(fi) = found {
                 if seen_fi.insert(fi) {
                     changed_fis.push((fi, norm));
@@ -4884,7 +5004,7 @@ fn try_live_patch_root(
     }
     std_tags.sort_unstable();
     std_tags.dedup();
-    let file_idents = collect_file_idents(changes, &parsed_cache);
+    let file_idents = collect_edited_idents(changes, &parsed_cache, &only_names);
 
     let norm_root_path = crate_table::normalize(&root_file);
     let files_to_preparse: Vec<String> = if full_table.is_none() && old_rec.file_count() <= 1024 {

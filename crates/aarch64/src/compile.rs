@@ -1,10 +1,11 @@
 use crate::abi::Abi;
 use crate::emit::{EMIT_SCRATCH, Emitted, Frame, WIDE_SCRATCH, emit_function};
 use crate::encode::Encoder;
+use crate::inst::{Inst, LogicImmOp, LogicOp, MovOp};
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
-use crate::minst::LANDING_PAD_NONE;
-use crate::minst::{float_preg, int_preg};
-use nanorust_codegen::{Allocation, Allocator, LocalAllocator, MachineEnv};
+use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, PAIR_LOOP_WRITTEN, float_preg, int_preg, pack_reg, unpack_reg};
+use crate::neon::Neon;
+use nanorust_codegen::{Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, Operand, OperandKind, Reg, VReg};
 use nanorust_ir::{FuncId, Module};
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::{Action, CallSite, Cfi};
@@ -126,7 +127,9 @@ impl Compiler {
     }
 
     pub fn lower(&mut self, module: &Module, func: FuncId) -> Lowered<LoweredFunction> {
-        Lower::new(module, func, self.abi, &mut self.scratch)?.lower_function()
+        let mut lowered = Lower::new(module, func, self.abi, &mut self.scratch)?.lower_function()?;
+        optimize_mach(&mut lowered.scratch.func);
+        Ok(lowered)
     }
 
     pub fn recycle(&mut self, lowered: LoweredFunction) {
@@ -254,4 +257,312 @@ impl Compiler {
 
 pub fn compile_function(module: &Module, func: FuncId, abi: Abi) -> Lowered<CompiledCode> {
     Compiler::new(abi).compile_function(module, func)
+}
+
+fn is_dce_pure(inst: &Inst) -> bool {
+    match inst {
+        Inst::MovWide { op, .. } => matches!(op, MovOp::Movz | MovOp::Movn),
+        Inst::LogicalImm { op, .. } => matches!(op, LogicImmOp::And | LogicImmOp::Orr | LogicImmOp::Eor),
+        Inst::Logical { op, .. } => matches!(
+            op,
+            LogicOp::And | LogicOp::Bic | LogicOp::Orr | LogicOp::Orn | LogicOp::Eor | LogicOp::Eon
+        ),
+        Inst::AddImm { flags, .. } | Inst::AddShifted { flags, .. } | Inst::AddExtended { flags, .. } => !flags,
+        Inst::Bitfield { .. }
+        | Inst::Extr { .. }
+        | Inst::DataProc1 { .. }
+        | Inst::DataProc2 { .. }
+        | Inst::MulAdd { .. }
+        | Inst::CondSel { .. }
+        | Inst::FpBinary { .. }
+        | Inst::FpUnary { .. }
+        | Inst::FpConvert { .. }
+        | Inst::FpCondSel { .. }
+        | Inst::FpMulAdd { .. }
+        | Inst::FpToInt { .. }
+        | Inst::IntToFp { .. }
+        | Inst::FmovToGpr { .. }
+        | Inst::FmovFromGpr { .. }
+        | Inst::FmovImm { .. }
+        | Inst::VecMov { .. }
+        | Inst::Cnt8 { .. }
+        | Inst::Uaddlv8 { .. } => true,
+        Inst::Neon(neon) => !matches!(neon, Neon::Ld1r { .. }),
+        _ => false,
+    }
+}
+
+fn is_movk_inst(inst: &MInst) -> Option<VReg> {
+    if let MInst::Op {
+        inst: Inst::MovWide { op: MovOp::Movk, .. },
+        ops,
+    } = inst
+        && ops.len == 1
+        && ops.kinds[0] == OperandKind::Mod
+        && let Reg::Virtual(v) = unpack_reg(ops.regs[0])
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn rewrite_use_reg(reg: &mut Reg, alias: &[Option<VReg>]) {
+    if let Reg::Virtual(v) = *reg
+        && let Some(src) = alias[v.index()]
+    {
+        *reg = Reg::Virtual(src);
+    }
+}
+
+fn rewrite_use_vreg(v: &mut VReg, alias: &[Option<VReg>]) {
+    if let Some(src) = alias[v.index()] {
+        *v = src;
+    }
+}
+
+fn rewrite_inst_uses(inst: &mut MInst, alias: &[Option<VReg>]) {
+    match inst {
+        MInst::Op { ops, .. } => {
+            for i in 0..ops.len as usize {
+                if ops.kinds[i] == OperandKind::Use {
+                    let mut r = unpack_reg(ops.regs[i]);
+                    rewrite_use_reg(&mut r, alias);
+                    ops.regs[i] = pack_reg(r);
+                }
+            }
+        }
+        MInst::Copy { src, .. } => rewrite_use_reg(src, alias),
+        MInst::SlotMem { op, rt, .. } | MInst::ArgMem { op, rt, .. } | MInst::SymMem { op, rt, .. } => {
+            if !op.info().load {
+                rewrite_use_reg(rt, alias);
+            }
+        }
+        MInst::RmwLoop { addr, value, .. } => {
+            rewrite_use_vreg(addr, alias);
+            rewrite_use_vreg(value, alias);
+        }
+        MInst::CasLoop { addr, expected, new, .. } => {
+            rewrite_use_vreg(addr, alias);
+            rewrite_use_vreg(expected, alias);
+            rewrite_use_vreg(new, alias);
+        }
+        MInst::PairLoop { regs, .. } => {
+            for reg in &mut regs[PAIR_LOOP_WRITTEN..] {
+                rewrite_use_vreg(reg, alias);
+            }
+        }
+        MInst::Call {
+            target: CallTarget::Reg(reg),
+            ..
+        }
+        | MInst::TailCall {
+            target: CallTarget::Reg(reg),
+            ..
+        } => rewrite_use_reg(reg, alias),
+        MInst::CbzJump { rt, .. } | MInst::TbzJump { rt, .. } => rewrite_use_reg(rt, alias),
+        MInst::Table { index, .. } => rewrite_use_reg(index, alias),
+        MInst::SlotAddr { .. }
+        | MInst::SlotZero { .. }
+        | MInst::ArgAddr { .. }
+        | MInst::SymAddr { .. }
+        | MInst::SymZero { .. }
+        | MInst::TlsAddr { .. }
+        | MInst::Call {
+            target: CallTarget::Symbol(_),
+            ..
+        }
+        | MInst::TailCall {
+            target: CallTarget::Symbol(_),
+            ..
+        }
+        | MInst::Jump { .. }
+        | MInst::CondJump { .. }
+        | MInst::Ret { .. }
+        | MInst::Trap => {}
+    }
+}
+
+fn dce_pure_def(inst: &MInst) -> Option<VReg> {
+    match inst {
+        MInst::Copy { dst: Reg::Virtual(v), .. }
+        | MInst::SlotAddr { dst: Reg::Virtual(v), .. }
+        | MInst::ArgAddr { dst: Reg::Virtual(v), .. }
+        | MInst::SymAddr { dst: Reg::Virtual(v), .. }
+        | MInst::Table {
+            tbx: false,
+            dst: Reg::Virtual(v),
+            ..
+        } => Some(*v),
+        MInst::Op { inst, ops } => {
+            if !is_dce_pure(inst) {
+                return None;
+            }
+            let mut single_def = None;
+            for i in 0..ops.len as usize {
+                match ops.kinds[i] {
+                    OperandKind::Def => match unpack_reg(ops.regs[i]) {
+                        Reg::Virtual(v) if single_def.is_none() => single_def = Some(v),
+                        _ => return None,
+                    },
+                    OperandKind::Mod => return None,
+                    OperandKind::Use => {}
+                }
+            }
+            single_def
+        }
+        _ => None,
+    }
+}
+
+fn optimize_mach(func: &mut MachFunction<MInst>) {
+    let vreg_count = func.vreg_classes.len();
+    if vreg_count == 0 || func.insts.is_empty() {
+        return;
+    }
+
+    let mut alias: Vec<Option<VReg>> = vec![None; vreg_count];
+    let mut dirty: Vec<VReg> = Vec::new();
+    let mut ops_buf: Vec<Operand> = Vec::with_capacity(16);
+
+    for block_idx in 0..func.blocks.len() {
+        let block = func.blocks[block_idx];
+        let start = block.insts_start as usize;
+        let end = block.insts_end as usize;
+        for &v in &dirty {
+            alias[v.index()] = None;
+        }
+        dirty.clear();
+
+        for idx in start..end {
+            if !dirty.is_empty() {
+                rewrite_inst_uses(&mut func.insts[idx], &alias);
+            }
+            ops_buf.clear();
+            func.insts[idx].collect_operands(&mut ops_buf);
+            if !dirty.is_empty() {
+                for op in &ops_buf {
+                    if matches!(op.kind, OperandKind::Def | OperandKind::Mod)
+                        && let Reg::Virtual(written) = op.reg
+                    {
+                        if alias[written.index()].is_some() {
+                            alias[written.index()] = None;
+                        }
+                        let mut k = 0;
+                        while k < dirty.len() {
+                            let d = dirty[k];
+                            match alias[d.index()] {
+                                None => {
+                                    dirty.swap_remove(k);
+                                }
+                                Some(src) if src == written => {
+                                    alias[d.index()] = None;
+                                    dirty.swap_remove(k);
+                                }
+                                _ => {
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let MInst::Copy {
+                dst: Reg::Virtual(d),
+                src: Reg::Virtual(s),
+                ..
+            } = func.insts[idx]
+                && d != s
+                && func.vreg_classes[d.index()] == func.vreg_classes[s.index()]
+            {
+                if alias[d.index()].is_none() {
+                    dirty.push(d);
+                }
+                alias[d.index()] = Some(s);
+            }
+        }
+
+        if !dirty.is_empty() {
+            for edge_idx in block.edges_start as usize..block.edges_end as usize {
+                let edge = func.edges[edge_idx];
+                for arg in &mut func.edge_args[edge.args_start as usize..edge.args_end as usize] {
+                    rewrite_use_vreg(arg, &alias);
+                }
+            }
+        }
+    }
+
+    let inst_count = func.insts.len();
+    let mut external_uses = vec![0u32; vreg_count];
+    for &arg in &func.edge_args {
+        external_uses[arg.index()] = external_uses[arg.index()].saturating_add(1);
+    }
+    for inst in &func.insts {
+        if is_movk_inst(inst).is_some() {
+            continue;
+        }
+        ops_buf.clear();
+        inst.collect_operands(&mut ops_buf);
+        for op in &ops_buf {
+            if matches!(op.kind, OperandKind::Use | OperandKind::Mod)
+                && let Reg::Virtual(v) = op.reg
+            {
+                external_uses[v.index()] = external_uses[v.index()].saturating_add(1);
+            }
+        }
+    }
+
+    let mut dead = vec![false; inst_count];
+    let mut any_dead = false;
+    loop {
+        let mut changed = false;
+        for idx in (0..inst_count).rev() {
+            if dead[idx] {
+                continue;
+            }
+            let target = is_movk_inst(&func.insts[idx]).or_else(|| dce_pure_def(&func.insts[idx]));
+            if let Some(v) = target
+                && external_uses[v.index()] == 0
+            {
+                dead[idx] = true;
+                any_dead = true;
+                changed = true;
+                if is_movk_inst(&func.insts[idx]).is_none() {
+                    ops_buf.clear();
+                    func.insts[idx].collect_operands(&mut ops_buf);
+                    for op in &ops_buf {
+                        if op.kind == OperandKind::Use
+                            && let Reg::Virtual(u) = op.reg
+                        {
+                            external_uses[u.index()] = external_uses[u.index()].saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    if !any_dead {
+        return;
+    }
+
+    let mut write = 0usize;
+    for block_idx in 0..func.blocks.len() {
+        let old_start = func.blocks[block_idx].insts_start as usize;
+        let old_end = func.blocks[block_idx].insts_end as usize;
+        let new_start = write as u32;
+        for read in old_start..old_end {
+            if !dead[read] {
+                if write != read {
+                    func.insts.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        func.blocks[block_idx].insts_start = new_start;
+        func.blocks[block_idx].insts_end = write as u32;
+    }
+    func.insts.truncate(write);
 }

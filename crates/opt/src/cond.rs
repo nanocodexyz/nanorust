@@ -2856,7 +2856,7 @@ thread_local! {
     static COND_SCRATCH: RefCell<CondScratch> = RefCell::new(CondScratch::new());
 }
 
-pub fn run(body: &mut Body) -> bool {
+pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     remove_unreachable(body);
     let cfg = crate::cfg::borrow_cfg(body);
     let mut repl = Repl::new(body);
@@ -2871,6 +2871,11 @@ pub fn run(body: &mut Body) -> bool {
             }
         }
         st.facts.reset(body.values.len());
+        for (idx, &param) in body.blocks[body.entry().index()].params.iter().enumerate() {
+            if matches!(noalias.get(idx).copied().flatten(), Some(bytes) if bytes > 0) {
+                st.facts.mark_nonzero(param);
+            }
+        }
         st.marks.clear();
         st.scratch.clear();
         st.stack.clear();
@@ -3038,9 +3043,42 @@ pub fn run(body: &mut Body) -> bool {
                                 (BinaryOp::Imul, _, Some(1)) => Some(Err(args[0])),
                                 (BinaryOp::Iadd | BinaryOp::Bor | BinaryOp::Bxor, Some(0), _) => Some(Err(args[1])),
                                 (BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bor | BinaryOp::Bxor, _, Some(0)) => Some(Err(args[0])),
-                                (BinaryOp::Band, Some(k), _) if k == mask => Some(Err(args[1])),
-                                (BinaryOp::Band, _, Some(k)) if k == mask => Some(Err(args[0])),
-                                (BinaryOp::Bor, Some(k), _) | (BinaryOp::Bor, _, Some(k)) if k == mask => Some(Ok(mask)),
+                                (BinaryOp::Band, Some(k), _)
+                                    if k == mask
+                                        || (k > 0 && (k & (k + 1)) == 0 && {
+                                            let r = facts.eval_range(body, args[1], 0);
+                                            r.is_valid() && r.hi <= k
+                                        }) =>
+                                {
+                                    Some(Err(args[1]))
+                                }
+                                (BinaryOp::Band, _, Some(k))
+                                    if k == mask
+                                        || (k > 0 && (k & (k + 1)) == 0 && {
+                                            let r = facts.eval_range(body, args[0], 0);
+                                            r.is_valid() && r.hi <= k
+                                        }) =>
+                                {
+                                    Some(Err(args[0]))
+                                }
+                                (BinaryOp::Bor, Some(k), _) if k == mask => Some(Ok(mask)),
+                                (BinaryOp::Bor, _, Some(k)) if k == mask => Some(Ok(mask)),
+                                (BinaryOp::Bor, Some(1), _)
+                                    if {
+                                        let r = facts.eval_range(body, args[1], 0);
+                                        r.is_valid() && r.hi <= 1
+                                    } =>
+                                {
+                                    Some(Ok(1u128))
+                                }
+                                (BinaryOp::Bor, _, Some(1))
+                                    if {
+                                        let r = facts.eval_range(body, args[0], 0);
+                                        r.is_valid() && r.hi <= 1
+                                    } =>
+                                {
+                                    Some(Ok(1u128))
+                                }
                                 (BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr, Some(0), _) => Some(Ok(0u128)),
                                 (BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr, _, Some(0)) => Some(Err(args[0])),
                                 (BinaryOp::Udiv | BinaryOp::Sdiv, _, Some(1)) => Some(Err(args[0])),

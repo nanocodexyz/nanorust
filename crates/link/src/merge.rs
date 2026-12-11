@@ -718,12 +718,39 @@ struct Piece {
     hash: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandKind {
+    MergeStrings,
+    MergeFixed,
+    AnonBlob,
+}
+
 struct Prepared {
     object: u32,
     section: u32,
-    is_strings: bool,
+    kind: CandKind,
     align: u64,
     pieces: Vec<Piece>,
+}
+
+const SHF_EXCLUDE: u64 = 0x8000_0000;
+const ANON_BLOB_MAX_BYTES: u64 = 1 << 20;
+const SUBSTR_INDEX_MAX_BLOB: usize = 2048;
+const SUBSTR_TABLE_BITS: usize = 16;
+const SUBSTR_TABLE_LEN: usize = 1 << SUBSTR_TABLE_BITS;
+
+#[inline]
+fn is_anon_rodata_name(name: &[u8]) -> bool {
+    let Some(rest) = name.strip_prefix(b".rodata.") else {
+        return false;
+    };
+    rest.starts_with(b"__nanorust_alloc.")
+        || rest.starts_with(b".L")
+        || rest.starts_with(b"anon.")
+        || rest.starts_with(b"alloc_")
+        || rest.starts_with(b"__unnamed_")
+        || rest.starts_with(b"str")
+        || rest.starts_with(b"cst")
 }
 
 #[inline]
@@ -735,7 +762,7 @@ fn hash_slice(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn is_candidate(object: &crate::input::Object, section_index: usize) -> Option<(bool, u64)> {
+fn is_candidate(object: &crate::input::Object, section_index: usize, allow_anon: bool) -> Option<(CandKind, u64)> {
     if object.state[section_index] != STATE_LIVE {
         return None;
     }
@@ -744,37 +771,42 @@ fn is_candidate(object: &crate::input::Object, section_index: usize) -> Option<(
         || header.size == 0
         || header.size > u32::MAX as u64
         || header.flags & elf::SHF_ALLOC == 0
-        || header.flags & elf::SHF_MERGE == 0
-        || header.flags & (elf::SHF_WRITE | elf::SHF_EXECINSTR | elf::SHF_TLS | elf::SHF_GNU_RETAIN) != 0
+        || header.flags & (elf::SHF_WRITE | elf::SHF_EXECINSTR | elf::SHF_TLS | elf::SHF_GNU_RETAIN | SHF_EXCLUDE) != 0
         || header.align > MERGE_ALIGN_MAX
         || !object.relocations(section_index as u32).is_empty()
     {
         return None;
     }
-    let is_strings = header.flags & elf::SHF_STRINGS != 0;
-    if is_strings {
-        if header.entsize != 1 {
-            return None;
+    if header.flags & elf::SHF_MERGE != 0 {
+        let is_strings = header.flags & elf::SHF_STRINGS != 0;
+        if is_strings {
+            if header.entsize != 1 {
+                return None;
+            }
+            let data = object.data(section_index as u32);
+            if data.last() != Some(&0) {
+                return None;
+            }
+            Some((CandKind::MergeStrings, header.align.max(1)))
+        } else {
+            if header.entsize == 0 || header.entsize > MERGE_ENTSIZE_MAX || !header.size.is_multiple_of(header.entsize) {
+                return None;
+            }
+            Some((CandKind::MergeFixed, header.align.max(1)))
         }
-        let data = object.data(section_index as u32);
-        if data.last() != Some(&0) {
-            return None;
-        }
-        Some((true, header.align.max(1)))
+    } else if allow_anon && header.size <= ANON_BLOB_MAX_BYTES && is_anon_rodata_name(object.section_name(section_index as u32)) {
+        Some((CandKind::AnonBlob, header.align.max(1)))
     } else {
-        if header.entsize == 0 || header.entsize > MERGE_ENTSIZE_MAX || !header.size.is_multiple_of(header.entsize) {
-            return None;
-        }
-        Some((false, header.align.max(1)))
+        None
     }
 }
 
-fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: bool, gc_sections: bool) -> Vec<Prepared> {
+fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: bool, gc_sections: bool, allow_anon: bool) -> Vec<Prepared> {
     let sec_len = object.sections.len();
-    let mut cand_list: Vec<(u32, bool, u64)> = Vec::new();
+    let mut cand_list: Vec<(u32, CandKind, u64)> = Vec::new();
     for section_index in 0..sec_len {
-        if let Some((is_strings, align)) = is_candidate(object, section_index) {
-            cand_list.push((section_index as u32, is_strings, align));
+        if let Some((kind, align)) = is_candidate(object, section_index, allow_anon) {
+            cand_list.push((section_index as u32, kind, align));
         }
     }
     if cand_list.is_empty() {
@@ -783,9 +815,9 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
     let cand_count = cand_list.len();
     let mut sec_slot = vec![u32::MAX; sec_len];
     let mut keep_all = vec![!gc_sections; cand_count];
-    for (slot, &(sec, _, _)) in cand_list.iter().enumerate() {
+    for (slot, &(sec, kind, _)) in cand_list.iter().enumerate() {
         sec_slot[sec as usize] = slot as u32;
-        if gc_sections && !object.section_name(sec).starts_with(b".") {
+        if kind == CandKind::AnonBlob || (gc_sections && !object.section_name(sec).starts_with(b".")) {
             keep_all[slot] = true;
         }
     }
@@ -832,6 +864,8 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
         if sym_index < first_global {
             sym_target[sym_index as usize] = slot << 1;
             has_local_target = true;
+        } else if cand_list[slot as usize].1 == CandKind::AnonBlob {
+            eligible[slot as usize] = false;
         } else {
             keep_all[slot as usize] = true;
         }
@@ -927,14 +961,21 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
         }
     }
     let mut out = Vec::with_capacity(cand_count);
-    for (slot, &(section, is_strings, align)) in cand_list.iter().enumerate() {
+    for (slot, &(section, kind, align)) in cand_list.iter().enumerate() {
         if !eligible[slot] {
             continue;
         }
         let header = object.sections[section as usize];
         let data = object.data(section);
         let mut pieces = Vec::new();
-        if keep_all[slot] {
+        let is_strings = kind == CandKind::MergeStrings;
+        if kind == CandKind::AnonBlob {
+            pieces.push(Piece {
+                start: 0,
+                end: data.len() as u32,
+                hash: hash_slice(data),
+            });
+        } else if keep_all[slot] {
             if is_strings {
                 let mut at = 0usize;
                 while at < data.len() {
@@ -1007,7 +1048,7 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
         out.push(Prepared {
             object: object_index as u32,
             section,
-            is_strings,
+            kind,
             align,
             pieces,
         });
@@ -1016,7 +1057,7 @@ fn prepare_object(object: &crate::input::Object, object_index: usize, aarch64: b
 }
 
 impl MergeTable {
-    pub fn build<'a>(linker: &Linker<'a>) -> MergeTable {
+    pub fn build<'a>(linker: &Linker<'a>, skip_direct_anon: bool) -> MergeTable {
         let obj_count = linker.objects.len();
         let mut sec_base = Vec::with_capacity(obj_count + 1);
         let mut total_sections = 0usize;
@@ -1029,7 +1070,8 @@ impl MergeTable {
         let gc_sections = linker.options.gc_sections;
         let per_obj: Vec<Vec<Prepared>> = crate::par::map_unit(obj_count, |object_index| {
             let object = &linker.objects[object_index];
-            prepare_object(object, object_index, object.machine != elf::EM_X86_64, gc_sections)
+            let allow_anon = !skip_direct_anon || linker.is_member(object.file);
+            prepare_object(object, object_index, object.machine != elf::EM_X86_64, gc_sections, allow_anon)
         });
         let total_prepared: usize = per_obj.iter().map(Vec::len).sum();
         if total_prepared == 0 {
@@ -1049,11 +1091,17 @@ impl MergeTable {
         let mut pool_members: Vec<Vec<u32>> = Vec::new();
         let mut pool_pieces: Vec<usize> = Vec::new();
         let mut pool_index: FastMap<(bool, u64), usize> = FastMap::default();
+        let mut blob_a1_members: Vec<u32> = Vec::new();
         let mut sections = Vec::with_capacity(prepared.len());
         let mut section_pool = Vec::with_capacity(prepared.len());
 
         for (sid, item) in prepared.iter().enumerate() {
-            let key = (item.is_strings, item.align);
+            let is_blob_a1 = item.kind == CandKind::AnonBlob && item.align == 1;
+            let key = if is_blob_a1 {
+                (true, 1u64)
+            } else {
+                (item.kind == CandKind::MergeStrings, item.align)
+            };
             let pid = match pool_index.get(&key) {
                 Some(&pid) => pid,
                 None => {
@@ -1069,8 +1117,12 @@ impl MergeTable {
             let ends: Vec<u32> = item.pieces.iter().map(|piece| piece.end).collect();
             let outputs = vec![0u32; item.pieces.len()];
             map[sec_base[item.object as usize] + item.section as usize] = sid as u32 + 1;
-            pool_members[pid].push(sid as u32);
-            pool_pieces[pid] += item.pieces.len();
+            if is_blob_a1 {
+                blob_a1_members.push(sid as u32);
+            } else {
+                pool_members[pid].push(sid as u32);
+                pool_pieces[pid] += item.pieces.len();
+            }
             section_pool.push(pid as u32);
             sections.push(MergedSection {
                 object: item.object,
@@ -1082,13 +1134,16 @@ impl MergeTable {
         }
         let mut pools: Vec<MergePool> = Vec::with_capacity(pool_keys.len());
         for (pid, &(is_strings, align)) in pool_keys.iter().enumerate() {
-            let pool = if pool_pieces[pid] == 0 {
+            let mut pool = if pool_pieces[pid] == 0 {
                 MergePool { align, bytes: Vec::new() }
             } else if is_strings && align == 1 {
                 build_tail_string_pool(linker, &prepared, &pool_members[pid], pool_pieces[pid], &mut sections)
             } else {
                 build_fixed_pool(linker, &prepared, &pool_members[pid], pool_pieces[pid], align, &mut sections)
             };
+            if is_strings && align == 1 && !blob_a1_members.is_empty() {
+                append_substring_blobs(&mut pool.bytes, linker, &prepared, &blob_a1_members, &mut sections);
+            }
             pools.push(pool);
         }
         let mut order: Vec<usize> = (0..pools.len()).collect();
@@ -1154,10 +1209,194 @@ impl MergeTable {
             return None;
         }
         let index = pos - 1;
-        if offset >= u64::from(merged.ends[index]) {
+        let end = u64::from(merged.ends[index]);
+        if offset > end || (offset == end && index + 1 != merged.starts.len()) {
             return None;
         }
         let delta = offset - u64::from(merged.starts[index]);
         Some(base_addr + u64::from(merged.outputs[index]) + delta)
+    }
+}
+
+#[inline]
+fn kmer_hash(key: u32) -> usize {
+    (key.wrapping_mul(0x9e37_79b1) >> (32 - SUBSTR_TABLE_BITS)) as usize
+}
+
+struct SubstringIndex {
+    slots: Vec<[u32; 2]>,
+}
+
+impl SubstringIndex {
+    fn new() -> SubstringIndex {
+        SubstringIndex {
+            slots: vec![[u32::MAX; 2]; SUBSTR_TABLE_LEN],
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, buf: &[u8], pos: usize) {
+        if pos + 4 > buf.len() {
+            return;
+        }
+        let key = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        let bucket = &mut self.slots[kmer_hash(key)];
+        let p = pos as u32;
+        if bucket[0] == u32::MAX {
+            bucket[0] = p;
+        } else if bucket[1] == u32::MAX {
+            bucket[1] = p;
+        }
+    }
+
+    fn index_span(&mut self, buf: &[u8], start: usize, end: usize) {
+        let len = end.saturating_sub(start);
+        if len < 4 {
+            return;
+        }
+        let limit = end - 3;
+        let step = if len <= 128 {
+            1
+        } else if len <= 512 {
+            2
+        } else {
+            4
+        };
+        let mut pos = start;
+        while pos < limit {
+            self.insert(buf, pos);
+            pos += step;
+        }
+        if limit > start && (limit - 1 - start) % step != 0 {
+            self.insert(buf, limit - 1);
+        }
+    }
+
+    #[inline]
+    fn find(&self, buf: &[u8], needle: &[u8]) -> Option<u32> {
+        let nlen = needle.len();
+        if nlen < 4 {
+            return None;
+        }
+        let key = u32::from_le_bytes([needle[0], needle[1], needle[2], needle[3]]);
+        let bucket = self.slots[kmer_hash(key)];
+        for pos in bucket {
+            if pos == u32::MAX {
+                break;
+            }
+            let p = pos as usize;
+            if p + nlen <= buf.len() && &buf[p..p + nlen] == needle {
+                return Some(pos);
+            }
+        }
+        None
+    }
+}
+
+fn find_short(buf: &[u8], needle: &[u8], byte_pos: &[u32; 256]) -> Option<u32> {
+    let nlen = needle.len();
+    if nlen == 0 || buf.len() < nlen {
+        return None;
+    }
+    if nlen == 1 {
+        let p = byte_pos[needle[0] as usize];
+        return if p != u32::MAX { Some(p) } else { None };
+    }
+    let scan_end = (buf.len() - nlen + 1).min(4096);
+    let first = needle[0];
+    let mut i = 0usize;
+    while i < scan_end {
+        if buf[i] == first && &buf[i..i + nlen] == needle {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn append_substring_blobs(
+    bytes: &mut Vec<u8>,
+    linker: &Linker<'_>,
+    prepared: &[Prepared],
+    members: &[u32],
+    sections: &mut [MergedSection],
+) {
+    let mut items: Vec<(u64, &[u8], u32)> = Vec::with_capacity(members.len());
+    for &sid in members {
+        let item = &prepared[sid as usize];
+        if item.pieces.is_empty() {
+            continue;
+        }
+        let data = linker.objects[item.object as usize].data(item.section);
+        items.push((item.pieces[0].hash, data, sid));
+    }
+    if items.is_empty() {
+        return;
+    }
+    items.sort_unstable_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut unique_groups: Vec<(&[u8], usize, usize)> = Vec::with_capacity(items.len());
+    let mut i = 0usize;
+    while i < items.len() {
+        let data = items[i].1;
+        let hash = items[i].0;
+        let start = i;
+        i += 1;
+        while i < items.len() && items[i].0 == hash && items[i].1 == data {
+            i += 1;
+        }
+        unique_groups.push((data, start, i));
+    }
+    let pre_len = bytes.len();
+    let mut index = SubstringIndex::new();
+    let mut byte_pos = [u32::MAX; 256];
+    let pre_scan = pre_len.min(65536);
+    for (pos, &b) in bytes[..pre_scan].iter().enumerate() {
+        let slot = &mut byte_pos[b as usize];
+        if *slot == u32::MAX {
+            *slot = pos as u32;
+        }
+    }
+    if pre_len >= 4 {
+        let pre_step = if pre_len <= 65536 { 1 } else { 2 };
+        let limit = pre_len - 3;
+        let mut pos = 0usize;
+        while pos < limit {
+            index.insert(bytes, pos);
+            pos += pre_step;
+        }
+    }
+    for (data, start, end) in unique_groups {
+        let found = if data.len() >= 4 {
+            index.find(bytes, data)
+        } else {
+            find_short(bytes, data, &byte_pos)
+        };
+        let out_off = match found {
+            Some(off) => off,
+            None => {
+                let off = bytes.len() as u32;
+                let append_start = bytes.len();
+                bytes.extend_from_slice(data);
+                for (delta, &b) in data.iter().enumerate() {
+                    let slot = &mut byte_pos[b as usize];
+                    if *slot == u32::MAX {
+                        *slot = (append_start + delta) as u32;
+                    }
+                }
+                if data.len() >= 4 && data.len() <= SUBSTR_INDEX_MAX_BLOB {
+                    index.index_span(bytes, append_start, bytes.len());
+                }
+                off
+            }
+        };
+        for item in &items[start..end] {
+            sections[item.2 as usize].outputs[0] = out_off;
+        }
     }
 }

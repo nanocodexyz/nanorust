@@ -948,6 +948,7 @@ fn lower_call_inner<'tcx>(
         }
     };
     let dest = fx.lower_place(destination)?;
+    let mut pre_eval_values = false;
     let (instance, is_rust_call, extra, fn_ptr_sig) = if let ty::FnDef(def_id, fn_args) = *fn_ty.kind() {
         let Some(fn_args) = fn_args.no_bound_vars() else {
             return unsupported("call with bound variables");
@@ -1009,6 +1010,95 @@ fn lower_call_inner<'tcx>(
                 finish_call(fx, target);
                 return Ok(());
             }
+            InstanceKind::Item(item_def_id) if args.len() == 3 => {
+                let swap_kind = fx.mcx.swap_call_kind(item_def_id);
+                let try_swap = match swap_kind {
+                    crate::module::SwapCallKind::Bytes => true,
+                    crate::module::SwapCallKind::Typed => !fx.tcx.sess.ub_checks(),
+                    crate::module::SwapCallKind::None => false,
+                };
+                if try_swap {
+                    let mut values = std::mem::take(&mut fx.call_values);
+                    values.clear();
+                    for arg in args {
+                        let v = match fx.lower_operand(&arg.node) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                fx.call_values = values;
+                                return Err(e);
+                            }
+                        };
+                        values.push((v, matches!(arg.node, Operand::Move(_))));
+                    }
+                    let inline_info = match swap_kind {
+                        crate::module::SwapCallKind::Bytes => match values[2].0.load_scalar(fx) {
+                            Ok(len) => fx.const_u64(len).map(|bytes| (bytes, 1u64)),
+                            Err(e) => {
+                                fx.call_values = values;
+                                return Err(e);
+                            }
+                        },
+                        crate::module::SwapCallKind::Typed => {
+                            let elem_layout = fx.layout_of(instance.args.type_at(0));
+                            let elem_size = elem_layout.size.bytes();
+                            let elem_align = elem_layout.align.bytes();
+                            if elem_size == 0 {
+                                Some((0, elem_align))
+                            } else {
+                                match values[2].0.load_scalar(fx) {
+                                    Ok(count) => fx
+                                        .const_u64(count)
+                                        .and_then(|c| c.checked_mul(elem_size))
+                                        .map(|bytes| (bytes, elem_align)),
+                                    Err(e) => {
+                                        fx.call_values = values;
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                        crate::module::SwapCallKind::None => None,
+                    };
+                    if let Some((bytes, align)) = inline_info
+                        && bytes <= 64
+                    {
+                        let a = match values[0].0.load_scalar(fx) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                fx.call_values = values;
+                                return Err(e);
+                            }
+                        };
+                        let b = match values[1].0.load_scalar(fx) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                fx.call_values = values;
+                                return Err(e);
+                            }
+                        };
+                        fx.call_values = values;
+                        crate::intrinsics::emit_inline_swap(fx, a, b, bytes, align);
+                        if is_tail {
+                            return lower_return(fx);
+                        }
+                        finish_call(fx, target);
+                        return Ok(());
+                    }
+                    fx.call_values = values;
+                    pre_eval_values = true;
+                }
+                let (c_variadic, is_rust_call, fixed) = fx.mcx.fn_sig_info(def_id);
+                let extra = if c_variadic && args.len() > fixed {
+                    let extra: Vec<Ty<'tcx>> = args[fixed..]
+                        .iter()
+                        .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
+                        .collect();
+                    fx.tcx.mk_type_list(&extra)
+                } else {
+                    ty::List::empty()
+                };
+                (Some(instance), is_rust_call, extra, None)
+            }
             _ => {
                 let (c_variadic, is_rust_call, fixed) = fx.mcx.fn_sig_info(def_id);
                 let extra = if c_variadic && args.len() > fixed {
@@ -1042,8 +1132,11 @@ fn lower_call_inner<'tcx>(
         None => fx.fn_abi_of_fn_ptr(fn_ptr_sig.expect("fn ptr sig"), extra),
     };
     let mut values = std::mem::take(&mut fx.call_values);
-    values.clear();
-    if is_rust_call {
+    if !pre_eval_values {
+        values.clear();
+    }
+    if pre_eval_values {
+    } else if is_rust_call {
         let (self_arg, pack) = match args {
             [pack] => (None, pack),
             [self_arg, pack] => (Some(self_arg), pack),

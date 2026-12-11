@@ -40,6 +40,7 @@ pub struct Items {
     pub skip_keys: bool,
     pub body_scopes: FastMap<u32, Vec<(u32, u32, bool)>>,
     pub body_item_defs: FastMap<u32, u32>,
+    pub body_uses: FastMap<u32, Vec<u32>>,
 }
 
 impl Items {
@@ -314,7 +315,12 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                         };
                         out.push((child, ck, name));
                     }
-                    N::ItemTrait | N::ItemMod | N::ItemUse | N::ItemMacroRules | N::ItemMacro => {}
+                    N::ItemUse => {
+                        if !cfg_off(&src, items.cfg.as_deref(), child) {
+                            out.push((child, ck, None));
+                        }
+                    }
+                    N::ItemTrait | N::ItemMod | N::ItemMacroRules | N::ItemMacro => {}
                     _ => {
                         stack.push(child);
                     }
@@ -325,6 +331,7 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
     };
     let mut scope: Vec<(u32, u32, bool)> = Vec::new();
     let mut collected_defs: Vec<u32> = Vec::new();
+    let mut body_uses: Vec<u32> = Vec::new();
     for (node, kind, name_opt) in found {
         match kind {
             N::ItemStruct | N::ItemEnum | N::ItemUnion => {
@@ -491,13 +498,21 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                     items.pending.push((def, file));
                 }
             }
+            N::ItemUse => {
+                body_uses.push(node);
+            }
             _ => {}
         }
     }
     if !scope.is_empty() {
         items.body_scopes.insert(enclosing_def, scope.clone());
-        for def in collected_defs {
+        for &def in &collected_defs {
             items.body_scopes.insert(def, scope.clone());
+        }
+    }
+    if !body_uses.is_empty() {
+        for def in collected_defs {
+            items.body_uses.insert(def, body_uses.clone());
         }
     }
 }
@@ -871,6 +886,10 @@ pub fn collect(
                     collect(world, items, file, node, def, load)?;
                 } else {
                     let text = world.syms.str(name).to_string();
+                    let (load_parent, load_name) = {
+                        let src = items.files[file as usize].src();
+                        mod_load_target(&src, node, &src_path, &text)
+                    };
                     let declared = match items.keys[file as usize].get(&node) {
                         Some(key) => key.clone(),
                         None => format!("mod {text}"),
@@ -881,14 +900,14 @@ pub fn collect(
                         .as_ref()
                         .is_none_or(|only_set| only_set.iter().any(|k| k.starts_with(&prefix)));
                     if on_target {
-                        let Some(loaded) = load(&src_path, &text, &prefix) else {
+                        let Some(loaded) = load(&load_parent, &load_name, &prefix) else {
                             return unsupported("module file not found", node);
                         };
                         let root = loaded.file.ast.root();
                         let index = items.push_file(loaded, prefix);
                         collect(world, items, index, root, def, load)?;
                     } else {
-                        deferred_mods.push((node, def, src_path, text, prefix));
+                        deferred_mods.push((node, def, load_parent, load_name, prefix));
                     }
                 }
             }
@@ -1024,6 +1043,25 @@ fn exported_symbol_name(src: &Src, node: u32, rust_name: &str) -> Option<String>
         }
     }
     None
+}
+
+fn mod_load_target(src: &Src, node: u32, src_path: &str, name: &str) -> (String, String) {
+    for child in src.children(node) {
+        if src.kind(child) != N::Attr {
+            continue;
+        }
+        if let Some(rel) = attr_string_value(src, child, "path") {
+            let parent_dir = std::path::Path::new(src_path).parent().unwrap_or_else(|| std::path::Path::new(""));
+            let joined = parent_dir.join(&rel);
+            if rel.ends_with(".rs")
+                && let Some(stem) = joined.file_stem().and_then(|s| s.to_str())
+            {
+                let target_dir = joined.parent().unwrap_or_else(|| std::path::Path::new(""));
+                return (target_dir.join("mod.rs").to_string_lossy().into_owned(), stem.to_string());
+            }
+        }
+    }
+    (src_path.to_string(), name.to_string())
 }
 
 fn link_symbol_name(src: &Src, node: u32, rust_name: &str) -> Option<String> {

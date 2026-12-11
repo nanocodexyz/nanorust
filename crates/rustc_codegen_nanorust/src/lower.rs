@@ -89,7 +89,7 @@ struct BodyScan<'a, 'tcx> {
     reachable: &'a [bool],
     local_used: &'a mut [bool],
     needs_addr: IndexVec<Local, bool>,
-    field_checks: &'a mut Vec<(Local, FieldIdx)>,
+    field_checks: &'a mut Vec<(Local, Option<VariantIdx>, FieldIdx)>,
     stores: IndexVec<Local, u32>,
     constants: IndexVec<Local, Option<&'tcx ConstOperand<'tcx>>>,
     disqualified: IndexVec<Local, bool>,
@@ -113,7 +113,7 @@ impl<'tcx> BodyScan<'_, 'tcx> {
                 NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::FakeBorrow | NonMutatingUseContext::RawBorrow
             ) | PlaceContext::MutatingUse(MutatingUseContext::Borrow | MutatingUseContext::RawBorrow)
         );
-        if borrowed {
+        if borrowed || matches!(context, PlaceContext::MutatingUse(MutatingUseContext::SetDiscriminant)) {
             self.needs_addr[local] = true;
             return;
         }
@@ -122,7 +122,10 @@ impl<'tcx> BodyScan<'_, 'tcx> {
         }
         match place.projection.as_slice() {
             [PlaceElem::Field(field, _)] => {
-                self.field_checks.push((local, *field));
+                self.field_checks.push((local, None, *field));
+            }
+            [PlaceElem::Downcast(_, variant), PlaceElem::Field(field, _)] if !context.is_mutating_use() => {
+                self.field_checks.push((local, Some(*variant), *field));
             }
             _ => {
                 self.needs_addr[local] = true;
@@ -868,6 +871,45 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         }
     }
 
+    pub fn const_u64(&self, value: Value) -> Option<u64> {
+        self.const_u64_depth(value, 4)
+    }
+
+    fn const_u64_depth(&self, value: Value, depth: u8) -> Option<u64> {
+        let resolved = self.b.body.resolve(value);
+        let nanorust_ir::ValueDef::Result(inst, 0) = self.b.body.values[resolved.index()].def else {
+            return None;
+        };
+        match self.b.body.insts[inst.index()] {
+            nanorust_ir::InstData::Iconst { imm, .. } => u64::try_from(imm).ok(),
+            nanorust_ir::InstData::Cast {
+                op: nanorust_ir::CastOp::Bitcast | nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Trunc,
+                arg: inner,
+                to,
+            } if depth > 0 => {
+                let inner_val = self.const_u64_depth(inner, depth - 1)?;
+                let mask = u64::try_from(to.mask()).unwrap_or(u64::MAX);
+                Some(inner_val & mask)
+            }
+            nanorust_ir::InstData::Binary {
+                op: BinaryOp::Imul,
+                args: [a, b],
+            } if depth > 0 => self.const_u64_depth(a, depth - 1)?.checked_mul(self.const_u64_depth(b, depth - 1)?),
+            nanorust_ir::InstData::Binary {
+                op: BinaryOp::Ishl,
+                args: [a, b],
+            } if depth > 0 => {
+                let shift = self.const_u64_depth(b, depth - 1)?;
+                if shift < 64 {
+                    self.const_u64_depth(a, depth - 1)?.checked_shl(shift as u32)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn ptr_offset(&mut self, ptr: Value, offset: i64) -> Value {
         if offset == 0 {
             return ptr;
@@ -911,7 +953,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         dfs_stack: &mut Vec<(BasicBlock, usize)>,
         cold: &mut Vec<bool>,
         local_used: &mut Vec<bool>,
-        field_checks: &mut Vec<(Local, FieldIdx)>,
+        field_checks: &mut Vec<(Local, Option<VariantIdx>, FieldIdx)>,
         cleanup_state: &mut Vec<u8>,
         cleanup_path: &mut Vec<usize>,
         slot_plan_scratch: &mut SlotPlanScratch,
@@ -1014,20 +1056,37 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             layouts_buf.push(layout);
         }
         let layouts = IndexVec::from_raw(std::mem::take(layouts_buf));
-        for &(local, field) in field_checks.iter() {
+        for &(local, variant, field) in field_checks.iter() {
             if needs_addr[local] {
                 continue;
             }
             let layout = layouts[local];
-            let field_layout = self.mcx.field_layout(layout, field.index());
-            let offset = layout.fields.offset(field.index());
+            let container = match variant {
+                Some(variant) => self.mcx.variant_layout(layout, variant),
+                None => layout,
+            };
+            let field_layout = self.mcx.field_layout(container, field.index());
+            let offset = container.fields.offset(field.index());
             let allowed = field_layout.is_zst()
                 || match (layout.backend_repr, field_layout.backend_repr) {
-                    (BackendRepr::Scalar(_), BackendRepr::Scalar(_)) => offset.bytes() == 0,
-                    (BackendRepr::ScalarPair { a, b_offset, .. }, BackendRepr::Scalar(field_scalar)) => {
-                        (offset.bytes() == 0 && field_scalar.size(&self.lcx) == a.size(&self.lcx)) || offset == b_offset
+                    (BackendRepr::Scalar(_), BackendRepr::Scalar(_)) => offset.bytes() == 0 && field_layout.size == layout.size,
+                    (BackendRepr::ScalarPair { a, b, b_offset }, BackendRepr::Scalar(field_scalar)) => {
+                        (offset.bytes() == 0 && field_scalar.size(&self.lcx) == a.size(&self.lcx))
+                            || (offset == b_offset && field_scalar.size(&self.lcx) == b.size(&self.lcx))
                     }
-                    (BackendRepr::ScalarPair { .. }, BackendRepr::ScalarPair { .. }) => offset.bytes() == 0,
+                    (
+                        BackendRepr::ScalarPair { a, b, b_offset },
+                        BackendRepr::ScalarPair {
+                            a: fa,
+                            b: fb,
+                            b_offset: fb_off,
+                        },
+                    ) => {
+                        offset.bytes() == 0
+                            && fa.size(&self.lcx) == a.size(&self.lcx)
+                            && fb.size(&self.lcx) == b.size(&self.lcx)
+                            && fb_off == b_offset
+                    }
                     _ => false,
                 };
             if !allowed {
@@ -1180,14 +1239,21 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     let Some(pointee) = dst.layout.ty.builtin_deref(true) else {
                         return unsupported("copy_nonoverlapping through a non-pointer");
                     };
-                    let elem_size = self.layout_of(pointee).size.bytes();
-                    if elem_size == 0 {
-                        return Ok(());
-                    }
+                    let elem_layout = self.layout_of(pointee);
+                    let elem_size = elem_layout.size.bytes();
                     let dst = dst.load_scalar(self)?;
                     let src = self.lower_operand(src)?.load_scalar(self)?;
                     let count = self.lower_operand(count)?.load_scalar(self)?;
+                    if elem_size == 0 {
+                        return Ok(());
+                    }
                     let count = self.convert_int(count, Type::Ptr, false)?;
+                    if let Some(c) = self.const_u64(count)
+                        && let Some(total) = c.checked_mul(elem_size)
+                        && crate::intrinsics::emit_inline_copy(self, src, dst, total)
+                    {
+                        return Ok(());
+                    }
                     let bytes = if elem_size == 1 {
                         count
                     } else if elem_size.is_power_of_two() {
@@ -1784,8 +1850,22 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             }
             ty::Slice(_) | ty::Str => {
                 let unit = self.mcx.field_layout(layout, 0);
-                let unit_size = self.b.iconst(Type::I64, u128::from(unit.size.bytes()));
-                let size = self.b.binary(BinaryOp::Imul, meta, unit_size);
+                let unit_bytes = unit.size.bytes();
+                let size = if unit_bytes == 0 {
+                    self.b.iconst(Type::I64, 0)
+                } else if unit_bytes == 1 {
+                    meta
+                } else if let Some(count) = self.const_u64(meta)
+                    && let Some(total) = count.checked_mul(unit_bytes)
+                {
+                    self.b.iconst(Type::I64, u128::from(total))
+                } else if unit_bytes.is_power_of_two() {
+                    let shift = self.b.iconst(Type::I64, u128::from(unit_bytes.trailing_zeros()));
+                    self.b.binary(BinaryOp::Ishl, meta, shift)
+                } else {
+                    let unit_size = self.b.iconst(Type::I64, u128::from(unit_bytes));
+                    self.b.binary(BinaryOp::Imul, meta, unit_size)
+                };
                 let align = self.b.iconst(Type::I64, u128::from(unit.align.bytes()));
                 Ok((size, align))
             }
@@ -2177,6 +2257,10 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     return Ok(());
                 }
                 let cond = self.lower_operand(cond)?.load_scalar(self)?;
+                if self.const_u64(cond) == Some(u64::from(*expected)) {
+                    self.b.jump(target, &[]);
+                    return Ok(());
+                }
                 let failure = self.b.create_block();
                 self.b.set_cold(failure);
                 if *expected {
@@ -2233,6 +2317,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     discr
                 };
                 let ty = self.b.body.value_type(discr);
+                if ty != Type::I128
+                    && let Some(bits) = self.const_u64(discr)
+                {
+                    let target = self.block(targets.target_for_value(u128::from(bits) & ty.mask()));
+                    self.b.jump(target, &[]);
+                    return Ok(());
+                }
                 let otherwise = self.block(targets.otherwise());
                 let mut iter = targets.iter();
                 if let Some((value, bb)) = iter.next() {

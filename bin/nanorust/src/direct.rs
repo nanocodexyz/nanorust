@@ -1249,16 +1249,7 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     rebuilt.insert(index);
                     let unchanged = full_before.is_some() && full_before == unit_rmeta_digest(unit);
                     if !unchanged {
-                        if body_only_units.contains(&index) {
-                            if debug {
-                                eprintln!(
-                                    "nanorust: debug: direct unit {} rmeta changed but source is body-only, suppressing propagation",
-                                    index
-                                );
-                            }
-                        } else {
-                            rmeta_propagates_change.insert(index);
-                        }
+                        rmeta_propagates_change.insert(index);
                     } else if debug {
                         eprintln!("nanorust: debug: direct unit {} rmeta unchanged", index);
                     }

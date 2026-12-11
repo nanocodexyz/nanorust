@@ -1,0 +1,130 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s"
+
+; CHECK: file format elf64-littleaarch64
+; CHECK-LABEL: <arm_tbl2>:
+; CHECK: tbl v0.16b, { v16.16b, v17.16b }, v2.16b
+; CHECK: ret
+func f0 "arm_tbl2" export default c (v128, v128, v128) -> (v128) {
+block0(v0: v128, v1: v128, v2: v128):
+    v3 = arm.tbl2 v0, v1, v2
+    return v3
+}
+
+; CHECK-LABEL: <arm_tbl3>:
+; CHECK: tbl v0.16b, { v16.16b, v17.16b, v18.16b }, v3.16b
+; CHECK: ret
+func f1 "arm_tbl3" export default c (v128, v128, v128, v128) -> (v128) {
+block0(v0: v128, v1: v128, v2: v128, v3: v128):
+    v4 = arm.tbl3 v0, v1, v2, v3
+    return v4
+}
+
+; CHECK-LABEL: <arm_tbx1>:
+; CHECK: tbx v0.16b, { v1.16b }, v2.16b
+; CHECK: ret
+func f2 "arm_tbx1" export default c (v128, v128, v128) -> (v128) {
+block0(v0: v128, v1: v128, v2: v128):
+    v3 = arm.tbx1 v0, v1, v2
+    return v3
+}
+
+; CHECK-LABEL: <arm_umull32>:
+; CHECK: umull v0.2d, v0.2s, v1.2s
+; CHECK: ret
+func f3 "arm_umull32" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.umull32 v0, v1
+    return v2
+}
+
+; CHECK-LABEL: <arm_smull32>:
+; CHECK: smull v0.2d, v0.2s, v1.2s
+; CHECK: ret
+func f4 "arm_smull32" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.smull32 v0, v1
+    return v2
+}
+
+; CHECK-LABEL: <arm_sqxtn16>:
+; CHECK: sqxtn v0.8b, v0.8h
+; CHECK: ret
+func f5 "arm_sqxtn16" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = arm.sqxtn16 v0
+    return v1
+}
+
+; CHECK-LABEL: <arm_sqxtun16>:
+; CHECK: sqxtun v0.8b, v0.8h
+; CHECK: ret
+func f6 "arm_sqxtun16" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = arm.sqxtun16 v0
+    return v1
+}
+
+; CHECK-LABEL: <arm_saddlp16>:
+; CHECK: saddlp v0.4s, v0.8h
+; CHECK: ret
+func f7 "arm_saddlp16" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = arm.saddlp16 v0
+    return v1
+}
+
+; CHECK-LABEL: <arm_addv8>:
+; CHECK: addv b{{[0-9]+}}, v0.16b
+; CHECK: umov w0, v{{[0-9]+}}.b[0]
+; CHECK: ret
+func f8 "arm_addv8" export default c (v128) -> (i32) {
+block0(v0: v128):
+    v1 = arm.addv8 v0
+    return v1
+}
+
+; CHECK-LABEL: <arm_fminnmv32>:
+; CHECK: fminnmv s0, v0.4s
+; CHECK: ret
+func f9 "arm_fminnmv32" export default c (v128) -> (f32) {
+block0(v0: v128):
+    v1 = arm.fminnmv32 v0
+    return v1
+}
+
+; CHECK-LABEL: <arm_fmaxv32>:
+; CHECK: fmaxv s0, v0.4s
+; CHECK: ret
+func f10 "arm_fmaxv32" export default c (v128) -> (f32) {
+block0(v0: v128):
+    v1 = arm.fmaxv32 v0
+    return v1
+}
+
+; CHECK-LABEL: <arm_fminv32>:
+; CHECK: fminv s0, v0.4s
+; CHECK: ret
+func f11 "arm_fminv32" export default c (v128) -> (f32) {
+block0(v0: v128):
+    v1 = arm.fminv32 v0
+    return v1
+}
+
+; CHECK-LABEL: <interleaved_ldp_q>:
+; CHECK: ldp q{{[0-9]+}}, q{{[0-9]+}}, [x0]
+; CHECK-NEXT: ldp q{{[0-9]+}}, q{{[0-9]+}}, [x1]
+; CHECK: stp q{{[0-9]+}}, q{{[0-9]+}}, [x2]
+; CHECK-NEXT: ret
+func f12 "interleaved_ldp_q" export default c (ptr, ptr, ptr) -> () {
+block0(v0: ptr, v1: ptr, v2: ptr):
+    v3 = load.v128 [v0 + 0] align 16
+    v4 = load.v128 [v1 + 0] align 16
+    v5 = load.v128 [v0 + 16] align 16
+    v6 = load.v128 [v1 + 16] align 16
+    v7 = vadd.i64x2 v3, v4
+    v8 = vadd.i64x2 v5, v6
+    store v7, [v2 + 0] align 16
+    store v8, [v2 + 16] align 16
+    return
+}

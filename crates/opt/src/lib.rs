@@ -185,7 +185,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
         Pass::Cfg => cfgopt::run_with_facts(module, body, noalias),
         Pass::Sroa => sroa::run(body),
         Pass::Gvn => gvn::run(module, body, noalias),
-        Pass::Cond => cond::run(body),
+        Pass::Cond => cond::run_with_noalias(body, noalias),
         Pass::Licm => licm::run(module, body, noalias),
         Pass::Unroll => unroll::run(body),
         Pass::Thread => cfgopt::thread_pass(body),
@@ -505,8 +505,20 @@ fn late(
     let mut ran_thread_cleanup = false;
     let mut loop_changed = false;
     if !is_cold {
+        let byte_loop_max = if size_opt { 32 } else { memcmp::BYTE_LOOP_MAX_BYTES };
         if cyc {
-            changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
+            if memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
+                changed = true;
+                loop_changed = true;
+                cyc = has_cycle(body);
+            }
+            if cyc {
+                if memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
+                    changed = true;
+                    loop_changed = true;
+                }
+                changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
+            }
             {
                 let unroll_rounds = if size_opt { 1 } else { 3 };
                 for _ in 0..unroll_rounds {
@@ -543,7 +555,12 @@ fn late(
             cyc = has_cycle(body);
         }
         if cyc {
-            if step_ro(module, body, Pass::Fill, observer, noalias, readonly) {
+            if memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
+                changed = true;
+                loop_changed = true;
+                cyc = has_cycle(body);
+            }
+            if cyc && step_ro(module, body, Pass::Fill, observer, noalias, readonly) {
                 changed = true;
                 loop_changed = true;
             }

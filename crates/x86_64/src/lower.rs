@@ -883,6 +883,54 @@ impl<'a> Lower<'a> {
                 lower.s.val_flags[body.resolve(index).index()] |= VAL_PLAN_OPERAND;
             }
         }
+        if lower.features & nanorust_ir::features::LZCNT == 0 {
+            for &block in &body.layout {
+                for &inst in &body.blocks[block.index()].insts {
+                    if (lower.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
+                        continue;
+                    }
+                    let InstData::Binary {
+                        op: op @ (nanorust_ir::BinaryOp::Isub | nanorust_ir::BinaryOp::Bxor),
+                        args,
+                    } = body.insts[inst.index()]
+                    else {
+                        continue;
+                    };
+                    let res_val = body.inst_results(inst)[0];
+                    let ty = lower.value_type(res_val);
+                    let top = match ty {
+                        Type::I32 => 31u128,
+                        Type::I64 => 63u128,
+                        _ => continue,
+                    };
+                    let clz_val = match op {
+                        nanorust_ir::BinaryOp::Isub if lower.const_of(args[0]) == Some(top) => args[1],
+                        nanorust_ir::BinaryOp::Bxor if lower.const_of(args[0]) == Some(top) => args[1],
+                        nanorust_ir::BinaryOp::Bxor if lower.const_of(args[1]) == Some(top) => args[0],
+                        _ => continue,
+                    };
+                    let clz_val = body.resolve(clz_val);
+                    if lower.use_count(clz_val) != 1 {
+                        continue;
+                    }
+                    let ValueDef::Result(clz_inst, 0) = body.values[clz_val.index()].def else {
+                        continue;
+                    };
+                    if body.blocks[block.index()].insts.contains(&clz_inst)
+                        && (lower.s.inst_flags[clz_inst.index()] & INST_ABSORBED) == 0
+                        && matches!(
+                            body.insts[clz_inst.index()],
+                            InstData::Unary {
+                                op: nanorust_ir::UnaryOp::Clz,
+                                ..
+                            }
+                        )
+                    {
+                        lower.s.inst_flags[clz_inst.index()] |= INST_ABSORBED;
+                    }
+                }
+            }
+        }
         let mut dead_shift_uses: Vec<(u32, u32)> = Vec::new();
         for (idx, &flags) in lower.s.inst_flags.iter().enumerate() {
             if (flags & INST_ABSORBED) == 0 {

@@ -266,6 +266,46 @@ impl ScopeArena {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+struct FieldPath {
+    len: u8,
+    fields: [u32; 4],
+}
+
+impl FieldPath {
+    fn push(mut self, field: u32) -> Option<Self> {
+        if (self.len as usize) < self.fields.len() {
+            self.fields[self.len as usize] = field;
+            self.len += 1;
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    fn prefix(&self, len: u8) -> Self {
+        let mut out = Self::default();
+        let n = len.min(self.len);
+        out.len = n;
+        for i in 0..n as usize {
+            out.fields[i] = self.fields[i];
+        }
+        out
+    }
+
+    fn starts_with(&self, prefix: &Self) -> bool {
+        if prefix.len > self.len {
+            return false;
+        }
+        for i in 0..prefix.len as usize {
+            if self.fields[i] != prefix.fields[i] {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 pub struct LowerScratch {
     builder: FunctionBuilderScratch,
@@ -279,7 +319,8 @@ pub struct LowerScratch {
     flags: Vec<Option<StackSlot>>,
     moves: FastMap<u32, u8>,
     partial_locals: FastSet<u32>,
-    field_flags: FastMap<(u32, u32), (StackSlot, u32)>,
+    partial_prefixes: FastSet<(u32, FieldPath)>,
+    field_flags: FastMap<(u32, FieldPath), (StackSlot, u32)>,
     local_field_flags: FastMap<u32, Vec<(StackSlot, u32)>>,
     seen_tys: FastSet<Ty>,
     chain_cache: FastMap<PadStepKey, Block>,
@@ -317,7 +358,8 @@ pub struct Lower<'a> {
     moves: FastMap<u32, u8>,
     want_mut: bool,
     partial_locals: FastSet<u32>,
-    field_flags: FastMap<(u32, u32), (StackSlot, u32)>,
+    partial_prefixes: FastSet<(u32, FieldPath)>,
+    field_flags: FastMap<(u32, FieldPath), (StackSlot, u32)>,
     local_field_flags: FastMap<u32, Vec<(StackSlot, u32)>>,
     seen_tys: FastSet<Ty>,
     next_field_move: u32,
@@ -544,6 +586,7 @@ impl<'a> Lower<'a> {
         scratch.flags.resize(t.locals.len(), None);
         scratch.moves.clear();
         scratch.partial_locals.clear();
+        scratch.partial_prefixes.clear();
         scratch.field_flags.clear();
         scratch.local_field_flags.clear();
         scratch.seen_tys.clear();
@@ -580,6 +623,7 @@ impl<'a> Lower<'a> {
             moves: scratch.moves,
             want_mut: false,
             partial_locals: scratch.partial_locals,
+            partial_prefixes: scratch.partial_prefixes,
             field_flags: scratch.field_flags,
             local_field_flags: scratch.local_field_flags,
             seen_tys: scratch.seen_tys,
@@ -605,6 +649,7 @@ impl<'a> Lower<'a> {
             flags: self.flags,
             moves: self.moves,
             partial_locals: self.partial_locals,
+            partial_prefixes: self.partial_prefixes,
             field_flags: self.field_flags,
             local_field_flags: self.local_field_flags,
             seen_tys: self.seen_tys,
@@ -1204,13 +1249,12 @@ impl<'a> Lower<'a> {
         let count = self.t.ty.len() as u32;
         for node in base..base + count {
             let kind = self.src.kind(node);
-            if kind == N::ExprField {
-                let base = self.src.children(node)[0];
-                if self.src.kind(base) == N::ExprPath
-                    && self.t.adj(base).derefs == 0
-                    && let Res::Local(local) = self.t.res(base)
-                {
-                    self.partial_locals.insert(local);
+            if kind == N::ExprField
+                && let Some((local, path)) = self.local_field_path(node)
+            {
+                self.partial_locals.insert(local);
+                for depth in 0..path.len {
+                    self.partial_prefixes.insert((local, path.prefix(depth)));
                 }
             }
             if kind == N::ExprBinary && matches!(self.t.res(node), Res::Def(_) | Res::SliceEq(_)) {
@@ -1313,6 +1357,7 @@ impl<'a> Lower<'a> {
                     flags: self.flags,
                     moves: self.moves,
                     partial_locals: self.partial_locals,
+                    partial_prefixes: self.partial_prefixes,
                     field_flags: self.field_flags,
                     local_field_flags: self.local_field_flags,
                     seen_tys: self.seen_tys,
@@ -1582,42 +1627,10 @@ impl<'a> Lower<'a> {
             let Place::Mem(addr, _) = place else {
                 return unsupported("droppable local outside memory", NONE);
             };
-            let split = self.partial_locals.contains(&local)
-                && match self.world.tys.kind(ty) {
-                    K::Tuple => true,
-                    K::Adt => {
-                        let def = self.world.tys.a(ty);
-                        self.world.kind(def) == DefKind::Struct && !self.world.has_drop_impl(def)
-                    }
-                    _ => false,
-                };
+            let split = self.partial_locals.contains(&local) && self.can_split_ty(ty);
             if split {
-                let (lay, fields) = self.field_layout(ty, NONE)?;
                 let mut list = Vec::new();
-                for (index, field_ty) in fields.into_iter().enumerate() {
-                    if !self.needs_drop(field_ty)? {
-                        continue;
-                    }
-                    let offset = *lay.offsets.get(index).ok_or(Error::Unsupported("field offset", NONE))?;
-                    let field_addr = if offset == 0 {
-                        addr
-                    } else {
-                        let off = self.b.iconst(Type::Ptr, offset as u128);
-                        self.b.binary(BinaryOp::Iadd, addr, off)
-                    };
-                    let flag = self.alloc_flag(1);
-                    let key = self.next_field_move;
-                    self.next_field_move += 1;
-                    self.field_flags.insert((local, index as u32), (flag, key));
-                    list.push((flag, key));
-                    self.moves.remove(&key);
-                    self.scopes.push_item(Owned::Local {
-                        addr: field_addr,
-                        flag,
-                        ty: field_ty,
-                        local: key,
-                    });
-                }
+                self.register_partial_fields(local, addr, ty, FieldPath::default(), &mut list)?;
                 self.local_field_flags.insert(local, list);
             } else {
                 let flag = self.alloc_flag(1);
@@ -1628,6 +1641,88 @@ impl<'a> Lower<'a> {
                 self.moves.remove(&local);
                 self.scopes.push_item(Owned::Local { addr, flag, ty, local });
             }
+        }
+        Ok(())
+    }
+
+    fn can_split_ty(&self, ty: Ty) -> bool {
+        match self.world.tys.kind(ty) {
+            K::Tuple => true,
+            K::Adt => {
+                let def = self.world.tys.a(ty);
+                self.world.kind(def) == DefKind::Struct && !self.world.has_drop_impl(def)
+            }
+            _ => false,
+        }
+    }
+
+    fn local_field_path(&self, expr: u32) -> Option<(u32, FieldPath)> {
+        let mut rev = [0u32; 4];
+        let mut count = 0usize;
+        let mut cur = expr;
+        while self.src.kind(cur) == N::ExprField {
+            if count >= rev.len() {
+                return None;
+            }
+            let Res::Field(index) = self.t.res(cur) else {
+                return None;
+            };
+            let base = self.src.children(cur)[0];
+            if self.t.adj(base).derefs != 0 {
+                return None;
+            }
+            rev[count] = index;
+            count += 1;
+            cur = base;
+        }
+        if count == 0 || self.src.kind(cur) != N::ExprPath {
+            return None;
+        }
+        let Res::Local(local) = self.t.res(cur) else {
+            return None;
+        };
+        let mut path = FieldPath::default();
+        for i in (0..count).rev() {
+            path = path.push(rev[i])?;
+        }
+        Some((local, path))
+    }
+
+    fn register_partial_fields(&mut self, local: u32, addr: Value, ty: Ty, prefix: FieldPath, list: &mut Vec<(StackSlot, u32)>) -> R<()> {
+        let (lay, fields) = self.field_layout(ty, NONE)?;
+        for (index, field_ty) in fields.into_iter().enumerate() {
+            if !self.needs_drop(field_ty)? {
+                continue;
+            }
+            let offset = *lay.offsets.get(index).ok_or(Error::Unsupported("field offset", NONE))?;
+            let field_addr = if offset == 0 {
+                addr
+            } else {
+                let off = self.b.iconst(Type::Ptr, offset as u128);
+                self.b.binary(BinaryOp::Iadd, addr, off)
+            };
+            let child_path = prefix.push(index as u32);
+            if let Some(cp) = child_path
+                && self.partial_prefixes.contains(&(local, cp))
+                && self.can_split_ty(field_ty)
+            {
+                self.register_partial_fields(local, field_addr, field_ty, cp, list)?;
+                continue;
+            }
+            let flag = self.alloc_flag(1);
+            let key = self.next_field_move;
+            self.next_field_move += 1;
+            if let Some(cp) = child_path {
+                self.field_flags.insert((local, cp), (flag, key));
+            }
+            list.push((flag, key));
+            self.moves.remove(&key);
+            self.scopes.push_item(Owned::Local {
+                addr: field_addr,
+                flag,
+                ty: field_ty,
+                local: key,
+            });
         }
         Ok(())
     }
@@ -2726,18 +2821,38 @@ impl<'a> Lower<'a> {
                     if self.t.adj(base).derefs == 0
                         && let Res::Field(index) = self.t.res(expr)
                     {
-                        if self.src.kind(base) == N::ExprPath
-                            && let Res::Local(local) = self.t.res(base)
-                            && let Some(&(flag, key)) = self.field_flags.get(&(local, index))
-                        {
-                            let place = self.place(expr)?;
-                            if self.dead() {
-                                return Ok(V::Zst);
+                        if let Some((local, path)) = self.local_field_path(expr) {
+                            if let Some(&(flag, key)) = self.field_flags.get(&(local, path)) {
+                                let place = self.place(expr)?;
+                                if self.dead() {
+                                    return Ok(V::Zst);
+                                }
+                                let value = self.read(place, ty)?;
+                                self.set_flag(flag, 0);
+                                self.moves.insert(key, 1);
+                                return Ok(value);
                             }
-                            let value = self.read(place, ty)?;
-                            self.set_flag(flag, 0);
-                            self.moves.insert(key, 1);
-                            return Ok(value);
+                            if self.partial_prefixes.contains(&(local, path)) {
+                                let mut matched: Vec<(StackSlot, u32)> = self
+                                    .field_flags
+                                    .iter()
+                                    .filter(|&(&(l, p), _)| l == local && p.starts_with(&path))
+                                    .map(|(_, &v)| v)
+                                    .collect();
+                                if !matched.is_empty() {
+                                    matched.sort_by_key(|&(_, key)| key);
+                                    let place = self.place(expr)?;
+                                    if self.dead() {
+                                        return Ok(V::Zst);
+                                    }
+                                    let value = self.read(place, ty)?;
+                                    for (flag, key) in matched {
+                                        self.set_flag(flag, 0);
+                                        self.moves.insert(key, 1);
+                                    }
+                                    return Ok(value);
+                                }
+                            }
                         }
                         let base_is_place = matches!(self.src.kind(base), N::ExprPath | N::ExprField | N::ExprIndex | N::ExprUnary);
                         let base_ty = self.adjusted_ty(base);
@@ -11546,13 +11661,8 @@ impl<'a> Lower<'a> {
                     && self.t.adj(init).autoref == 0
                     && matches!(self.t.res(init), Res::Field(_))
                     && {
-                        let base = self.src.children(init)[0];
-                        if let Res::Field(fidx) = self.t.res(init)
-                            && self.src.kind(base) == N::ExprPath
-                            && self.t.adj(base).derefs == 0
-                            && let Res::Local(local) = self.t.res(base)
-                        {
-                            self.field_flags.contains_key(&(local, fidx)) || self.partial_locals.contains(&local)
+                        if let Some((local, path)) = self.local_field_path(init) {
+                            self.field_flags.contains_key(&(local, path)) || self.partial_locals.contains(&local)
                         } else {
                             false
                         }
@@ -11609,17 +11719,9 @@ impl<'a> Lower<'a> {
                 let init_field = if self.src.kind(init) == N::ExprField
                     && self.t.adj(init).derefs == 0
                     && self.t.adj(init).autoref == 0
-                    && let Res::Field(fidx) = self.t.res(init)
+                    && let Some((local, path)) = self.local_field_path(init)
                 {
-                    let base = self.src.children(init)[0];
-                    if self.src.kind(base) == N::ExprPath
-                        && self.t.adj(base).derefs == 0
-                        && let Res::Local(local) = self.t.res(base)
-                    {
-                        self.field_flags.get(&(local, fidx)).copied()
-                    } else {
-                        None
-                    }
+                    self.field_flags.get(&(local, path)).copied()
                 } else {
                     None
                 };
@@ -12314,9 +12416,17 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn arm_parts(&self, arm: u32) -> Vec<u32> {
+        self.src
+            .children(arm)
+            .into_iter()
+            .filter(|&c| self.src.kind(c) != N::Attr)
+            .collect()
+    }
+
     fn try_lower_match_switch(&mut self, arms: &[u32], place: Place, scrut_ty: Ty, ty: Ty, match_scope: usize) -> R<Option<V>> {
         for &arm in arms {
-            let parts = self.src.children(arm);
+            let parts = self.arm_parts(arm);
             if parts.len() != 2 || self.src.kind(parts[1]) == N::Guard {
                 return Ok(None);
             }
@@ -12344,7 +12454,7 @@ impl<'a> Lower<'a> {
             let tag_ty = ir_scalar(tag);
             let mask = tag_ty.mask();
             for (idx, &arm) in arms.iter().enumerate() {
-                let pat = self.src.children(arm)[0];
+                let pat = self.arm_parts(arm)[0];
                 let mut discrs = Vec::new();
                 if idx + 1 == arms.len() && self.pat_is_irrefutable(pat) {
                     default_arm = Some(idx);
@@ -12371,7 +12481,7 @@ impl<'a> Lower<'a> {
             let tag_ty = if inner_kind == K::Char { Type::I32 } else { int_ir(inner_kind) };
             let mask = tag_ty.mask();
             for (idx, &arm) in arms.iter().enumerate() {
-                let pat = self.src.children(arm)[0];
+                let pat = self.arm_parts(arm)[0];
                 let mut vals = Vec::new();
                 if idx + 1 == arms.len() && self.pat_is_irrefutable(pat) {
                     default_arm = Some(idx);
@@ -12519,10 +12629,15 @@ impl<'a> Lower<'a> {
         let scrut_is_place = matches!(self.src.kind(scrut_inner), N::ExprField | N::ExprIndex)
             || (self.src.kind(scrut_inner) == N::ExprUnary && self.src.tok(self.src.lo(scrut_inner)) == T::Star);
         let scrut_needs_drop = self.needs_drop(scrut_ty)?;
+        let active_arms: Vec<u32> = children[1..]
+            .iter()
+            .copied()
+            .filter(|&arm| self.arm_parts(arm).last().is_some_and(|&body| !self.t.ty(body).is_none()))
+            .collect();
         let scrut_place_nonmoving = if scrut_needs_drop && scrut_is_place {
             let mut any_moves = false;
-            for arm in &children[1..] {
-                let arm_pat = self.src.children(*arm)[0];
+            for &arm in &active_arms {
+                let arm_pat = self.arm_parts(arm)[0];
                 if self.pat_moves_any(arm_pat)? {
                     any_moves = true;
                     break;
@@ -12560,8 +12675,8 @@ impl<'a> Lower<'a> {
         }
         self.scopes.push_vec(scrut_temps);
         if !scrut_needs_drop
-            && children.len() >= 5
-            && let Some(val) = self.try_lower_match_switch(&children[1..], place, scrut_ty, ty, match_scope)?
+            && active_arms.len() >= 4
+            && let Some(val) = self.try_lower_match_switch(&active_arms, place, scrut_ty, ty, match_scope)?
         {
             return Ok(val);
         }
@@ -12569,9 +12684,9 @@ impl<'a> Lower<'a> {
         let dest = self.dest(ty)?;
         let start = self.moves.clone();
         let mut reached = Vec::new();
-        for arm in &children[1..] {
+        for &arm in &active_arms {
             self.moves = start.clone();
-            let parts = self.src.children(*arm);
+            let parts = self.arm_parts(arm);
             let has_guard = self.src.kind(parts[1]) == N::Guard;
             let next = self.b.create_block();
             let arm_scope = self.scopes.len();

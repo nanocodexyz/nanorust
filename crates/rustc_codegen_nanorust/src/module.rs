@@ -128,6 +128,13 @@ pub enum TodoItem {
     Static(DefId),
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SwapCallKind {
+    None,
+    Bytes,
+    Typed,
+}
+
 pub type FieldKey<'tcx> = (Ty<'tcx>, rustc_abi::Layout<'tcx>, usize);
 pub type VariantKey<'tcx> = (Ty<'tcx>, rustc_abi::Layout<'tcx>, VariantIdx);
 pub type FnAbiRef<'tcx> = &'tcx FnAbi<'tcx, Ty<'tcx>>;
@@ -382,6 +389,7 @@ pub struct QueryCache<'tcx> {
     pub instantiated_consts: LocalCacheMap<(ty::GenericArgs<'tcx>, rustc_middle::mir::Const<'tcx>), rustc_middle::mir::Const<'tcx>>,
     pub lang_items: LocalCacheMap<LangItem, DefId>,
     pub item_names: LocalCacheMap<DefId, rustc_span::Symbol>,
+    pub swap_call_kinds: FxHashMap<DefId, SwapCallKind>,
     pub type_flags: LocalCacheMap<Ty<'tcx>, u8>,
     pub alloc_names: FxHashMap<AllocId, Option<std::sync::Arc<str>>>,
     pub discriminants: LocalCacheMap<(Ty<'tcx>, VariantIdx), Option<u128>>,
@@ -487,6 +495,7 @@ impl<'tcx> QueryCache<'tcx> {
         self.instantiated_consts.clear();
         self.lang_items.clear();
         self.item_names.clear();
+        self.swap_call_kinds.clear();
         self.type_flags.clear();
         self.discriminants.clear();
         self.struct_tails.clear();
@@ -619,7 +628,7 @@ pub struct LowerScratch<'tcx> {
     pub reachable: Vec<bool>,
     pub cold: Vec<bool>,
     pub local_used: Vec<bool>,
-    pub field_checks: Vec<(rustc_middle::mir::Local, rustc_abi::FieldIdx)>,
+    pub field_checks: Vec<(rustc_middle::mir::Local, Option<rustc_abi::VariantIdx>, rustc_abi::FieldIdx)>,
     pub locals: Vec<crate::place::CPlace<'tcx>>,
     pub layouts: Vec<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
     pub needs_addr: Vec<bool>,
@@ -1464,6 +1473,33 @@ impl<'tcx> ModuleCx<'tcx> {
 
     pub fn item_name(&self, def_id: DefId) -> rustc_span::Symbol {
         self.local_query(|c| &mut c.item_names, def_id, || self.tcx.item_name(def_id))
+    }
+
+    #[inline]
+    pub fn swap_call_kind(&self, def_id: DefId) -> SwapCallKind {
+        if def_id.is_local() {
+            return SwapCallKind::None;
+        }
+        if let Some(&kind) = self.cache.borrow().swap_call_kinds.get(&def_id) {
+            return kind;
+        }
+        let kind = match self.item_name(def_id).as_str() {
+            "swap_nonoverlapping_bytes" | "swap_nonoverlapping" if self.tcx.crate_name(def_id.krate) == rustc_span::sym::core => {
+                let is_core_ptr = self.tcx.opt_parent(def_id).is_some_and(|parent| {
+                    self.item_name(parent).as_str() == "ptr" && self.tcx.opt_parent(parent).is_some_and(|grand| grand.is_crate_root())
+                });
+                if !is_core_ptr {
+                    SwapCallKind::None
+                } else if self.item_name(def_id).as_str() == "swap_nonoverlapping_bytes" {
+                    SwapCallKind::Bytes
+                } else {
+                    SwapCallKind::Typed
+                }
+            }
+            _ => SwapCallKind::None,
+        };
+        self.cache.borrow_mut().swap_call_kinds.insert(def_id, kind);
+        kind
     }
 
     #[inline]

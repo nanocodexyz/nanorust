@@ -1,5 +1,9 @@
-use crate::util::def_data;
-use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, Inst, InstData, IntCC, Linkage, MemFlags, Module, Type, UnaryOp, Value};
+use crate::cfg::Cfg;
+use crate::util::{def_data, iconst_of as util_iconst_of, new_inst, new_value, set_call};
+use nanorust_ir::{
+    BinaryOp, Block, BlockCall, Body, Callee, CastOp, DataInit, Inst, InstData, IntCC, Linkage, MemFlags, Module, Type, UnaryOp, Value,
+    ValueDef,
+};
 
 pub const MEMCMP_INLINE_BYTES_MAX: u64 = 64;
 pub const MEMCMP_ORDER_INLINE_BYTES_MAX: u64 = 8;
@@ -472,6 +476,1083 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
         } else {
             expand_order_site(body, site);
         }
+    }
+    true
+}
+
+pub const BYTE_LOOP_MAX_BYTES: u64 = 64;
+const BYTE_LOOPS_PER_FUNC_MAX: usize = 16;
+
+enum ByteCompareKind {
+    ConstByte(u8),
+    RuntimeByte(Value),
+    TwoBuffers { base2: Value, off2: i64 },
+}
+
+struct ByteLoop {
+    header: Block,
+    latch: Block,
+    pre: Block,
+    done_dest: BlockCall,
+    early_dest: BlockCall,
+    base: Value,
+    off: i64,
+    len: u64,
+    kind: ByteCompareKind,
+    done_const_args: Vec<(usize, Type, u128)>,
+    early_const_args: Vec<(usize, Type, u128)>,
+}
+
+fn value_in_loop(body: &Body, inst_block: &[u32], header: Block, latch: Block, v: Value) -> bool {
+    let v = body.resolve(v);
+    match body.values[v.index()].def {
+        ValueDef::Param(b, _) => b == header || b == latch,
+        ValueDef::Result(inst, _) => {
+            let bi = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
+            bi == header.0 || bi == latch.0
+        }
+        ValueDef::Alias(_) | ValueDef::Unused => false,
+    }
+}
+
+fn strip_ptr_cast(body: &Body, v: Value) -> Value {
+    let mut cur = body.resolve(v);
+    for _ in 0..4 {
+        match def_data(body, cur) {
+            Some(InstData::Cast {
+                op: CastOp::Bitcast | CastOp::Zext,
+                arg,
+                ..
+            }) => cur = body.resolve(arg),
+            _ => break,
+        }
+    }
+    cur
+}
+
+fn peel_ptr_with_offset(body: &Body, addr: Value, extra: i64) -> Option<(Value, i64)> {
+    let mut cur = body.resolve(addr);
+    let mut total = extra;
+    for _ in 0..8 {
+        match def_data(body, cur) {
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            }) => {
+                if let Some(k) = util_iconst_of(body, b) {
+                    total = total.checked_add(k as i64)?;
+                    cur = body.resolve(a);
+                } else if let Some(k) = util_iconst_of(body, a) {
+                    total = total.checked_add(k as i64)?;
+                    cur = body.resolve(b);
+                } else {
+                    break;
+                }
+            }
+            Some(InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [a, b],
+            }) => {
+                if let Some(k) = util_iconst_of(body, b) {
+                    total = total.checked_sub(k as i64)?;
+                    cur = body.resolve(a);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some((cur, total))
+}
+
+fn inst_covers_range(body: &Body, inst: Inst, target_root: Value, total_off: i64, len: u64) -> bool {
+    match body.insts[inst.index()] {
+        InstData::Load { ty, addr, offset, flags } if !flags.volatile => {
+            if let Some((r, off)) = peel_ptr_with_offset(body, addr, i64::from(offset))
+                && r == target_root
+                && off <= total_off
+            {
+                let d_sz = u64::from(ty.bytes());
+                let delta = (total_off - off) as u64;
+                return delta.checked_add(len).is_some_and(|need| need <= d_sz);
+            }
+            false
+        }
+        InstData::Store { args, offset, flags } if !flags.volatile => {
+            if let Some((r, off)) = peel_ptr_with_offset(body, args[1], i64::from(offset))
+                && r == target_root
+                && off <= total_off
+            {
+                let d_sz = u64::from(body.value_type(args[0]).bytes());
+                let delta = (total_off - off) as u64;
+                return delta.checked_add(len).is_some_and(|need| need <= d_sz);
+            }
+            false
+        }
+        InstData::Memcpy { args } | InstData::Memmove { args } => {
+            let Some(sz) = util_iconst_of(body, args[2]).and_then(|v| u64::try_from(v).ok()) else {
+                return false;
+            };
+            for &ptr in &[args[0], args[1]] {
+                if let Some((r, off)) = peel_ptr_with_offset(body, ptr, 0)
+                    && r == target_root
+                    && off <= total_off
+                {
+                    let delta = (total_off - off) as u64;
+                    if delta.checked_add(len).is_some_and(|need| need <= sz) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        InstData::Memset { args } => {
+            let Some(sz) = util_iconst_of(body, args[2]).and_then(|v| u64::try_from(v).ok()) else {
+                return false;
+            };
+            if let Some((r, off)) = peel_ptr_with_offset(body, args[0], 0)
+                && r == target_root
+                && off <= total_off
+            {
+                let delta = (total_off - off) as u64;
+                return delta.checked_add(len).is_some_and(|need| need <= sz);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn proven_deref(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], header: Block, addr: Value, off: i64, len: u64) -> bool {
+    let Some((root, total_off)) = peel_ptr_with_offset(body, addr, off) else {
+        return false;
+    };
+    let root = body.resolve(root);
+    if let Some(data) = def_data(body, root) {
+        match data {
+            InstData::StackAddr { slot, offset: base_off } => {
+                let Some(start) = total_off.checked_add(i64::from(base_off)) else {
+                    return false;
+                };
+                if start >= 0 {
+                    let sz = u64::from(body.slots[slot.index()].size);
+                    return (start as u64).checked_add(len).is_some_and(|end| end <= sz);
+                }
+                return false;
+            }
+            InstData::DataAddr { data, offset: base_off } => {
+                let resolved = module.resolve_data_alias(data);
+                let obj = module.data(resolved);
+                if obj.tls {
+                    return false;
+                }
+                let sz = match obj.init.as_ref() {
+                    Some(DataInit::Zeros(n)) => *n,
+                    Some(DataInit::Bytes { bytes, .. }) => bytes.len() as u64,
+                    Some(DataInit::Alias(_)) | None => return false,
+                };
+                let Some(start) = total_off.checked_add(i64::from(base_off)) else {
+                    return false;
+                };
+                if start >= 0 {
+                    return (start as u64).checked_add(len).is_some_and(|end| end <= sz);
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+    if let ValueDef::Param(entry, idx) = body.values[root.index()].def
+        && entry == body.entry()
+        && let Some(Some(bytes)) = noalias.get(idx as usize)
+        && *bytes > 0
+        && total_off >= 0
+    {
+        return (total_off as u64).checked_add(len).is_some_and(|end| end <= u64::from(*bytes));
+    }
+    let mut cur = cfg.idom_of(header);
+    let mut steps = 0usize;
+    while let Some(dom) = cur {
+        if steps >= 16 {
+            break;
+        }
+        steps += 1;
+        let insts = &body.blocks[dom.index()].insts;
+        for &inst in insts.iter().rev() {
+            match body.insts[inst.index()] {
+                InstData::Call { .. } | InstData::Invoke { .. } | InstData::TailCall { .. } => return false,
+                _ => {
+                    if inst_covers_range(body, inst, root, total_off, len) {
+                        return true;
+                    }
+                }
+            }
+        }
+        cur = cfg.idom_of(dom);
+    }
+    false
+}
+
+fn read_const_data_chunk(module: &Module, body: &Body, base: Value, off: i64, ty: Type) -> Option<u128> {
+    let (root, total_off) = peel_ptr_with_offset(body, base, off)?;
+    let InstData::DataAddr { data, offset: base_off } = def_data(body, root)? else {
+        return None;
+    };
+    let resolved = module.resolve_data_alias(data);
+    let obj = module.data(resolved);
+    if obj.mutable || obj.tls {
+        return None;
+    }
+    let start = total_off.checked_add(i64::from(base_off))?;
+    if start < 0 {
+        return None;
+    }
+    let start = start as u64;
+    let size = u64::from(ty.bytes());
+    let end = start.checked_add(size)?;
+    match obj.init.as_ref()? {
+        DataInit::Zeros(n) => {
+            if end <= *n {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        DataInit::Bytes { bytes, relocs } => {
+            if end > bytes.len() as u64 {
+                return None;
+            }
+            for reloc in relocs {
+                let rs = u64::from(reloc.offset);
+                if rs < end && start < rs + 8 {
+                    return None;
+                }
+            }
+            let slice = &bytes[start as usize..end as usize];
+            let mut val = 0u128;
+            for (i, &b) in slice.iter().enumerate() {
+                val |= u128::from(b) << (i * 8);
+            }
+            Some(val)
+        }
+        DataInit::Alias(_) => None,
+    }
+}
+
+fn incoming_args_from(body: &Body, pred: Block, target: Block) -> Option<Vec<Value>> {
+    let term = body.terminator(pred)?;
+    let mut found: Option<Vec<Value>> = None;
+    let mut hits = 0usize;
+    let mut visit = |call: BlockCall| {
+        if body.block_call(call).block == target {
+            hits += 1;
+            found = Some(body.block_call_args(call).to_vec());
+        }
+    };
+    match body.insts[term.index()] {
+        InstData::Jump { dest } => visit(dest),
+        InstData::Brif { then_dest, else_dest, .. } => {
+            visit(then_dest);
+            visit(else_dest);
+        }
+        InstData::Switch { table, .. } => {
+            let sw = &body.jump_tables[table.index()];
+            visit(sw.default);
+            for &(_, dest) in &sw.cases {
+                visit(dest);
+            }
+        }
+        InstData::Invoke { normal, cleanup, .. } => {
+            visit(normal);
+            visit(cleanup);
+        }
+        _ => return None,
+    }
+    if hits == 1 { found } else { None }
+}
+
+fn clear_block_call_args_to(body: &mut Body, pred: Block, target: Block) {
+    let Some(term) = body.terminator(pred) else {
+        return;
+    };
+    let mut calls: Vec<BlockCall> = Vec::new();
+    match body.insts[term.index()] {
+        InstData::Jump { dest } => calls.push(dest),
+        InstData::Brif { then_dest, else_dest, .. } => {
+            calls.push(then_dest);
+            calls.push(else_dest);
+        }
+        InstData::Switch { table, .. } => {
+            let sw = &body.jump_tables[table.index()];
+            calls.push(sw.default);
+            for &(_, dest) in &sw.cases {
+                calls.push(dest);
+            }
+        }
+        InstData::Invoke { normal, cleanup, .. } => {
+            calls.push(normal);
+            calls.push(cleanup);
+        }
+        _ => {}
+    }
+    for call in calls {
+        if body.block_call(call).block == target {
+            set_call(body, call, target, &[]);
+        }
+    }
+}
+
+fn check_no_outside_uses(body: &Body, inst_block: &[u32], header: Block, latch: Block) -> bool {
+    for &b in &body.layout {
+        if b == header || b == latch {
+            continue;
+        }
+        for &inst in &body.blocks[b.index()].insts {
+            let mut escaped = false;
+            body.for_each_arg(inst, |v| {
+                if value_in_loop(body, inst_block, header, latch, v) {
+                    escaped = true;
+                }
+            });
+            if escaped {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_exit_args(body: &Body, inst_block: &[u32], header: Block, latch: Block, dest: BlockCall) -> Option<Vec<(usize, Type, u128)>> {
+    let mut const_args = Vec::new();
+    for (i, &arg) in body.block_call_args(dest).iter().enumerate() {
+        if value_in_loop(body, inst_block, header, latch, arg) {
+            let imm = util_iconst_of(body, arg)?;
+            const_args.push((i, body.value_type(arg), imm));
+        }
+    }
+    Some(const_args)
+}
+
+fn is_step_one(body: &Body, inst: Inst, iv: Value) -> bool {
+    let InstData::Binary {
+        op: BinaryOp::Iadd,
+        args: [a, b],
+    } = body.insts[inst.index()]
+    else {
+        return false;
+    };
+    let a = body.resolve(a);
+    let b = body.resolve(b);
+    let iv = body.resolve(iv);
+    (a == iv && util_iconst_of(body, b) == Some(1)) || (b == iv && util_iconst_of(body, a) == Some(1))
+}
+
+fn match_addr_base_plus_iv(body: &Body, inst_block: &[u32], header: Block, latch: Block, addr: Value, iv: Value) -> Option<Value> {
+    let addr = body.resolve(addr);
+    let iv = body.resolve(iv);
+    let InstData::Binary {
+        op: BinaryOp::Iadd,
+        args: [a, b],
+    } = def_data(body, addr)?
+    else {
+        return None;
+    };
+    if strip_ptr_cast(body, b) == iv && !value_in_loop(body, inst_block, header, latch, a) {
+        return Some(body.resolve(a));
+    }
+    if strip_ptr_cast(body, a) == iv && !value_in_loop(body, inst_block, header, latch, b) {
+        return Some(body.resolve(b));
+    }
+    None
+}
+
+fn match_single_byte_pred(
+    body: &Body,
+    inst_block: &[u32],
+    header: Block,
+    latch: Block,
+    ld_val: Value,
+    l_cond: Value,
+    cont_on_true: bool,
+) -> Option<ByteCompareKind> {
+    let l_cond = body.resolve(l_cond);
+    let ld_val = body.resolve(ld_val);
+    if l_cond == ld_val {
+        if !cont_on_true {
+            return Some(ByteCompareKind::ConstByte(0));
+        }
+        return None;
+    }
+    let InstData::Icmp { cond, args: [x, y] } = def_data(body, l_cond)? else {
+        return None;
+    };
+    let cont_on_eq = (cont_on_true && cond == IntCC::Eq) || (!cont_on_true && cond == IntCC::Ne);
+    if !cont_on_eq {
+        return None;
+    }
+    let x = body.resolve(x);
+    let y = body.resolve(y);
+    let other = if x == ld_val {
+        y
+    } else if y == ld_val {
+        x
+    } else {
+        return None;
+    };
+    if let Some(k) = util_iconst_of(body, other) {
+        return Some(ByteCompareKind::ConstByte((k & 0xff) as u8));
+    }
+    if !value_in_loop(body, inst_block, header, latch, other) && body.value_type(other) == Type::I8 {
+        return Some(ByteCompareKind::RuntimeByte(other));
+    }
+    None
+}
+
+fn match_two_byte_pred(body: &Body, ld0: Value, ld1: Value, l_cond: Value, cont_on_true: bool) -> bool {
+    let l_cond = body.resolve(l_cond);
+    let ld0 = body.resolve(ld0);
+    let ld1 = body.resolve(ld1);
+    let Some(InstData::Icmp { cond, args: [x, y] }) = def_data(body, l_cond) else {
+        return false;
+    };
+    let cont_on_eq = (cont_on_true && cond == IntCC::Eq) || (!cont_on_true && cond == IntCC::Ne);
+    if !cont_on_eq {
+        return false;
+    }
+    let x = body.resolve(x);
+    let y = body.resolve(y);
+    (x == ld0 && y == ld1) || (x == ld1 && y == ld0)
+}
+
+fn find_byte_loop(
+    module: &Module,
+    body: &Body,
+    cfg: &Cfg,
+    inst_block: &[u32],
+    noalias: &[Option<u32>],
+    header: Block,
+    max_bytes: u64,
+) -> Option<ByteLoop> {
+    if body.blocks[header.index()].catch || cfg.edges_in[header.index()] != 2 {
+        return None;
+    }
+    let preds = cfg.preds(header);
+    if preds.len() != 2 {
+        return None;
+    }
+    let latch = *preds.iter().find(|&&p| p != header && cfg.dominates(header, p))?;
+    let pre = *preds.iter().find(|&&p| p != latch)?;
+    if cfg.dominates(header, pre) {
+        return None;
+    }
+    if body.blocks[latch.index()].catch || cfg.preds(latch) != [header] || !body.blocks[latch.index()].params.is_empty() {
+        return None;
+    }
+    let hparams = &body.blocks[header.index()].params;
+    if hparams.is_empty() || hparams.len() > 2 {
+        return None;
+    }
+    let pre_args = incoming_args_from(body, pre, header)?;
+    if pre_args.len() != hparams.len() {
+        return None;
+    }
+    let h_insts = &body.blocks[header.index()].insts;
+    let (&h_term, h_rest) = h_insts.split_last()?;
+    let InstData::Brif {
+        cond: h_cond,
+        then_dest: h_then,
+        else_dest: h_else,
+    } = body.insts[h_term.index()]
+    else {
+        return None;
+    };
+    for &inst in h_rest {
+        match body.insts[inst.index()] {
+            InstData::Iconst { .. } | InstData::Icmp { .. } | InstData::Binary { .. } | InstData::Cast { .. } => {}
+            _ => return None,
+        }
+    }
+    let (enter_true, done_dest) = if body.block_call(h_then).block == latch && body.block_call_args(h_then).is_empty() {
+        (true, h_else)
+    } else if body.block_call(h_else).block == latch && body.block_call_args(h_else).is_empty() {
+        (false, h_then)
+    } else {
+        return None;
+    };
+    let done_block = body.block_call(done_dest).block;
+    if done_block == header || done_block == latch {
+        return None;
+    }
+    let InstData::Icmp {
+        cond: raw_h_cc,
+        args: [hc_a, hc_b],
+    } = def_data(body, h_cond)?
+    else {
+        return None;
+    };
+    let enter_cc = if enter_true { raw_h_cc } else { crate::fold::invert_cond(raw_h_cc) };
+
+    let l_insts = &body.blocks[latch.index()].insts;
+    let (&l_term, l_rest) = l_insts.split_last()?;
+    let InstData::Brif {
+        cond: l_cond,
+        then_dest: l_then,
+        else_dest: l_else,
+    } = body.insts[l_term.index()]
+    else {
+        return None;
+    };
+    let (cont_on_true, cont_dest, early_dest) = if body.block_call(l_then).block == header {
+        (true, l_then, l_else)
+    } else if body.block_call(l_else).block == header {
+        (false, l_else, l_then)
+    } else {
+        return None;
+    };
+    let early_block = body.block_call(early_dest).block;
+    if early_block == header || early_block == latch {
+        return None;
+    }
+    let latch_args = body.block_call_args(cont_dest);
+    if latch_args.len() != hparams.len() {
+        return None;
+    }
+
+    let mut loads: Vec<(Value, Value, i32)> = Vec::new();
+    for &inst in l_rest {
+        match body.insts[inst.index()] {
+            InstData::Load {
+                ty: Type::I8,
+                addr,
+                offset,
+                flags,
+            } if !flags.volatile => {
+                loads.push((body.inst_results(inst)[0], body.resolve(addr), offset));
+                if loads.len() > 2 {
+                    return None;
+                }
+            }
+            InstData::Iconst { .. } | InstData::Icmp { .. } | InstData::Binary { .. } | InstData::Cast { .. } => {}
+            _ => return None,
+        }
+    }
+    if loads.is_empty() {
+        return None;
+    }
+
+    for i in 0..hparams.len() {
+        let next = body.resolve(latch_args[i]);
+        let ValueDef::Result(next_inst, 0) = body.values[next.index()].def else {
+            return None;
+        };
+        if !is_step_one(body, next_inst, hparams[i]) {
+            return None;
+        }
+    }
+
+    let hc_a = body.resolve(hc_a);
+    let hc_b = body.resolve(hc_b);
+
+    let (base, off, len, kind) = if hparams.len() == 1 && body.value_type(hparams[0]) == Type::Ptr && {
+        let iv = hparams[0];
+        let (norm_cc, other) = if hc_a == iv {
+            (enter_cc, hc_b)
+        } else if hc_b == iv {
+            (crate::fold::swap_cond(enter_cc), hc_a)
+        } else {
+            (IntCC::Eq, iv)
+        };
+        matches!(norm_cc, IntCC::Ne | IntCC::Ult) && other != iv && !value_in_loop(body, inst_block, header, latch, other)
+    } {
+        let iv = hparams[0];
+        let base_in = body.resolve(pre_args[0]);
+        if value_in_loop(body, inst_block, header, latch, base_in) {
+            return None;
+        }
+        let end_val = if hc_a == iv { hc_b } else { hc_a };
+        let (r_base, off_base) = peel_ptr_with_offset(body, base_in, 0)?;
+        let (r_end, off_end) = peel_ptr_with_offset(body, end_val, 0)?;
+        if r_base != r_end {
+            return None;
+        }
+        let diff = off_end.checked_sub(off_base)?;
+        if diff < 2 || diff as u64 > max_bytes {
+            return None;
+        }
+        let len = diff as u64;
+        if loads.len() != 1 || loads[0].1 != iv {
+            return None;
+        }
+        let ld_val = loads[0].0;
+        let ld_off = i64::from(loads[0].2);
+        let cmp_kind = match_single_byte_pred(body, inst_block, header, latch, ld_val, l_cond, cont_on_true)?;
+        (base_in, ld_off, len, cmp_kind)
+    } else if hparams.len() == 2 && body.value_type(hparams[0]) == Type::Ptr && body.value_type(hparams[1]) == Type::Ptr && loads.len() == 2
+    {
+        let p0 = hparams[0];
+        let p1 = hparams[1];
+        let (bounded_idx, norm_cc, end_val) = if hc_a == p0 {
+            (0usize, enter_cc, hc_b)
+        } else if hc_b == p0 {
+            (0usize, crate::fold::swap_cond(enter_cc), hc_a)
+        } else if hc_a == p1 {
+            (1usize, enter_cc, hc_b)
+        } else if hc_b == p1 {
+            (1usize, crate::fold::swap_cond(enter_cc), hc_a)
+        } else {
+            return None;
+        };
+        if !matches!(norm_cc, IntCC::Ne | IntCC::Ult) || value_in_loop(body, inst_block, header, latch, end_val) {
+            return None;
+        }
+        let b0 = body.resolve(pre_args[0]);
+        let b1 = body.resolve(pre_args[1]);
+        if value_in_loop(body, inst_block, header, latch, b0) || value_in_loop(body, inst_block, header, latch, b1) {
+            return None;
+        }
+        let bounded_base = if bounded_idx == 0 { b0 } else { b1 };
+        let (r_base, off_base) = peel_ptr_with_offset(body, bounded_base, 0)?;
+        let (r_end, off_end) = peel_ptr_with_offset(body, end_val, 0)?;
+        if r_base != r_end {
+            return None;
+        }
+        let diff = off_end.checked_sub(off_base)?;
+        if diff < 2 || diff as u64 > max_bytes {
+            return None;
+        }
+        let len = diff as u64;
+        let (off0, off1) = if loads[0].1 == p0 && loads[1].1 == p1 {
+            (i64::from(loads[0].2), i64::from(loads[1].2))
+        } else if loads[0].1 == p1 && loads[1].1 == p0 {
+            (i64::from(loads[1].2), i64::from(loads[0].2))
+        } else {
+            return None;
+        };
+        if !match_two_byte_pred(body, loads[0].0, loads[1].0, l_cond, cont_on_true) {
+            return None;
+        }
+        (b0, off0, len, ByteCompareKind::TwoBuffers { base2: b1, off2: off1 })
+    } else if hparams.len() == 1 {
+        let iv = hparams[0];
+        let iv_ty = body.value_type(iv);
+        if !matches!(iv_ty, Type::I64 | Type::Ptr | Type::I32) {
+            return None;
+        }
+        let start = u64::try_from(util_iconst_of(body, pre_args[0])?).ok()?;
+        let (norm_cc, end_val) = if hc_a == iv {
+            (enter_cc, hc_b)
+        } else if hc_b == iv {
+            (crate::fold::swap_cond(enter_cc), hc_a)
+        } else {
+            return None;
+        };
+        let end = u64::try_from(util_iconst_of(body, end_val)?).ok()?;
+        let ok_cc = match norm_cc {
+            IntCC::Ne | IntCC::Ult => true,
+            IntCC::Slt => {
+                let smax = (iv_ty.mask() >> 1) as u64;
+                start <= smax && end <= smax
+            }
+            _ => false,
+        };
+        if !ok_cc || end <= start {
+            return None;
+        }
+        let len = end - start;
+        if len < 2 || len > max_bytes {
+            return None;
+        }
+        let start_i64 = i64::try_from(start).ok()?;
+        if loads.len() == 1 {
+            let base_in = match_addr_base_plus_iv(body, inst_block, header, latch, loads[0].1, iv)?;
+            let off_in = start_i64.checked_add(i64::from(loads[0].2))?;
+            let cmp_kind = match_single_byte_pred(body, inst_block, header, latch, loads[0].0, l_cond, cont_on_true)?;
+            (base_in, off_in, len, cmp_kind)
+        } else {
+            let b0 = match_addr_base_plus_iv(body, inst_block, header, latch, loads[0].1, iv)?;
+            let b1 = match_addr_base_plus_iv(body, inst_block, header, latch, loads[1].1, iv)?;
+            let o0 = start_i64.checked_add(i64::from(loads[0].2))?;
+            let o1 = start_i64.checked_add(i64::from(loads[1].2))?;
+            if !match_two_byte_pred(body, loads[0].0, loads[1].0, l_cond, cont_on_true) {
+                return None;
+            }
+            (b0, o0, len, ByteCompareKind::TwoBuffers { base2: b1, off2: o1 })
+        }
+    } else {
+        return None;
+    };
+
+    if i32::try_from(off).is_err() || i32::try_from(off.checked_add(len as i64)?).is_err() {
+        return None;
+    }
+    if !proven_deref(module, body, cfg, noalias, header, base, off, len) {
+        return None;
+    }
+    if let ByteCompareKind::TwoBuffers { base2, off2 } = kind {
+        if i32::try_from(off2).is_err() || i32::try_from(off2.checked_add(len as i64)?).is_err() {
+            return None;
+        }
+        if !proven_deref(module, body, cfg, noalias, header, base2, off2, len) {
+            return None;
+        }
+    }
+    if !check_no_outside_uses(body, inst_block, header, latch) {
+        return None;
+    }
+    let done_const_args = check_exit_args(body, inst_block, header, latch, done_dest)?;
+    let early_const_args = check_exit_args(body, inst_block, header, latch, early_dest)?;
+
+    Some(ByteLoop {
+        header,
+        latch,
+        pre,
+        done_dest,
+        early_dest,
+        base,
+        off,
+        len,
+        kind,
+        done_const_args,
+        early_const_args,
+    })
+}
+
+fn byte_loop_chunks(len: u64) -> Vec<(i32, Type)> {
+    let mut chunks = Vec::new();
+    if len >= 8 {
+        let mut off = 0u64;
+        while off + 8 <= len {
+            chunks.push((off as i32, Type::I64));
+            off += 8;
+        }
+        match len - off {
+            0 => {}
+            1 => chunks.push((off as i32, Type::I8)),
+            2 => chunks.push((off as i32, Type::I16)),
+            4 => chunks.push((off as i32, Type::I32)),
+            _ => chunks.push(((len - 8) as i32, Type::I64)),
+        }
+    } else if len >= 4 {
+        chunks.push((0, Type::I32));
+        match len - 4 {
+            0 => {}
+            1 => chunks.push((4, Type::I8)),
+            2 => chunks.push((4, Type::I16)),
+            _ => chunks.push(((len - 4) as i32, Type::I32)),
+        }
+    } else {
+        chunks.push((0, Type::I16));
+        if len == 3 {
+            chunks.push((2, Type::I8));
+        }
+    }
+    chunks
+}
+
+fn splat_byte(b: u8, ty: Type) -> u128 {
+    let rep = u128::from(b) * 0x0101_0101_0101_0101u128;
+    rep & ty.mask()
+}
+
+fn reduce_tree(body: &mut Body, out: &mut Vec<Inst>, op: BinaryOp, ty: Type, mut vals: Vec<Value>) -> Value {
+    while vals.len() > 1 {
+        let mut next = Vec::with_capacity(vals.len().div_ceil(2));
+        let mut i = 0;
+        while i + 1 < vals.len() {
+            let v = new_value(
+                body,
+                out,
+                InstData::Binary {
+                    op,
+                    args: [vals[i], vals[i + 1]],
+                },
+                ty,
+            );
+            next.push(v);
+            i += 2;
+        }
+        if i < vals.len() {
+            next.push(vals[i]);
+        }
+        vals = next;
+    }
+    vals[0]
+}
+
+fn apply_byte_loop(module: &Module, body: &mut Body, lp: &ByteLoop) {
+    let chunks = byte_loop_chunks(lp.len);
+    let acc_ty = chunks[0].1;
+    let all_same_width = chunks.iter().all(|&(_, ty)| ty == acc_ty);
+    let mut out: Vec<Inst> = Vec::with_capacity(chunks.len() * 3 + 8);
+
+    if !lp.done_const_args.is_empty() {
+        let target = body.block_call(lp.done_dest).block;
+        let mut args = body.block_call_args(lp.done_dest).to_vec();
+        for &(arg_idx, ty, imm) in &lp.done_const_args {
+            args[arg_idx] = new_value(body, &mut out, InstData::Iconst { ty, imm }, ty);
+        }
+        set_call(body, lp.done_dest, target, &args);
+    }
+    if !lp.early_const_args.is_empty() {
+        let target = body.block_call(lp.early_dest).block;
+        let mut args = body.block_call_args(lp.early_dest).to_vec();
+        for &(arg_idx, ty, imm) in &lp.early_const_args {
+            args[arg_idx] = new_value(body, &mut out, InstData::Iconst { ty, imm }, ty);
+        }
+        set_call(body, lp.early_dest, target, &args);
+    }
+
+    let all_match = if matches!(lp.kind, ByteCompareKind::ConstByte(0xff)) && all_same_width {
+        let mut words = Vec::with_capacity(chunks.len());
+        for &(chunk_off, chunk_ty) in &chunks {
+            let w = new_value(
+                body,
+                &mut out,
+                InstData::Load {
+                    ty: chunk_ty,
+                    addr: lp.base,
+                    offset: (lp.off as i32) + chunk_off,
+                    flags: MemFlags::aligned(1),
+                },
+                chunk_ty,
+            );
+            words.push(w);
+        }
+        let acc = reduce_tree(body, &mut out, BinaryOp::Band, acc_ty, words);
+        let ones = new_value(
+            body,
+            &mut out,
+            InstData::Iconst {
+                ty: acc_ty,
+                imm: acc_ty.mask(),
+            },
+            acc_ty,
+        );
+        new_value(
+            body,
+            &mut out,
+            InstData::Icmp {
+                cond: IntCC::Eq,
+                args: [acc, ones],
+            },
+            Type::I8,
+        )
+    } else {
+        let runtime_splat = if let ByteCompareKind::RuntimeByte(byte_val) = lp.kind {
+            let z = new_value(
+                body,
+                &mut out,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: acc_ty,
+                    arg: byte_val,
+                },
+                acc_ty,
+            );
+            let mul_k = new_value(
+                body,
+                &mut out,
+                InstData::Iconst {
+                    ty: acc_ty,
+                    imm: 0x0101_0101_0101_0101u128 & acc_ty.mask(),
+                },
+                acc_ty,
+            );
+            Some(new_value(
+                body,
+                &mut out,
+                InstData::Binary {
+                    op: BinaryOp::Imul,
+                    args: [z, mul_k],
+                },
+                acc_ty,
+            ))
+        } else {
+            None
+        };
+
+        let mut diffs = Vec::with_capacity(chunks.len());
+        for &(chunk_off, chunk_ty) in &chunks {
+            let w = new_value(
+                body,
+                &mut out,
+                InstData::Load {
+                    ty: chunk_ty,
+                    addr: lp.base,
+                    offset: (lp.off as i32) + chunk_off,
+                    flags: MemFlags::aligned(1),
+                },
+                chunk_ty,
+            );
+            let diff = match lp.kind {
+                ByteCompareKind::ConstByte(0) => w,
+                ByteCompareKind::ConstByte(k) => {
+                    let c = new_value(
+                        body,
+                        &mut out,
+                        InstData::Iconst {
+                            ty: chunk_ty,
+                            imm: splat_byte(k, chunk_ty),
+                        },
+                        chunk_ty,
+                    );
+                    new_value(
+                        body,
+                        &mut out,
+                        InstData::Binary {
+                            op: BinaryOp::Bxor,
+                            args: [w, c],
+                        },
+                        chunk_ty,
+                    )
+                }
+                ByteCompareKind::RuntimeByte(_) => {
+                    let s = runtime_splat.expect("runtime splat computed");
+                    let rhs = if chunk_ty == acc_ty {
+                        s
+                    } else {
+                        new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to: chunk_ty,
+                                arg: s,
+                            },
+                            chunk_ty,
+                        )
+                    };
+                    new_value(
+                        body,
+                        &mut out,
+                        InstData::Binary {
+                            op: BinaryOp::Bxor,
+                            args: [w, rhs],
+                        },
+                        chunk_ty,
+                    )
+                }
+                ByteCompareKind::TwoBuffers { base2, off2 } => {
+                    if let Some(imm) = read_const_data_chunk(module, body, base2, off2 + i64::from(chunk_off), chunk_ty) {
+                        if imm == 0 {
+                            w
+                        } else {
+                            let c = new_value(body, &mut out, InstData::Iconst { ty: chunk_ty, imm }, chunk_ty);
+                            new_value(
+                                body,
+                                &mut out,
+                                InstData::Binary {
+                                    op: BinaryOp::Bxor,
+                                    args: [w, c],
+                                },
+                                chunk_ty,
+                            )
+                        }
+                    } else {
+                        let w2 = new_value(
+                            body,
+                            &mut out,
+                            InstData::Load {
+                                ty: chunk_ty,
+                                addr: base2,
+                                offset: (off2 as i32) + chunk_off,
+                                flags: MemFlags::aligned(1),
+                            },
+                            chunk_ty,
+                        );
+                        new_value(
+                            body,
+                            &mut out,
+                            InstData::Binary {
+                                op: BinaryOp::Bxor,
+                                args: [w, w2],
+                            },
+                            chunk_ty,
+                        )
+                    }
+                }
+            };
+            let wide = if chunk_ty == acc_ty {
+                diff
+            } else {
+                new_value(
+                    body,
+                    &mut out,
+                    InstData::Cast {
+                        op: CastOp::Zext,
+                        to: acc_ty,
+                        arg: diff,
+                    },
+                    acc_ty,
+                )
+            };
+            diffs.push(wide);
+        }
+        let acc = reduce_tree(body, &mut out, BinaryOp::Bor, acc_ty, diffs);
+        let zero = new_value(body, &mut out, InstData::Iconst { ty: acc_ty, imm: 0 }, acc_ty);
+        new_value(
+            body,
+            &mut out,
+            InstData::Icmp {
+                cond: IntCC::Eq,
+                args: [acc, zero],
+            },
+            Type::I8,
+        )
+    };
+
+    new_inst(
+        body,
+        &mut out,
+        InstData::Brif {
+            cond: all_match,
+            then_dest: lp.done_dest,
+            else_dest: lp.early_dest,
+        },
+        &[],
+    );
+
+    clear_block_call_args_to(body, lp.pre, lp.header);
+    body.blocks[lp.header.index()].params.clear();
+    body.blocks[lp.header.index()].insts = out;
+}
+
+pub fn run_byte_loops(module: &Module, body: &mut Body, noalias: &[Option<u32>], max_bytes: u64) -> bool {
+    let max_bytes = max_bytes.min(BYTE_LOOP_MAX_BYTES);
+    if max_bytes < 2 {
+        return false;
+    }
+    let cfg = crate::cfg::borrow_cfg(body);
+    let mut inst_block = vec![u32::MAX; body.insts.len()];
+    for &block in &cfg.rpo {
+        for &inst in &body.blocks[block.index()].insts {
+            inst_block[inst.index()] = block.0;
+        }
+    }
+    let mut matched: Vec<ByteLoop> = Vec::new();
+    let mut touched = vec![false; body.blocks.len()];
+    for &header in &cfg.rpo {
+        if matched.len() >= BYTE_LOOPS_PER_FUNC_MAX {
+            break;
+        }
+        if touched[header.index()] {
+            continue;
+        }
+        if let Some(lp) = find_byte_loop(module, body, &cfg, &inst_block, noalias, header, max_bytes) {
+            if touched[lp.latch.index()] || touched[lp.pre.index()] {
+                continue;
+            }
+            touched[lp.header.index()] = true;
+            touched[lp.latch.index()] = true;
+            matched.push(lp);
+        }
+    }
+    if matched.is_empty() {
+        return false;
+    }
+    for lp in &matched {
+        apply_byte_loop(module, body, lp);
     }
     true
 }

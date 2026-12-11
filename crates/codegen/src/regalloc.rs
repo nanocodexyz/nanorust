@@ -382,6 +382,15 @@ pub struct Allocator {
     loop_weight: Vec<u64>,
     weight: Vec<u64>,
     edge_out: Vec<Move>,
+    compact_used: Vec<u8>,
+    compact_raw: Vec<(u32, u32, u32)>,
+    compact_slot_ivs: Vec<(u32, u32)>,
+    compact_slot_span: Vec<(u32, u32)>,
+    compact_order: Vec<(u32, u32, u32)>,
+    compact_remap: Vec<u32>,
+    compact_color_class: Vec<RegClass>,
+    compact_color_ivs: Vec<Vec<(u32, u32)>>,
+    compact_merge_buf: Vec<(u32, u32)>,
 }
 
 impl Default for Allocator {
@@ -553,6 +562,15 @@ impl Default for Allocator {
             loop_weight: Vec::new(),
             weight: Vec::new(),
             edge_out: Vec::new(),
+            compact_used: Vec::new(),
+            compact_raw: Vec::new(),
+            compact_slot_ivs: Vec::new(),
+            compact_slot_span: Vec::new(),
+            compact_order: Vec::new(),
+            compact_remap: Vec::new(),
+            compact_color_class: Vec::new(),
+            compact_color_ivs: Vec::new(),
+            compact_merge_buf: Vec::new(),
         }
     }
 }
@@ -6477,8 +6495,9 @@ impl Allocator {
         if old_count <= 1 {
             return;
         }
-        let mut slot_ivs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); old_count];
-        let mut slot_used = vec![false; old_count];
+        self.compact_used.clear();
+        self.compact_used.resize(old_count, 0);
+        self.compact_raw.clear();
         for edit in &out.edits {
             let block = self.inst_block_of(edit.inst);
             let pos = use_position(edit.inst, block) + u32::from(edit.after);
@@ -6486,15 +6505,15 @@ impl Allocator {
                 && is_remat_slot(s).is_none()
             {
                 let si = s as usize;
-                slot_used[si] = true;
-                slot_ivs[si].push((pos, pos));
+                self.compact_used[si] = 1;
+                self.compact_raw.push((s, pos, pos));
             }
             if let Location::Slot(s) = edit.to
                 && is_remat_slot(s).is_none()
             {
                 let si = s as usize;
-                slot_used[si] = true;
-                slot_ivs[si].push((pos, pos));
+                self.compact_used[si] = 1;
+                self.compact_raw.push((s, pos, pos));
             }
         }
         for vreg in 0..func.vreg_classes.len() {
@@ -6502,16 +6521,18 @@ impl Allocator {
                 && is_remat_slot(slot).is_none()
             {
                 let si = slot as usize;
-                if !slot_used[si] {
+                if self.compact_used[si] == 0 {
                     continue;
                 }
                 if self.vreg_is_single(vreg as u32) {
                     if self.start[vreg] != POSITION_NONE {
-                        slot_ivs[si].push((self.start[vreg], self.end[vreg]));
+                        self.compact_raw.push((slot, self.start[vreg], self.end[vreg]));
                     }
                 } else {
                     let range = self.vreg_ranges(vreg as u32);
-                    slot_ivs[si].extend_from_slice(&self.ranges[range]);
+                    for &(a, b) in &self.ranges[range] {
+                        self.compact_raw.push((slot, a, b));
+                    }
                 }
             }
         }
@@ -6524,15 +6545,15 @@ impl Allocator {
                     for (param, arg) in func.block_params(edge.block).iter().zip(func.edge_args_of(edge)) {
                         if let Home::Spilled { slot } = self.homes[param.index()]
                             && is_remat_slot(slot).is_none()
-                            && slot_used[slot as usize]
+                            && self.compact_used[slot as usize] != 0
                         {
-                            slot_ivs[slot as usize].push((term_use, term_end));
+                            self.compact_raw.push((slot, term_use, term_end));
                         }
                         if let Home::Spilled { slot } = self.homes[arg.index()]
                             && is_remat_slot(slot).is_none()
-                            && slot_used[slot as usize]
+                            && self.compact_used[slot as usize] != 0
                         {
-                            slot_ivs[slot as usize].push((term_use, term_end));
+                            self.compact_raw.push((slot, term_use, term_end));
                         }
                     }
                 }
@@ -6540,87 +6561,129 @@ impl Allocator {
         }
         for &(slot, a, b) in &self.slot_extra_ivs {
             let si = slot as usize;
-            if si < old_count && slot_used[si] {
-                slot_ivs[si].push((a, b));
+            if si < old_count && self.compact_used[si] != 0 {
+                self.compact_raw.push((slot, a, b));
             }
         }
-        let mut order: Vec<(u32, u32, usize)> = Vec::with_capacity(old_count);
-        for (si, ivs) in slot_ivs.iter_mut().enumerate() {
-            if !slot_used[si] || ivs.is_empty() {
-                continue;
-            }
-            ivs.sort_unstable();
-            let mut write = 0usize;
-            for read in 1..ivs.len() {
-                let (a, b) = ivs[read];
-                if a <= ivs[write].1.saturating_add(1) {
-                    if b > ivs[write].1 {
-                        ivs[write].1 = b;
+        self.compact_raw.sort_unstable();
+        self.compact_slot_ivs.clear();
+        self.compact_slot_span.clear();
+        self.compact_slot_span.resize(old_count, (0, 0));
+        self.compact_order.clear();
+        let raw_len = self.compact_raw.len();
+        let mut idx = 0usize;
+        while idx < raw_len {
+            let si = self.compact_raw[idx].0 as usize;
+            let start_pos = self.compact_slot_ivs.len() as u32;
+            let mut cur_a = self.compact_raw[idx].1;
+            let mut cur_b = self.compact_raw[idx].2;
+            let first = cur_a;
+            let mut span = 0u32;
+            idx += 1;
+            while idx < raw_len && self.compact_raw[idx].0 as usize == si {
+                let a = self.compact_raw[idx].1;
+                let b = self.compact_raw[idx].2;
+                if a <= cur_b.saturating_add(1) {
+                    if b > cur_b {
+                        cur_b = b;
                     }
                 } else {
-                    write += 1;
-                    ivs[write] = (a, b);
+                    self.compact_slot_ivs.push((cur_a, cur_b));
+                    span = span.saturating_add(cur_b.saturating_sub(cur_a).saturating_add(1));
+                    cur_a = a;
+                    cur_b = b;
                 }
+                idx += 1;
             }
-            ivs.truncate(write + 1);
-            let first = ivs[0].0;
-            let span: u32 = ivs.iter().map(|&(a, b)| b.saturating_sub(a).saturating_add(1)).sum();
-            order.push((first, u32::MAX - span, si));
+            self.compact_slot_ivs.push((cur_a, cur_b));
+            span = span.saturating_add(cur_b.saturating_sub(cur_a).saturating_add(1));
+            let end_pos = self.compact_slot_ivs.len() as u32;
+            self.compact_slot_span[si] = (start_pos, end_pos);
+            self.compact_order.push((first, u32::MAX - span, si as u32));
         }
-        order.sort_unstable();
-        let mut remap = vec![0u32; old_count];
-        let mut colors: Vec<(RegClass, Vec<(u32, u32)>)> = Vec::new();
-        for &(_, _, si) in &order {
+        self.compact_order.sort_unstable();
+        self.compact_remap.clear();
+        self.compact_remap.resize(old_count, 0);
+        self.compact_color_class.clear();
+        let mut color_count = 0usize;
+        for oi in 0..self.compact_order.len() {
+            let si = self.compact_order[oi].2 as usize;
             let class = self.slot_ends[si].0;
-            let ivs = &slot_ivs[si];
+            let (ivs_start, ivs_end) = self.compact_slot_span[si];
+            let ivs = &self.compact_slot_ivs[ivs_start as usize..ivs_end as usize];
             let mut chosen = None;
-            for (ci, (cclass, civs)) in colors.iter().enumerate() {
-                if *cclass == class && !sorted_intervals_overlap(civs, ivs) {
+            for ci in 0..color_count {
+                if self.compact_color_class[ci] == class && !sorted_intervals_overlap(&self.compact_color_ivs[ci], ivs) {
                     chosen = Some(ci);
                     break;
                 }
             }
             let ci = if let Some(ci) = chosen {
-                let civs = &mut colors[ci].1;
-                civs.extend_from_slice(ivs);
-                civs.sort_unstable();
-                let mut write = 0usize;
-                for read in 1..civs.len() {
-                    let (a, b) = civs[read];
-                    if a <= civs[write].1.saturating_add(1) {
-                        if b > civs[write].1 {
-                            civs[write].1 = b;
-                        }
-                    } else {
-                        write += 1;
-                        civs[write] = (a, b);
-                    }
-                }
-                civs.truncate(write + 1);
+                self.compact_merge_buf.clear();
+                merge_sorted_intervals(&self.compact_color_ivs[ci], ivs, &mut self.compact_merge_buf);
+                std::mem::swap(&mut self.compact_color_ivs[ci], &mut self.compact_merge_buf);
                 ci
             } else {
-                let ci = colors.len();
-                colors.push((class, ivs.clone()));
+                let ci = color_count;
+                color_count += 1;
+                self.compact_color_class.push(class);
+                if ci < self.compact_color_ivs.len() {
+                    self.compact_color_ivs[ci].clear();
+                    self.compact_color_ivs[ci].extend_from_slice(ivs);
+                } else {
+                    self.compact_color_ivs.push(ivs.to_vec());
+                }
                 ci
             };
-            remap[si] = ci as u32;
+            self.compact_remap[si] = ci as u32;
         }
         for edit in &mut out.edits {
             if let Location::Slot(s) = edit.from
                 && is_remat_slot(s).is_none()
             {
-                edit.from = Location::Slot(remap[s as usize]);
+                edit.from = Location::Slot(self.compact_remap[s as usize]);
             }
             if let Location::Slot(s) = edit.to
                 && is_remat_slot(s).is_none()
             {
-                edit.to = Location::Slot(remap[s as usize]);
+                edit.to = Location::Slot(self.compact_remap[s as usize]);
             }
         }
-        out.spill_slots = colors.len() as u32;
+        out.spill_slots = color_count as u32;
     }
 }
 
+fn merge_sorted_intervals(a: &[(u32, u32)], b: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut push_merged = |iv: (u32, u32)| {
+        if let Some(last) = out.last_mut()
+            && iv.0 <= last.1.saturating_add(1)
+        {
+            if iv.1 > last.1 {
+                last.1 = iv.1;
+            }
+            return;
+        }
+        out.push(iv);
+    };
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            push_merged(a[i]);
+            i += 1;
+        } else {
+            push_merged(b[j]);
+            j += 1;
+        }
+    }
+    while i < a.len() {
+        push_merged(a[i]);
+        i += 1;
+    }
+    while j < b.len() {
+        push_merged(b[j]);
+        j += 1;
+    }
+}
 fn sorted_intervals_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {

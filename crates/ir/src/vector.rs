@@ -369,6 +369,57 @@ named_enum!(ArmOp {
     Sli16 = "sli16",
     Sli32 = "sli32",
     Sli64 = "sli64",
+    Tbl2 = "tbl2",
+    Tbl3 = "tbl3",
+    Tbl4 = "tbl4",
+    Tbx1 = "tbx1",
+    Tbx2 = "tbx2",
+    Tbx3 = "tbx3",
+    Tbx4 = "tbx4",
+    Uzp1_8 = "uzp1_8",
+    Uzp1_16 = "uzp1_16",
+    Uzp1_32 = "uzp1_32",
+    Uzp1_64 = "uzp1_64",
+    Uzp2_8 = "uzp2_8",
+    Uzp2_16 = "uzp2_16",
+    Uzp2_32 = "uzp2_32",
+    Uzp2_64 = "uzp2_64",
+    Zip1_8 = "zip1_8",
+    Zip1_16 = "zip1_16",
+    Zip1_32 = "zip1_32",
+    Zip1_64 = "zip1_64",
+    Zip2_8 = "zip2_8",
+    Zip2_16 = "zip2_16",
+    Zip2_32 = "zip2_32",
+    Zip2_64 = "zip2_64",
+    Sqxtn16 = "sqxtn16",
+    Sqxtn32 = "sqxtn32",
+    Sqxtn64 = "sqxtn64",
+    Uqxtn16 = "uqxtn16",
+    Uqxtn32 = "uqxtn32",
+    Uqxtn64 = "uqxtn64",
+    Sqxtun16 = "sqxtun16",
+    Sqxtun32 = "sqxtun32",
+    Sqxtun64 = "sqxtun64",
+    Umull8 = "umull8",
+    Umull16 = "umull16",
+    Umull32 = "umull32",
+    Smull8 = "smull8",
+    Smull16 = "smull16",
+    Smull32 = "smull32",
+    Uaddlp8 = "uaddlp8",
+    Uaddlp16 = "uaddlp16",
+    Uaddlp32 = "uaddlp32",
+    Saddlp8 = "saddlp8",
+    Saddlp16 = "saddlp16",
+    Saddlp32 = "saddlp32",
+    Addv8 = "addv8",
+    Addv16 = "addv16",
+    Addv32 = "addv32",
+    Fmaxnmv32 = "fmaxnmv32",
+    Fminnmv32 = "fminnmv32",
+    Fmaxv32 = "fmaxv32",
+    Fminv32 = "fminv32",
 });
 
 impl ArmOp {
@@ -400,7 +451,29 @@ impl ArmOp {
             | ArmOp::Uaddlv32
             | ArmOp::Saddlv8
             | ArmOp::Saddlv16
-            | ArmOp::Saddlv32 => 1,
+            | ArmOp::Saddlv32
+            | ArmOp::Sqxtn16
+            | ArmOp::Sqxtn32
+            | ArmOp::Sqxtn64
+            | ArmOp::Uqxtn16
+            | ArmOp::Uqxtn32
+            | ArmOp::Uqxtn64
+            | ArmOp::Sqxtun16
+            | ArmOp::Sqxtun32
+            | ArmOp::Sqxtun64
+            | ArmOp::Uaddlp8
+            | ArmOp::Uaddlp16
+            | ArmOp::Uaddlp32
+            | ArmOp::Saddlp8
+            | ArmOp::Saddlp16
+            | ArmOp::Saddlp32
+            | ArmOp::Addv8
+            | ArmOp::Addv16
+            | ArmOp::Addv32
+            | ArmOp::Fmaxnmv32
+            | ArmOp::Fminnmv32
+            | ArmOp::Fmaxv32
+            | ArmOp::Fminv32 => 1,
             ArmOp::Sha1c
             | ArmOp::Sha1p
             | ArmOp::Sha1m
@@ -419,42 +492,31 @@ impl ArmOp {
             | ArmOp::Sli8
             | ArmOp::Sli16
             | ArmOp::Sli32
-            | ArmOp::Sli64 => 3,
+            | ArmOp::Sli64
+            | ArmOp::Tbl2
+            | ArmOp::Tbx1 => 3,
+            ArmOp::Tbl3 | ArmOp::Tbx2 => 4,
+            ArmOp::Tbl4 | ArmOp::Tbx3 => 5,
+            ArmOp::Tbx4 => 6,
             _ => 2,
         }
     }
 
-    pub fn operand_types(self) -> [Type; 3] {
+    pub fn operand_types(self) -> [Type; 6] {
         match self {
-            ArmOp::Pmull8 | ArmOp::Pmull64 => [Type::I64, Type::I64, Type::I64],
-            ArmOp::Sha1h => [Type::I32, Type::I32, Type::I32],
-            ArmOp::Sha1c | ArmOp::Sha1p | ArmOp::Sha1m => [Type::V128, Type::I32, Type::V128],
-            ArmOp::Xar => [Type::V128, Type::V128, Type::I64],
-            ArmOp::Crc32x | ArmOp::Crc32cx => [Type::I32, Type::I64, Type::I32],
+            ArmOp::Pmull8 | ArmOp::Pmull64 => [Type::I64, Type::I64, Type::I64, Type::I64, Type::I64, Type::I64],
+            ArmOp::Sha1h => [Type::I32, Type::I32, Type::I32, Type::I32, Type::I32, Type::I32],
+            ArmOp::Sha1c | ArmOp::Sha1p | ArmOp::Sha1m => [Type::V128, Type::I32, Type::V128, Type::V128, Type::V128, Type::V128],
+            ArmOp::Xar => [Type::V128, Type::V128, Type::I64, Type::V128, Type::V128, Type::V128],
+            ArmOp::Crc32x | ArmOp::Crc32cx => [Type::I32, Type::I64, Type::I32, Type::I32, Type::I32, Type::I32],
             ArmOp::Crc32b | ArmOp::Crc32h | ArmOp::Crc32w | ArmOp::Crc32cb | ArmOp::Crc32ch | ArmOp::Crc32cw => {
-                [Type::I32, Type::I32, Type::I32]
+                [Type::I32, Type::I32, Type::I32, Type::I32, Type::I32, Type::I32]
             }
-            ArmOp::Umaxv8
-            | ArmOp::Umaxv16
-            | ArmOp::Umaxv32
-            | ArmOp::Smaxv8
-            | ArmOp::Smaxv16
-            | ArmOp::Smaxv32
-            | ArmOp::Uminv8
-            | ArmOp::Uminv16
-            | ArmOp::Uminv32
-            | ArmOp::Sminv8
-            | ArmOp::Sminv16
-            | ArmOp::Sminv32
-            | ArmOp::Uaddlv8
-            | ArmOp::Uaddlv16
-            | ArmOp::Uaddlv32
-            | ArmOp::Saddlv8
-            | ArmOp::Saddlv16
-            | ArmOp::Saddlv32 => [Type::V128, Type::V128, Type::V128],
-            ArmOp::Shrn16 | ArmOp::Shrn32 | ArmOp::Shrn64 => [Type::V128, Type::I32, Type::V128],
-            ArmOp::Sli8 | ArmOp::Sli16 | ArmOp::Sli32 | ArmOp::Sli64 => [Type::V128, Type::V128, Type::I32],
-            _ => [Type::V128, Type::V128, Type::V128],
+            ArmOp::Shrn16 | ArmOp::Shrn32 | ArmOp::Shrn64 => [Type::V128, Type::I32, Type::V128, Type::V128, Type::V128, Type::V128],
+            ArmOp::Sli8 | ArmOp::Sli16 | ArmOp::Sli32 | ArmOp::Sli64 => {
+                [Type::V128, Type::V128, Type::I32, Type::V128, Type::V128, Type::V128]
+            }
+            _ => [Type::V128, Type::V128, Type::V128, Type::V128, Type::V128, Type::V128],
         }
     }
 
@@ -479,10 +541,15 @@ impl ArmOp {
                 | ArmOp::Uaddlv16
                 | ArmOp::Saddlv8
                 | ArmOp::Saddlv16
+                | ArmOp::Addv8
+                | ArmOp::Addv16
+                | ArmOp::Addv32
         ) {
             Type::I32
         } else if matches!(self, ArmOp::Uaddlv32 | ArmOp::Saddlv32) {
             Type::I64
+        } else if matches!(self, ArmOp::Fmaxnmv32 | ArmOp::Fminnmv32 | ArmOp::Fmaxv32 | ArmOp::Fminv32) {
+            Type::F32
         } else {
             Type::V128
         }
@@ -783,6 +850,192 @@ impl ArmOp {
                 let mask = lanes.lane().mask();
                 let insert_mask = (mask << shift) & mask;
                 return lanes.map2(a, b, |dst, src| (dst & !insert_mask) | ((src << shift) & insert_mask));
+            }
+            ArmOp::Tbl2 | ArmOp::Tbl3 | ArmOp::Tbl4 | ArmOp::Tbx1 | ArmOp::Tbx2 | ArmOp::Tbx3 | ArmOp::Tbx4 => {
+                let extended = matches!(self, ArmOp::Tbx1 | ArmOp::Tbx2 | ArmOp::Tbx3 | ArmOp::Tbx4);
+                let first_table = usize::from(extended);
+                let table_count = args.len() - 1 - first_table;
+                let indices = args[args.len() - 1];
+                let limit = (table_count * 16) as u128;
+                let mut out = 0u128;
+                for i in 0..16u32 {
+                    let selector = Lanes::I8x16.get(indices, i);
+                    let value = if selector < limit {
+                        let reg = args[first_table + (selector as usize / 16)];
+                        Lanes::I8x16.get(reg, (selector & 15) as u32)
+                    } else if extended {
+                        Lanes::I8x16.get(a, i)
+                    } else {
+                        0
+                    };
+                    out = Lanes::I8x16.set(out, i, value);
+                }
+                return out;
+            }
+            ArmOp::Uzp1_8
+            | ArmOp::Uzp1_16
+            | ArmOp::Uzp1_32
+            | ArmOp::Uzp1_64
+            | ArmOp::Uzp2_8
+            | ArmOp::Uzp2_16
+            | ArmOp::Uzp2_32
+            | ArmOp::Uzp2_64 => {
+                let lanes = match self {
+                    ArmOp::Uzp1_8 | ArmOp::Uzp2_8 => Lanes::I8x16,
+                    ArmOp::Uzp1_16 | ArmOp::Uzp2_16 => Lanes::I16x8,
+                    ArmOp::Uzp1_32 | ArmOp::Uzp2_32 => Lanes::I32x4,
+                    _ => Lanes::I64x2,
+                };
+                let odd = u32::from(matches!(self, ArmOp::Uzp2_8 | ArmOp::Uzp2_16 | ArmOp::Uzp2_32 | ArmOp::Uzp2_64));
+                let half = lanes.count() / 2;
+                let mut out = 0u128;
+                for i in 0..half {
+                    out = lanes.set(out, i, lanes.get(a, 2 * i + odd));
+                    out = lanes.set(out, half + i, lanes.get(b, 2 * i + odd));
+                }
+                return out;
+            }
+            ArmOp::Zip1_8
+            | ArmOp::Zip1_16
+            | ArmOp::Zip1_32
+            | ArmOp::Zip1_64
+            | ArmOp::Zip2_8
+            | ArmOp::Zip2_16
+            | ArmOp::Zip2_32
+            | ArmOp::Zip2_64 => {
+                let lanes = match self {
+                    ArmOp::Zip1_8 | ArmOp::Zip2_8 => Lanes::I8x16,
+                    ArmOp::Zip1_16 | ArmOp::Zip2_16 => Lanes::I16x8,
+                    ArmOp::Zip1_32 | ArmOp::Zip2_32 => Lanes::I32x4,
+                    _ => Lanes::I64x2,
+                };
+                let half = lanes.count() / 2;
+                let base = if matches!(self, ArmOp::Zip2_8 | ArmOp::Zip2_16 | ArmOp::Zip2_32 | ArmOp::Zip2_64) {
+                    half
+                } else {
+                    0
+                };
+                let mut out = 0u128;
+                for i in 0..half {
+                    out = lanes.set(out, 2 * i, lanes.get(a, base + i));
+                    out = lanes.set(out, 2 * i + 1, lanes.get(b, base + i));
+                }
+                return out;
+            }
+            ArmOp::Sqxtn16
+            | ArmOp::Sqxtn32
+            | ArmOp::Sqxtn64
+            | ArmOp::Uqxtn16
+            | ArmOp::Uqxtn32
+            | ArmOp::Uqxtn64
+            | ArmOp::Sqxtun16
+            | ArmOp::Sqxtun32
+            | ArmOp::Sqxtun64 => {
+                let (src_lanes, dst_lanes) = match self {
+                    ArmOp::Sqxtn16 | ArmOp::Uqxtn16 | ArmOp::Sqxtun16 => (Lanes::I16x8, Lanes::I8x16),
+                    ArmOp::Sqxtn32 | ArmOp::Uqxtn32 | ArmOp::Sqxtun32 => (Lanes::I32x4, Lanes::I16x8),
+                    _ => (Lanes::I64x2, Lanes::I32x4),
+                };
+                let src_signed = matches!(
+                    self,
+                    ArmOp::Sqxtn16 | ArmOp::Sqxtn32 | ArmOp::Sqxtn64 | ArmOp::Sqxtun16 | ArmOp::Sqxtun32 | ArmOp::Sqxtun64
+                );
+                let dst_signed = matches!(self, ArmOp::Sqxtn16 | ArmOp::Sqxtn32 | ArmOp::Sqxtn64);
+                let dst_bits = dst_lanes.lane_bits();
+                let (lo, hi) = if dst_signed {
+                    (-(1i128 << (dst_bits - 1)), (1i128 << (dst_bits - 1)) - 1)
+                } else {
+                    (0i128, (1i128 << dst_bits) - 1)
+                };
+                let mut out = 0u128;
+                for i in 0..src_lanes.count() {
+                    let raw = src_lanes.get(a, i);
+                    let val = if src_signed {
+                        src_lanes.lane().sign_extend(raw)
+                    } else {
+                        raw as i128
+                    };
+                    let clamped = val.clamp(lo, hi) as u128 & dst_lanes.lane().mask();
+                    out = dst_lanes.set(out, i, clamped);
+                }
+                return out;
+            }
+            ArmOp::Umull8 | ArmOp::Umull16 | ArmOp::Umull32 | ArmOp::Smull8 | ArmOp::Smull16 | ArmOp::Smull32 => {
+                let (src_lanes, dst_lanes) = match self {
+                    ArmOp::Umull8 | ArmOp::Smull8 => (Lanes::I8x16, Lanes::I16x8),
+                    ArmOp::Umull16 | ArmOp::Smull16 => (Lanes::I16x8, Lanes::I32x4),
+                    _ => (Lanes::I32x4, Lanes::I64x2),
+                };
+                let signed = matches!(self, ArmOp::Smull8 | ArmOp::Smull16 | ArmOp::Smull32);
+                let mut out = 0u128;
+                for i in 0..dst_lanes.count() {
+                    let x = src_lanes.get(a, i);
+                    let y = src_lanes.get(b, i);
+                    let prod = if signed {
+                        (src_lanes.lane().sign_extend(x).wrapping_mul(src_lanes.lane().sign_extend(y))) as u128
+                    } else {
+                        x.wrapping_mul(y)
+                    };
+                    out = dst_lanes.set(out, i, prod & dst_lanes.lane().mask());
+                }
+                return out;
+            }
+            ArmOp::Uaddlp8 | ArmOp::Uaddlp16 | ArmOp::Uaddlp32 | ArmOp::Saddlp8 | ArmOp::Saddlp16 | ArmOp::Saddlp32 => {
+                let (src_lanes, dst_lanes) = match self {
+                    ArmOp::Uaddlp8 | ArmOp::Saddlp8 => (Lanes::I8x16, Lanes::I16x8),
+                    ArmOp::Uaddlp16 | ArmOp::Saddlp16 => (Lanes::I16x8, Lanes::I32x4),
+                    _ => (Lanes::I32x4, Lanes::I64x2),
+                };
+                let signed = matches!(self, ArmOp::Saddlp8 | ArmOp::Saddlp16 | ArmOp::Saddlp32);
+                let mut out = 0u128;
+                for i in 0..dst_lanes.count() {
+                    let x = src_lanes.get(a, 2 * i);
+                    let y = src_lanes.get(a, 2 * i + 1);
+                    let sum = if signed {
+                        (src_lanes.lane().sign_extend(x).wrapping_add(src_lanes.lane().sign_extend(y))) as u128
+                    } else {
+                        x.wrapping_add(y)
+                    };
+                    out = dst_lanes.set(out, i, sum & dst_lanes.lane().mask());
+                }
+                return out;
+            }
+            ArmOp::Addv8 | ArmOp::Addv16 | ArmOp::Addv32 => {
+                let lanes = match self {
+                    ArmOp::Addv8 => Lanes::I8x16,
+                    ArmOp::Addv16 => Lanes::I16x8,
+                    _ => Lanes::I32x4,
+                };
+                let mut acc = 0u128;
+                for i in 0..lanes.count() {
+                    acc = acc.wrapping_add(lanes.get(a, i));
+                }
+                return acc & lanes.lane().mask();
+            }
+            ArmOp::Fmaxnmv32 | ArmOp::Fminnmv32 | ArmOp::Fmaxv32 | ArmOp::Fminv32 => {
+                let mut acc = f32::from_bits(Lanes::F32x4.get(a, 0) as u32);
+                for i in 1..4u32 {
+                    let v = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
+                    acc = match self {
+                        ArmOp::Fmaxnmv32 => acc.max(v),
+                        ArmOp::Fminnmv32 => acc.min(v),
+                        ArmOp::Fmaxv32 => {
+                            if acc.is_nan() || v.is_nan() {
+                                f32::NAN
+                            } else {
+                                acc.max(v)
+                            }
+                        }
+                        _ => {
+                            if acc.is_nan() || v.is_nan() {
+                                f32::NAN
+                            } else {
+                                acc.min(v)
+                            }
+                        }
+                    };
+                }
+                return u128::from(acc.to_bits());
             }
             ArmOp::Aese => sub_bytes(shift_rows(a ^ b), false),
             ArmOp::Aesd => sub_bytes(inv_shift_rows(a ^ b), true),

@@ -4,9 +4,8 @@ use nanorust::sha256::{Digest, Sha256};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -156,6 +155,7 @@ unsafe extern "C" {
     fn fchmodat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32, flags: i32) -> i32;
     fn statx(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, mask: u32, statxbuf: *mut Statx) -> i32;
     fn close(fd: i32) -> i32;
+    fn getdents64(fd: i32, dirp: *mut u8, count: usize) -> isize;
 }
 
 #[cfg(target_os = "linux")]
@@ -298,6 +298,58 @@ impl DirFd {
     pub fn chmod_cstr(&self, cstr: &[u8], mode: u32) -> bool {
         unsafe { fchmodat(self.0, cstr.as_ptr().cast::<std::ffi::c_char>(), mode, 0) == 0 }
     }
+
+    pub fn listing_sha256(&self, rel: &[u8], cbuf: &mut Vec<u8>, raw_buf: &mut Vec<u8>, spans: &mut Vec<(usize, usize)>) -> Option<Digest> {
+        let dir = self.open_subdir(if rel.is_empty() { b"." } else { rel }, cbuf)?;
+        if raw_buf.len() < 32 * 1024 {
+            raw_buf.resize(32 * 1024, 0);
+        }
+        spans.clear();
+        let mut used = 0usize;
+        loop {
+            if raw_buf.len() - used < 4096 {
+                raw_buf.resize(raw_buf.len().saturating_mul(2), 0);
+            }
+            let avail = raw_buf.len() - used;
+            let n = unsafe { getdents64(dir.0, raw_buf.as_mut_ptr().add(used), avail) };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+            let end = used + n as usize;
+            let mut pos = used;
+            while pos + 19 <= end {
+                let reclen = u16::from_ne_bytes([raw_buf[pos + 16], raw_buf[pos + 17]]) as usize;
+                if reclen < 20 || pos + reclen > end {
+                    break;
+                }
+                let name_start = pos + 19;
+                let max_end = pos + reclen;
+                let mut name_end = name_start;
+                while name_end < max_end && raw_buf[name_end] != 0 {
+                    name_end += 1;
+                }
+                let name = &raw_buf[name_start..name_end];
+                if name != b"." && name != b".." && name != b"target" {
+                    spans.push((name_start, name_end));
+                }
+                pos += reclen;
+            }
+            used = end;
+        }
+        let buf = raw_buf.as_slice();
+        spans.sort_unstable_by(|a, b| buf[a.0..a.1].cmp(&buf[b.0..b.1]));
+        let mut hasher = Sha256::new();
+        for &(start, end) in spans.iter() {
+            hasher.field("name", &buf[start..end]);
+        }
+        Some(hasher.finish())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -306,6 +358,77 @@ impl Drop for DirFd {
         unsafe {
             close(self.0);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct ParentFdCache<'a> {
+    root: &'a DirFd,
+    cached_parent: Vec<u8>,
+    cached_fd: Option<DirFd>,
+    valid: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> ParentFdCache<'a> {
+    pub fn new(root: &'a DirFd) -> Self {
+        Self {
+            root,
+            cached_parent: Vec::with_capacity(128),
+            cached_fd: None,
+            valid: false,
+        }
+    }
+
+    #[inline]
+    fn resolve<'b>(&'b mut self, rel: &'b [u8], cbuf: &mut Vec<u8>) -> (&'b DirFd, &'b [u8]) {
+        let Some(pos) = rel.iter().rposition(|&b| b == b'/') else {
+            return (self.root, rel);
+        };
+        let parent = &rel[..pos];
+        let base = &rel[pos + 1..];
+        if parent.is_empty() || base.is_empty() {
+            return (self.root, rel);
+        }
+        if !self.valid || self.cached_parent.as_slice() != parent {
+            self.cached_parent.clear();
+            self.cached_parent.extend_from_slice(parent);
+            self.cached_fd = self.root.open_subdir(parent, cbuf);
+            self.valid = true;
+        }
+        match self.cached_fd.as_ref() {
+            Some(fd) => (fd, base),
+            None => (self.root, rel),
+        }
+    }
+
+    pub fn stat(&mut self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<StatxLite> {
+        let (dir, base) = self.resolve(rel, cbuf);
+        dir.stat(base, cbuf)
+    }
+
+    pub fn open_file(&mut self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<fs::File> {
+        let (dir, base) = self.resolve(rel, cbuf);
+        dir.open_file(base, cbuf)
+    }
+
+    pub fn exists(&mut self, rel: &[u8], cbuf: &mut Vec<u8>) -> bool {
+        let (dir, base) = self.resolve(rel, cbuf);
+        dir.exists(base, cbuf)
+    }
+
+    pub fn listing_sha256(
+        &mut self,
+        rel: &[u8],
+        cbuf: &mut Vec<u8>,
+        raw_buf: &mut Vec<u8>,
+        spans: &mut Vec<(usize, usize)>,
+    ) -> Option<Digest> {
+        if rel.is_empty() {
+            return self.root.listing_sha256(b".", cbuf, raw_buf, spans);
+        }
+        let (dir, base) = self.resolve(rel, cbuf);
+        dir.listing_sha256(base, cbuf, raw_buf, spans)
     }
 }
 
@@ -430,27 +553,103 @@ pub fn io_at(path: &Path) -> impl FnOnce(io::Error) -> StoreError + '_ {
 }
 
 static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+
+fn process_nonce() -> u64 {
+    *PROCESS_NONCE.get_or_init(|| {
+        let mut raw = [0u8; 8];
+        if let Ok(mut file) = fs::File::open("/dev/urandom")
+            && file.read_exact(&mut raw).is_ok()
+        {
+            return u64::from_le_bytes(raw);
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |elapsed| elapsed.as_nanos());
+        let addr = (&raw as *const [u8; 8] as usize) as u64;
+        let mut x = (nanos as u64) ^ ((nanos >> 64) as u64) ^ addr ^ (u64::from(std::process::id()) << 32);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    })
+}
 
 pub fn temporary_name(hint: &str) -> String {
     let count = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.subsec_nanos());
-    format!(".{hint}.{}.{count}.{nanos}.tmp", std::process::id())
+    format!(".{hint}.{}.{:016x}.{count}.tmp", std::process::id(), process_nonce())
+}
+
+fn create_temp_file(parent: &Path, hint: &str, mode: u32) -> io::Result<(PathBuf, fs::File)> {
+    let mut created_dir = false;
+    for _ in 0..16 {
+        let temporary = parent.join(temporary_name(hint));
+        match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !created_dir => {
+                fs::create_dir_all(parent)?;
+                created_dir = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+fn ensure_executable_blob(target: &Path) {
+    if let Ok(meta) = fs::metadata(target)
+        && meta.permissions().mode() & 0o111 == 0
+    {
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o555));
+    }
+}
+
+fn hard_link_unsupported(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) || error.raw_os_error() == Some(18)
+}
+
+pub fn commit_immutable(temporary: &Path, target: &Path, executable: bool) -> io::Result<()> {
+    let mut created_dir = false;
+    loop {
+        match fs::hard_link(temporary, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(temporary);
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(temporary);
+                if executable {
+                    ensure_executable_blob(target);
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !created_dir => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                    created_dir = true;
+                    continue;
+                }
+                let _ = fs::remove_file(temporary);
+                return Err(error);
+            }
+            Err(error) if hard_link_unsupported(&error) => {
+                let outcome = fs::rename(temporary, target);
+                if outcome.is_err() {
+                    let _ = fs::remove_file(temporary);
+                }
+                return outcome;
+            }
+            Err(error) => {
+                let _ = fs::remove_file(temporary);
+                return Err(error);
+            }
+        }
+    }
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
     let parent = path.parent().expect("atomic write target has a parent");
-    let temporary = parent.join(temporary_name("write"));
-    let file_res = match fs::File::create(&temporary) {
-        Ok(file) => Ok(file),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(parent).map_err(io_at(parent))?;
-            fs::File::create(&temporary).map_err(io_at(&temporary))
-        }
-        Err(error) => Err(io_at(&temporary)(error)),
-    };
-    let mut file = file_res?;
+    let (temporary, mut file) = create_temp_file(parent, "write", mode).map_err(io_at(path))?;
     let result = (|| {
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -461,6 +660,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreErr
         let _ = fs::remove_file(&temporary);
     }
     result.map_err(io_at(path))
+}
+
+pub fn write_immutable_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
+    let parent = path.parent().expect("atomic write target has a parent");
+    let (temporary, mut file) = create_temp_file(parent, "write", mode).map_err(io_at(path))?;
+    let write_res = (|| {
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&temporary);
+        return Err(io_at(path)(error));
+    }
+    commit_immutable(&temporary, path, mode & 0o111 != 0).map_err(io_at(path))
 }
 
 pub fn hash_reader(mut reader: impl Read) -> io::Result<(Digest, u64)> {
@@ -1553,18 +1768,7 @@ impl Store {
     pub fn write_atomic_checked(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
         self.ensure_intact(path)?;
         let parent = path.parent().expect("atomic write target has a parent");
-        let temporary = parent.join(temporary_name("write"));
-        let mut file = match fs::File::create(&temporary) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(parent).map_err(io_at(parent))?;
-                if !self.root_intact() {
-                    return Err(StoreError::Io(path.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)));
-                }
-                fs::File::create(&temporary).map_err(io_at(&temporary))?
-            }
-            Err(error) => return Err(io_at(&temporary)(error)),
-        };
+        let (temporary, mut file) = create_temp_file(parent, "write", mode).map_err(io_at(path))?;
         let result = (|| {
             file.write_all(bytes)?;
             file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -1578,6 +1782,27 @@ impl Store {
             let _ = fs::remove_file(&temporary);
         }
         result.map_err(io_at(path))
+    }
+
+    pub fn write_immutable_atomic_checked(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
+        self.ensure_intact(path)?;
+        let parent = path.parent().expect("atomic write target has a parent");
+        let (temporary, mut file) = create_temp_file(parent, "write", mode).map_err(io_at(path))?;
+        let write_res = (|| {
+            file.write_all(bytes)?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(error) = write_res {
+            let _ = fs::remove_file(&temporary);
+            return Err(io_at(path)(error));
+        }
+        if !self.root_intact() {
+            let _ = fs::remove_file(&temporary);
+            return Err(StoreError::Io(path.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)));
+        }
+        commit_immutable(&temporary, path, mode & 0o111 != 0).map_err(io_at(path))
     }
 
     pub fn check_worktree_clean(&self, metadata: &fs::Metadata, scope_tag: u64) -> Option<Digest> {
@@ -1697,7 +1922,7 @@ impl Store {
         let digest = nanorust::sha256::digest(bytes);
         let path = self.layout.blob(&digest);
         if !path.is_file() {
-            self.write_atomic_checked(&path, bytes, 0o444)?;
+            self.write_immutable_atomic_checked(&path, bytes, 0o444)?;
         }
         Ok(digest)
     }
@@ -1775,7 +2000,7 @@ impl Store {
         for &offset in offsets {
             bytes.extend_from_slice(&offset.to_le_bytes());
         }
-        self.write_atomic_checked(&path, &bytes, 0o444)
+        self.write_immutable_atomic_checked(&path, &bytes, 0o444)
     }
 
     pub fn read_offsets(&self, digest: &Digest) -> Option<Vec<u64>> {
@@ -1912,12 +2137,11 @@ impl Store {
         alias: Option<&str>,
     ) -> Result<(Digest, u64), StoreError> {
         self.ensure_intact(&self.layout.root)?;
-        let temporary = self.layout.tmp().join(temporary_name("ingest"));
+        let (temporary, mut output) = create_temp_file(&self.layout.tmp(), "ingest", 0o600).map_err(io_at(path))?;
         let sentinel = self.ws_sentinel();
         let result = (|| -> Result<(Digest, u64, Vec<u64>), StoreError> {
             let mut input = fs::File::open(path).map_err(io_at(path))?;
             let file_size = input.metadata().map_or(HASH_CHUNK_BYTES as u64, |meta| meta.len());
-            let mut output = fs::File::create(&temporary).map_err(io_at(&temporary))?;
             let mut hasher = Sha256::new();
             let alias_bytes = alias.map(str::as_bytes);
             let sentinel_bytes = sentinel.as_bytes();
@@ -1974,10 +2198,8 @@ impl Store {
                 }
                 self.ensure_intact(&blob)?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
-                let parent = blob.parent().expect("blob has a parent");
-                fs::create_dir_all(parent).map_err(io_at(parent))?;
                 self.ensure_intact(&blob)?;
-                fs::rename(&temporary, &blob).map_err(io_at(&blob))?;
+                commit_immutable(&temporary, &blob, false).map_err(io_at(&blob))?;
             }
             Ok((digest, emitted, offsets))
         })();
@@ -2111,12 +2333,8 @@ impl Store {
             } else {
                 self.ensure_intact(&blob).map_err(|error| error.to_string())?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(blob_mode)).map_err(|error| error.to_string())?;
-                let parent = blob.parent().expect("blob has a parent");
-                if fs::rename(&temporary, &blob).is_err() {
-                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                    self.ensure_intact(&blob).map_err(|error| error.to_string())?;
-                    fs::rename(&temporary, &blob).map_err(|error| error.to_string())?;
-                }
+                self.ensure_intact(&blob).map_err(|error| error.to_string())?;
+                commit_immutable(&temporary, &blob, executable).map_err(|error| error.to_string())?;
             }
             Ok(())
         })();
@@ -2423,7 +2641,7 @@ impl Store {
         if path.is_file() {
             return Ok(());
         }
-        self.write_atomic_checked(&path, &bytes, 0o444)
+        self.write_immutable_atomic_checked(&path, &bytes, 0o444)
     }
 
     pub fn hydrate_dep_bundle(&self, key: &Digest, target_dir: &Path) -> Option<usize> {
@@ -2618,7 +2836,7 @@ impl Store {
     }
 
     pub fn write_action(&self, key: &Digest, action: &Action) -> Result<(), StoreError> {
-        self.write_atomic_checked(&self.layout.action(key), &action.encode(), 0o444)
+        self.write_immutable_atomic_checked(&self.layout.action(key), &action.encode(), 0o444)
     }
 
     pub fn manifests(&self, pre_key: &Digest) -> Vec<(Digest, PathBuf)> {
@@ -2656,7 +2874,7 @@ impl Store {
                 let _ = file.set_modified(SystemTime::now());
             }
         } else {
-            self.write_atomic_checked(&path, text.as_bytes(), 0o444)?;
+            self.write_immutable_atomic_checked(&path, text.as_bytes(), 0o444)?;
         }
         Ok(digest)
     }

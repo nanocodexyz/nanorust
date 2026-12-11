@@ -1047,7 +1047,7 @@ impl Folder<'_> {
                     }
                 }
                 let ty = body.value_type(args[1]);
-                let is_flag = matches!(def_data(body, args[0]), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }));
+                let is_flag = body.value_type(args[0]) == Type::I8 && unsigned_bounds(body, args[0], 0).1 <= 1;
                 if is_flag && ty.is_int() && iconst_of(body, args[1]) == Some(1) && iconst_of(body, args[2]) == Some(0) {
                     if ty == Type::I8 {
                         return self.replace(body, inst, args[0]);
@@ -2401,6 +2401,12 @@ impl Folder<'_> {
             }
         }
         if let Some(k) = cb {
+            if ty == Type::I8
+                && ((k == 0 && cond == IntCC::Ne) || (k == 1 && cond == IntCC::Eq))
+                && unsigned_bounds(body, args[0], 0).1 <= 1
+            {
+                return self.replace(body, inst, args[0]);
+            }
             if k == 0 && matches!(cond, IntCC::Eq | IntCC::Ne) {
                 let non_null = match def_data(body, args[0]) {
                     Some(InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. }) => true,
@@ -2663,7 +2669,7 @@ impl Folder<'_> {
                     (true, true) => return self.const_result(body, inst, Type::I8, 1),
                     (false, false) => return self.const_result(body, inst, Type::I8, 0),
                     (true, false) => {
-                        if matches!(def_data(body, picks[0]), Some(InstData::Icmp { .. } | InstData::Fcmp { .. })) {
+                        if body.value_type(picks[0]) == Type::I8 && unsigned_bounds(body, picks[0], 0).1 <= 1 {
                             return self.replace(body, inst, picks[0]);
                         }
                         let cty = body.value_type(picks[0]);

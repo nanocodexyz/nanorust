@@ -278,7 +278,7 @@ impl<'a> Cx<'a> {
             body_scope,
         };
         let closure_start = world.closures.len();
-        Cx {
+        let mut cx = Cx {
             world,
             items,
             src,
@@ -317,7 +317,14 @@ impl<'a> Cx<'a> {
             opaque_ret_fn: None,
             probe_args: scratch.probe_args,
             probe_inherent: scratch.probe_inherent,
+        };
+        if let Some(uses) = items.body_uses.get(&def) {
+            let uses = uses.clone();
+            for use_node in uses {
+                cx.collect_local_use_item(use_node);
+            }
         }
+        cx
     }
 
     pub fn into_parts(self) -> (Typeck, CheckScratch) {
@@ -1059,11 +1066,33 @@ impl<'a> Cx<'a> {
         }
         let deferred = std::mem::take(&mut self.deferred_cmps);
         for (expr, lang, path, method, l, r) in deferred {
-            let lz = self.zonk(l);
-            let rz = self.zonk(r);
-            let kl = self.world.tys.kind(lz);
-            let kr = self.world.tys.kind(rz);
-            if kl == kr && (kl.is_int() || kl.is_float() || matches!(kl, K::Bool | K::Char | K::Ptr | K::PtrMut)) {
+            let mut lz = self.zonk(l);
+            let mut rz = self.zonk(r);
+            let children = self.src.children(expr);
+            let mut dl = 0u8;
+            let mut dr = 0u8;
+            let mut pl = lz;
+            while self.world.tys.kind(pl).is_ref() {
+                pl = self.world.tys.inner(pl);
+                dl += 1;
+            }
+            let mut pr = rz;
+            while self.world.tys.kind(pr).is_ref() {
+                pr = self.world.tys.inner(pr);
+                dr += 1;
+            }
+            let kpl = self.world.tys.kind(pl);
+            let kpr = self.world.tys.kind(pr);
+            if kpl == kpr && (kpl.is_int() || kpl.is_float() || matches!(kpl, K::Bool | K::Char | K::Ptr | K::PtrMut)) {
+                if dl > 0 {
+                    self.adj_mut(children[0]).derefs += dl;
+                    lz = pl;
+                }
+                if dr > 0 {
+                    self.adj_mut(children[1]).derefs += dr;
+                    rz = pr;
+                }
+                let _ = (lz, rz);
                 continue;
             }
             self.overloaded_cmp_now(expr, lang, path, method, lz, rz)?;
@@ -3673,22 +3702,21 @@ impl<'a> Cx<'a> {
     fn deref_prim_operand(&mut self, node: u32, ty: Ty) -> Ty {
         let mut current = self.normalize(ty);
         let mut derefs = 0u8;
+        let mut probe = current;
+        let mut probe_derefs = 0u8;
         loop {
-            let sh = self.shallow(current);
+            let sh = self.shallow(probe);
             let s = self.normalize(sh);
-            let k = self.world.tys.kind(s);
-            if !k.is_ref() {
-                current = s;
+            if !self.world.tys.kind(s).is_ref() {
+                let k = self.kind_of(s);
+                if probe_derefs > 0 && (k.is_numeric() || matches!(k, K::Bool | K::Char | K::IntVar | K::FloatVar)) {
+                    current = s;
+                    derefs = probe_derefs;
+                }
                 break;
             }
-            let raw_inner = self.world.tys.inner(s);
-            let inner = self.normalize(raw_inner);
-            let ik = self.kind_of(inner);
-            if !(ik.is_numeric() || ik == K::Bool || ik == K::Char || ik.is_infer() || ik.is_ref()) {
-                break;
-            }
-            derefs += 1;
-            current = inner;
+            probe = self.world.tys.inner(s);
+            probe_derefs += 1;
         }
         if derefs > 0 {
             self.adj_mut(node).derefs = derefs;
@@ -5038,56 +5066,73 @@ impl<'a> Cx<'a> {
         let ls = self.shallow(l);
         if let Some(trait_def) = self.world.def_for_hash(trait_hash) {
             let sym = self.sym(name);
-            let mut local_picks = Vec::new();
-            for &imp in &*self.world.trait_impls_for_owned(trait_def, ls) {
-                let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
-                    continue;
-                };
-                let snapshot = self.snapshot();
-                let generic = self.fresh_args(imp)?;
-                let pat = self.world.tys.subst(impl_self, &generic);
-                let rhs = self
-                    .world
-                    .impl_trait
-                    .get(&imp)
-                    .and_then(|(_, args)| args.first().copied())
-                    .map(|a| self.world.tys.subst(a, &generic))
-                    .unwrap_or(pat);
-                let fits = self.unify(pat, ls) && self.unify(rhs, r);
-                self.rollback(snapshot);
-                if fits {
-                    let method = self
+            let mut cur_l = ls;
+            let mut cur_r = self.shallow(r);
+            let mut peeled = 0u8;
+            loop {
+                let mut local_picks = Vec::new();
+                for &imp in &*self.world.trait_impls_for_owned(trait_def, cur_l) {
+                    let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
+                        continue;
+                    };
+                    let snapshot = self.snapshot();
+                    let generic = self.fresh_args(imp)?;
+                    let pat = self.world.tys.subst(impl_self, &generic);
+                    let rhs = self
                         .world
-                        .impl_items
-                        .get(&(imp, sym))
-                        .copied()
-                        .or_else(|| self.world.trait_method(trait_def, name));
-                    if let Some(method) = method {
-                        local_picks.push((imp, method, impl_self));
+                        .impl_trait
+                        .get(&imp)
+                        .and_then(|(_, args)| args.first().copied())
+                        .map(|a| self.world.tys.subst(a, &generic))
+                        .unwrap_or(pat);
+                    let fits = self.unify(pat, cur_l) && self.unify(rhs, cur_r);
+                    self.rollback(snapshot);
+                    if fits {
+                        let method = self
+                            .world
+                            .impl_items
+                            .get(&(imp, sym))
+                            .copied()
+                            .or_else(|| self.world.trait_method(trait_def, name));
+                        if let Some(method) = method {
+                            local_picks.push((imp, method, impl_self));
+                        }
                     }
                 }
-            }
-            if local_picks.len() == 1 {
-                let (imp, method, impl_self) = local_picks.pop().expect("one local cmp");
-                let is_trait_default = self.world.def_parent[method as usize] == trait_def;
-                let generic = if is_trait_default {
-                    vec![ls, r]
-                } else {
-                    let g = self.fresh_args(imp)?;
-                    let pat = self.world.tys.subst(impl_self, &g);
-                    let _ = self.unify(pat, ls);
-                    if let Some((_, targs)) = self.world.impl_trait.get(&imp).cloned()
-                        && let Some(&rhs_pat) = targs.first()
-                    {
-                        let rhs_sub = self.world.tys.subst(rhs_pat, &g);
-                        let _ = self.unify(rhs_sub, r);
+                if local_picks.len() == 1 {
+                    if peeled > 0 {
+                        let children = self.src.children(expr);
+                        self.adj_mut(children[0]).derefs += peeled;
+                        self.adj_mut(children[1]).derefs += peeled;
                     }
-                    g
-                };
-                let tuple = self.world.tys.tuple(&generic);
-                self.set_res(expr, Res::Def(method));
-                self.set_args(expr, tuple);
-                return Ok(Tys::BOOL);
+                    let (imp, method, impl_self) = local_picks.pop().expect("one local cmp");
+                    let is_trait_default = self.world.def_parent[method as usize] == trait_def;
+                    let generic = if is_trait_default {
+                        vec![cur_l, cur_r]
+                    } else {
+                        let g = self.fresh_args(imp)?;
+                        let pat = self.world.tys.subst(impl_self, &g);
+                        let _ = self.unify(pat, cur_l);
+                        if let Some((_, targs)) = self.world.impl_trait.get(&imp).cloned()
+                            && let Some(&rhs_pat) = targs.first()
+                        {
+                            let rhs_sub = self.world.tys.subst(rhs_pat, &g);
+                            let _ = self.unify(rhs_sub, cur_r);
+                        }
+                        g
+                    };
+                    let tuple = self.world.tys.tuple(&generic);
+                    self.set_res(expr, Res::Def(method));
+                    self.set_args(expr, tuple);
+                    return Ok(Tys::BOOL);
+                }
+                if self.world.tys.kind(cur_l).is_ref() && self.world.tys.kind(cur_r).is_ref() && peeled < 8 {
+                    cur_l = self.shallow(self.world.tys.inner(cur_l));
+                    cur_r = self.shallow(self.world.tys.inner(cur_r));
+                    peeled += 1;
+                } else {
+                    break;
+                }
             }
         }
         if matches!(name, "eq" | "ne") {
@@ -8592,10 +8637,19 @@ impl<'a> Cx<'a> {
         let scrut_diverges = self.diverges;
         let mut all_diverge = true;
         let mut all_never = true;
-        let arms = &children[1..];
+        let arms: Vec<u32> = children[1..]
+            .iter()
+            .copied()
+            .filter(|&arm| !crate::collect::cfg_off(&self.src, self.items.cfg.as_deref(), arm))
+            .collect();
         if let Expect::Has(target) = expect {
-            for arm in arms {
-                let parts = self.src.children(*arm);
+            for &arm in &arms {
+                let parts: Vec<u32> = self
+                    .src
+                    .children(arm)
+                    .into_iter()
+                    .filter(|&c| self.src.kind(c) != N::Attr)
+                    .collect();
                 let scope = self.scopes.len();
                 self.check_pat(parts[0], scrut_ty, 0)?;
                 let mut body = parts[1];
@@ -8625,8 +8679,13 @@ impl<'a> Cx<'a> {
         }
         let mut arm_bodies: Vec<(u32, Ty)> = Vec::with_capacity(arms.len());
         let mut target: Option<Ty> = None;
-        for arm in arms {
-            let parts = self.src.children(*arm);
+        for &arm in &arms {
+            let parts: Vec<u32> = self
+                .src
+                .children(arm)
+                .into_iter()
+                .filter(|&c| self.src.kind(c) != N::Attr)
+                .collect();
             let scope = self.scopes.len();
             self.check_pat(parts[0], scrut_ty, 0)?;
             let mut body = parts[1];

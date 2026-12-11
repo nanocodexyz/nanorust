@@ -526,6 +526,50 @@ fn is_panic_format_name(name: &[u8]) -> bool {
         return true;
     }
     sym.windows(10).any(|w| w == b"expect_err" || w == b"unwrap_err")
+        || sym.windows(13).any(|w| w == b"unwrap_failed" || w == b"expect_failed")
+        || sym.windows(14).any(|w| w == b"panic_nounwind" || w == b"panic_explicit")
+        || sym.windows(11).any(|w| w == b"panic_cold_")
+}
+
+#[inline]
+fn is_safe_text_shim_name(name: &[u8]) -> bool {
+    let sym = name
+        .strip_prefix(b".text.unlikely.")
+        .or_else(|| name.strip_prefix(b".text.cold."))
+        .or_else(|| name.strip_prefix(b".text.hot."))
+        .or_else(|| name.strip_prefix(b".text."));
+    let Some(sym) = sym else {
+        return false;
+    };
+    if sym.starts_with(b"_RNS") {
+        return true;
+    }
+    if sym.windows(12).any(|w| w == b"3fmt5Debug3f" || w == b"drop_box_raw")
+        || sym.windows(14).any(|w| w == b"3fmt7Display3f")
+        || sym.windows(15).any(|w| w == b"4drop4Drop4drop")
+        || sym.windows(19).any(|w| w == b"3fmt5Write9write_fm")
+        || sym.windows(19).any(|w| w == b"3fmt5Write9write_st")
+        || sym.windows(20).any(|w| w == b"3fmt5Write10write_ch")
+        || sym.windows(17).any(|w| w == b"default_write_fmt")
+    {
+        return true;
+    }
+    if sym.windows(12).any(|w| w == b"5error5Error")
+        && (sym.windows(6).any(|w| w == b"5cause")
+            || sym.windows(7).any(|w| w == b"6source")
+            || sym.windows(8).any(|w| w == b"7provide")
+            || sym.windows(13).any(|w| w == b"11description"))
+    {
+        return true;
+    }
+    if sym.windows(9).any(|w| w == b"2io5write")
+        && (sym.windows(6).any(|w| w == b"5flush")
+            || sym.windows(19).any(|w| w == b"17is_write_vectored")
+            || sym.windows(10).any(|w| w == b"9write_fmt"))
+    {
+        return true;
+    }
+    false
 }
 
 fn is_safe_rodata_name(name: &[u8]) -> bool {
@@ -1687,7 +1731,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             let kind_tag = if is_exec {
                 if mode == Icf::Safe && is_taken {
                     let name = object.section_name(section_index as u32);
-                    if !is_drop_glue_name(name) && !is_panic_format_name(name) {
+                    if !is_drop_glue_name(name) && !is_panic_format_name(name) && !is_safe_text_shim_name(name) {
                         continue;
                     }
                     if has_synthetic_bounds && synthetic_bounds.binary_search(&name).is_ok() {

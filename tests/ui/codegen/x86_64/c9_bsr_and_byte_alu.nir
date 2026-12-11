@@ -1,0 +1,94 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <ilog2_nonzero_u32>:
+; CHECK: cmpl $0x10
+; CHECK: bsrl
+; CHECK-NOT: cmovel
+; CHECK-NOT: xorl
+; CHECK-NOT: subl
+; CHECK: retq
+func f0 "ilog2_nonzero_u32" export default c (i32) -> (i32) {
+block0(v0: i32):
+    v1 = iconst.i32 16
+    v2 = icmp ult v0, v1
+    brif v2, block1, block2
+block1:
+    v3 = iconst.i32 0
+    return v3
+block2:
+    v4 = clz.i32 v0
+    v5 = iconst.i32 31
+    v6 = isub.i32 v5, v4
+    return v6
+}
+
+; CHECK-LABEL: <ilog2_general_u64>:
+; CHECK: bsrq
+; CHECK: cmoveq
+; CHECK-NOT: xorq
+; CHECK-NOT: subq
+; CHECK: retq
+func f1 "ilog2_general_u64" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = clz.i64 v0
+    v2 = iconst.i64 63
+    v3 = isub.i64 v2, v1
+    return v3
+}
+
+; CHECK-LABEL: <setcc_or_w8>:
+; CHECK: sete
+; CHECK: sete
+; CHECK: orb
+; CHECK-NOT: orl
+; CHECK: retq
+func f2 "setcc_or_w8" export default c (i8) -> (i8) {
+block0(v0: i8):
+    v1 = iconst.i8 34
+    v2 = iconst.i8 92
+    v3 = icmp eq v0, v1
+    v4 = icmp eq v0, v2
+    v5 = bor.i8 v3, v4
+    return v5
+}
+
+; CHECK-LABEL: <setcc_sub_w8>:
+; CHECK: setg
+; CHECK: setl
+; CHECK: subb
+; CHECK-NOT: subl
+; CHECK: retq
+func f3 "setcc_sub_w8" export default c (i64, i64) -> (i8) {
+block0(v0: i64, v1: i64):
+    v2 = icmp sgt v0, v1
+    v3 = icmp slt v0, v1
+    v4 = isub.i8 v2, v3
+    return v4
+}
+
+; CHECK-LABEL: <all_zero_24_x86>:
+; CHECK: movq
+; CHECK: orq
+; CHECK: orq
+; CHECK-NOT: cmpb
+; CHECK: sete
+; CHECK: retq
+func f4 "all_zero_24_x86" export default c (ptr noalias(24)) -> (i8) {
+block0(v0: ptr):
+    v1 = iconst.ptr 24
+    v2 = iconst.ptr 1
+    v3 = iadd.ptr v0, v1
+    v4 = iconst.i8 1
+    v5 = iconst.i8 0
+    jump block1(v0)
+block1(v6: ptr):
+    v7 = icmp eq v3, v6
+    brif v7, block3(v4), block2
+block2:
+    v8 = iadd.ptr v6, v2
+    v9 = load.i8 [v6 + 0] align 1
+    brif v9, block3(v5), block1(v8)
+block3(v10: i8):
+    return v10
+}

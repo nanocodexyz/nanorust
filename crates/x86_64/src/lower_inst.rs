@@ -3227,7 +3227,7 @@ impl Lower<'_> {
         self.copy(RegClass::Int, dst, x);
     }
 
-    fn arg_proven_nonzero(&self, inst: Inst, arg: Value) -> bool {
+    pub(crate) fn arg_proven_nonzero(&self, inst: Inst, arg: Value) -> bool {
         let Some(&cur_b) = self
             .body
             .layout
@@ -3297,31 +3297,46 @@ impl Lower<'_> {
             if let nanorust_ir::ValueDef::Result(ci, 0) = self.body.values[cval.index()].def
                 && let InstData::Icmp { cond: cc, args: [a, b] } = self.body.insts[ci.index()]
             {
-                let ra = self.body.resolve(a);
-                let rb = self.body.resolve(b);
-                let a0 = matches!(self.body.values[ra.index()].def, nanorust_ir::ValueDef::Result(k, 0) if matches!(self.body.insts[k.index()], InstData::Iconst { imm: 0, .. }));
-                let b0 = matches!(self.body.values[rb.index()].def, nanorust_ir::ValueDef::Result(k, 0) if matches!(self.body.insts[k.index()], InstData::Iconst { imm: 0, .. }));
-                return match cc {
-                    IntCC::Ne => (ra == target && b0) || (rb == target && a0),
-                    IntCC::Ugt => ra == target && b0,
-                    IntCC::Ult => rb == target && a0,
-                    _ => false,
-                };
+                return self.icmp_proves_nonzero(cc, a, b, target, true);
             }
         } else if eb == cur_b
             && let nanorust_ir::ValueDef::Result(ci, 0) = self.body.values[cval.index()].def
-            && let InstData::Icmp {
-                cond: IntCC::Eq,
-                args: [a, b],
-            } = self.body.insts[ci.index()]
+            && let InstData::Icmp { cond: cc, args: [a, b] } = self.body.insts[ci.index()]
         {
-            let ra = self.body.resolve(a);
-            let rb = self.body.resolve(b);
-            let a0 = matches!(self.body.values[ra.index()].def, nanorust_ir::ValueDef::Result(k, 0) if matches!(self.body.insts[k.index()], InstData::Iconst { imm: 0, .. }));
-            let b0 = matches!(self.body.values[rb.index()].def, nanorust_ir::ValueDef::Result(k, 0) if matches!(self.body.insts[k.index()], InstData::Iconst { imm: 0, .. }));
-            return (ra == target && b0) || (rb == target && a0);
+            return self.icmp_proves_nonzero(cc, a, b, target, false);
         }
         false
+    }
+
+    fn icmp_proves_nonzero(&self, cc: IntCC, a: Value, b: Value, target: Value, is_then: bool) -> bool {
+        let ra = self.body.resolve(a);
+        let rb = self.body.resolve(b);
+        let (norm_cc, other) = if ra == target {
+            (cc, rb)
+        } else if rb == target {
+            (swap_int_cc(cc), ra)
+        } else {
+            return false;
+        };
+        let Some(k) = self.const_of(other) else {
+            return false;
+        };
+        let eff_cc = if is_then { norm_cc } else { invert_int_cc(norm_cc) };
+        let ty = self.body.value_type(target);
+        let sign_bit = 1u128 << (ty.bits() - 1);
+        let k_masked = k & ty.mask();
+        let k_neg = (k_masked & sign_bit) != 0;
+        match eff_cc {
+            IntCC::Ne => k_masked == 0,
+            IntCC::Eq => k_masked != 0,
+            IntCC::Ugt => true,
+            IntCC::Uge => k_masked != 0,
+            IntCC::Sgt => !k_neg,
+            IntCC::Sge => !k_neg && k_masked != 0,
+            IntCC::Slt => k_neg || k_masked == 0,
+            IntCC::Sle => k_neg,
+            _ => false,
+        }
     }
 
     pub fn bit_reverse32(&mut self, dst: VReg, src: VReg, bits: u32) {
@@ -3446,5 +3461,35 @@ impl Lower<'_> {
             dst: virt(x),
         });
         self.copy(RegClass::Int, dst, x);
+    }
+}
+
+fn swap_int_cc(cc: IntCC) -> IntCC {
+    match cc {
+        IntCC::Eq => IntCC::Eq,
+        IntCC::Ne => IntCC::Ne,
+        IntCC::Slt => IntCC::Sgt,
+        IntCC::Sle => IntCC::Sge,
+        IntCC::Sgt => IntCC::Slt,
+        IntCC::Sge => IntCC::Sle,
+        IntCC::Ult => IntCC::Ugt,
+        IntCC::Ule => IntCC::Uge,
+        IntCC::Ugt => IntCC::Ult,
+        IntCC::Uge => IntCC::Ule,
+    }
+}
+
+fn invert_int_cc(cc: IntCC) -> IntCC {
+    match cc {
+        IntCC::Eq => IntCC::Ne,
+        IntCC::Ne => IntCC::Eq,
+        IntCC::Slt => IntCC::Sge,
+        IntCC::Sle => IntCC::Sgt,
+        IntCC::Sgt => IntCC::Sle,
+        IntCC::Sge => IntCC::Slt,
+        IntCC::Ult => IntCC::Uge,
+        IntCC::Ule => IntCC::Ugt,
+        IntCC::Ugt => IntCC::Ule,
+        IntCC::Uge => IntCC::Ult,
     }
 }

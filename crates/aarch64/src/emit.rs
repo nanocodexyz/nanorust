@@ -2725,6 +2725,16 @@ impl Emitter<'_> {
                 }
             },
             MInst::Ret { .. } => self.epilogue(),
+            MInst::Table {
+                len, tbx, arr, table_base, ..
+            } => self.put(Inst::Neon(crate::neon::Neon::Table {
+                len,
+                tbx,
+                arr,
+                rd: hw(pregs[0]),
+                rn: Hw::v(table_base),
+                rm: hw(pregs[1]),
+            })),
             MInst::Trap => self.put(Inst::Brk { imm: 1 }),
         }
     }
@@ -3073,7 +3083,8 @@ pub fn emit_function(
                                 break;
                             }
                             let mid_raw = &func.insts[mid as usize];
-                            if !is_pure_reg_inst(mid_raw) && slot_mem_range(mid_raw, frame).is_none() {
+                            let mid_pregs = allocation.inst_pregs(mid);
+                            if !is_pure_reg_inst(mid_raw) && mem_access_of_raw(mid_raw, mid_pregs, frame).is_none() {
                                 break;
                             }
                         }
@@ -3584,55 +3595,83 @@ fn ldst_lo12_reloc(access_bytes: u32) -> RelocKind {
     }
 }
 
-fn slot_mem_range(inst: &MInst, frame: &Frame) -> Option<(bool, i64, i64)> {
+fn mem_access_of_raw(inst: &MInst, pregs: &[PReg], frame: &Frame) -> Option<(bool, Hw, i64, i64)> {
     match *inst {
         MInst::SlotMem { op, slot, offset, .. } => {
             let start = i64::from(frame.slot_base) + i64::from(frame.slot_offsets[slot as usize]) + offset;
-            Some((op.info().load, start, start + i64::from(op.info().access_bytes)))
+            Some((op.info().load, Hw::SP, start, start + i64::from(op.info().access_bytes)))
         }
         MInst::SlotZero { op, slot, offset } => {
             let start = i64::from(frame.slot_base) + i64::from(frame.slot_offsets[slot as usize]) + offset;
-            Some((false, start, start + i64::from(op.info().access_bytes)))
+            Some((false, Hw::SP, start, start + i64::from(op.info().access_bytes)))
+        }
+        MInst::ArgMem { op, offset, incoming, .. } => {
+            let (base, start) = if incoming {
+                let (arg_reg, arg_base) = frame.incoming_arg_base();
+                (arg_reg, arg_base + i64::from(offset))
+            } else {
+                (Hw::SP, i64::from(offset))
+            };
+            Some((op.info().load, base, start, start + i64::from(op.info().access_bytes)))
+        }
+        MInst::Op {
+            inst: Inst::Mem { op, addr, .. },
+            ..
+        } => {
+            let (base, start) = match addr {
+                Addr::Scaled { base, offset } => (map_one_reg(base, pregs), i64::from(offset)),
+                Addr::Unscaled { base, offset } => (map_one_reg(base, pregs), i64::from(offset)),
+                _ => return None,
+            };
+            Some((op.info().load, base, start, start + i64::from(op.info().access_bytes)))
         }
         _ => None,
     }
 }
 
+fn mem_access_disjoint(a: (bool, Hw, i64, i64), b: (bool, Hw, i64, i64)) -> bool {
+    if a.0 && b.0 {
+        return true;
+    }
+    a.1 == b.1 && (a.3 <= b.2 || b.3 <= a.2)
+}
+
 fn is_pure_reg_inst(inst: &MInst) -> bool {
     match *inst {
         MInst::Copy { .. } | MInst::SlotAddr { .. } | MInst::ArgAddr { .. } | MInst::SymAddr { .. } => true,
-        MInst::Op { inst, .. } => matches!(
-            inst,
-            Inst::AddImm { .. }
-                | Inst::AddShifted { .. }
-                | Inst::AddExtended { .. }
-                | Inst::AddCarry { .. }
-                | Inst::LogicalImm { .. }
-                | Inst::Logical { .. }
-                | Inst::MovWide { .. }
-                | Inst::Bitfield { .. }
-                | Inst::Extr { .. }
-                | Inst::DataProc2 { .. }
-                | Inst::DataProc1 { .. }
-                | Inst::MulAdd { .. }
-                | Inst::CondSel { .. }
-                | Inst::CondCmp { .. }
-                | Inst::FpBinary { .. }
-                | Inst::FpUnary { .. }
-                | Inst::FpConvert { .. }
-                | Inst::FpCompare { .. }
-                | Inst::FpCondSel { .. }
-                | Inst::FpMulAdd { .. }
-                | Inst::FpToInt { .. }
-                | Inst::IntToFp { .. }
-                | Inst::FmovToGpr { .. }
-                | Inst::FmovFromGpr { .. }
-                | Inst::FmovImm { .. }
-                | Inst::VecMov { .. }
-                | Inst::Cnt8 { .. }
-                | Inst::Uaddlv8 { .. }
-                | Inst::Neon(_)
-        ),
+        MInst::Op { inst, .. } => {
+            matches!(
+                inst,
+                Inst::AddImm { .. }
+                    | Inst::AddShifted { .. }
+                    | Inst::AddExtended { .. }
+                    | Inst::AddCarry { .. }
+                    | Inst::LogicalImm { .. }
+                    | Inst::Logical { .. }
+                    | Inst::MovWide { .. }
+                    | Inst::Bitfield { .. }
+                    | Inst::Extr { .. }
+                    | Inst::DataProc2 { .. }
+                    | Inst::DataProc1 { .. }
+                    | Inst::MulAdd { .. }
+                    | Inst::CondSel { .. }
+                    | Inst::CondCmp { .. }
+                    | Inst::FpBinary { .. }
+                    | Inst::FpUnary { .. }
+                    | Inst::FpConvert { .. }
+                    | Inst::FpCompare { .. }
+                    | Inst::FpCondSel { .. }
+                    | Inst::FpMulAdd { .. }
+                    | Inst::FpToInt { .. }
+                    | Inst::IntToFp { .. }
+                    | Inst::FmovToGpr { .. }
+                    | Inst::FmovFromGpr { .. }
+                    | Inst::FmovImm { .. }
+                    | Inst::VecMov { .. }
+                    | Inst::Cnt8 { .. }
+                    | Inst::Uaddlv8 { .. }
+            ) || matches!(inst, Inst::Neon(neon) if !matches!(neon, crate::neon::Neon::Ld1r { .. }))
+        }
         _ => false,
     }
 }
@@ -3720,7 +3759,8 @@ fn can_hoist_pair_partner(
     if pair_alias_canary {
         return true;
     }
-    let cand_slot = slot_mem_range(cand_phys, frame);
+    let cand_pregs = allocation.inst_pregs(cand_idx);
+    let cand_acc = mem_access_of_raw(cand_phys, cand_pregs, frame);
     for mid_idx in (first_idx + 1)..cand_idx {
         let bit = mid_idx - first_idx;
         if (skip_mask & (1u16 << bit)) != 0 {
@@ -3730,20 +3770,17 @@ fn can_hoist_pair_partner(
             return false;
         }
         let mid_raw = &func.insts[mid_idx as usize];
-        if let Some((mid_load, mid_start, mid_end)) = slot_mem_range(mid_raw, frame) {
-            let Some((_, cand_start, cand_end)) = cand_slot else {
+        let mid_pregs = allocation.inst_pregs(mid_idx);
+        if let Some(mid_acc) = mem_access_of_raw(mid_raw, mid_pregs, frame) {
+            let Some(cand_acc) = cand_acc else {
                 return false;
             };
-            if !(mid_end <= cand_start || cand_end <= mid_start) {
-                return false;
-            }
-            if second.load && !mid_load {
+            if !mem_access_disjoint(mid_acc, cand_acc) {
                 return false;
             }
         } else if !is_pure_reg_inst(mid_raw) {
             return false;
         }
-        let mid_pregs = allocation.inst_pregs(mid_idx);
         if inst_conflicts_regs(mid_raw, mid_pregs, second.base, second.rt, second.load) {
             return false;
         }
@@ -3768,7 +3805,8 @@ fn can_sink_pair_first(
     if pair_alias_canary {
         return true;
     }
-    let first_slot = slot_mem_range(first_phys, frame);
+    let first_pregs = allocation.inst_pregs(first_idx);
+    let first_acc = mem_access_of_raw(first_phys, first_pregs, frame);
     for mid_idx in (first_idx + 1)..cand_idx {
         let bit = mid_idx - first_idx;
         if (skip_mask & (1u16 << bit)) != 0 {
@@ -3778,17 +3816,17 @@ fn can_sink_pair_first(
             return false;
         }
         let mid_raw = &func.insts[mid_idx as usize];
-        if let Some((_, mid_start, mid_end)) = slot_mem_range(mid_raw, frame) {
-            let Some((_, first_start, first_end)) = first_slot else {
+        let mid_pregs = allocation.inst_pregs(mid_idx);
+        if let Some(mid_acc) = mem_access_of_raw(mid_raw, mid_pregs, frame) {
+            let Some(first_acc) = first_acc else {
                 return false;
             };
-            if !(mid_end <= first_start || first_end <= mid_start) {
+            if !mem_access_disjoint(mid_acc, first_acc) {
                 return false;
             }
         } else if !is_pure_reg_inst(mid_raw) {
             return false;
         }
-        let mid_pregs = allocation.inst_pregs(mid_idx);
         if inst_conflicts_regs(mid_raw, mid_pregs, first.base, first.rt, false) {
             return false;
         }

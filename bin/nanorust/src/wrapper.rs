@@ -320,10 +320,17 @@ fn nanorust_linker_shim() -> Option<std::path::PathBuf> {
         return Some(directory);
     }
     std::fs::create_dir_all(&directory).ok()?;
-    let staged = directory.join(format!("ld.mold.{}", std::process::id()));
-    let _ = std::fs::remove_file(&staged);
-    std::os::unix::fs::symlink(&linker, &staged).ok()?;
-    std::fs::rename(&staged, &shim).ok()?;
+    let staged = directory.join(crate::store::temporary_name("ld.mold"));
+    if std::os::unix::fs::symlink(&linker, &staged).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return None;
+    }
+    if std::fs::rename(&staged, &shim).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        if std::fs::read_link(&shim).ok().as_deref() != Some(linker.as_path()) {
+            return None;
+        }
+    }
     Some(directory)
 }
 

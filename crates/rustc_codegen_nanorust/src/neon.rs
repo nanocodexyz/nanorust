@@ -262,6 +262,30 @@ fn finish<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>, temp: Option<
     Ok(())
 }
 
+fn load_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
+    let low = if value.layout.size.bytes() == 8 && matches!(value.layout.backend_repr, rustc_abi::BackendRepr::Scalar(_)) {
+        let raw = value.load_scalar(fx)?;
+        fx.convert(raw, Type::I64)?
+    } else {
+        let ptr = ptr_of(fx, value)?;
+        ld(fx, ptr, Type::I64, 0)
+    };
+    let splat = fx.b.splat(Lanes::I64x2, low);
+    let zero = fx.b.iconst(Type::I64, 0);
+    Ok(fx.b.insert_lane(Lanes::I64x2, splat, zero, 1))
+}
+
+fn write_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>, vec: Value) -> R<()> {
+    let low = fx.b.extract_lane(Lanes::I64x2, vec, 0);
+    if dest.layout.size.bytes() == 8 && matches!(dest.layout.backend_repr, rustc_abi::BackendRepr::Scalar(_)) {
+        dest.write_cvalue(fx, CValue::by_val(low, dest.layout))
+    } else {
+        let (out, temp) = out_ptr(fx, dest)?;
+        fx.b.store(MemFlags::aligned(1), low, out, 0);
+        finish(fx, dest, temp)
+    }
+}
+
 fn out_ptr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>) -> R<(Value, Option<CPlace<'tcx>>)> {
     if dest.is_vars() {
         let temp = CPlace::new_stack_slot(fx, dest.layout)?;
@@ -577,6 +601,23 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if values.len() != 1 || shape.ty == Type::I64 {
                 return Ok(false);
             }
+            if shape.count * u64::from(shape.ty.bytes()) == 8 && is_simd128(fx.tcx, values[0].layout) && dest.layout.size.bytes() == 8 {
+                let arm = match (op, shape.ty) {
+                    ("sqxtn", Type::I8) => ArmOp::Sqxtn16,
+                    ("sqxtn", Type::I16) => ArmOp::Sqxtn32,
+                    ("sqxtn", _) => ArmOp::Sqxtn64,
+                    ("uqxtn", Type::I8) => ArmOp::Uqxtn16,
+                    ("uqxtn", Type::I16) => ArmOp::Uqxtn32,
+                    ("uqxtn", _) => ArmOp::Uqxtn64,
+                    ("sqxtun", Type::I8) => ArmOp::Sqxtun16,
+                    ("sqxtun", Type::I16) => ArmOp::Sqxtun32,
+                    _ => ArmOp::Sqxtun64,
+                };
+                let src = crate::simd::v128(fx, values[0])?;
+                let narrowed = fx.b.arm(arm, &[src]);
+                write_v64(fx, dest, narrowed)?;
+                return Ok(true);
+            }
             let source_ty = match shape.ty {
                 Type::I8 => Type::I16,
                 Type::I16 => Type::I32,
@@ -704,6 +745,23 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if values.len() != 1 || source_shape.count != 2 * result_shape.count {
                 return Ok(false);
             }
+            if source_shape.count * u64::from(source_shape.ty.bytes()) == 16
+                && is_simd128(fx.tcx, values[0].layout)
+                && is_simd128(fx.tcx, dest.layout)
+            {
+                let arm = match (op, source_shape.ty) {
+                    ("uaddlp", Type::I8) => ArmOp::Uaddlp8,
+                    ("uaddlp", Type::I16) => ArmOp::Uaddlp16,
+                    ("uaddlp", _) => ArmOp::Uaddlp32,
+                    ("saddlp", Type::I8) => ArmOp::Saddlp8,
+                    ("saddlp", Type::I16) => ArmOp::Saddlp16,
+                    _ => ArmOp::Saddlp32,
+                };
+                let src = crate::simd::v128(fx, values[0])?;
+                let r = fx.b.arm(arm, &[src]);
+                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                return Ok(true);
+            }
             let signed = op == "saddlp";
             let ptr = ptr_of(fx, values[0])?;
             let (out, temp) = out_ptr(fx, dest)?;
@@ -724,6 +782,25 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             };
             if values.len() != 2 || shape.ty == Type::I8 {
                 return Ok(false);
+            }
+            if shape.count * u64::from(shape.ty.bytes()) == 16
+                && values[0].layout.size.bytes() == 8
+                && values[1].layout.size.bytes() == 8
+                && is_simd128(fx.tcx, dest.layout)
+            {
+                let arm = match (op, shape.ty) {
+                    ("umull", Type::I16) => ArmOp::Umull8,
+                    ("umull", Type::I32) => ArmOp::Umull16,
+                    ("umull", _) => ArmOp::Umull32,
+                    ("smull", Type::I16) => ArmOp::Smull8,
+                    ("smull", Type::I32) => ArmOp::Smull16,
+                    _ => ArmOp::Smull32,
+                };
+                let a = load_v64(fx, values[0])?;
+                let b = load_v64(fx, values[1])?;
+                let r = fx.b.arm(arm, &[a, b]);
+                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                return Ok(true);
             }
             let narrow_ty = match shape.ty {
                 Type::I16 => Type::I8,
@@ -807,6 +884,25 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                 return Ok(false);
             }
             let ptr = values[count].load_scalar(fx)?;
+            if count == 2
+                && shape.count * u64::from(shape.ty.bytes()) == 16
+                && is_simd128(fx.tcx, values[0].layout)
+                && is_simd128(fx.tcx, values[1].layout)
+            {
+                let (zip1_op, zip2_op) = match shape.ty.bytes() {
+                    1 => (ArmOp::Zip1_8, ArmOp::Zip2_8),
+                    2 => (ArmOp::Zip1_16, ArmOp::Zip2_16),
+                    4 => (ArmOp::Zip1_32, ArmOp::Zip2_32),
+                    _ => (ArmOp::Zip1_64, ArmOp::Zip2_64),
+                };
+                let a = crate::simd::v128(fx, values[0])?;
+                let b = crate::simd::v128(fx, values[1])?;
+                let lo = fx.b.arm(zip1_op, &[a, b]);
+                let hi = fx.b.arm(zip2_op, &[a, b]);
+                fx.b.store(MemFlags::aligned(1), lo, ptr, 0);
+                fx.b.store(MemFlags::aligned(1), hi, ptr, 16);
+                return Ok(true);
+            }
             let mut srcs = Vec::with_capacity(count);
             for &value in &values[..count] {
                 srcs.push(ptr_of(fx, value)?);
@@ -830,6 +926,22 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             }
             let ptr = values[0].load_scalar(fx)?;
             let (out, temp) = out_ptr(fx, dest)?;
+            if count == 2 && vec_bytes == 16 {
+                let (uzp1_op, uzp2_op) = match shape.ty.bytes() {
+                    1 => (ArmOp::Uzp1_8, ArmOp::Uzp2_8),
+                    2 => (ArmOp::Uzp1_16, ArmOp::Uzp2_16),
+                    4 => (ArmOp::Uzp1_32, ArmOp::Uzp2_32),
+                    _ => (ArmOp::Uzp1_64, ArmOp::Uzp2_64),
+                };
+                let v0 = fx.b.load(Type::V128, MemFlags::aligned(1), ptr, 0);
+                let v1 = fx.b.load(Type::V128, MemFlags::aligned(1), ptr, 16);
+                let even = fx.b.arm(uzp1_op, &[v0, v1]);
+                let odd = fx.b.arm(uzp2_op, &[v0, v1]);
+                fx.b.store(MemFlags::aligned(1), even, out, 0);
+                fx.b.store(MemFlags::aligned(1), odd, out, 16);
+                finish(fx, dest, temp)?;
+                return Ok(true);
+            }
             for reg_index in 0..count {
                 for lane in 0..shape.count {
                     let v = ld(fx, ptr, shape.ty, lane * count as u64 + reg_index as u64);
@@ -848,18 +960,49 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if !(1..=4).contains(&tables) || values.len() != tables + 1 + usize::from(extended) || shape.ty != Type::I8 {
                 return Ok(false);
             }
-            if !extended
-                && tables == 1
-                && shape.count == 16
-                && is_simd128(fx.tcx, values[0].layout)
-                && is_simd128(fx.tcx, values[1].layout)
-                && is_simd128(fx.tcx, dest.layout)
-            {
-                let table = crate::simd::v128(fx, values[0])?;
-                let indices = crate::simd::v128(fx, values[1])?;
-                let r = fx.b.arm(ArmOp::Tbl1, &[table, indices]);
-                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
-                return Ok(true);
+            let first = usize::from(extended);
+            let all_tables_128 = values[first..first + tables].iter().all(|v| is_simd128(fx.tcx, v.layout));
+            if all_tables_128 && (shape.count == 16 || shape.count == 8) {
+                let arm = match (extended, tables) {
+                    (false, 1) => ArmOp::Tbl1,
+                    (false, 2) => ArmOp::Tbl2,
+                    (false, 3) => ArmOp::Tbl3,
+                    (false, _) => ArmOp::Tbl4,
+                    (true, 1) => ArmOp::Tbx1,
+                    (true, 2) => ArmOp::Tbx2,
+                    (true, 3) => ArmOp::Tbx3,
+                    (true, _) => ArmOp::Tbx4,
+                };
+                let mut args = Vec::with_capacity(values.len());
+                if extended {
+                    if shape.count == 16 && is_simd128(fx.tcx, values[0].layout) {
+                        args.push(crate::simd::v128(fx, values[0])?);
+                    } else if shape.count == 8 && values[0].layout.size.bytes() == 8 {
+                        args.push(load_v64(fx, values[0])?);
+                    }
+                }
+                if !extended || args.len() == 1 {
+                    for &tv in &values[first..first + tables] {
+                        args.push(crate::simd::v128(fx, tv)?);
+                    }
+                    let idx_val = values[first + tables];
+                    let ok = if shape.count == 16 && is_simd128(fx.tcx, idx_val.layout) && is_simd128(fx.tcx, dest.layout) {
+                        args.push(crate::simd::v128(fx, idx_val)?);
+                        let r = fx.b.arm(arm, &args);
+                        dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                        true
+                    } else if shape.count == 8 && idx_val.layout.size.bytes() == 8 && dest.layout.size.bytes() == 8 {
+                        args.push(load_v64(fx, idx_val)?);
+                        let r = fx.b.arm(arm, &args);
+                        write_v64(fx, dest, r)?;
+                        true
+                    } else {
+                        false
+                    };
+                    if ok {
+                        return Ok(true);
+                    }
+                }
             }
             let first = usize::from(extended);
             let mut table_ptrs = Vec::with_capacity(tables);
@@ -895,14 +1038,31 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         ("fmaxnmv" | "fminnmv" | "fmaxv" | "fminv" | "faddv", [result_str, vector_str]) => {
-            let Some((_, result_ty)) = float_shape(result_str) else {
-                return Ok(false);
+            let result_ty = match *result_str {
+                "f32" => Type::F32,
+                "f64" => Type::F64,
+                _ => match float_shape(result_str) {
+                    Some((_, ty)) => ty,
+                    None => return Ok(false),
+                },
             };
             let Some(shape) = shape(vector_str) else {
                 return Ok(false);
             };
             if values.len() != 1 || !shape.ty.is_float() || shape.ty != result_ty {
                 return Ok(false);
+            }
+            if shape.ty == Type::F32 && shape.count == 4 && is_simd128(fx.tcx, values[0].layout) && op != "faddv" {
+                let arm = match op {
+                    "fmaxnmv" => ArmOp::Fmaxnmv32,
+                    "fminnmv" => ArmOp::Fminnmv32,
+                    "fmaxv" => ArmOp::Fmaxv32,
+                    _ => ArmOp::Fminv32,
+                };
+                let src = crate::simd::v128(fx, values[0])?;
+                let r = fx.b.arm(arm, &[src]);
+                crate::simd::write_scalar(fx, dest, r)?;
+                return Ok(true);
             }
             let ptr = ptr_of(fx, values[0])?;
             let mut acc = ld(fx, ptr, shape.ty, 0);
@@ -928,6 +1088,21 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             };
             if values.len() != 1 || shape.ty.is_float() {
                 return Ok(false);
+            }
+            if shape.count * u64::from(shape.ty.bytes()) == 16 && is_simd128(fx.tcx, values[0].layout) {
+                let arm = match shape.ty {
+                    Type::I8 => Some(ArmOp::Addv8),
+                    Type::I16 => Some(ArmOp::Addv16),
+                    Type::I32 => Some(ArmOp::Addv32),
+                    _ => None,
+                };
+                if let Some(arm) = arm {
+                    let src = crate::simd::v128(fx, values[0])?;
+                    let sum = fx.b.arm(arm, &[src]);
+                    let value = fx.convert_int(sum, result_ty, false)?;
+                    crate::simd::write_scalar(fx, dest, value)?;
+                    return Ok(true);
+                }
             }
             let ptr = ptr_of(fx, values[0])?;
             let mut acc = ld(fx, ptr, shape.ty, 0);

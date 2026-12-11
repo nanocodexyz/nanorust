@@ -1,0 +1,168 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+data d0 "magic" local default align 8 const bytes "30313233343536373839616263646566"
+
+; CHECK-LABEL: func f0 "all_zero_24"
+; CHECK-NOT: load.i8
+; CHECK: load.i64
+; CHECK: load.i64
+; CHECK: load.i64
+; CHECK: bor.i64
+; CHECK: bor.i64
+; CHECK: icmp eq
+; CHECK: return
+func f0 "all_zero_24" export default c (ptr noalias(24)) -> (i8) {
+block0(v0: ptr):
+    v1 = iconst.ptr 24
+    v2 = iconst.ptr 1
+    v3 = iadd.ptr v0, v1
+    v4 = iconst.i8 1
+    v5 = iconst.i8 0
+    jump block1(v0)
+block1(v6: ptr):
+    v7 = icmp eq v3, v6
+    brif v7, block3(v4), block2
+block2:
+    v8 = iadd.ptr v6, v2
+    v9 = load.i8 [v6 + 0] align 1
+    brif v9, block3(v5), block1(v8)
+block3(v10: i8):
+    return v10
+}
+
+; CHECK-LABEL: func f1 "all_zero_20"
+; CHECK-NOT: load.i8
+; CHECK: load.i64
+; CHECK: load.i64
+; CHECK: load.i32
+; CHECK: zext.i64
+; CHECK: bor.i64
+; CHECK: icmp eq
+; CHECK: return
+func f1 "all_zero_20" export default c (ptr noalias(20)) -> (i8) {
+block0(v0: ptr):
+    v1 = iconst.ptr 20
+    v2 = iconst.ptr 1
+    v3 = iadd.ptr v0, v1
+    v4 = iconst.i8 1
+    v5 = iconst.i8 0
+    jump block1(v0)
+block1(v6: ptr):
+    v7 = icmp eq v3, v6
+    brif v7, block3(v4), block2
+block2:
+    v8 = iadd.ptr v6, v2
+    v9 = load.i8 [v6 + 0] align 1
+    brif v9, block3(v5), block1(v8)
+block3(v10: i8):
+    return v10
+}
+
+; CHECK-LABEL: func f2 "all_eq_ff_24"
+; CHECK-NOT: load.i8
+; CHECK: load.i64
+; CHECK: load.i64
+; CHECK: load.i64
+; CHECK: band.i64
+; CHECK: band.i64
+; CHECK: icmp eq
+; CHECK: return
+func f2 "all_eq_ff_24" export default c (ptr noalias(24)) -> (i8) {
+block0(v0: ptr):
+    v1 = iconst.ptr 24
+    v2 = iconst.ptr 1
+    v3 = iadd.ptr v0, v1
+    v4 = iconst.i8 1
+    v5 = iconst.i8 255
+    v6 = iconst.i8 0
+    jump block1(v0)
+block1(v7: ptr):
+    v8 = icmp eq v3, v7
+    brif v8, block3(v4), block2
+block2:
+    v9 = iadd.ptr v7, v2
+    v10 = load.i8 [v7 + 0] align 1
+    v11 = icmp eq v10, v5
+    brif v11, block1(v9), block3(v6)
+block3(v12: i8):
+    return v12
+}
+
+; CHECK-LABEL: func f3 "index_eq_const_16"
+; CHECK-NOT: load.i8
+; CHECK: load.i64
+; CHECK: bxor.i64
+; CHECK: load.i64
+; CHECK: bxor.i64
+; CHECK: bor.i64
+; CHECK: icmp eq
+; CHECK: return
+func f3 "index_eq_const_16" export default c (ptr noalias(16)) -> (i8) {
+block0(v0: ptr):
+    v1 = data_addr d0 + 0
+    v2 = iconst.i64 0
+    v3 = iconst.i64 16
+    v4 = iconst.i64 1
+    v5 = iconst.i8 1
+    v6 = iconst.i8 0
+    jump block1(v2)
+block1(v7: i64):
+    v8 = icmp eq v7, v3
+    brif v8, block3(v5), block2
+block2:
+    v9 = bitcast.ptr v7
+    v10 = iadd.ptr v0, v9
+    v11 = iadd.ptr v1, v9
+    v12 = load.i8 [v10 + 0] align 1
+    v13 = load.i8 [v11 + 0] align 1
+    v14 = icmp eq v12, v13
+    v15 = iadd.i64 v7, v4
+    brif v14, block1(v15), block3(v6)
+block3(v16: i8):
+    return v16
+}
+
+; CHECK-LABEL: func f4 "no_deref_stays_loop"
+; CHECK: load.i8
+; CHECK-NOT: load.i64
+; CHECK: return
+func f4 "no_deref_stays_loop" export default c (ptr) -> (i8) {
+block0(v0: ptr):
+    v1 = iconst.ptr 24
+    v2 = iconst.ptr 1
+    v3 = iadd.ptr v0, v1
+    v4 = iconst.i8 1
+    v5 = iconst.i8 0
+    jump block1(v0)
+block1(v6: ptr):
+    v7 = icmp eq v3, v6
+    brif v7, block3(v4), block2
+block2:
+    v8 = iadd.ptr v6, v2
+    v9 = load.i8 [v6 + 0] align 1
+    brif v9, block3(v5), block1(v8)
+block3(v10: i8):
+    return v10
+}
+
+; CHECK-LABEL: func f5 "escaping_ptr_stays_loop"
+; CHECK: load.i8
+; CHECK-NOT: load.i64
+; CHECK: return
+func f5 "escaping_ptr_stays_loop" export default c (ptr noalias(24)) -> (ptr) {
+block0(v0: ptr):
+    v1 = iconst.ptr 24
+    v2 = iconst.ptr 1
+    v3 = iadd.ptr v0, v1
+    jump block1(v0)
+block1(v6: ptr):
+    v7 = icmp eq v3, v6
+    brif v7, block3(v3), block2
+block2:
+    v8 = iadd.ptr v6, v2
+    v9 = load.i8 [v6 + 0] align 1
+    brif v9, block3(v6), block1(v8)
+block3(v10: ptr):
+    return v10
+}

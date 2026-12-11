@@ -243,6 +243,13 @@ pub enum Fused {
         src: Value,
         index: u8,
     },
+    WideSwap {
+        a: Value,
+        off_a: i32,
+        b: Value,
+        off_b: i32,
+        bytes: u8,
+    },
 }
 
 #[derive(Default)]
@@ -564,6 +571,26 @@ impl<'a> Lower<'a> {
         let mut pinned = reset(&mut spare.pinned, body.insts.len(), false);
         let mut def_block = reset(&mut spare.def_block, body.insts.len(), u32::MAX);
         let planted_shared_add = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64AbsorbsSharedAdd);
+        for block in &body.layout {
+            if !lower.reachable[block.index()] {
+                continue;
+            }
+            let insts = &body.blocks[block.index()].insts;
+            let mut pos = 0usize;
+            while pos + 7 < insts.len() {
+                let matched = match_wide_swap(&lower, body, lower.sig, entry, insts, pos);
+                if let Some((count, a, off_a, b, off_b, bytes)) = matched {
+                    lower.set_fused(&insts[pos], Fused::WideSwap { a, off_a, b, off_b, bytes });
+                    for k in 1..count {
+                        lower.absorbed[insts[pos + k].index()] = true;
+                    }
+                    lower.vector = true;
+                    pos += count;
+                    continue;
+                }
+                pos += 1;
+            }
+        }
         for block in &body.layout {
             if !lower.reachable[block.index()] {
                 continue;
@@ -2219,9 +2246,22 @@ impl<'a> Lower<'a> {
                 args,
             }) => self.wide_high_is_zero(args[0], depth + 1) || self.wide_high_is_zero(args[1], depth + 1),
             Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Bxor,
+                args,
+            }) => self.wide_high_is_zero(args[0], depth + 1) && self.wide_high_is_zero(args[1], depth + 1),
+            Some(InstData::Binary {
                 op: nanorust_ir::BinaryOp::Ushr,
                 args,
             }) => self.const_of(args[1]).is_some_and(|shift| (shift & 127) >= 64),
+            Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Urem,
+                args,
+            }) => self.wide_high_is_zero(args[1], depth + 1),
+            Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Udiv,
+                args,
+            }) => self.wide_high_is_zero(args[0], depth + 1),
+            Some(InstData::Select { args }) => self.wide_high_is_zero(args[1], depth + 1) && self.wide_high_is_zero(args[2], depth + 1),
             _ => false,
         }
     }
@@ -4008,4 +4048,166 @@ pub struct LoweredFunction {
     pub vector: bool,
     pub preserve_none: bool,
     pub scratch: Scratch,
+}
+
+fn swap_chunk_at(lower: &Lower<'_>, body: &Body, insts: &[IrInst], pos: usize) -> Option<(Value, i32, Value, i32, u8)> {
+    if pos + 3 >= insts.len() {
+        return None;
+    }
+    let (i0, i1, i2, i3) = (insts[pos], insts[pos + 1], insts[pos + 2], insts[pos + 3]);
+    for i in [i0, i1, i2, i3] {
+        if lower.absorbed[i.index()] || lower.has_fused[i.index()] {
+            return None;
+        }
+    }
+    let (
+        InstData::Load {
+            ty: t0,
+            offset: oa,
+            addr: a,
+            flags: fa,
+        },
+        InstData::Load {
+            ty: t1,
+            offset: ob,
+            addr: b,
+            flags: fb,
+        },
+        InstData::Store {
+            offset: so0,
+            args: sa0,
+            flags: sf0,
+        },
+        InstData::Store {
+            offset: so1,
+            args: sa1,
+            flags: sf1,
+        },
+    ) = (
+        body.insts[i0.index()],
+        body.insts[i1.index()],
+        body.insts[i2.index()],
+        body.insts[i3.index()],
+    )
+    else {
+        return None;
+    };
+    if fa.volatile || fb.volatile || sf0.volatile || sf1.volatile {
+        return None;
+    }
+    let chunk_bytes = if matches!(t0, Type::I64 | Type::Ptr) && matches!(t1, Type::I64 | Type::Ptr) {
+        8u8
+    } else if t0 == Type::V128 && t1 == Type::V128 {
+        16u8
+    } else {
+        return None;
+    };
+    let va = lower.resolve(body.inst_results(i0)[0]);
+    let vb = lower.resolve(body.inst_results(i1)[0]);
+    if lower.use_counts[va.index()] != 1 || lower.use_counts[vb.index()] != 1 {
+        return None;
+    }
+    let ra = lower.resolve(a);
+    let rb = lower.resolve(b);
+    let forward = lower.resolve(sa0[0]) == vb
+        && lower.resolve(sa0[1]) == ra
+        && so0 == oa
+        && lower.resolve(sa1[0]) == va
+        && lower.resolve(sa1[1]) == rb
+        && so1 == ob;
+    let reverse = lower.resolve(sa0[0]) == va
+        && lower.resolve(sa0[1]) == rb
+        && so0 == ob
+        && lower.resolve(sa1[0]) == vb
+        && lower.resolve(sa1[1]) == ra
+        && so1 == oa;
+    if forward || reverse {
+        Some((ra, oa, rb, ob, chunk_bytes))
+    } else {
+        None
+    }
+}
+
+fn swap_bases_disjoint(
+    lower: &Lower<'_>,
+    body: &Body,
+    sig: &Signature,
+    entry: Block,
+    a: Value,
+    off_a: i32,
+    b: Value,
+    off_b: i32,
+    bytes: i64,
+) -> bool {
+    let ra = lower.resolve(a);
+    let rb = lower.resolve(b);
+    if ra == rb {
+        let a0 = i64::from(off_a);
+        let b0 = i64::from(off_b);
+        return a0 + bytes <= b0 || b0 + bytes <= a0;
+    }
+    let is_noalias_param = |v: Value| -> Option<usize> {
+        if let ValueDef::Param(block, index) = body.values[v.index()].def
+            && block == entry
+            && let Some(param) = sig.params.get(index as usize)
+            && matches!(param.kind, ParamKind::NoAlias { .. })
+        {
+            return Some(index as usize);
+        }
+        None
+    };
+    let stack_slot = |v: Value| -> Option<nanorust_ir::StackSlot> {
+        if let ValueDef::Result(inst, 0) = body.values[v.index()].def
+            && let InstData::StackAddr { slot, .. } = body.insts[inst.index()]
+        {
+            return Some(slot);
+        }
+        None
+    };
+    if let (Some(pa), Some(pb)) = (is_noalias_param(ra), is_noalias_param(rb))
+        && pa != pb
+    {
+        return true;
+    }
+    if let (Some(sa), Some(sb)) = (stack_slot(ra), stack_slot(rb))
+        && sa != sb
+    {
+        return true;
+    }
+    (is_noalias_param(ra).is_some() && stack_slot(rb).is_some()) || (stack_slot(ra).is_some() && is_noalias_param(rb).is_some())
+}
+
+fn match_wide_swap(
+    lower: &Lower<'_>,
+    body: &Body,
+    sig: &Signature,
+    entry: Block,
+    insts: &[IrInst],
+    pos: usize,
+) -> Option<(usize, Value, i32, Value, i32, u8)> {
+    let (a, off_a, b, off_b, chunk_bytes) = swap_chunk_at(lower, body, insts, pos)?;
+    let step = i32::from(chunk_bytes);
+    let check_chunk = |k: usize| -> bool {
+        let Some((ak, oak, bk, obk, ck)) = swap_chunk_at(lower, body, insts, pos + 4 * k) else {
+            return false;
+        };
+        ck == chunk_bytes
+            && ak == a
+            && bk == b
+            && off_a.checked_add((k as i32) * step) == Some(oak)
+            && off_b.checked_add((k as i32) * step) == Some(obk)
+    };
+    if chunk_bytes == 16 {
+        if check_chunk(1) && swap_bases_disjoint(lower, body, sig, entry, a, off_a, b, off_b, 32) {
+            return Some((8, a, off_a, b, off_b, 32));
+        }
+        return None;
+    }
+    if check_chunk(1) && check_chunk(2) && check_chunk(3) && swap_bases_disjoint(lower, body, sig, entry, a, off_a, b, off_b, 32) {
+        return Some((16, a, off_a, b, off_b, 32));
+    }
+    if check_chunk(1) && swap_bases_disjoint(lower, body, sig, entry, a, off_a, b, off_b, 16) {
+        return Some((8, a, off_a, b, off_b, 16));
+    }
+    None
 }
