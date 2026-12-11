@@ -2762,6 +2762,34 @@ impl Folder<'_> {
                     _ => {}
                 }
             }
+            if matches!(cond, IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge)
+                && let Some(InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: inner,
+                }) = def_data(body, args[0])
+                && let Some(k1) = iconst_of(body, inner[1])
+                && k1 != 0
+            {
+                let mask = ty.mask();
+                let k_masked = k & mask;
+                let k1_masked = k1 & mask;
+                let (_, u_max_a) = unsigned_bounds(body, inner[0], 0);
+                if k1_masked != 0 && u_max_a.checked_add(k1_masked).is_some_and(|sum| sum <= mask) {
+                    if k_masked < k1_masked {
+                        let res = matches!(cond, IntCC::Ugt | IntCC::Uge);
+                        return self.const_result(body, inst, Type::I8, u128::from(res));
+                    }
+                    let rhs = iconst(body, out, ty, k_masked - k1_masked);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Icmp {
+                            cond,
+                            args: [inner[0], rhs],
+                        },
+                    );
+                }
+            }
             if matches!(cond, IntCC::Eq | IntCC::Ne | IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge)
                 && let Some(InstData::Cast {
                     op: CastOp::Zext,

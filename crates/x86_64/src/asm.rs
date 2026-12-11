@@ -261,11 +261,13 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::Pop { dst } => write!(f, "pop {}", gpr(dst, Width::W64)),
         Inst::PushM { src } => write!(f, "push {}", mem(&src, Width::W64)),
         Inst::PopM { dst } => write!(f, "pop {}", mem(&dst, Width::W64)),
+        Inst::XchgRR { width, dst, src } => write!(f, "xchg {}, {}", gpr(dst, width), gpr(src, width)),
         Inst::XchgMR { width, dst, src } => write!(f, "xchg {}, {}", mem(&dst, width), gpr(src, width)),
         Inst::LockXadd { width, dst, src } => write!(f, "lock xadd {}, {}", mem(&dst, width), gpr(src, width)),
         Inst::LockCmpxchg { width, dst, src } => write!(f, "lock cmpxchg {}, {}", mem(&dst, width), gpr(src, width)),
         Inst::Mfence => f.write_str("mfence"),
         Inst::Jmp { target } => write!(f, "jmp L{}", target.0),
+        Inst::JmpSym { .. } => f.write_str("jmp 0"),
         Inst::Jcc { cond, target } => write!(f, "j{} L{}", cond.suffix(), target.0),
         Inst::JmpR { target } => write!(f, "jmp {}", gpr(target, Width::W64)),
         Inst::JmpM { target } => write!(f, "jmp {}", mem(&target, Width::W64)),
@@ -286,6 +288,13 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{} {dst}, {src}", op.name())
             }
         }
+        Inst::PackedRM { op, dst, src } => {
+            if op.implicit_xmm0() {
+                write!(f, "{} {dst}, {}, xmm0", op.name(), vector(&src))
+            } else {
+                write!(f, "{} {dst}, {}", op.name(), vector(&src))
+            }
+        }
         Inst::PackedImm { op, dst, src, imm } => match op {
             crate::packed::PackedImmOp::Cmpps | crate::packed::PackedImmOp::Cmppd if imm < 8 => {
                 const NAMES: [&str; 8] = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"];
@@ -294,9 +303,35 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             }
             _ => write!(f, "{} {dst}, {src}, {imm}", op.name()),
         },
+        Inst::PackedImmRM { op, dst, src, imm } => match op {
+            crate::packed::PackedImmOp::Cmpps | crate::packed::PackedImmOp::Cmppd if imm < 8 => {
+                const NAMES: [&str; 8] = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"];
+                let suffix = if op == crate::packed::PackedImmOp::Cmpps { "ps" } else { "pd" };
+                write!(f, "cmp{}{suffix} {dst}, {}", NAMES[imm as usize], vector(&src))
+            }
+            _ => write!(f, "{} {dst}, {}, {imm}", op.name(), vector(&src)),
+        },
         Inst::PackedShiftImm { op, dst, imm } => write!(f, "{} {dst}, {imm}", op.name()),
         Inst::Pextrw { dst, src, imm } => write!(f, "pextrw {}, {src}, {imm}", gpr(dst, Width::W32)),
         Inst::Pinsrw { dst, src, imm } => write!(f, "pinsrw {dst}, {}, {imm}", gpr(src, Width::W32)),
+        Inst::Pextr { width, dst, src, imm } => {
+            let (name, rw) = match width {
+                Width::W8 => ("pextrb", Width::W32),
+                Width::W16 => ("pextrw", Width::W32),
+                Width::W32 => ("pextrd", Width::W32),
+                Width::W64 => ("pextrq", Width::W64),
+            };
+            write!(f, "{name} {}, {src}, {imm}", gpr(dst, rw))
+        }
+        Inst::Pinsr { width, dst, src, imm } => {
+            let (name, rw) = match width {
+                Width::W8 => ("pinsrb", Width::W32),
+                Width::W16 => ("pinsrw", Width::W32),
+                Width::W32 => ("pinsrd", Width::W32),
+                Width::W64 => ("pinsrq", Width::W64),
+            };
+            write!(f, "{name} {dst}, {}, {imm}", gpr(src, rw))
+        }
         Inst::Movmsk { op, dst, src } => write!(f, "{} {}, {src}", op.name(), gpr(dst, Width::W32)),
         Inst::Crc32 { width, dst, src } => {
             let dst_width = if width == Width::W64 { Width::W64 } else { Width::W32 };

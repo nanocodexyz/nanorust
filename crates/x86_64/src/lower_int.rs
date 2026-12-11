@@ -495,6 +495,53 @@ impl Lower<'_> {
                 );
                 return Ok(());
             }
+            if let Some((shift, sub)) = match imm {
+                7 => Some((3u8, true)),
+                15 => Some((4, true)),
+                _ => None,
+            } {
+                self.copy(RegClass::Int, dst, left);
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shl,
+                    width,
+                    dst: virt(dst),
+                    amount: shift,
+                });
+                if sub {
+                    self.push(MInst::Alu {
+                        op: AluOp::Sub,
+                        width,
+                        dst: virt(dst),
+                        src: virt(left),
+                    });
+                }
+                return Ok(());
+            }
+            if let Some((lea_scale, shl)) = match imm {
+                6 => Some((Scale::S2, 1u8)),
+                10 => Some((Scale::S4, 1)),
+                12 => Some((Scale::S2, 2)),
+                24 => Some((Scale::S2, 3)),
+                40 => Some((Scale::S4, 3)),
+                _ => None,
+            } {
+                self.push_lea(
+                    width,
+                    dst,
+                    Amode::Base {
+                        base: virt(left),
+                        index: Some((virt(left), lea_scale)),
+                        disp: 0,
+                    },
+                );
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shl,
+                    width,
+                    dst: virt(dst),
+                    amount: shl,
+                });
+                return Ok(());
+            }
             if imm > 2 && (imm as u32).is_power_of_two() {
                 self.copy(RegClass::Int, dst, left);
                 self.push(MInst::Shift {
