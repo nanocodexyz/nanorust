@@ -1,0 +1,182 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "fill_sret" import default c (ptr sret, i64) -> ()
+func f1 "read_ptr" import default c (ptr) -> (i64)
+func f2 "mutate_ref" import default c (ptr) -> ()
+
+; Positive: slot-to-slot coalescing via sret fill into large 1 KiB slot
+; CHECK-LABEL: func f3 "basic_slot_coalesce"
+; CHECK: ss0 = slot 1024 align 8
+; CHECK-NOT: ss1 = slot
+; CHECK: call f0(
+; CHECK-NOT: memcpy
+; CHECK: return
+func f3 "basic_slot_coalesce" export default c (i64) -> (i64) {
+    ss0 = slot 1024 align 8
+    ss1 = slot 1024 align 8
+block0(v0: i64):
+    v1 = stack_addr ss1 + 0
+    call f0(v1, v0)
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.ptr 1024
+    memcpy v2, v1, v3
+    v4 = load.i64 [v2 + 0] align 8
+    v5 = load.i64 [v2 + 512] align 8
+    v6 = iadd.i64 v4, v5
+    return v6
+}
+
+; Positive: slot-to-sret coalescing for 1 KiB struct return
+; CHECK-LABEL: func f4 "slot_to_sret_coalesce"
+; CHECK-NOT: slot 1024
+; CHECK: call f0(v0,
+; CHECK-NOT: memcpy
+; CHECK: return
+func f4 "slot_to_sret_coalesce" export default c (ptr sret, i64) -> () {
+    ss0 = slot 1024 align 8
+block0(v0: ptr, v1: i64):
+    v2 = stack_addr ss0 + 0
+    call f0(v2, v1)
+    v3 = iconst.ptr 1024
+    memcpy v0, v2, v3
+    return
+}
+
+; Positive: cross-block sret fill in predecessor, memcpy in successor (src dead after, dst dead before)
+; CHECK-LABEL: func f5 "cross_block_coalesce"
+; CHECK: ss0 = slot 1024 align 8
+; CHECK-NOT: ss1 = slot
+; CHECK-NOT: memcpy
+; CHECK: return
+func f5 "cross_block_coalesce" export default c (i64) -> (i64) {
+    ss0 = slot 1024 align 8
+    ss1 = slot 1024 align 8
+block0(v0: i64):
+    v1 = stack_addr ss1 + 0
+    call f0(v1, v0)
+    jump block1
+block1:
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.ptr 1024
+    memcpy v2, v1, v3
+    v4 = load.i64 [v2 + 0] align 8
+    return v4
+}
+
+; Negative: dst slot is read/written before the memcpy (must NOT coalesce)
+; CHECK-LABEL: func f6 "dst_used_before"
+; CHECK: ss0 = slot 1024 align 8
+; CHECK: ss1 = slot 1024 align 8
+; CHECK: memcpy
+func f6 "dst_used_before" export default c (i64) -> (i64) {
+    ss0 = slot 1024 align 8
+    ss1 = slot 1024 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    call f0(v1, v0)
+    v9 = load.i64 [v1 + 0] align 8
+    v2 = stack_addr ss1 + 0
+    call f0(v2, v9)
+    v3 = iconst.ptr 1024
+    memcpy v1, v2, v3
+    v4 = load.i64 [v1 + 8] align 8
+    v5 = iadd.i64 v9, v4
+    return v5
+}
+
+; Negative: src slot is read after the memcpy via hoisted stack_addr (must NOT coalesce)
+; CHECK-LABEL: func f7 "src_read_after"
+; CHECK: ss0 = slot 1024 align 8
+; CHECK: ss1 = slot 1024 align 8
+; CHECK: memcpy
+func f7 "src_read_after" export default c (i64) -> (i64) {
+    ss0 = slot 1024 align 8
+    ss1 = slot 1024 align 8
+block0(v0: i64):
+    v1 = stack_addr ss1 + 0
+    call f0(v1, v0)
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.ptr 1024
+    memcpy v2, v1, v3
+    v7 = iconst.i64 99
+    store v7, [v2 + 0] align 8
+    v4 = load.i64 [v1 + 0] align 8
+    v5 = load.i64 [v2 + 8] align 8
+    v6 = iadd.i64 v4, v5
+    return v6
+}
+
+; Negative: arg 0 passed to non-sret call (address escapes, must NOT coalesce)
+; CHECK-LABEL: func f8 "arg0_non_sret_escape"
+; CHECK: ss0 = slot 1024 align 8
+; CHECK: ss1 = slot 1024 align 8
+; CHECK: memcpy
+func f8 "arg0_non_sret_escape" export default c (i64) -> (i64) {
+    ss0 = slot 1024 align 8
+    ss1 = slot 1024 align 8
+block0(v0: i64):
+    v1 = stack_addr ss1 + 0
+    call f2(v1)
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.ptr 1024
+    memcpy v2, v1, v3
+    v4 = call f1(v2)
+    return v4
+}
+
+; Negative: memcpy inside a loop (loop-carried reuse, must NOT coalesce)
+; CHECK-LABEL: func f9 "loop_dst_reuse"
+; CHECK: ss0 = slot 1024 align 8
+; CHECK: ss1 = slot 1024 align 8
+; CHECK: memcpy
+func f9 "loop_dst_reuse" export default c (i64) -> (i64) {
+    ss0 = slot 1024 align 8
+    ss1 = slot 1024 align 8
+block0(v0: i64):
+    v10 = stack_addr ss1 + 0
+    call f0(v10, v0)
+    v11 = iconst.i64 0
+    jump block1(v11)
+block1(v1: i64):
+    v2 = stack_addr ss0 + 0
+    v6 = iconst.ptr 1024
+    memcpy v2, v10, v6
+    v12 = iconst.i64 7
+    store v12, [v2 + 0] align 8
+    v3 = load.i64 [v2 + 8] align 8
+    v7 = iconst.i64 1
+    v8 = iadd.i64 v1, v7
+    v9 = icmp ult v8, v0
+    brif v9, block1(v8), block2(v3)
+block2(v13: i64):
+    return v13
+}
+
+; Negative: off-path diamond interference - src read on sibling branch that writes dst
+; CHECK-LABEL: func f10 "diamond_offpath_interference"
+; CHECK: ss0 = slot 1024 align 8
+; CHECK: ss1 = slot 1024 align 8
+; CHECK: memcpy
+func f10 "diamond_offpath_interference" export default c (i8, i64) -> (i64) {
+    ss0 = slot 1024 align 8
+    ss1 = slot 1024 align 8
+block0(v0: i8, v9: i64):
+    v1 = stack_addr ss1 + 0
+    call f0(v1, v9)
+    v3 = iconst.ptr 1024
+    brif v0, block1, block2
+block1:
+    v4 = stack_addr ss0 + 0
+    memcpy v4, v1, v3
+    v5 = call f1(v4)
+    return v5
+block2:
+    v6 = stack_addr ss0 + 0
+    v7 = iconst.i64 99
+    store v7, [v6 + 0] align 8
+    v8 = load.i64 [v1 + 0] align 8
+    v10 = load.i64 [v6 + 0] align 8
+    v11 = iadd.i64 v8, v10
+    return v11
+}

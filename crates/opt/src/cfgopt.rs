@@ -50,6 +50,21 @@ pub(crate) fn is_cold_symbol(name: &str) -> bool {
         || name.contains("do_reserve_and_handle")
         || name.contains("reserve_rehash")
         || name.contains("cold_path")
+        || name.contains("len_mismatch")
+        || name.contains("arithmetic_overflow")
+        || name.contains("none_error")
+        || name.contains("index_overflow")
+        || name.contains("size_mismatch")
+        || name.contains("panic_display")
+        || name.contains("panic_info")
+        || name.contains("resume_unwind")
+        || name.contains("type_mismatch")
+        || name.contains("division_by_zero")
+        || name.contains("remainder_by_zero")
+        || name.contains("shift_overflow")
+        || name.contains("try_reserve_exact")
+        || name.contains("try_allocate_guard_page")
+        || name == "rust_oom"
         || (name.contains("RangeError") && name.contains("report"))
 }
 

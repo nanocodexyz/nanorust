@@ -744,6 +744,12 @@ fn is_anon_rodata_name(name: &[u8]) -> bool {
     let Some(rest) = name.strip_prefix(b".rodata.") else {
         return false;
     };
+    if rest.starts_with(b"__nanorust_lsda.")
+        || rest.starts_with(b"__nanorust_asm_anchor.")
+        || rest.starts_with(b"__nanorust_global_asm_data.")
+    {
+        return false;
+    }
     rest.starts_with(b"__nanorust_alloc.")
         || rest.starts_with(b".L")
         || rest.starts_with(b"anon.")
@@ -754,6 +760,11 @@ fn is_anon_rodata_name(name: &[u8]) -> bool {
         || rest.starts_with(b"switch.table.")
         || rest.starts_with(b"str")
         || rest.starts_with(b"cst")
+        || rest.starts_with(b"type_id.")
+        || rest.starts_with(b"_MergedGlobals")
+        || rest.starts_with(b"__const.")
+        || rest.starts_with(b"ref.tmp")
+        || rest.starts_with(b".Lanon.")
 }
 
 #[inline]

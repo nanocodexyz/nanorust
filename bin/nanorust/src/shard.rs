@@ -23,6 +23,19 @@ pub fn score(server: &str, key: &Digest) -> u64 {
     u64::from_le_bytes(digest.0[..8].try_into().expect("digest holds 8 bytes"))
 }
 
+fn score_precomputed(prefix: &Sha256, key: &Digest) -> u64 {
+    let mut hasher = prefix.clone();
+    hasher.field("key", &key.0);
+    let digest = hasher.finish();
+    u64::from_le_bytes(digest.0[..8].try_into().expect("digest holds 8 bytes"))
+}
+
+fn server_prefix(server: &str) -> Sha256 {
+    let mut hasher = Sha256::new();
+    hasher.field("server", server.as_bytes());
+    hasher
+}
+
 pub fn owner(key: &Digest, servers: &[String]) -> usize {
     assert!(!servers.is_empty() && servers.len() <= SHARDS_MAX, "1 to {SHARDS_MAX} shards");
     if armed(Canary::RemoteShardIgnoresKey) {
@@ -55,21 +68,22 @@ pub fn owners_batch(keys: &[Digest], servers: &[String]) -> Vec<usize> {
     if servers.len() == 1 {
         return vec![0; keys.len()];
     }
-    let mut scores: Vec<Vec<u64>> = Vec::with_capacity(servers.len());
-    for server in servers {
-        let mut server_scores = Vec::with_capacity(keys.len());
-        for key in keys {
-            server_scores.push(score(server, key));
-        }
-        scores.push(server_scores);
-    }
+    let prefixes: Vec<Sha256> = servers.iter().map(|s| server_prefix(s)).collect();
     let mut result = Vec::with_capacity(keys.len());
-    for key_idx in 0..keys.len() {
+    for key in keys {
+        if armed(Canary::RemoteShardIgnoresKey) {
+            result.push(0);
+            continue;
+        }
+        if armed(Canary::RemoteShardByPosition) {
+            result.push(usize::from(key.0[0]) % servers.len());
+            continue;
+        }
         let mut best = 0usize;
-        let mut best_score = scores[0][key_idx];
-        for (srv_idx, server) in servers.iter().enumerate().skip(1) {
-            let candidate = scores[srv_idx][key_idx];
-            if candidate > best_score || (candidate == best_score && *server < servers[best]) {
+        let mut best_score = score_precomputed(&prefixes[0], key);
+        for (srv_idx, prefix) in prefixes.iter().enumerate().skip(1) {
+            let candidate = score_precomputed(prefix, key);
+            if candidate > best_score || (candidate == best_score && servers[srv_idx] < servers[best]) {
                 best = srv_idx;
                 best_score = candidate;
             }

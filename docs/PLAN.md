@@ -83,12 +83,24 @@ Landed in Cycle 12 (pending 96-core re-measure):
 4. **AArch64 NEON horizontal reductions (`crates/rustc_codegen_nanorust/src/simd.rs`):** lower all 15 NEON reduction intrinsics (`addv`/`umaxv`/`smaxv`/`uminv`/`sminv` across `u8`/`i8`/`u16`/`i16`/`u32`/`i32`) to single native AArch64 instructions, with a 43-intrinsic ELF & Mach-O FileCheck test suite.
 5. **Linker `.rodata` dedup & `crates/front` trait defaults (`crates/link/src/{merge.rs,image.rs}`, `crates/front/src/check.rs`):** extend anonymous `.rodata` deduplication to `local.`/`const.`/`switch.table.` symbols, deduplicate `.eh_frame` CIEs in final images, and resolve default trait methods in `crates/front`.
 
-Active targets for Cycle 13:
-1. **Sound large-slot / sret coalescing (`crates/opt/src/sroa.rs`):** replace the reverted pass with a liveness-, interference-, and `ParamKind::Sret`-verified implementation backed by `nanorust-sim` differential fuzzing to close the 128 KiB `BlobTransactionSidecar` stack-frame gap in Issue `#39`.
-2. **Break `<= 1.00x` release runtime geomean (`crates/opt`, `crates/x86_64`):** cold panic/unwind outlining, regalloc spill reduction, and redundant move/zext/branch elimination on `nanocode-sim --seeds 0..16`.
-3. **Mega-repo body edits `< 25 ms` (`bin/nanorust`):** eliminate remaining `alloy-core`/`alloy`/`nanocode`/`foundry`/`tempo` body-edit rebuild latency.
-4. **Foundry 982-crate Swarm CAS (`1 not cacheable`) & 15-file `nanocode` release size `<= 0.75x` (`bin/nanorust`, `crates/link`):** root-cause and cache the single uncacheable unit in `foundry --workspace` and shrink multi-binary release artifact sizes.
-5. **`crates/front` external-crate scaling & remaining Issue `#39` NEON/crypto tuning:** expand `NANORUST_NO_RUSTC=1` coverage and optimize remaining AArch64 NEON/keccak/sha512 hotspots.
+Measured at `b4781118` (96-core `c7i.metal-24xl` x86_64 Linux, core + runtime + tests):
+- **`nanocode` test suite:** **54/54 passed, 0 failed, 0 crashed, 0 fallbacks** in **29.19s** vs LLVM 40.23s (eliminated all 4 prior debug `nc_build::cli::tests` failures).
+- **Core builds (`--runs 2`):** `libnanocode` cold debug improved `23.82s -> 21.58s` (`36.34s` release vs LLVM `172.69s`, `4.75x`), `nanoversion` body edit improved `44ms -> 38ms`, `harnesslang`/`nanoevolve`/`nanograde` body edits stay `16-19ms`, while `nanocode` (`815ms`) and `alloy-core` (`1452ms` vs LLVM `1211ms`) body edits remain above target.
+- **Release runtime (`--runs 3` median):** 6/6 hash match, but geomean regressed `1.076x -> 1.121x` (`nanoversion` `1.06x -> 1.19x`, `nanocode` `1.24x -> 1.29x`, `nanocode turns` `1.07x -> 1.11x`, `harnesslang` `1.06x -> 1.09x`, `nanograde` `1.05x -> 1.07x`, `nanocode executor` `1.00x`); bisection of `0a18f7e..b4781118` (`inline.rs` / `cfgopt.rs`) is Priority #1 in Cycle 14.
+
+Landed in Cycle 13 (pending 96-core re-measure):
+1. **Provably sound large-slot & sret coalescing (`crates/opt/src/{sroa.rs,lib.rs}`):** rebuilt `coalesce_large_copy_slots` with full CFG backward/forward liveness partition (`S \ {B} <= bwd \ fwd`, `D \ {B} <= fwd \ bwd`), loop-carried memcpy rejection, memory/effect use tracking, strict escape analysis across all instructions and `Invoke` block arguments, exact `ParamKind::Sret` callee verification, caller-sret alignment and cleanup-path guards, full `StackAddr` removal/alias normalization, 8 positive/negative 1 KiB UI tests, and 32-seed `nanorust-sim` verification (0 failures).
+2. **Cold panic/OOM/overflow symbol outlining (`crates/opt/src/cfgopt.rs`):** extend `is_cold_symbol` with 15 panic, arithmetic-overflow, unwind, and OOM runtime helpers so hot loops stay dense in L1 icache.
+3. **Body-edit preparse tightening & CAS sharding/batching (`bin/nanorust/src/{batch.rs,fastpath.rs,shard.rs}`):** cap small body-edit preparse at 16 files / 32 KiB for `<= 2` changed functions, precompute per-server SHA-256 prefix states in `shard::owners_batch`, and raise `BATCH_RECORDS_MAX` from 4096 to 8192.
+4. **Remaining Issue `#39` AArch64 NEON verification (`tests/ui/codegen/aarch64/c13_neon_remaining.rs`):** add 29-function ELF & Mach-O FileCheck coverage verifying native instructions for `vqdmulhq_*`, `vqtbl1q_u8`/`vqtbx1q_u8`, `vabdq_*`, `vpmaxq`/`vpminq_*`, `vqmovn_*`, `vld2q_u8`, narrowing/widening, and shifted-operand ALU / `bic` folding.
+5. **Linker anonymous `.rodata` dedup, symtab stripping & `crates/front` UI tests (`crates/link/src/{merge.rs,image.rs}`, `tests/ui/front/c13_*.rs`):** extend anonymous `.rodata` deduplication and unexported symtab stripping to safe anonymous prefixes (`__unnamed_`, `switch.table.`, `type_id.`, `_MergedGlobals`, `__const.`, `ref.tmp`, `.Lanon.`) while preserving LSDA/asm anchors, plus 3 new `crates/front` UI tests.
+
+Active targets for Cycle 14:
+1. **Fix `0a18f7e..b4781118` release runtime regression & break `<= 1.00x` geomean (`crates/opt`, `crates/x86_64`):** root-cause why `nanoversion` (`1.06x -> 1.19x`) and `nanocode` (`1.24x -> 1.29x`) regressed in `inline.rs`/`cfgopt.rs`, fix over-inlining / speculative diamond bloat, and cut dynamic instruction/branch count and regalloc spills.
+2. **Mega-repo body edits `< 25 ms` (`bin/nanorust/src/{direct.rs,fastpath.rs}`):** root-cause and fix why `alloy-core` debug edit took `1452 ms` (slower than LLVM `1211 ms`) and `nanocode` took `815 ms`.
+3. **Foundry 982-crate Swarm CAS `1 not cacheable` (`bin/nanorust/src/{invocation.rs,wrapper.rs,store.rs}`):** identify and cleanly cache + restore the single uncacheable unit in `foundry --workspace`.
+4. **15-binary `nanocode` release size `<= 0.75x` (`crates/link/src/**`):** profile section breakdown (`.text`, `.rodata`, `.eh_frame`, `.symtab`) and shrink multi-binary release footprints without regressing runtime.
+5. **`crates/front` `NANORUST_NO_RUSTC=1` external-crate scaling (`crates/front/src/**`):** expand real Rust language lowering (`?`, closures, generics, impl items) with `NANORUST_NO_RUSTC=1` UI tests.
 
 ### Build Wall-Clock & Artifact Sizes (`0a18f7e`, `--runs 2`, `LLVM / nanorust`)
 

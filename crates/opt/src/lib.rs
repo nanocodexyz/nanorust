@@ -370,6 +370,11 @@ fn early(
         step(module, body, Pass::Fold, observer, noalias);
         step(module, body, Pass::Dce, observer, noalias);
     }
+    if !body.slots.is_empty() && sroa::coalesce_large_copy_slots(module, func, body) {
+        dirty = true;
+        step(module, body, Pass::Fold, observer, noalias);
+        step(module, body, Pass::Dce, observer, noalias);
+    }
     if dirty && branchy(body) && (!module.func(func).cold || body.blocks.len() <= 64) {
         cfgopt::mark_cold(module, body);
         if profile.is_size() {
@@ -625,6 +630,7 @@ fn late(
         sroa::forward_slot_copies(module, body, noalias, nocapture)
             | sroa::elide_sret_copies(module, body, sret_val)
             | sroa::elide_slot_sret_copies(module, func, body)
+            | sroa::coalesce_large_copy_slots(module, func, body)
     } else {
         false
     };
@@ -638,6 +644,7 @@ fn late(
         if sroa::forward_slot_copies(module, body, noalias, nocapture)
             | sroa::elide_sret_copies(module, body, sret_val)
             | sroa::elide_slot_sret_copies(module, func, body)
+            | sroa::coalesce_large_copy_slots(module, func, body)
         {
             sroa::forward_slot_copies(module, body, noalias, nocapture);
         }

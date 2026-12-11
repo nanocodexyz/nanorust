@@ -4,7 +4,7 @@ use nanorust_sim_core::{Canary, armed};
 
 pub const RECORDS_MAGIC: &[u8; 4] = b"nrb1";
 pub const WANTS_MAGIC: &[u8; 4] = b"nrw1";
-pub const BATCH_RECORDS_MAX: usize = 4096;
+pub const BATCH_RECORDS_MAX: usize = 8192;
 pub const BATCH_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const BATCH_INLINE_BYTES_MAX: u64 = 32 * 1024 * 1024;
 pub const OBJECT_HEAD_BYTES_MAX: u64 = 1 + 2 * DIGEST_BYTES as u64;

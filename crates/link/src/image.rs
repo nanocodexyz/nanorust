@@ -2267,6 +2267,12 @@ impl<'l, 'a> Image<'l, 'a> {
                             || name.starts_with(b"__nanorust_alloc.")
                             || name.starts_with(b"__nanorust_lsda.")
                             || name.starts_with(b"__nanorust_asm_anchor.")
+                            || name.starts_with(b"__unnamed_")
+                            || name.starts_with(b"switch.table.")
+                            || name.starts_with(b"type_id.")
+                            || name.starts_with(b"_MergedGlobals")
+                            || name.starts_with(b"__const.")
+                            || name.starts_with(b"ref.tmp")
                         {
                             continue;
                         }
@@ -2323,7 +2329,11 @@ impl<'l, 'a> Image<'l, 'a> {
                             || name.starts_with(b"const.")
                             || name.starts_with(b"local.")
                             || name.starts_with(b"switch.table.")
-                            || name.starts_with(b"DW.ref."))
+                            || name.starts_with(b"DW.ref.")
+                            || name.starts_with(b"type_id.")
+                            || name.starts_with(b"_MergedGlobals")
+                            || name.starts_with(b"__const.")
+                            || name.starts_with(b"ref.tmp"))
                     {
                         continue;
                     }

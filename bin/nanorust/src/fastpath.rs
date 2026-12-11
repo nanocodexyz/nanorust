@@ -5124,8 +5124,13 @@ fn try_live_patch_root(
     let norm_root_path = crate_table::normalize(&root_file);
     let files_to_preparse: Vec<String> = if full_table.is_none() && old_rec.file_count() <= 1024 {
         let selective = old_rec.file_count() > 4;
-        let mut out = Vec::with_capacity(old_rec.file_count().min(64));
+        let preparse_cap = if only.len() <= 2 { 16usize } else { 64 };
+        let preparse_size_limit = if only.len() <= 2 { 32 * 1024 } else { 64 * 1024 };
+        let mut out = Vec::with_capacity(old_rec.file_count().min(preparse_cap));
         for fi in 0..old_rec.file_count() {
+            if out.len() >= preparse_cap {
+                break;
+            }
             let (p, _, present) = old_rec.file(fi);
             if present {
                 let abs = crate_table::normalize(&resolve_path(p, &root_unit.cwd));
@@ -5144,7 +5149,7 @@ fn try_live_patch_root(
                             continue;
                         }
                     }
-                    if fs::metadata(&abs).is_ok_and(|m| m.len() > 64 * 1024) {
+                    if fs::metadata(&abs).is_ok_and(|m| m.len() > preparse_size_limit as u64) {
                         continue;
                     }
                 }
