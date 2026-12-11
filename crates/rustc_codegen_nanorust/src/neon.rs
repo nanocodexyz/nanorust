@@ -19,12 +19,22 @@ fn shape(text: &str) -> Option<Shape> {
         "i16" => Type::I16,
         "i32" => Type::I32,
         "i64" => Type::I64,
+        "f32" => Type::F32,
+        "f64" => Type::F64,
         _ => return None,
     };
     if count == 0 || count * u64::from(ty.bytes()) > 16 {
         return None;
     }
     Some(Shape { count, ty })
+}
+
+fn int_shape(text: &str) -> Option<Shape> {
+    let s = shape(text)?;
+    if s.ty.is_float() {
+        return None;
+    }
+    Some(s)
 }
 
 fn mem_shape(text: &str) -> Option<Shape> {
@@ -61,6 +71,8 @@ fn vector_lanes(shape: Shape) -> Option<Lanes> {
         (Type::I16, 8) => Some(Lanes::I16x8),
         (Type::I32, 4) => Some(Lanes::I32x4),
         (Type::I64, 2) => Some(Lanes::I64x2),
+        (Type::F32, 4) => Some(Lanes::F32x4),
+        (Type::F64, 2) => Some(Lanes::F64x2),
         _ => None,
     }
 }
@@ -124,6 +136,8 @@ fn vector_fast<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, op: &str, shape: Shape, valu
         "smin" => VectorOp::MinS,
         "umax" => VectorOp::MaxU,
         "umin" => VectorOp::MinU,
+        "fmaxnm" => VectorOp::FMax,
+        "fminnm" => VectorOp::FMin,
         _ => return Ok(false),
     };
     if values.len() != 2 || !vector_op.legal(lanes) || !is_simd128(fx.tcx, dest.layout) {
@@ -141,7 +155,22 @@ fn vector_fast<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, op: &str, shape: Shape, valu
     Ok(true)
 }
 
+fn lane_float_binary(fx: &mut FunctionCx<'_, '_>, op: &str, _ty: Type, a: Value, b: Value) -> Option<Value> {
+    Some(match op {
+        "fmaxnm" | "fmax" => fx.b.binary(BinaryOp::Fmax, a, b),
+        "fminnm" | "fmin" => fx.b.binary(BinaryOp::Fmin, a, b),
+        "fadd" => fx.b.binary(BinaryOp::Fadd, a, b),
+        "fmaxp" | "fmaxnmp" => fx.b.binary(BinaryOp::Fmax, a, b),
+        "fminp" | "fminnmp" => fx.b.binary(BinaryOp::Fmin, a, b),
+        "faddp" => fx.b.binary(BinaryOp::Fadd, a, b),
+        _ => return None,
+    })
+}
+
 fn lane_binary(fx: &mut FunctionCx<'_, '_>, op: &str, ty: Type, a: Value, b: Value) -> R<Option<Value>> {
+    if ty.is_float() {
+        return Ok(lane_float_binary(fx, op, ty, a, b));
+    }
     let signed = op.starts_with('s');
     let wide_ty = wide_type(ty);
     let widen = |fx: &mut FunctionCx<'_, '_>, value: Value| fx.convert_int(value, wide_ty, signed);
@@ -241,6 +270,10 @@ fn out_ptr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>) -> R<(Value,
     }
     let (ptr, _) = dest.addr()?;
     Ok((ptr, None))
+}
+
+pub fn float_shape_pub(text: &str) -> Option<(u64, Type)> {
+    float_shape(text)
 }
 
 fn float_shape(text: &str) -> Option<(u64, Type)> {
@@ -435,7 +468,7 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         ("umaxv" | "uminv" | "smaxv" | "sminv" | "uaddlv" | "saddlv", [result, vector]) => {
-            let (Some(result_ty), Some(shape)) = (scalar_type(result), shape(vector)) else {
+            let (Some(result_ty), Some(shape)) = (scalar_type(result), int_shape(vector)) else {
                 return Ok(false);
             };
             if values.len() != 1 {
@@ -467,7 +500,7 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         ("sqxtn" | "uqxtn" | "sqxtun", [narrow]) => {
-            let Some(shape) = shape(narrow) else {
+            let Some(shape) = int_shape(narrow) else {
                 return Ok(false);
             };
             if values.len() != 1 || shape.ty == Type::I64 {
@@ -492,7 +525,7 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         ("sqshrn" | "uqshrn" | "sqshrun" | "sqrshrn" | "uqrshrn" | "sqrshrun", [narrow]) => {
-            let Some(shape) = shape(narrow) else {
+            let Some(shape) = int_shape(narrow) else {
                 return Ok(false);
             };
             if values.len() != 2 || shape.ty == Type::I64 {
@@ -527,7 +560,7 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         ("vsli" | "vsri", [vector]) => {
-            let Some(shape) = shape(vector) else {
+            let Some(shape) = int_shape(vector) else {
                 return Ok(false);
             };
             if values.len() != 3 {
@@ -574,7 +607,7 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         ("uaddlp" | "saddlp", [result, source]) => {
-            let (Some(result_shape), Some(source_shape)) = (shape(result), shape(source)) else {
+            let (Some(result_shape), Some(source_shape)) = (int_shape(result), int_shape(source)) else {
                 return Ok(false);
             };
             if values.len() != 1 || source_shape.count != 2 * result_shape.count {
@@ -595,7 +628,7 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         ("umull" | "smull", [wide]) => {
-            let Some(shape) = shape(wide) else {
+            let Some(shape) = int_shape(wide) else {
                 return Ok(false);
             };
             if values.len() != 2 || shape.ty == Type::I8 {
@@ -716,7 +749,7 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         (table_op, [result]) if table_op.len() == 4 && (table_op.starts_with("tbl") || table_op.starts_with("tbx")) => {
-            let Some(shape) = shape(result) else {
+            let Some(shape) = int_shape(result) else {
                 return Ok(false);
             };
             let extended = table_op.starts_with("tbx");
@@ -753,6 +786,105 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                     value = fx.b.select(inside, picked, value);
                 }
                 st(fx, out, index, value);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("fmaxnmv" | "fminnmv" | "fmaxv" | "fminv" | "faddv", [result_str, vector_str]) => {
+            let Some((_, result_ty)) = float_shape(result_str) else {
+                return Ok(false);
+            };
+            let Some(shape) = shape(vector_str) else {
+                return Ok(false);
+            };
+            if values.len() != 1 || !shape.ty.is_float() || shape.ty != result_ty {
+                return Ok(false);
+            }
+            let ptr = ptr_of(fx, values[0])?;
+            let mut acc = ld(fx, ptr, shape.ty, 0);
+            for index in 1..shape.count {
+                let lane = ld(fx, ptr, shape.ty, index);
+                acc = if op == "faddv" {
+                    fx.b.binary(BinaryOp::Fadd, acc, lane)
+                } else if op.contains("max") {
+                    fx.b.binary(BinaryOp::Fmax, acc, lane)
+                } else {
+                    fx.b.binary(BinaryOp::Fmin, acc, lane)
+                };
+            }
+            crate::simd::write_scalar(fx, dest, acc)?;
+            Ok(true)
+        }
+        ("addv", [result_str, vector_str]) => {
+            let Some(result_ty) = scalar_type(result_str) else {
+                return Ok(false);
+            };
+            let Some(shape) = shape(vector_str) else {
+                return Ok(false);
+            };
+            if values.len() != 1 || shape.ty.is_float() {
+                return Ok(false);
+            }
+            let ptr = ptr_of(fx, values[0])?;
+            let mut acc = ld(fx, ptr, shape.ty, 0);
+            for index in 1..shape.count {
+                let lane = ld(fx, ptr, shape.ty, index);
+                acc = fx.b.binary(BinaryOp::Iadd, acc, lane);
+            }
+            let value = fx.convert_int(acc, result_ty, false)?;
+            crate::simd::write_scalar(fx, dest, value)?;
+            Ok(true)
+        }
+        ("frecpe" | "frsqrte", [vector_str]) => {
+            let Some(shape) = shape(vector_str) else {
+                return Ok(false);
+            };
+            if values.len() != 1 || !shape.ty.is_float() {
+                return Ok(false);
+            }
+            let one_bits = if shape.ty == Type::F32 {
+                f32::to_bits(1.0) as u64
+            } else {
+                f64::to_bits(1.0)
+            };
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..shape.count {
+                let lane = ld(fx, ptr, shape.ty, index);
+                let result = if op == "frecpe" {
+                    let one = fx.b.fconst(shape.ty, one_bits);
+                    fx.b.binary(BinaryOp::Fdiv, one, lane)
+                } else {
+                    let one = fx.b.fconst(shape.ty, one_bits);
+                    let sq = fx.b.unary(nanorust_ir::UnaryOp::Sqrt, lane);
+                    fx.b.binary(BinaryOp::Fdiv, one, sq)
+                };
+                st(fx, out, index, result);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        (
+            "fcvtns" | "fcvtnu" | "fcvtps" | "fcvtpu" | "fcvtms" | "fcvtmu" | "fcvtzs" | "fcvtzu" | "fcvtas" | "fcvtau",
+            [result_str, source_str],
+        ) => {
+            let Some(result_shape) = shape(result_str) else {
+                return Ok(false);
+            };
+            let Some(source_shape) = shape(source_str) else {
+                return Ok(false);
+            };
+            if values.len() != 1 || !source_shape.ty.is_float() || result_shape.count != source_shape.count {
+                return Ok(false);
+            }
+            let signed = op.ends_with('s');
+            let cast_op = if signed { CastOp::FtoSSat } else { CastOp::FtoUSat };
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..source_shape.count {
+                let lane = ld(fx, ptr, source_shape.ty, index);
+                let converted = fx.b.cast(cast_op, result_shape.ty, lane);
+                st(fx, out, index, converted);
             }
             finish(fx, dest, temp)?;
             Ok(true)

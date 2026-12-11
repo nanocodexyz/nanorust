@@ -159,6 +159,7 @@ named_enum!(AtomicOrdering {
     Release = "release",
     AcqRel = "acq_rel",
     SeqCst = "seq_cst",
+    Compiler = "compiler",
 });
 
 named_enum!(RmwOp {

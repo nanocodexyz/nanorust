@@ -7063,7 +7063,12 @@ fn lifetime_only_generics_end(tokens: &nanorust_syntax::lex::Tokens, lt_pos: usi
     None
 }
 
-fn is_rlib_safe_fn(source: &str, tokens: &nanorust_syntax::lex::Tokens, items: &[nanorust_syntax::identity::Item], idx: usize) -> bool {
+pub(crate) fn is_rlib_safe_fn(
+    source: &str,
+    tokens: &nanorust_syntax::lex::Tokens,
+    items: &[nanorust_syntax::identity::Item],
+    idx: usize,
+) -> bool {
     use nanorust_syntax::ast::N;
     use nanorust_syntax::token::T;
     let item = &items[idx];

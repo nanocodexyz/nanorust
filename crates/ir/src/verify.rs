@@ -1128,7 +1128,7 @@ impl<'a, 's> Checker<'a, 's> {
                 self.expect_results(inst, &[])
             }
             InstData::AtomicLoad { ty, order, addr } => {
-                if matches!(order, AtomicOrdering::Release | AtomicOrdering::AcqRel) {
+                if matches!(order, AtomicOrdering::Release | AtomicOrdering::AcqRel | AtomicOrdering::Compiler) {
                     return fail(location, VerifyReason::OrderingInvalid { order });
                 }
                 if !ty.is_int() {
@@ -1138,14 +1138,17 @@ impl<'a, 's> Checker<'a, 's> {
                 self.expect_results(inst, &[ty])
             }
             InstData::AtomicStore { order, args } => {
-                if matches!(order, AtomicOrdering::Acquire | AtomicOrdering::AcqRel) {
+                if matches!(order, AtomicOrdering::Acquire | AtomicOrdering::AcqRel | AtomicOrdering::Compiler) {
                     return fail(location, VerifyReason::OrderingInvalid { order });
                 }
                 self.expect_int(inst, args[0])?;
                 self.expect_type(inst, args[1], Type::Ptr)?;
                 self.expect_results(inst, &[])
             }
-            InstData::AtomicRmw { ty, args, .. } => {
+            InstData::AtomicRmw { ty, order, args, .. } => {
+                if order == AtomicOrdering::Compiler {
+                    return fail(location, VerifyReason::OrderingInvalid { order });
+                }
                 if !ty.is_int() {
                     return fail(location, VerifyReason::TypeInvalid { ty });
                 }
@@ -1153,8 +1156,17 @@ impl<'a, 's> Checker<'a, 's> {
                 self.expect_type(inst, args[1], ty)?;
                 self.expect_results(inst, &[ty])
             }
-            InstData::AtomicCas { ty, failure, args, .. } => {
-                if matches!(failure, AtomicOrdering::Release | AtomicOrdering::AcqRel) {
+            InstData::AtomicCas {
+                ty,
+                success,
+                failure,
+                args,
+                ..
+            } => {
+                if success == AtomicOrdering::Compiler {
+                    return fail(location, VerifyReason::OrderingInvalid { order: success });
+                }
+                if matches!(failure, AtomicOrdering::Release | AtomicOrdering::AcqRel | AtomicOrdering::Compiler) {
                     return fail(location, VerifyReason::OrderingInvalid { order: failure });
                 }
                 if !ty.is_int() {

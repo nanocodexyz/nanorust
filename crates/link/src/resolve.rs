@@ -389,7 +389,7 @@ enum PreRead<'a> {
     Object(String, &'a [u8]),
     Shared(String, &'a [u8]),
     Archive(String, Vec<(&'a [u8], &'a [u8], u64)>),
-    LazyArchive(String, Archive<'a>, Symtab<'a>),
+    LazyArchive(String, Archive<'a>, Symtab<'a>, Vec<(&'a [u8], &'a [u8], u64)>),
     Fallback(String),
 }
 
@@ -724,27 +724,29 @@ impl<'a> Linker<'a> {
             self.archive_paths.push(path.to_string());
             let order = self.alloc_order();
             if !whole_archive && let Some(symtab) = archive.symtab() {
+                let nested = archive::nested_archive_elf_members(&archive);
                 self.lazy_archives.push(LazyArchive {
                     order,
                     archive_path: archive_index,
                     archive,
                     symtab,
                 });
-            } else {
-                let mut at = archive.first_member();
-                while at < bytes.len() {
-                    let offset = at as u64;
-                    let entry = archive.member_at(at).map_err(|what| Self::malformed(path, what))?;
-                    at = entry.next;
-                    if !elf::is_elf(entry.data) {
-                        continue;
-                    }
-                    self.names.push(Name::Member(archive_index, entry.name));
+                for flat in nested {
+                    self.names.push(Name::Member(archive_index, flat.name));
                     self.sources.push(Source::Object {
-                        bytes: entry.data,
+                        bytes: flat.data,
+                        member: true,
+                    });
+                    self.source_order.push((order, flat.outer_offset));
+                }
+            } else {
+                for flat in archive::flat_elf_members(&archive) {
+                    self.names.push(Name::Member(archive_index, flat.name));
+                    self.sources.push(Source::Object {
+                        bytes: flat.data,
                         member: !whole_archive,
                     });
-                    self.source_order.push((order, offset));
+                    self.source_order.push((order, flat.outer_offset));
                 }
             }
         } else if archive::is_thin(bytes) {
@@ -1095,22 +1097,16 @@ impl<'a> Linker<'a> {
             if !input.whole_archive
                 && let Some(symtab) = archive.symtab()
             {
-                return Some(Ok(PreRead::LazyArchive(path, archive, symtab)));
+                let nested: Vec<_> = archive::nested_archive_elf_members(&archive)
+                    .into_iter()
+                    .map(|flat| (flat.name, flat.data, flat.outer_offset))
+                    .collect();
+                return Some(Ok(PreRead::LazyArchive(path, archive, symtab, nested)));
             }
-            let mut members = Vec::new();
-            let mut at = archive.first_member();
-            while at < bytes.len() {
-                let offset = at as u64;
-                match archive.member_at(at) {
-                    Ok(entry) => {
-                        at = entry.next;
-                        if elf::is_elf(entry.data) {
-                            members.push((entry.name, entry.data, offset));
-                        }
-                    }
-                    Err(what) => return Some(Err(Self::malformed(&path, what))),
-                }
-            }
+            let members: Vec<_> = archive::flat_elf_members(&archive)
+                .into_iter()
+                .map(|flat| (flat.name, flat.data, flat.outer_offset))
+                .collect();
             Some(Ok(PreRead::Archive(path, members)))
         });
         for (input, ready) in options.inputs.iter().zip(pre) {
@@ -1145,7 +1141,7 @@ impl<'a> Linker<'a> {
                             self.source_order.push((order, 0));
                         }
                     }
-                    PreRead::LazyArchive(path, archive, symtab) => {
+                    PreRead::LazyArchive(path, archive, symtab, nested) => {
                         self.resolved.push(ResolvedInput {
                             path: path.clone(),
                             kind: crate::state::INPUT_OTHER,
@@ -1160,6 +1156,11 @@ impl<'a> Linker<'a> {
                             archive,
                             symtab,
                         });
+                        for (name, data, offset) in nested {
+                            self.names.push(Name::Member(archive_index, name));
+                            self.sources.push(Source::Object { bytes: data, member: true });
+                            self.source_order.push((order, offset));
+                        }
                     }
                     PreRead::Archive(path, members) => {
                         self.resolved.push(ResolvedInput {

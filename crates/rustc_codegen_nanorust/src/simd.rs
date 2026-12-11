@@ -1711,6 +1711,23 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             write_scalar(fx, dest, result)?;
             Ok(true)
         }
+        _ if name.starts_with("llvm.roundeven.") => {
+            let shape_str = name.strip_prefix("llvm.roundeven.").unwrap_or("");
+            let Some((count, float_ty)) = crate::neon::float_shape_pub(shape_str) else {
+                return Ok(false);
+            };
+            if values.len() != 1 {
+                return Ok(false);
+            }
+            let ptr = vec_ptr(fx, values[0])?;
+            let (out, _) = dest.addr()?;
+            for index in 0..count {
+                let lane = ld(fx, ptr, float_ty, index);
+                let rounded = fx.b.unary(nanorust_ir::UnaryOp::Nearest, lane);
+                st(fx, out, index, rounded);
+            }
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }

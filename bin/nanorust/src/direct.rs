@@ -1,6 +1,7 @@
 use crate::noop::{Plan, stamp};
 use crate::wrapper::{UNIT_FIELD, UNIT_RECORD};
 use nanorust::journal::{self, Stamp, View};
+use nanorust_syntax::identity::Change;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
@@ -1152,6 +1153,7 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     let mut started: BTreeSet<usize> = BTreeSet::new();
     type Before = (Option<nanorust::sha256::Digest>, Option<nanorust::sha256::Digest>);
     let mut before: BTreeMap<usize, Before> = BTreeMap::new();
+    let mut body_only_units: BTreeSet<usize> = BTreeSet::new();
     let mut failure: Option<i32> = None;
     let scheduled: Result<(), String> = std::thread::scope(|scope| {
         let (sender, receiver) = std::sync::mpsc::channel::<(usize, Option<Option<i32>>)>();
@@ -1201,6 +1203,9 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     } else {
                         (None, None)
                     };
+                    if can_cutoff && root_dirty.contains(&index) && unit_source_body_only(unit, &changes, debug) {
+                        body_only_units.insert(index);
+                    }
                     before.insert(index, digests);
                     started.insert(index);
                     running += 1;
@@ -1230,7 +1235,7 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                 None => {
                     metadata_ready.insert(index);
                     let changed = full_before.is_none() || (file_before.is_some() && file_before != rmeta_file_digest(unit));
-                    if changed {
+                    if changed && !body_only_units.contains(&index) {
                         rmeta_propagates_change.insert(index);
                     }
                 }
@@ -1244,7 +1249,16 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     rebuilt.insert(index);
                     let unchanged = full_before.is_some() && full_before == unit_rmeta_digest(unit);
                     if !unchanged {
-                        rmeta_propagates_change.insert(index);
+                        if body_only_units.contains(&index) {
+                            if debug {
+                                eprintln!(
+                                    "nanorust: debug: direct unit {} rmeta changed but source is body-only, suppressing propagation",
+                                    index
+                                );
+                            }
+                        } else {
+                            rmeta_propagates_change.insert(index);
+                        }
                     } else if debug {
                         eprintln!("nanorust: debug: direct unit {} rmeta unchanged", index);
                     }
@@ -1560,6 +1574,174 @@ fn rmeta_file_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {
         hasher.update(&bytes);
     }
     Some(hasher.finish())
+}
+
+fn unit_source_body_only(unit: &Unit, changes: &[String], debug: bool) -> bool {
+    let dep_info_path = match unit.dep_info() {
+        Some(path) => path.clone(),
+        None => return false,
+    };
+    let text = match fs::read_to_string(&dep_info_path) {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    let parsed = match nanorust::depinfo::parse(&text) {
+        Ok(parsed) => parsed,
+        Err(_) => return false,
+    };
+    let inv = match nanorust::invocation::parse(&unit.argv[1..]) {
+        Ok(inv) => inv,
+        Err(_) => return false,
+    };
+    let mut lto_on = false;
+    let mut prev_was_c = false;
+    for arg in &inv.args {
+        if prev_was_c {
+            prev_was_c = false;
+            if arg.starts_with("lto") || arg.starts_with("linker-plugin-lto") || arg == "embed-bitcode=yes" {
+                lto_on = true;
+            }
+            continue;
+        }
+        if arg == "-C" {
+            prev_was_c = true;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-Clto") {
+            if rest.is_empty() || rest.starts_with('=') {
+                lto_on = true;
+            }
+        }
+        if arg.starts_with("-Clinker-plugin-lto") {
+            lto_on = true;
+        }
+    }
+    if lto_on {
+        return false;
+    }
+    if inv.args.iter().any(|arg| arg == "--test") {
+        return false;
+    }
+    let change_set: BTreeSet<&str> = changes.iter().map(String::as_str).collect();
+    let mut dep_files: BTreeSet<String> = BTreeSet::new();
+    for file in &parsed.files {
+        dep_files.insert(resolve(file, &unit.cwd));
+    }
+    let changed_files: Vec<String> = dep_files
+        .iter()
+        .filter(|path| change_set.contains(path.as_str()))
+        .cloned()
+        .collect();
+    if changed_files.is_empty() {
+        return false;
+    }
+    for changed in &changed_files {
+        if !changed.ends_with(".rs") || !Path::new(changed).is_file() {
+            return false;
+        }
+    }
+    let edition = crate::neutral::edition_of(&inv.args);
+    if inv.source.is_empty() {
+        return false;
+    }
+    let root_norm = nanorust_syntax::crate_table::normalize(&resolve(&inv.source, &unit.cwd));
+    let incremental = unit
+        .argv
+        .iter()
+        .find_map(|arg| arg.strip_prefix("-Cincremental=").or_else(|| arg.strip_prefix("incremental=")));
+    let session_dir = incremental.and_then(|dir| crate::fastpath::latest_session(Path::new(dir), &inv.crate_name));
+    let syntax_path = session_dir.map(|dir| dir.join(crate::fastpath::SYNTAX_TABLE));
+    let old_syntax = syntax_path.and_then(|p| fs::read(p).ok());
+    let old_rec = match old_syntax
+        .as_deref()
+        .and_then(|bytes| nanorust_syntax::crate_table::Record::parse(bytes).ok())
+    {
+        Some(rec) => rec,
+        None => return false,
+    };
+    let Ok(new_table) = nanorust_syntax::crate_table::build(&root_norm, edition, "", &mut nanorust_front::splice::DiskSources) else {
+        return false;
+    };
+    let mut new_syntax = Vec::new();
+    nanorust_syntax::crate_table::encode(&new_table, &mut new_syntax);
+    let Ok(new_rec) = nanorust_syntax::crate_table::Record::parse(&new_syntax) else {
+        return false;
+    };
+    let mut diff_changes = Vec::new();
+    nanorust_syntax::crate_table::diff(&old_rec, &new_rec, &mut diff_changes);
+    if !nanorust_syntax::crate_table::body_only(&diff_changes) {
+        if debug {
+            let sample: Vec<String> = diff_changes
+                .iter()
+                .filter(|(k, c)| {
+                    !matches!(c, Change::Unchanged | Change::Moved | Change::Layout)
+                        && !(*c == Change::Body && !k.ends_with(nanorust_syntax::crate_table::FILE_KEY))
+                })
+                .take(3)
+                .map(|(k, c)| format!("{c:?}:{k}"))
+                .collect();
+            eprintln!("nanorust: debug: direct body-only rejected: {:?}", sample);
+        }
+        return false;
+    }
+    let mut changed_fn_names: BTreeSet<String> = BTreeSet::new();
+    for (key, change) in &diff_changes {
+        if *change != Change::Body {
+            continue;
+        }
+        if key.ends_with(nanorust_syntax::crate_table::FILE_KEY) {
+            return false;
+        }
+        let seg = key.rsplit("::").next().unwrap_or(key);
+        let Some(fn_name) = seg.strip_prefix("fn ") else {
+            return false;
+        };
+        let base_name = fn_name.split_once('#').map_or(fn_name, |(name, _)| name);
+        changed_fn_names.insert(base_name.to_string());
+    }
+    let mut matched_fn_names: BTreeSet<String> = BTreeSet::new();
+    for changed in &changed_files {
+        let Ok(src_bytes) = fs::read(changed) else {
+            return false;
+        };
+        let Ok(source) = String::from_utf8(src_bytes) else {
+            return false;
+        };
+        let mut file = nanorust_syntax::File::default();
+        if file.parse(&source, edition).is_some() {
+            return false;
+        }
+        let mut items = Vec::new();
+        nanorust_syntax::identity::items(&source, &file.tokens, &file.ast, &mut items);
+        for (item_idx, item) in items.iter().enumerate() {
+            if matches!(
+                item.kind,
+                nanorust_syntax::ast::N::ItemMacroRules | nanorust_syntax::ast::N::ItemMacCall
+            ) {
+                return false;
+            }
+            let seg = item.key.rsplit("::").next().unwrap_or(item.key.as_str());
+            if let Some(fn_name) = seg.strip_prefix("fn ") {
+                let base_name = fn_name.split_once('#').map_or(fn_name, |(name, _)| name);
+                if changed_fn_names.contains(base_name) {
+                    if !crate::fastpath::is_rlib_safe_fn(&source, &file.tokens, &items, item_idx) {
+                        return false;
+                    }
+                    matched_fn_names.insert(base_name.to_string());
+                }
+            }
+        }
+    }
+    if matched_fn_names.len() < changed_fn_names.len() {
+        return false;
+    }
+    if debug {
+        eprintln!(
+            "nanorust: debug: direct unit body-only source check passed for {} files",
+            changed_files.len()
+        );
+    }
+    true
 }
 
 fn unit_rmeta_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {

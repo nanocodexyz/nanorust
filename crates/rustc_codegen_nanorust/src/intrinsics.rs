@@ -2,6 +2,7 @@ use crate::lower::{FunctionCx, R, unsupported};
 use crate::num::is_signed;
 use crate::place::{CPlace, CValue, align_flags};
 use nanorust_ir::{AtomicOrdering, BinaryOp, Block, CastOp, IntCC, MemFlags, RmwOp, Type, UnaryOp, Value};
+use rustc_abi::BackendRepr;
 use rustc_middle::mir::{self, BinOp, Operand};
 use rustc_middle::ty::layout::ValidityRequirement;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
@@ -157,9 +158,49 @@ pub fn lower_intrinsic<'tcx>(
             };
             Some(fx.b.binary(op, v[0], v[1]))
         }
-        "likely" | "unlikely" | "black_box" => {
+        "likely" | "unlikely" => {
             let values = operands(fx, args)?;
             dest.write_cvalue(fx, values[0])?;
+            None
+        }
+        "black_box" => {
+            let values = operands(fx, args)?;
+            if layout.is_zst() {
+                dest.write_cvalue(fx, values[0])?;
+            } else {
+                let slot = CPlace::new_stack_slot(fx, layout)?;
+                slot.write_cvalue(fx, values[0])?;
+                let (slot_ptr, _) = slot.addr()?;
+                let size = layout.size.bytes();
+                if size <= 64 {
+                    let mut off = 0u64;
+                    while off < size {
+                        let rem = size - off;
+                        let (ty, step) = if rem >= 8 {
+                            (Type::I64, 8)
+                        } else if rem >= 4 {
+                            (Type::I32, 4)
+                        } else if rem >= 2 {
+                            (Type::I16, 2)
+                        } else {
+                            (Type::I8, 1)
+                        };
+                        let mut vflags = MemFlags::aligned(1);
+                        vflags.volatile = true;
+                        let loaded = fx.b.load(ty, vflags, slot_ptr, off as i32);
+                        fx.b.store(vflags, loaded, slot_ptr, off as i32);
+                        off += step;
+                    }
+                } else {
+                    let esc_ptr = fx.stack_slot(8, 8)?;
+                    let mut vflags = MemFlags::aligned(8);
+                    vflags.volatile = true;
+                    fx.b.store(vflags, slot_ptr, esc_ptr, 0);
+                    fx.b.fence(AtomicOrdering::Compiler);
+                }
+                let result = slot.to_cvalue(fx)?;
+                dest.write_cvalue(fx, result)?;
+            }
             None
         }
         "copy_nonoverlapping" | "copy" => {
@@ -332,19 +373,120 @@ pub fn lower_intrinsic<'tcx>(
         "volatile_load" | "unaligned_volatile_load" => {
             let values = operands(fx, args)?;
             let pointer = values[0].load_scalar(fx)?;
-            let mut place = CPlace::for_ptr(pointer, layout);
-            if name.as_str() == "unaligned_volatile_load" {
-                place.layout = layout;
+            let align = if name.as_str() == "unaligned_volatile_load" {
+                1u64
+            } else {
+                layout.align.bytes()
+            };
+            let mut flags = align_flags(align);
+            flags.volatile = true;
+            let size = layout.size.bytes();
+            match layout.backend_repr {
+                BackendRepr::Scalar(scalar) => {
+                    let ty = crate::module::scalar_type(fx.tcx, scalar)?;
+                    let loaded = fx.b.load(ty, flags, pointer, 0);
+                    dest.write_cvalue(fx, CValue::by_val(loaded, layout))?;
+                }
+                BackendRepr::ScalarPair { a, b, b_offset } => {
+                    let a_ty = crate::module::scalar_type(fx.tcx, a)?;
+                    let b_ty = crate::module::scalar_type(fx.tcx, b)?;
+                    let off_b = b_offset.bytes();
+                    let a_flags = flags;
+                    let mut b_flags = align_flags(crate::place::offset_align(align, off_b));
+                    b_flags.volatile = true;
+                    let val_a = fx.b.load(a_ty, a_flags, pointer, 0);
+                    let val_b = fx.b.load(b_ty, b_flags, pointer, off_b as i32);
+                    dest.write_cvalue(fx, CValue::by_val_pair(val_a, val_b, layout))?;
+                }
+                _ if crate::place::is_simd128(fx.tcx, layout) => {
+                    let loaded = fx.b.load(Type::V128, flags, pointer, 0);
+                    dest.write_cvalue(fx, CValue::by_val(loaded, layout))?;
+                }
+                _ => {
+                    let temp = CPlace::new_stack_slot(fx, layout)?;
+                    let (temp_ptr, _) = temp.addr()?;
+                    let mut off = 0u64;
+                    while off < size {
+                        let rem = size - off;
+                        let (ty, step) = if rem >= 8 {
+                            (Type::I64, 8)
+                        } else if rem >= 4 {
+                            (Type::I32, 4)
+                        } else if rem >= 2 {
+                            (Type::I16, 2)
+                        } else {
+                            (Type::I8, 1)
+                        };
+                        let mut chunk_flags = align_flags(crate::place::offset_align(align, off));
+                        chunk_flags.volatile = true;
+                        let loaded = fx.b.load(ty, chunk_flags, pointer, off as i32);
+                        fx.b.store(
+                            align_flags(crate::place::offset_align(layout.align.bytes(), off)),
+                            loaded,
+                            temp_ptr,
+                            off as i32,
+                        );
+                        off += step;
+                    }
+                    let temp_val = temp.to_cvalue(fx)?;
+                    dest.write_cvalue(fx, temp_val)?;
+                }
             }
-            let value = place.to_cvalue(fx)?;
-            dest.write_cvalue(fx, value)?;
             None
         }
         "volatile_store" | "unaligned_volatile_store" => {
             let values = operands(fx, args)?;
             let pointer = values[0].load_scalar(fx)?;
-            let place = CPlace::for_ptr(pointer, values[1].layout);
-            place.write_cvalue(fx, values[1])?;
+            let val_layout = values[1].layout;
+            let align = if name.as_str() == "unaligned_volatile_store" {
+                1u64
+            } else {
+                val_layout.align.bytes()
+            };
+            let mut flags = align_flags(align);
+            flags.volatile = true;
+            let size = val_layout.size.bytes();
+            match val_layout.backend_repr {
+                BackendRepr::Scalar(_) => {
+                    let value = values[1].load_scalar(fx)?;
+                    fx.b.store(flags, value, pointer, 0);
+                }
+                BackendRepr::ScalarPair { b_offset, .. } => {
+                    let (a, b) = values[1].load_scalar_pair(fx)?;
+                    let off_b = b_offset.bytes();
+                    let mut b_flags = align_flags(crate::place::offset_align(align, off_b));
+                    b_flags.volatile = true;
+                    fx.b.store(flags, a, pointer, 0);
+                    fx.b.store(b_flags, b, pointer, off_b as i32);
+                }
+                _ if crate::place::is_simd128(fx.tcx, val_layout) => {
+                    let v = values[1].load_scalar(fx)?;
+                    fx.b.store(flags, v, pointer, 0);
+                }
+                _ => {
+                    let (src, _) = values[1].force_stack(fx)?;
+                    let src_align = val_layout.align.bytes();
+                    let mut off = 0u64;
+                    while off < size {
+                        let rem = size - off;
+                        let (ty, step) = if rem >= 8 {
+                            (Type::I64, 8)
+                        } else if rem >= 4 {
+                            (Type::I32, 4)
+                        } else if rem >= 2 {
+                            (Type::I16, 2)
+                        } else {
+                            (Type::I8, 1)
+                        };
+                        let loaded =
+                            fx.b.load(ty, align_flags(crate::place::offset_align(src_align, off)), src, off as i32);
+                        let mut chunk_flags = align_flags(crate::place::offset_align(align, off));
+                        chunk_flags.volatile = true;
+                        fx.b.store(chunk_flags, loaded, pointer, off as i32);
+                        off += step;
+                    }
+                }
+            }
             None
         }
         "raw_eq" | "compare_bytes" => {
@@ -425,10 +567,17 @@ pub fn lower_intrinsic<'tcx>(
                 Some(fx.b.iconst(Type::I32, 0))
             }
         }
-        "atomic_fence" | "atomic_singlethreadfence" => {
+        "atomic_fence" => {
             let order = ordering(generic, 0);
             if order != AtomicOrdering::Relaxed {
                 fx.b.fence(order);
+            }
+            None
+        }
+        "atomic_singlethreadfence" => {
+            let order = ordering(generic, 0);
+            if order != AtomicOrdering::Relaxed {
+                fx.b.fence(AtomicOrdering::Compiler);
             }
             None
         }
@@ -530,8 +679,6 @@ pub fn lower_intrinsic<'tcx>(
     let _ = (BinOp::Add, MemFlags::aligned(1), CastOp::Zext, align_flags(1));
     Ok(None)
 }
-
-use rustc_abi::BackendRepr;
 
 fn atomic_type<'tcx>(fx: &FunctionCx<'_, 'tcx>, layout: rustc_middle::ty::layout::TyAndLayout<'tcx>) -> R<Type> {
     let BackendRepr::Scalar(scalar) = layout.backend_repr else {

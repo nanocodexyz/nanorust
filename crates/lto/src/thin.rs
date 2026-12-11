@@ -67,8 +67,8 @@ const THIN_COLD_BLOCK_COST_MAX: u32 = 2;
 const THIN_INVOKE_NONLEAF_PENALTY: u32 = 16;
 const THIN_SLOTS_BYTES_MAX: u32 = 512;
 const THIN_ALWAYS_SLOTS_BYTES_MAX: u32 = 4_096;
-const THIN_CALLER_GROWTH_MAX: u32 = 800;
-const THIN_CALLER_TOTAL_MAX: u32 = 1_800;
+const THIN_CALLER_GROWTH_MAX: u32 = 1_200;
+const THIN_CALLER_TOTAL_MAX: u32 = 2_400;
 const THIN_CALLER_TINY_TOTAL_MAX: u32 = 2_400;
 const THIN_CALLER_ALWAYS_TOTAL_MAX: u32 = 10_000;
 const THIN_CALLER_ROUNDS_MAX: usize = 6;
@@ -78,11 +78,11 @@ const THIN_INLINE_CHUNK: usize = 16;
 const THIN_EXTRACT_CHUNK: usize = 128;
 const NO_SUMMARY: u32 = u32::MAX;
 
-const BONUS_CONST_ARG: u32 = 20;
-const BONUS_CONST_BRANCH_ARG: u32 = 48;
+const BONUS_CONST_ARG: u32 = 32;
+const BONUS_CONST_BRANCH_ARG: u32 = 72;
 const BONUS_FUNC_ARG: u32 = 64;
 const BONUS_DATA_ARG: u32 = 28;
-const BONUS_CONST_ARGS_CAP: u32 = 96;
+const BONUS_CONST_ARGS_CAP: u32 = 160;
 const BONUS_LOOP_SITE: u32 = 80;
 const BONUS_SINGLE_CALLER: u32 = 72;
 const BONUS_LEAF: u32 = 36;
@@ -2480,9 +2480,9 @@ fn should_inline_site(
         budget = budget.saturating_add(const_bonus.min(BONUS_CONST_ARGS_CAP));
     }
     if callee_func.inline != InlineHint::Always {
-        if current_insts > 1_100 {
+        if current_insts > 1_600 {
             budget = (budget / 2).max(20);
-        } else if current_insts > 700 {
+        } else if current_insts > 1_100 {
             budget = (budget.saturating_mul(3) / 4).max(24);
         }
     }

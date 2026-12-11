@@ -1,6 +1,7 @@
 const MAGIC: &[u8] = b"!<arch>\n";
 const THIN_MAGIC: &[u8] = b"!<thin>\n";
 const MEMBER_HEADER_BYTES: usize = 60;
+const BSD_NAME_PREFIX: &[u8] = b"#1/";
 
 #[derive(Clone, Copy)]
 pub struct Symtab<'a> {
@@ -59,6 +60,19 @@ fn decimal(field: &[u8]) -> Option<u64> {
     Some(value)
 }
 
+fn bsd_name_len(raw: &[u8]) -> Option<usize> {
+    if !raw.starts_with(BSD_NAME_PREFIX) {
+        return None;
+    }
+    let rest = &raw[BSD_NAME_PREFIX.len()..];
+    let end = rest.iter().position(|&byte| byte == b' ').unwrap_or(rest.len());
+    decimal(&rest[..end]).map(|v| v as usize)
+}
+
+fn is_symdef(name: &[u8]) -> bool {
+    name == b"__.SYMDEF" || name == b"__.SYMDEF SORTED" || name.starts_with(b"__.SYMDEF")
+}
+
 impl<'a> Archive<'a> {
     pub fn parse_headers(bytes: &'a [u8]) -> Result<Archive<'a>, &'static str> {
         let mut archive = Archive {
@@ -69,15 +83,15 @@ impl<'a> Archive<'a> {
         let mut at = MAGIC.len();
         while at < bytes.len() {
             let member = archive.member_at(at)?;
-            match member.name {
-                b"/" => {
-                    archive.symtab = parse_symtab(member.data, false);
-                }
-                b"/SYM64/" => {
-                    archive.symtab = parse_symtab(member.data, true);
-                }
-                b"//" => archive.long_names = member.data,
-                _ => break,
+            if member.name == b"/" {
+                archive.symtab = parse_symtab(member.data, false);
+            } else if member.name == b"/SYM64/" {
+                archive.symtab = parse_symtab(member.data, true);
+            } else if member.name == b"//" {
+                archive.long_names = member.data;
+            } else if is_symdef(member.name) {
+            } else {
+                break;
             }
             at = member.next;
         }
@@ -115,28 +129,106 @@ impl<'a> Archive<'a> {
             return Err("archive member data out of bounds");
         }
         let raw = &header[..16];
-        let name = if raw[0] == b'/' && raw.get(1).is_some_and(|byte| byte.is_ascii_digit()) {
+        let (name, data_start) = if raw[0] == b'/' && raw.get(1).is_some_and(|byte| byte.is_ascii_digit()) {
             let offset = decimal(&raw[1..]).ok_or("archive long name offset")? as usize;
             let rest = self.long_names.get(offset..).ok_or("archive long name out of range")?;
             let end = rest.iter().position(|&byte| byte == b'\n').unwrap_or(rest.len());
             let name = &rest[..end];
-            name.strip_suffix(b"/").unwrap_or(name)
+            (name.strip_suffix(b"/").unwrap_or(name), start)
+        } else if let Some(name_len) = bsd_name_len(raw) {
+            if name_len > size {
+                return Err("BSD archive name length exceeds member size");
+            }
+            let name_bytes = &bytes[start..start + name_len];
+            let trimmed = match name_bytes.iter().rposition(|&byte| byte != 0) {
+                Some(end) => &name_bytes[..end + 1],
+                None => name_bytes,
+            };
+            (trimmed, start + name_len)
         } else {
             let end = raw.iter().position(|&byte| byte == b' ').unwrap_or(16);
             let name = &raw[..end];
-            if name == b"/" || name == b"//" || name == b"/SYM64/" {
+            let name = if name == b"/" || name == b"//" || name == b"/SYM64/" {
                 name
             } else {
                 name.strip_suffix(b"/").unwrap_or(name)
-            }
+            };
+            (name, start)
         };
         let next = start + size + (size & 1);
         Ok(Member {
             name,
-            data: &bytes[start..start + size],
+            data: &bytes[data_start..start + size],
             next,
         })
     }
+}
+
+pub struct FlatMember<'a> {
+    pub name: &'a [u8],
+    pub data: &'a [u8],
+    pub outer_offset: u64,
+}
+
+pub fn flat_elf_members<'a>(archive: &Archive<'a>) -> Vec<FlatMember<'a>> {
+    let mut result = Vec::new();
+    collect_elf_members(archive, &mut result, 0);
+    result
+}
+
+fn collect_elf_members<'a>(archive: &Archive<'a>, out: &mut Vec<FlatMember<'a>>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let mut at = archive.first_member();
+    while at < archive.bytes.len() {
+        let outer_offset = at as u64;
+        let member = match archive.member_at(at) {
+            Ok(member) => member,
+            Err(_) => break,
+        };
+        at = member.next;
+        if is_symdef(member.name) || member.name == b"/" || member.name == b"//" || member.name == b"/SYM64/" {
+            continue;
+        }
+        if crate::elf::is_elf(member.data) {
+            out.push(FlatMember {
+                name: member.name,
+                data: member.data,
+                outer_offset,
+            });
+        } else if is_archive(member.data) {
+            if let Ok(nested) = Archive::parse_headers(member.data) {
+                collect_elf_members(&nested, out, depth + 1);
+            }
+        }
+    }
+}
+
+pub fn nested_archive_elf_members<'a>(archive: &Archive<'a>) -> Vec<FlatMember<'a>> {
+    let mut result = Vec::new();
+    let mut at = archive.first_member();
+    while at < archive.bytes.len() {
+        let container_offset = at as u64;
+        let member = match archive.member_at(at) {
+            Ok(member) => member,
+            Err(_) => break,
+        };
+        at = member.next;
+        if is_symdef(member.name) || member.name == b"/" || member.name == b"//" || member.name == b"/SYM64/" {
+            continue;
+        }
+        if is_archive(member.data)
+            && let Ok(nested) = Archive::parse_headers(member.data)
+        {
+            let start = result.len();
+            collect_elf_members(&nested, &mut result, 1);
+            for flat in &mut result[start..] {
+                flat.outer_offset = container_offset;
+            }
+        }
+    }
+    result
 }
 
 impl<'a> Symtab<'a> {

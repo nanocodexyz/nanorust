@@ -307,11 +307,7 @@ pub fn crate_info<'tcx>(
             local_exports
         };
         let partitions = tcx.collect_and_partition_mono_items(());
-        let per_cgu: Vec<Vec<&'tcx str>> = if partitions.codegen_units.len() >= 2 {
-            rustc_data_structures::sync::par_map(partitions.codegen_units.iter().collect::<Vec<_>>(), collect_cgu)
-        } else {
-            partitions.codegen_units.iter().map(collect_cgu).collect()
-        };
+        let per_cgu: Vec<Vec<&'tcx str>> = partitions.codegen_units.iter().map(collect_cgu).collect();
         let total: usize = per_cgu.iter().map(Vec::len).sum();
         let mut exports = FxHashSet::with_capacity_and_hasher(total, Default::default());
         for names in per_cgu {

@@ -987,7 +987,7 @@ impl Lower<'_> {
                 args,
             } => self.lower_cas(inst, ty, success, failure, args),
             InstData::Fence { order } => {
-                if order != AtomicOrdering::Relaxed {
+                if !matches!(order, AtomicOrdering::Relaxed | AtomicOrdering::Compiler) {
                     let option = if order == AtomicOrdering::Acquire {
                         BarrierOption::Ishld
                     } else {

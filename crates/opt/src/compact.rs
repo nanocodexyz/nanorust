@@ -116,9 +116,19 @@ pub fn run(body: &mut Body) -> bool {
         let blocks = &sc.blocks;
         let slots = &sc.slots;
         let map = |value: Value| -> Value {
-            let mapped = values[value.index()];
-            assert!(mapped.0 != u32::MAX, "compaction of an undefined value");
-            mapped
+            let mut v = value;
+            for _ in 0..old.values.len() {
+                let mapped = values[v.index()];
+                if mapped.0 != u32::MAX {
+                    return mapped;
+                }
+                if let ValueDef::Alias(target) = old.values[v.index()].def {
+                    v = target;
+                } else {
+                    break;
+                }
+            }
+            panic!("compaction of an undefined value");
         };
         for block in &old.layout {
             let new_block = blocks[block.index()];

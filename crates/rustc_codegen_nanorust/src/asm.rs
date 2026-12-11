@@ -55,11 +55,33 @@ pub fn lower_inline_asm<'tcx>(
     for operand in operands {
         match operand {
             InlineAsmOperand::In { value, .. } => {
-                fx.lower_operand(value)?;
+                let val = fx.lower_operand(value)?;
+                if matches!(val.layout.backend_repr, BackendRepr::Scalar(_)) {
+                    let scalar = val.load_scalar(fx)?;
+                    let ty = fx.b.body.value_type(scalar);
+                    let bytes = ty.bytes().max(1);
+                    let ptr = fx.stack_slot(u64::from(bytes), u64::from(bytes))?;
+                    let mut flags = MemFlags::aligned(bytes);
+                    flags.volatile = true;
+                    fx.b.store(flags, scalar, ptr, 0);
+                }
             }
             InlineAsmOperand::InOut { in_value, out_place, .. } => {
                 let value = fx.lower_operand(in_value)?;
-                if let Some(place) = out_place {
+                if matches!(value.layout.backend_repr, BackendRepr::Scalar(_)) {
+                    let scalar = value.load_scalar(fx)?;
+                    let ty = fx.b.body.value_type(scalar);
+                    let bytes = ty.bytes().max(1);
+                    let ptr = fx.stack_slot(u64::from(bytes), u64::from(bytes))?;
+                    let mut flags = MemFlags::aligned(bytes);
+                    flags.volatile = true;
+                    fx.b.store(flags, scalar, ptr, 0);
+                    if let Some(place) = out_place {
+                        let reloaded = fx.b.load(ty, flags, ptr, 0);
+                        let place = fx.lower_place(*place)?;
+                        place.write_cvalue(fx, CValue::by_val(reloaded, value.layout))?;
+                    }
+                } else if let Some(place) = out_place {
                     let place = fx.lower_place(*place)?;
                     place.write_cvalue(fx, value)?;
                 }
@@ -72,7 +94,7 @@ pub fn lower_inline_asm<'tcx>(
         }
     }
     if !options.contains(InlineAsmOptions::NOMEM) {
-        fx.b.fence(AtomicOrdering::AcqRel);
+        fx.b.fence(AtomicOrdering::Compiler);
     }
     match targets.first() {
         Some(target) => {

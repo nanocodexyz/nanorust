@@ -523,7 +523,7 @@ impl FunctionGen<'_> {
             }
             2 => {
                 let op = *self.prng.pick(RmwOp::ALL);
-                let order = *self.prng.pick(AtomicOrdering::ALL);
+                let order = *self.prng.pick(&AtomicOrdering::ALL[..5]);
                 let value = self.value(builder, ty);
                 Some(builder.atomic_rmw(op, order, addr, value))
             }
@@ -534,7 +534,7 @@ impl FunctionGen<'_> {
                     self.value(builder, ty)
                 };
                 let replacement = self.value(builder, ty);
-                let success = *self.prng.pick(AtomicOrdering::ALL);
+                let success = *self.prng.pick(&AtomicOrdering::ALL[..5]);
                 let failure = *self.prng.pick(&loads);
                 let (old, swapped) = builder.atomic_cas(success, failure, addr, expected, replacement);
                 self.pool.push(swapped);
