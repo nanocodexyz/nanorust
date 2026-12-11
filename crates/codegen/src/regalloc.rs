@@ -10,7 +10,7 @@ pub const REMAT_SLOT_BASE: u32 = 0x8000_0000;
 const INST_NONE: u32 = u32::MAX;
 pub const HOT_BASE_WEIGHT: u64 = 16;
 pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 8;
-pub const LOOP_USE_WEIGHT: u64 = 10;
+pub const LOOP_USE_WEIGHT: u64 = 12;
 pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
 
 #[inline(always)]
@@ -89,11 +89,11 @@ fn advance_point_ge(slice: &[(u32, u32)], mut scan: usize, from: u32) -> usize {
     }
     scan
 }
-pub const SPILL_SPAN_BIAS: u64 = 16;
+pub const SPILL_SPAN_BIAS: u64 = 10;
 pub const SPILL_SPAN_CAP: u64 = 65536;
 
 pub const COLD_PROPAGATE_PASSES_MAX: usize = 8;
-pub const HINT_PROPAGATE_PASSES: usize = 3;
+pub const HINT_PROPAGATE_PASSES: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct MachineEnv {
@@ -3408,7 +3408,7 @@ impl Allocator {
                 } else {
                     let depth = self.loop_depth[block].min(LOOP_DEPTH_WEIGHTED_MAX);
                     let base = if depth > 0 {
-                        HOT_BASE_WEIGHT.saturating_mul(4)
+                        HOT_BASE_WEIGHT.saturating_mul(6)
                     } else {
                         HOT_BASE_WEIGHT
                     };

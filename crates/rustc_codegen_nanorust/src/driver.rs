@@ -526,7 +526,7 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
         None => crate::monoprelower::crate_info(tcx, target, opt, None),
     };
     let mono_active = mono_info.is_some();
-    let warm_us = if !in_parallel && ranges.len() == 1 && items.len() >= 16 && frontend_threads(tcx) > 1 {
+    let warm_us = if !in_parallel && ranges.len() == 1 && items.len() >= 4 && frontend_threads(tcx) > 1 {
         let start = std::time::Instant::now();
         warm_queries(tcx, &items, mono_active);
         start.elapsed().as_micros() as u64
@@ -536,7 +536,7 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     let start = std::time::Instant::now();
     let shard_count = ranges.len();
     let cgu_local_or_hidden = (shard_count > 1 && mono_active).then(|| {
-        let mut set = rustc_data_structures::fx::FxHashSet::default();
+        let mut set = rustc_data_structures::fx::FxHashSet::with_capacity_and_hasher(items.len(), Default::default());
         for (item, data) in &items {
             if matches!(
                 crate::module::map_linkage(data.linkage, data.visibility),

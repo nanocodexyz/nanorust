@@ -1,0 +1,66 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s" --check-prefix=LINUX
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s" --check-prefix=DARWIN
+
+; LINUX: file format elf64-littleaarch64
+; LINUX-LABEL: <umaxv_b16>:
+; LINUX: umaxv b{{[0-9]+}}, v{{[0-9]+}}.16b
+; LINUX: ret
+; DARWIN: file format mach-o arm64
+; DARWIN-LABEL: <_umaxv_b16>:
+; DARWIN: umaxv.16b b{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f0 "umaxv_b16" export default c (v128) -> (i32) {
+block0(v0: v128):
+    v1 = arm.umaxv8 v0
+    return v1
+}
+
+; LINUX-LABEL: <sminv_h8>:
+; LINUX: sminv h{{[0-9]+}}, v{{[0-9]+}}.8h
+; LINUX: ret
+; DARWIN-LABEL: <_sminv_h8>:
+; DARWIN: sminv.8h h{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f1 "sminv_h8" export default c (v128) -> (i32) {
+block0(v0: v128):
+    v1 = arm.sminv16 v0
+    return v1
+}
+
+; LINUX-LABEL: <uaddlv_b16>:
+; LINUX: uaddlv h{{[0-9]+}}, v{{[0-9]+}}.16b
+; LINUX: ret
+; DARWIN-LABEL: <_uaddlv_b16>:
+; DARWIN: uaddlv.16b h{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f2 "uaddlv_b16" export default c (v128) -> (i32) {
+block0(v0: v128):
+    v1 = arm.uaddlv8 v0
+    return v1
+}
+
+; LINUX-LABEL: <uaddlv_s4>:
+; LINUX: uaddlv d{{[0-9]+}}, v{{[0-9]+}}.4s
+; LINUX: ret
+; DARWIN-LABEL: <_uaddlv_s4>:
+; DARWIN: uaddlv.4s d{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f3 "uaddlv_s4" export default c (v128) -> (i64) {
+block0(v0: v128):
+    v1 = arm.uaddlv32 v0
+    return v1
+}
+
+; LINUX-LABEL: <saddlv_s4>:
+; LINUX: saddlv d{{[0-9]+}}, v{{[0-9]+}}.4s
+; LINUX: ret
+; DARWIN-LABEL: <_saddlv_s4>:
+; DARWIN: saddlv.4s d{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f4 "saddlv_s4" export default c (v128) -> (i64) {
+block0(v0: v128):
+    v1 = arm.saddlv32 v0
+    return v1
+}

@@ -146,9 +146,18 @@ pub enum Op3 {
     Smull,
     Umull,
     Tbl,
+    Umaxp,
+    Smaxp,
+    Uminp,
+    Sminp,
+    Uabd,
+    Sabd,
+    Uhadd,
+    Shadd,
+    Sqdmulh,
 }
 
-pub const OPS3: [Op3; 46] = [
+pub const OPS3: [Op3; 55] = [
     Op3::Add,
     Op3::Sub,
     Op3::Mul,
@@ -195,6 +204,15 @@ pub const OPS3: [Op3; 46] = [
     Op3::Smull,
     Op3::Umull,
     Op3::Tbl,
+    Op3::Umaxp,
+    Op3::Smaxp,
+    Op3::Uminp,
+    Op3::Sminp,
+    Op3::Uabd,
+    Op3::Sabd,
+    Op3::Uhadd,
+    Op3::Shadd,
+    Op3::Sqdmulh,
 ];
 
 enum Class3 {
@@ -255,6 +273,15 @@ impl Op3 {
             Op3::Smull => "smull",
             Op3::Umull => "umull",
             Op3::Tbl => "tbl",
+            Op3::Umaxp => "umaxp",
+            Op3::Smaxp => "smaxp",
+            Op3::Uminp => "uminp",
+            Op3::Sminp => "sminp",
+            Op3::Uabd => "uabd",
+            Op3::Sabd => "sabd",
+            Op3::Uhadd => "uhadd",
+            Op3::Shadd => "shadd",
+            Op3::Sqdmulh => "sqdmulh",
         }
     }
 
@@ -309,16 +336,40 @@ impl Op3 {
             Op3::Smull => Class3::Long { u: 0 },
             Op3::Umull => Class3::Long { u: 1 },
             Op3::Tbl => Class3::Table,
+            Op3::Umaxp => same(1, 0b10100),
+            Op3::Smaxp => same(0, 0b10100),
+            Op3::Uminp => same(1, 0b10101),
+            Op3::Sminp => same(0, 0b10101),
+            Op3::Uabd => same(1, 0b01110),
+            Op3::Sabd => same(0, 0b01110),
+            Op3::Uhadd => same(1, 0b00000),
+            Op3::Shadd => same(0, 0b00000),
+            Op3::Sqdmulh => same(0, 0b10110),
         }
     }
 
     pub fn arrangements(self) -> &'static [Arr] {
         const NO_D: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
+        const HS_ONLY: [Arr; 4] = [Arr::H4, Arr::H8, Arr::S2, Arr::S4];
         const BYTES: [Arr; 2] = [Arr::B8, Arr::B16];
         const FLOATS: [Arr; 3] = [Arr::S2, Arr::S4, Arr::D2];
         match self.class() {
             Class3::Same { .. } => match self {
-                Op3::Mul | Op3::Smax | Op3::Smin | Op3::Umax | Op3::Umin | Op3::Urhadd => &NO_D,
+                Op3::Mul
+                | Op3::Smax
+                | Op3::Smin
+                | Op3::Umax
+                | Op3::Umin
+                | Op3::Urhadd
+                | Op3::Umaxp
+                | Op3::Smaxp
+                | Op3::Uminp
+                | Op3::Sminp
+                | Op3::Uabd
+                | Op3::Sabd
+                | Op3::Uhadd
+                | Op3::Shadd => &NO_D,
+                Op3::Sqdmulh => &HS_ONLY,
                 _ => &ARRANGEMENTS,
             },
             Class3::Logic { .. } | Class3::Table => &BYTES,
@@ -371,9 +422,19 @@ pub enum Op2 {
     Sqxtun,
     Addv,
     AddpScalar,
+    Umaxv,
+    Smaxv,
+    Uminv,
+    Sminv,
+    Uaddlv,
+    Saddlv,
+    Rbit,
+    Clz,
+    Uqxtn,
+    Fsqrt,
 }
 
-pub const OPS2: [Op2; 8] = [
+pub const OPS2: [Op2; 18] = [
     Op2::Not,
     Op2::Neg,
     Op2::CmltZero,
@@ -382,20 +443,37 @@ pub const OPS2: [Op2; 8] = [
     Op2::Sqxtun,
     Op2::Addv,
     Op2::AddpScalar,
+    Op2::Umaxv,
+    Op2::Smaxv,
+    Op2::Uminv,
+    Op2::Sminv,
+    Op2::Uaddlv,
+    Op2::Saddlv,
+    Op2::Rbit,
+    Op2::Clz,
+    Op2::Uqxtn,
+    Op2::Fsqrt,
 ];
 
 impl Op2 {
     pub fn arrangements(self) -> &'static [Arr] {
         const NARROW: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
         const ACROSS: [Arr; 5] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S4];
+        const ACROSS_NO_B8: [Arr; 4] = [Arr::B16, Arr::H4, Arr::H8, Arr::S4];
         const BYTES: [Arr; 2] = [Arr::B8, Arr::B16];
         const PAIR: [Arr; 1] = [Arr::D2];
+        const NO_D: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
+        const FLOATS: [Arr; 3] = [Arr::S2, Arr::S4, Arr::D2];
         match self {
-            Op2::Not => &BYTES,
+            Op2::Not | Op2::Rbit => &BYTES,
             Op2::Neg | Op2::CmltZero => &ARRANGEMENTS,
-            Op2::Xtn | Op2::Sqxtn | Op2::Sqxtun => &NARROW,
+            Op2::Xtn | Op2::Sqxtn | Op2::Sqxtun | Op2::Uqxtn => &NARROW,
             Op2::Addv => &ACROSS,
             Op2::AddpScalar => &PAIR,
+            Op2::Umaxv | Op2::Smaxv | Op2::Uminv | Op2::Sminv => &ACROSS_NO_B8,
+            Op2::Uaddlv | Op2::Saddlv => &ACROSS,
+            Op2::Clz => &NO_D,
+            Op2::Fsqrt => &FLOATS,
         }
     }
 
@@ -412,8 +490,21 @@ impl Op2 {
                 Op2::Xtn => arr.q() | size | misc(0, 0b10010),
                 Op2::Sqxtn => arr.q() | size | misc(0, 0b10100),
                 Op2::Sqxtun => arr.q() | size | misc(1, 0b10010),
+                Op2::Uqxtn => arr.q() | size | misc(1, 0b10100),
                 Op2::Addv => arr.q() | size | 0x0e31_b800,
                 Op2::AddpScalar => 0x5ef1_b800,
+                Op2::Umaxv => arr.q() | size | 0x2e30_a800,
+                Op2::Smaxv => arr.q() | size | 0x0e30_a800,
+                Op2::Uminv => arr.q() | size | 0x2e31_a800,
+                Op2::Sminv => arr.q() | size | 0x0e31_a800,
+                Op2::Uaddlv => arr.q() | size | 0x2e30_3800,
+                Op2::Saddlv => arr.q() | size | 0x0e30_3800,
+                Op2::Rbit => arr.q() | misc(1, 0b00101) | (1 << 22),
+                Op2::Clz => arr.q() | size | misc(1, 0b00100),
+                Op2::Fsqrt => {
+                    let sz = u32::from(arr.elem == Elem::D);
+                    arr.q() | (1 << 29) | (sz << 22) | 0x0ea1_f800
+                }
             })
     }
 
@@ -431,8 +522,32 @@ impl Op2 {
             Op2::Xtn => narrow("xtn"),
             Op2::Sqxtn => narrow("sqxtn"),
             Op2::Sqxtun => narrow("sqxtun"),
+            Op2::Uqxtn => narrow("uqxtn"),
             Op2::Addv => format!("addv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
             Op2::AddpScalar => format!("addp {}, {n}.2d", rd.vector_name('d')),
+            Op2::Umaxv => format!("umaxv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Smaxv => format!("smaxv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Uminv => format!("uminv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Sminv => format!("sminv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Uaddlv => {
+                let dest_elem = match arr.elem {
+                    Elem::B => Elem::H,
+                    Elem::H => Elem::S,
+                    _ => Elem::D,
+                };
+                format!("uaddlv {}, {n}.{a}", rd.vector_name(dest_elem.name()))
+            }
+            Op2::Saddlv => {
+                let dest_elem = match arr.elem {
+                    Elem::B => Elem::H,
+                    Elem::H => Elem::S,
+                    _ => Elem::D,
+                };
+                format!("saddlv {}, {n}.{a}", rd.vector_name(dest_elem.name()))
+            }
+            Op2::Rbit => format!("rbit {d}.{a}, {n}.{a}"),
+            Op2::Clz => format!("clz {d}.{a}, {n}.{a}"),
+            Op2::Fsqrt => format!("fsqrt {d}.{a}, {n}.{a}"),
         }
     }
 }
@@ -573,6 +688,24 @@ pub enum Neon {
         rd: Reg,
         rn: Reg,
         rm: Reg,
+    },
+    Fmla {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Shrn {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        amount: u8,
+    },
+    Sli {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        amount: u8,
     },
 }
 
@@ -792,6 +925,35 @@ impl Neon {
                 let imm8 = u32::from(imm8);
                 Ok(0x4f00_e400 | ((imm8 >> 5) << 16) | ((imm8 & 31) << 5) | vr(rd, "destination")?)
             }
+            Neon::Fmla { arr, rd, rn, rm } => {
+                let sz = u32::from(arr.elem == Elem::D);
+                Ok(arr.q()
+                    | (sz << 22)
+                    | 0x0e20_cc00
+                    | (vr(rm, "second source")? << 16)
+                    | (vr(rn, "first source")? << 5)
+                    | vr(rd, "destination")?)
+            }
+            Neon::Shrn { arr, rd, rn, amount } => {
+                arr.not_1d()?;
+                let bits = arr.elem.bits();
+                let amount = u32::from(amount);
+                if amount == 0 || amount > bits {
+                    return out_of_range("shrn shift", amount);
+                }
+                let immhb = 2 * bits - amount;
+                Ok(0x0f00_8400 | arr.q() | (immhb << 16) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Sli { arr, rd, rn, amount } => {
+                arr.not_1d()?;
+                let bits = arr.elem.bits();
+                let amount = u32::from(amount);
+                if amount >= bits {
+                    return out_of_range("sli shift", amount);
+                }
+                let immhb = bits + amount;
+                Ok(0x2f00_5400 | arr.q() | (immhb << 16) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
         }
     }
 
@@ -962,6 +1124,29 @@ impl Neon {
                 format!("movi {}.2d, #{value:#x}", rd.vector_name('v'))
             }
             Neon::MoviB { rd, imm8 } => format!("movi {}.16b, #{imm8:#x}", rd.vector_name('v')),
+            Neon::Fmla { arr, rd, rn, rm } => {
+                let a = arr.name();
+                format!(
+                    "fmla {}.{a}, {}.{a}, {}.{a}",
+                    rd.vector_name('v'),
+                    rn.vector_name('v'),
+                    rm.vector_name('v')
+                )
+            }
+            Neon::Shrn { arr, rd, rn, amount } => {
+                let suffix = if arr.q { "2" } else { "" };
+                format!(
+                    "shrn{suffix} {}.{}, {}.{}, #{amount}",
+                    rd.vector_name('v'),
+                    arr.name(),
+                    rn.vector_name('v'),
+                    arr.wide().name()
+                )
+            }
+            Neon::Sli { arr, rd, rn, amount } => {
+                let a = arr.name();
+                format!("sli {}.{a}, {}.{a}, #{amount}", rd.vector_name('v'), rn.vector_name('v'))
+            }
         }
     }
 
@@ -1080,6 +1265,24 @@ impl Neon {
                 rd: g(rd),
                 rn: g(rn),
                 rm: g(rm),
+            },
+            Neon::Fmla { arr, rd, rn, rm } => Neon::Fmla {
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
+            Neon::Shrn { arr, rd, rn, amount } => Neon::Shrn {
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                amount,
+            },
+            Neon::Sli { arr, rd, rn, amount } => Neon::Sli {
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                amount,
             },
         }
     }

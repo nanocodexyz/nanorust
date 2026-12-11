@@ -2881,7 +2881,7 @@ impl ElfModule {
                             delta,
                         })?;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                         }
                     }
                     R_X86_64_TLSLD => {
@@ -2909,7 +2909,7 @@ impl ElfModule {
                             delta,
                         })?;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                         }
                     }
                     R_X86_64_DTPOFF32 => {
@@ -2919,13 +2919,13 @@ impl ElfModule {
                             delta: sym_off,
                         })?;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                         }
                     }
                     R_X86_64_DTPOFF64 => {
                         let val = (sym_addr.wrapping_sub(tls_base) as i64).wrapping_add(rela.addend) as u64;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                         }
                     }
                     R_X86_64_16 => {
@@ -3042,7 +3042,7 @@ impl ElfModule {
                             delta,
                         })?;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                         }
                     }
                     R_X86_64_TPOFF64 => {
@@ -3051,7 +3051,7 @@ impl ElfModule {
                         }
                         let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64) as u64;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                         }
                     }
                     other => {

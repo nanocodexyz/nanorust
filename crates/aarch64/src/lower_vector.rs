@@ -1068,6 +1068,215 @@ impl Lower<'_> {
                     &[mod_(result), use_(second), use_(third)],
                 );
             }
+            ArmOp::Tbl1 => {
+                let indices = self.get_one(args[1])?;
+                self.v3_into(Op3::Tbl, Arr::B16, result, first, indices);
+            }
+            ArmOp::Sqdmulh16 | ArmOp::Sqdmulh32 => {
+                let second = self.get_one(args[1])?;
+                let arr = if op == ArmOp::Sqdmulh16 { Arr::H8 } else { Arr::S4 };
+                self.v3_into(Op3::Sqdmulh, arr, result, first, second);
+            }
+            ArmOp::Umaxp8
+            | ArmOp::Umaxp16
+            | ArmOp::Umaxp32
+            | ArmOp::Smaxp8
+            | ArmOp::Smaxp16
+            | ArmOp::Smaxp32
+            | ArmOp::Uminp8
+            | ArmOp::Uminp16
+            | ArmOp::Uminp32
+            | ArmOp::Sminp8
+            | ArmOp::Sminp16
+            | ArmOp::Sminp32 => {
+                let second = self.get_one(args[1])?;
+                let arr = match op {
+                    ArmOp::Umaxp8 | ArmOp::Smaxp8 | ArmOp::Uminp8 | ArmOp::Sminp8 => Arr::B16,
+                    ArmOp::Umaxp16 | ArmOp::Smaxp16 | ArmOp::Uminp16 | ArmOp::Sminp16 => Arr::H8,
+                    _ => Arr::S4,
+                };
+                let neon_op = match op {
+                    ArmOp::Umaxp8 | ArmOp::Umaxp16 | ArmOp::Umaxp32 => Op3::Umaxp,
+                    ArmOp::Smaxp8 | ArmOp::Smaxp16 | ArmOp::Smaxp32 => Op3::Smaxp,
+                    ArmOp::Uminp8 | ArmOp::Uminp16 | ArmOp::Uminp32 => Op3::Uminp,
+                    _ => Op3::Sminp,
+                };
+                self.v3_into(neon_op, arr, result, first, second);
+            }
+            ArmOp::Uabd8 | ArmOp::Uabd16 | ArmOp::Uabd32 | ArmOp::Sabd8 | ArmOp::Sabd16 | ArmOp::Sabd32 => {
+                let second = self.get_one(args[1])?;
+                let arr = match op {
+                    ArmOp::Uabd8 | ArmOp::Sabd8 => Arr::B16,
+                    ArmOp::Uabd16 | ArmOp::Sabd16 => Arr::H8,
+                    _ => Arr::S4,
+                };
+                let neon_op = match op {
+                    ArmOp::Uabd8 | ArmOp::Uabd16 | ArmOp::Uabd32 => Op3::Uabd,
+                    _ => Op3::Sabd,
+                };
+                self.v3_into(neon_op, arr, result, first, second);
+            }
+            ArmOp::Uhadd8 | ArmOp::Uhadd16 | ArmOp::Uhadd32 | ArmOp::Shadd8 | ArmOp::Shadd16 | ArmOp::Shadd32 => {
+                let second = self.get_one(args[1])?;
+                let arr = match op {
+                    ArmOp::Uhadd8 | ArmOp::Shadd8 => Arr::B16,
+                    ArmOp::Uhadd16 | ArmOp::Shadd16 => Arr::H8,
+                    _ => Arr::S4,
+                };
+                let neon_op = match op {
+                    ArmOp::Uhadd8 | ArmOp::Uhadd16 | ArmOp::Uhadd32 => Op3::Uhadd,
+                    _ => Op3::Shadd,
+                };
+                self.v3_into(neon_op, arr, result, first, second);
+            }
+            ArmOp::Umaxv8
+            | ArmOp::Umaxv16
+            | ArmOp::Umaxv32
+            | ArmOp::Smaxv8
+            | ArmOp::Smaxv16
+            | ArmOp::Smaxv32
+            | ArmOp::Uminv8
+            | ArmOp::Uminv16
+            | ArmOp::Uminv32
+            | ArmOp::Sminv8
+            | ArmOp::Sminv16
+            | ArmOp::Sminv32 => {
+                let arr = match op {
+                    ArmOp::Umaxv8 | ArmOp::Smaxv8 | ArmOp::Uminv8 | ArmOp::Sminv8 => Arr::B16,
+                    ArmOp::Umaxv16 | ArmOp::Smaxv16 | ArmOp::Uminv16 | ArmOp::Sminv16 => Arr::H8,
+                    _ => Arr::S4,
+                };
+                let elem = arr.elem;
+                let neon_op = match op {
+                    ArmOp::Umaxv8 | ArmOp::Umaxv16 | ArmOp::Umaxv32 => Op2::Umaxv,
+                    ArmOp::Smaxv8 | ArmOp::Smaxv16 | ArmOp::Smaxv32 => Op2::Smaxv,
+                    ArmOp::Uminv8 | ArmOp::Uminv16 | ArmOp::Uminv32 => Op2::Uminv,
+                    _ => Op2::Sminv,
+                };
+                let reduced = self.v2(neon_op, arr, first);
+                self.umov(elem, dst, reduced, 0);
+                return Ok(());
+            }
+            ArmOp::Uaddlv8 | ArmOp::Uaddlv16 | ArmOp::Uaddlv32 | ArmOp::Saddlv8 | ArmOp::Saddlv16 | ArmOp::Saddlv32 => {
+                let arr = match op {
+                    ArmOp::Uaddlv8 | ArmOp::Saddlv8 => Arr::B16,
+                    ArmOp::Uaddlv16 | ArmOp::Saddlv16 => Arr::H8,
+                    _ => Arr::S4,
+                };
+                let neon_op = match op {
+                    ArmOp::Uaddlv8 | ArmOp::Uaddlv16 | ArmOp::Uaddlv32 => Op2::Uaddlv,
+                    _ => Op2::Saddlv,
+                };
+                let reduced = self.v2(neon_op, arr, first);
+                let dest_elem = if matches!(op, ArmOp::Uaddlv32 | ArmOp::Saddlv32) {
+                    Elem::D
+                } else {
+                    Elem::S
+                };
+                self.umov(dest_elem, dst, reduced, 0);
+                return Ok(());
+            }
+            ArmOp::Rbit8 => {
+                self.neon(
+                    Neon::Op2 {
+                        op: Op2::Rbit,
+                        arr: Arr::B16,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::Clz8 | ArmOp::Clz16 | ArmOp::Clz32 => {
+                let arr = match op {
+                    ArmOp::Clz8 => Arr::B16,
+                    ArmOp::Clz16 => Arr::H8,
+                    _ => Arr::S4,
+                };
+                self.neon(
+                    Neon::Op2 {
+                        op: Op2::Clz,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::Fsqrt32 | ArmOp::Fsqrt64 => {
+                let arr = if op == ArmOp::Fsqrt32 { Arr::S4 } else { Arr::D2 };
+                self.neon(
+                    Neon::Op2 {
+                        op: Op2::Fsqrt,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::Fmla32 | ArmOp::Fmla64 => {
+                let second = self.get_one(args[1])?;
+                let acc = self.get_one(args[2])?;
+                let arr = if op == ArmOp::Fmla32 { Arr::S4 } else { Arr::D2 };
+                self.copy(RegClass::Float, result, acc);
+                self.neon(
+                    Neon::Fmla {
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                        rm: v(2),
+                    },
+                    &[mod_(result), use_(first), use_(second)],
+                );
+            }
+            ArmOp::Shrn16 | ArmOp::Shrn32 | ArmOp::Shrn64 => {
+                let arr = match op {
+                    ArmOp::Shrn16 => Arr::B8,
+                    ArmOp::Shrn32 => Arr::H4,
+                    _ => Arr::S2,
+                };
+                let Some(shift_val) = self.const_of(args[1]) else {
+                    return unsupported("non-constant arm.shrn shift");
+                };
+                if shift_val == 0 || shift_val > u128::from(arr.elem.bits()) {
+                    return unsupported("arm.shrn shift out of range");
+                }
+                self.neon(
+                    Neon::Shrn {
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                        amount: shift_val as u8,
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::Sli8 | ArmOp::Sli16 | ArmOp::Sli32 | ArmOp::Sli64 => {
+                let second = self.get_one(args[1])?;
+                let arr = match op {
+                    ArmOp::Sli8 => Arr::B16,
+                    ArmOp::Sli16 => Arr::H8,
+                    ArmOp::Sli32 => Arr::S4,
+                    _ => Arr::D2,
+                };
+                let Some(shift_val) = self.const_of(args[2]) else {
+                    return unsupported("non-constant arm.sli shift");
+                };
+                if shift_val >= u128::from(arr.elem.bits()) {
+                    return unsupported("arm.sli shift out of range");
+                }
+                self.copy(RegClass::Float, result, first);
+                self.neon(
+                    Neon::Sli {
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                        amount: shift_val as u8,
+                    },
+                    &[mod_(result), use_(second)],
+                );
+            }
             _ => unreachable!("crc and pmull return above"),
         }
         self.copy(RegClass::Float, dst, result);

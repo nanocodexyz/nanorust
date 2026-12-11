@@ -4725,7 +4725,12 @@ fn emit_insts(
                 src: Reg::Physical(src_p),
                 ..
             } if mirrors.is_zext(src_p, from) => {
-                if dst_p != src_p && !mirrors.is_alias(dst_p, src_p) {
+                let same_val = !keeps_defs
+                    && ((mirrors.zeroed.contains(dst_p) && mirrors.zeroed.contains(src_p))
+                        || (mirrors.known_imm(src_p).is_some()
+                            && mirrors.known_imm(src_p) == mirrors.known_imm(dst_p)
+                            && mirrors.is_zext(dst_p, from)));
+                if dst_p != src_p && !mirrors.is_alias(dst_p, src_p) && !same_val {
                     emitter.put(Inst::MovRR {
                         width: Width::W32,
                         dst: preg_gpr(dst_p),
@@ -4756,6 +4761,7 @@ fn emit_insts(
                     Some((freg, fw, true)) if freg == l && fw == width => true,
                     Some((freg, fw, false)) if freg == l && fw == width => next_jcc.is_some(),
                     Some((freg, fw, _)) if freg == l && fw > width && mirrors.is_zext(l, width) => next_jcc.is_some(),
+                    Some((freg, fw, _)) if freg == l && fw < width && mirrors.is_zext(l, fw) => next_jcc.is_some(),
                     _ => false,
                 };
                 if redundant {
@@ -5438,19 +5444,20 @@ fn emit_insts(
                 dst: Reg::Physical(d),
                 imm: 0,
             } => {
+                let next_is_jcc_eq = inst + 1 < seg_end
+                    && copied == BLOCK_NONE
+                    && matches!(
+                        code.func.insts[inst as usize + 1],
+                        MInst::Jcc {
+                            cond: Cond::E | Cond::Ne,
+                            ..
+                        }
+                    );
                 let redundant = match mirrors.flags {
                     Some((freg, fw, true)) if freg == d && fw == width => true,
-                    Some((freg, fw, false)) if freg == d && fw == width => {
-                        inst + 1 < seg_end
-                            && copied == BLOCK_NONE
-                            && matches!(
-                                code.func.insts[inst as usize + 1],
-                                MInst::Jcc {
-                                    cond: Cond::E | Cond::Ne,
-                                    ..
-                                }
-                            )
-                    }
+                    Some((freg, fw, false)) if freg == d && fw == width => next_is_jcc_eq,
+                    Some((freg, fw, _)) if freg == d && fw > width && mirrors.is_zext(d, width) => next_is_jcc_eq,
+                    Some((freg, fw, _)) if freg == d && fw < width && mirrors.is_zext(d, fw) => next_is_jcc_eq,
                     _ => false,
                 };
                 if !redundant {

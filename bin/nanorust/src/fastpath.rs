@@ -2226,7 +2226,7 @@ fn resolve_upstream_shard_dirs(pending_lookups: &[(PathBuf, String)], inc_cache:
             inc_cache.all_sessions.insert(key, Vec::new());
         }
     }
-    if to_resolve.len() < 8 {
+    if to_resolve.len() < 2 {
         for (pos, crate_dirs) in to_resolve {
             let found = find_latest_sessions_per_dir(&crate_dirs);
             inc_cache.all_sessions.insert(pending_lookups[pos].clone(), found.clone());

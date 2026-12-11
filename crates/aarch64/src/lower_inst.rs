@@ -164,6 +164,47 @@ impl Lower<'_> {
         );
     }
 
+    fn wide_logic_half(&mut self, op: BinaryOp, logic: LogicOp, logic_imm: LogicImmOp, dst: VReg, a: VReg, b: VReg, half_imm: Option<u64>) {
+        if let Some(imm) = half_imm {
+            match (op, imm == 0, imm == u64::MAX) {
+                (BinaryOp::Band, true, _) => {
+                    self.mov_imm(dst, 0, Size::X);
+                    return;
+                }
+                (BinaryOp::Band, _, true) | (BinaryOp::Bor, true, _) | (BinaryOp::Bxor, true, _) => {
+                    self.copy(RegClass::Int, dst, a);
+                    return;
+                }
+                (BinaryOp::Bor, _, true) => {
+                    self.mov_imm(dst, u64::MAX, Size::X);
+                    return;
+                }
+                (BinaryOp::Bxor, _, true) => {
+                    self.rr(
+                        Inst::Logical {
+                            op: LogicOp::Orn,
+                            size: Size::X,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: x(1),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        },
+                        dst,
+                        a,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+            if logical_immediate(imm, Size::X).is_some() {
+                self.logic_imm(logic_imm, Size::X, dst, a, imm);
+                return;
+            }
+        }
+        self.logic(logic, Size::X, dst, a, b);
+    }
+
     fn add3(&mut self, op: AddOp, flags: bool, size: Size, dst: VReg, a: VReg, b: VReg) {
         self.rrr(
             Inst::AddShifted {
@@ -2706,13 +2747,16 @@ impl Lower<'_> {
                 self.lower_wide_mul_parts(alo, (!a_zero_hi).then_some(ahi), blo, (!b_zero_hi).then_some(bhi), dlo, dhi);
             }
             BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
-                let logic = match op {
-                    BinaryOp::Band => LogicOp::And,
-                    BinaryOp::Bor => LogicOp::Orr,
-                    _ => LogicOp::Eor,
+                let (logic, logic_imm) = match op {
+                    BinaryOp::Band => (LogicOp::And, LogicImmOp::And),
+                    BinaryOp::Bor => (LogicOp::Orr, LogicImmOp::Orr),
+                    _ => (LogicOp::Eor, LogicImmOp::Eor),
                 };
-                self.logic(logic, Size::X, dlo, alo, blo);
-                self.logic(logic, Size::X, dhi, ahi, bhi);
+                let imm = self.const_of(args[1]);
+                let lo_imm = imm.map(|v| v as u64);
+                let hi_imm = imm.map(|v| (v >> 64) as u64);
+                self.wide_logic_half(op, logic, logic_imm, dlo, alo, blo, lo_imm);
+                self.wide_logic_half(op, logic, logic_imm, dhi, ahi, bhi, hi_imm);
             }
             _ => unreachable!("handled above"),
         }

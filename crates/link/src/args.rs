@@ -99,7 +99,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         soname: None,
         dynamic_linker: None,
         entry: "_start".to_string(),
-        gc_sections: false,
+        gc_sections: true,
         eh_frame_hdr: false,
         build_id: false,
         bind_now: false,

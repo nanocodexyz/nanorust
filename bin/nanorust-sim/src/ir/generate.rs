@@ -657,10 +657,10 @@ impl FunctionGen<'_> {
                     operands[0] = self.value(builder, types[0]);
                 }
                 let result = builder.arm(op, &operands);
-                if op.result_type() == Type::V128 {
-                    result
-                } else {
-                    builder.splat(Lanes::I32x4, result)
+                match op.result_type() {
+                    Type::V128 => result,
+                    Type::I64 => builder.splat(Lanes::I64x2, result),
+                    _ => builder.splat(Lanes::I32x4, result),
                 }
             }
             _ => {

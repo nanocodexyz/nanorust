@@ -916,7 +916,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
                 return None;
             }
         }
-        if *block == header {
+        if *block == header && latch_exit.is_none() {
             continue;
         }
         let term = body.terminator(*block)?;
