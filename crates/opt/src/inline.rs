@@ -31,6 +31,9 @@ pub const CALLER_INSTS_MAX: usize = 3_000;
 pub const CALLER_ALWAYS_INSTS_MAX: usize = 10_000;
 pub const CALLER_GROWTH_FACTOR: usize = 3;
 pub const CALLER_GROWTH_SLACK: usize = 500;
+pub const INLINE_SPECIALIZE_INSTS_MAX: usize = 256;
+pub const INLINE_SPECIALIZE_ROUNDS: usize = 2;
+pub const INLINE_SPECIALIZED_COST_MAX: u32 = 48;
 
 fn inst_cost(body: &Body, inst: Inst) -> u32 {
     match body.insts[inst] {
@@ -194,6 +197,43 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
         .saturating_add(INLINE_FUNC_ARG_BONUS.saturating_mul(func_args))
         .min(total / 2);
     total.saturating_sub(bonus)
+}
+
+fn specialized_cost(module: &Module, callee: &Body, caller: &Body, args: &[Value]) -> u32 {
+    let mut body = callee.clone();
+    let entry = body.entry();
+    let params = body.block_params(entry).to_vec();
+    let mut repl = crate::util::Repl::new(&body);
+    let mut consts: Vec<Inst> = Vec::new();
+    for (&param, &arg) in params.iter().zip(args) {
+        let Some(imm) = crate::util::iconst_of(caller, arg) else { continue };
+        let ty = body.value_type(param);
+        let inst = body.make_inst(InstData::Iconst { ty, imm }, &[ty]);
+        repl.set(param, body.inst_results(inst)[0]);
+        consts.push(inst);
+    }
+    for block in body.layout.clone() {
+        for index in 0..body.blocks[block].insts.len() {
+            let inst = body.blocks[block].insts[index];
+            repl.rewrite_inst(&mut body, inst);
+        }
+    }
+    body.blocks[entry].insts.splice(0..0, consts);
+    crate::run_function_pass(module, &mut body, crate::Pass::Fold, &[]);
+    crate::run_function_pass(module, &mut body, crate::Pass::Cfg, &[]);
+    if crate::unroll::run_full(&mut body, crate::unroll::EARLY_UNROLLED_INSTS_MAX) {
+        for _ in 0..INLINE_SPECIALIZE_ROUNDS {
+            let changed = crate::run_function_pass(module, &mut body, crate::Pass::Fold, &[])
+                | crate::run_function_pass(module, &mut body, crate::Pass::Sroa, &[])
+                | crate::run_function_pass(module, &mut body, crate::Pass::Cond, &[])
+                | crate::run_function_pass(module, &mut body, crate::Pass::Cfg, &[])
+                | crate::run_function_pass(module, &mut body, crate::Pass::Dce, &[]);
+            if !changed {
+                break;
+            }
+        }
+    }
+    cost(&body)
 }
 
 pub fn resume_func(module: &Module) -> Option<FuncId> {
@@ -1643,9 +1683,17 @@ fn should_inline(
     if callee_function.inline == nanorust_ir::InlineHint::Hint
         && !armed(Canary::InlinePrunedSiteIgnored)
         && args.iter().any(|&arg| crate::util::iconst_of(caller_body, arg).is_some())
-        && site_cost(callee_body, caller_body, args).saturating_add(invoke_penalty) <= INLINE_PRUNED_SITE_COST_MAX
     {
-        return true;
+        if site_cost(callee_body, caller_body, args).saturating_add(invoke_penalty) <= INLINE_PRUNED_SITE_COST_MAX {
+            return true;
+        }
+        if !armed(Canary::InlineSpecializedSiteIgnored)
+            && total_insts <= INLINE_SPECIALIZE_INSTS_MAX
+            && crate::has_cycle(callee_body)
+            && specialized_cost(module, callee_body, caller_body, args).saturating_add(invoke_penalty) <= INLINE_SPECIALIZED_COST_MAX
+        {
+            return true;
+        }
     }
     let has_slot_arg = args.iter().any(|&a| {
         matches!(crate::util::def_data(caller_body, a), Some(InstData::StackAddr { .. }))

@@ -2494,6 +2494,14 @@ impl Folder<'_> {
                 return self.mutate(body, inst, InstData::Icmp { cond, args: [a1, b1] });
             }
         }
+        if cb.is_none() && matches!(cond, IntCC::Eq | IntCC::Ne) {
+            let (base_a, ka) = add_parts(body, args[0]);
+            let (base_b, kb) = add_parts(body, args[1]);
+            if base_a == base_b {
+                let same = armed(Canary::FoldBaseEqIgnoresOffset) || ka.wrapping_sub(kb) & ty.mask() == 0;
+                return self.const_result(body, inst, Type::I8, u128::from(same == (cond == IntCC::Eq)));
+            }
+        }
         Action::Keep
     }
 
@@ -2883,13 +2891,17 @@ fn eval_under_eq(body: &Body, value: Value, var: Value, var_const: u128, depth: 
 }
 
 fn add_parts(body: &Body, value: Value) -> (Value, u128) {
-    let value = through_ptr_casts(body, value);
-    if let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = def_data(body, value)
-        && let Some(k) = iconst_of(body, args[1])
-    {
-        return (through_ptr_casts(body, args[0]), k);
+    let mut value = through_ptr_casts(body, value);
+    let mut offset: u128 = 0;
+    for _ in 0..ADDRESS_CHAIN_MAX {
+        let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = def_data(body, value) else {
+            break;
+        };
+        let Some(k) = iconst_of(body, args[1]) else { break };
+        offset = offset.wrapping_add(k);
+        value = through_ptr_casts(body, args[0]);
     }
-    (value, 0)
+    (value, offset)
 }
 
 fn through_ptr_casts(body: &Body, value: Value) -> Value {

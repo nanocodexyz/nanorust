@@ -1,0 +1,89 @@
+; RUN: %nanorust-ir opt --pass unroll "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "chunk_words"
+; CHECK: brif {{v[0-9]+}}, [[BODY:block[0-9]+]], block4(
+; CHECK: [[BODY]]:
+; CHECK: bswap.i64
+; CHECK: brif {{v[0-9]+}}, [[BODY2:block[0-9]+]], block4(
+; CHECK: [[BODY2]]:
+; CHECK: bswap.i64
+; CHECK-NOT: bswap
+; CHECK: block1([[P:v[0-9]+]]: i64, [[A:v[0-9]+]]: i64):
+; CHECK-NOT: brif
+; CHECK: jump block4([[A]])
+
+; CHECK-LABEL: func f1 "escaping_side_exit"
+; CHECK: block3:
+; CHECK: jump block1(
+; CHECK: block4:
+; CHECK-NEXT: return v4
+
+; CHECK-LABEL: func f2 "relative_ult"
+; CHECK: icmp ult
+; CHECK: jump block1(
+func f0 "chunk_words" export default c (ptr, ptr) -> (i64) {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.ptr 16
+    v3 = iadd.ptr v0, v2
+    v4 = bitcast.i64 v0
+    v5 = iconst.i64 0
+    jump block1(v4, v5)
+block1(v6: i64, v7: i64):
+    v8 = bitcast.ptr v6
+    v9 = icmp eq v3, v8
+    brif v9, block4(v7), block2
+block2:
+    v10 = iconst.ptr 8
+    v11 = iadd.ptr v8, v10
+    v12 = bitcast.i64 v11
+    brif v6, block3, block4(v7)
+block3:
+    v13 = load.i64 [v8 + 0] align 1
+    v14 = bswap.i64 v13
+    v15 = bitcast.ptr v7
+    v16 = iadd.ptr v1, v15
+    store v14, [v16 + 0] align 8
+    v17 = iconst.i64 8
+    v18 = iadd.i64 v7, v17
+    jump block1(v12, v18)
+block4(v19: i64):
+    return v19
+}
+func f1 "escaping_side_exit" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    jump block1(v2, v0)
+block1(v3: i64, v4: i64):
+    v5 = iconst.i64 4
+    v6 = icmp eq v3, v5
+    brif v6, block4, block2
+block2:
+    v7 = band.i64 v4, v1
+    brif v7, block4, block3
+block3:
+    v8 = iconst.i64 1
+    v9 = iadd.i64 v3, v8
+    v10 = imul.i64 v4, v0
+    jump block1(v9, v10)
+block4:
+    return v4
+}
+func f2 "relative_ult" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 32
+    v2 = iadd.i64 v0, v1
+    v3 = iconst.i64 0
+    jump block1(v0, v3)
+block1(v4: i64, v5: i64):
+    v6 = icmp ult v4, v2
+    brif v6, block2, block3
+block2:
+    v7 = iconst.i64 8
+    v8 = iadd.i64 v4, v7
+    v9 = iconst.i64 1
+    v10 = iadd.i64 v5, v9
+    jump block1(v8, v10)
+block3:
+    return v5
+}

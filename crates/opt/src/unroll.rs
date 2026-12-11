@@ -2,7 +2,7 @@ use crate::cfg::{Cfg, NO_BLOCK};
 use crate::fold::eval_icmp;
 use crate::util::{def_data, iconst_of, invert_cc, remove_unreachable, set_call};
 use nanorust_index::{DenseBitSet, GrowableBitSet, IndexVec};
-use nanorust_ir::{BinaryOp, Block, BlockCall, Body, Inst, InstData, IntCC, Type, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, Inst, InstData, IntCC, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
 pub const TRIPS_MAX: u64 = 32;
@@ -905,6 +905,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     } else {
         latch_test(body, header, latches, in_loop)
     };
+    let mut side_exits = 0usize;
     for block in &blocks {
         for inst in &body.blocks[*block].insts {
             if matches!(body.insts[*inst], InstData::Invoke { .. }) {
@@ -915,7 +916,6 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
             continue;
         }
         let term = body.terminator(*block)?;
-        let mut leaves = false;
         crate::cfg::for_each_successor(body, term, |call| {
             let target = body.block_calls[call].block;
             if in_loop.contains(target) || latch_exit.is_some_and(|(latch, exit)| latch == *block && exit == call) {
@@ -927,9 +927,9 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
                 }
                 return;
             }
-            leaves = true;
+            side_exits += 1;
         });
-        if leaves || body.blocks[*block].catch {
+        if body.blocks[*block].catch {
             return None;
         }
     }
@@ -952,27 +952,28 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
         return None;
     };
-    let (tested, limit, cc) = match (iconst_of(body, args[0]), iconst_of(body, args[1])) {
-        (None, Some(limit)) => (args[0], limit, cc),
-        (Some(limit), None) => (args[1], limit, crate::fold::swap_cond(cc)),
-        _ => return None,
-    };
-    let (iv, bias) = match body.values[tested].def {
-        ValueDef::Param(..) => (tested, 0),
-        _ => match def_data(body, tested) {
-            Some(InstData::Binary {
-                op: BinaryOp::Iadd,
-                args: [base, delta],
-            }) => (base, iconst_of(body, delta)?),
-            _ => return None,
-        },
-    };
-    let ValueDef::Param(owner, index) = body.values[iv].def else {
-        return None;
-    };
-    if owner != header {
+    let defined = loop_values(body, &blocks);
+    if side_exits > 0 && !armed(Canary::OptUnrollSideExitEscapes) && escapes(body, in_loop, &defined) {
         return None;
     }
+    let header_param = |value: Value| matches!(body.values[value].def, ValueDef::Param(owner, _) if owner == header);
+    let (lhs, rhs) = (affine(body, args[0]), affine(body, args[1]));
+    let ((iv, bias), (bound, offset), cc) = if header_param(lhs.0) && !header_param(rhs.0) {
+        (lhs, rhs, cc)
+    } else if header_param(rhs.0) && !header_param(lhs.0) {
+        (rhs, lhs, crate::fold::swap_cond(cc))
+    } else {
+        return None;
+    };
+    let ValueDef::Param(_, index) = body.values[iv].def else {
+        return None;
+    };
+    let (base, limit) = match iconst_of(body, bound) {
+        Some(imm) => (None, imm.wrapping_add(offset)),
+        None if defined.contains(bound) => return None,
+        None if matches!(cc, IntCC::Eq | IntCC::Ne) || armed(Canary::OptUnrollRelativeOrder) => (Some(bound), offset),
+        None => return None,
+    };
     let outside: Vec<Block> = cfg.preds(header).iter().copied().filter(|pred| !in_loop.contains(*pred)).collect();
     if outside.is_empty() {
         return None;
@@ -988,9 +989,12 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
                 return;
             }
             seen_edges += 1;
-            let arg = body.block_call_args(call)[index as usize];
+            let (root, start) = affine(body, body.block_call_args(call)[index as usize]);
             entry_calls.push(call);
-            starts.push(iconst_of(body, arg));
+            starts.push(match base {
+                Some(base) => (root == base).then_some(start),
+                None => iconst_of(body, root).map(|imm| imm.wrapping_add(start)),
+            });
         });
     }
     for &pred in latches {
@@ -1000,13 +1004,8 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
                 return;
             }
             seen_edges += 1;
-            let arg = body.block_call_args(call)[index as usize];
-            let step = match def_data(body, arg) {
-                Some(InstData::Binary { op: BinaryOp::Iadd, args }) if args[0] == iv => iconst_of(body, args[1]),
-                Some(InstData::Binary { op: BinaryOp::Iadd, args }) if args[1] == iv => iconst_of(body, args[0]),
-                _ => None,
-            };
-            steps.push(step);
+            let (root, step) = affine(body, body.block_call_args(call)[index as usize]);
+            steps.push((root == iv).then_some(step));
         });
     }
     if seen_edges != cfg.edges_in[header] as usize || entry_calls.is_empty() {
@@ -1020,14 +1019,14 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     if steps.iter().any(|candidate| *candidate != Some(step)) {
         return None;
     }
-    let ty = body.value_type(iv);
+    let ty = body.value_type(args[0]);
     let mut value = start;
     let mut trips: u64 = 0;
     loop {
         if latch_exit.is_some() {
             trips += 1;
         }
-        let holds = eval_icmp(ty, cc, value.wrapping_add(bias) & ty.mask(), limit);
+        let holds = eval_icmp(ty, cc, value.wrapping_add(bias) & ty.mask(), limit & ty.mask());
         let stays = if then_in { holds } else { !holds };
         if !stays {
             break;
@@ -1255,4 +1254,73 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
         body.insts[term] = InstData::Jump { dest: stay };
     }
     (copy_header, back, None, IndexVec::new())
+}
+
+fn affine(body: &Body, value: Value) -> (Value, u128) {
+    let mut value = body.resolve(value);
+    let mut offset: u128 = 0;
+    loop {
+        match def_data(body, value) {
+            Some(InstData::Cast {
+                op: CastOp::Bitcast, arg, ..
+            }) if body.value_type(arg).is_int()
+                && body.value_type(value).is_int()
+                && body.value_type(arg).bits() == body.value_type(value).bits() =>
+            {
+                value = body.resolve(arg);
+            }
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [lhs, rhs],
+            }) => match (iconst_of(body, lhs), iconst_of(body, rhs)) {
+                (_, Some(imm)) => {
+                    offset = offset.wrapping_add(imm);
+                    value = body.resolve(lhs);
+                }
+                (Some(imm), None) => {
+                    offset = offset.wrapping_add(imm);
+                    value = body.resolve(rhs);
+                }
+                (None, None) => break,
+            },
+            Some(InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [lhs, rhs],
+            }) => {
+                let Some(imm) = iconst_of(body, rhs) else { break };
+                offset = offset.wrapping_sub(imm);
+                value = body.resolve(lhs);
+            }
+            _ => break,
+        }
+    }
+    (value, offset)
+}
+
+fn loop_values(body: &Body, blocks: &[Block]) -> DenseBitSet<Value> {
+    let mut defined = DenseBitSet::new_empty(body.values.len());
+    for &block in blocks {
+        for &param in &body.blocks[block].params {
+            defined.insert(param);
+        }
+        for &inst in &body.blocks[block].insts {
+            for &result in body.inst_results(inst) {
+                defined.insert(result);
+            }
+        }
+    }
+    defined
+}
+
+fn escapes(body: &Body, in_loop: &DenseBitSet<Block>, defined: &DenseBitSet<Value>) -> bool {
+    let mut escaped = false;
+    for &block in &body.layout {
+        if in_loop.contains(block) {
+            continue;
+        }
+        for &inst in &body.blocks[block].insts {
+            body.for_each_arg(inst, |value| escaped |= defined.contains(body.resolve(value)));
+        }
+    }
+    escaped
 }

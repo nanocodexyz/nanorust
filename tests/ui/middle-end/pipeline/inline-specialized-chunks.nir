@@ -1,0 +1,415 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f1 "site_1"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f2 "site_2"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f3 "site_3"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f4 "site_4"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f5 "site_5"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f6 "site_6"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f7 "site_7"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f8 "site_8"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f9 "site_var"
+; CHECK: call f0(
+
+func f0 "push_chunks" local default c (ptr, ptr, i64) -> (i64) inline {
+block0(v0: ptr, v1: ptr, v2: i64):
+    v3 = iconst.i64 3
+    v4 = ushr.i64 v2, v3
+    v5 = ishl.i64 v4, v3
+    v6 = bitcast.ptr v5
+    v7 = iadd.ptr v1, v6
+    v8 = bitcast.i64 v1
+    v9 = iconst.i64 0
+    jump block1(v8, v9)
+block1(v10: i64, v11: i64):
+    v12 = bitcast.ptr v10
+    v13 = icmp eq v7, v12
+    brif v13, block4, block2
+block2:
+    v14 = iconst.ptr 8
+    v15 = iadd.ptr v12, v14
+    v16 = bitcast.i64 v15
+    brif v10, block3, block4
+block3:
+    v17 = load.i64 [v12 + 0] align 1
+    v18 = bswap.i64 v17
+    v19 = bitcast.ptr v11
+    v20 = iadd.ptr v0, v19
+    store v18, [v20 + 0] align 8
+    v21 = iconst.i64 8
+    v22 = iadd.i64 v11, v21
+    jump block1(v16, v22)
+block4:
+    v23 = isub.i64 v2, v5
+    brif v23, block5, block6(v4)
+block5:
+    v24 = iadd.i64 v23, v2
+    v25 = bxor.i64 v24, v2
+    v26 = imul.i64 v25, v2
+    v27 = iadd.i64 v26, v2
+    v28 = bxor.i64 v27, v2
+    v29 = imul.i64 v28, v2
+    v30 = iadd.i64 v29, v2
+    v31 = bxor.i64 v30, v2
+    v32 = imul.i64 v31, v2
+    v33 = iadd.i64 v32, v2
+    v34 = bxor.i64 v33, v2
+    v35 = imul.i64 v34, v2
+    v36 = iadd.i64 v35, v2
+    v37 = bxor.i64 v36, v2
+    v38 = imul.i64 v37, v2
+    v39 = iadd.i64 v38, v2
+    v40 = bxor.i64 v39, v2
+    v41 = imul.i64 v40, v2
+    v42 = iadd.i64 v41, v2
+    v43 = bxor.i64 v42, v2
+    v44 = imul.i64 v43, v2
+    v45 = iadd.i64 v44, v2
+    v46 = bxor.i64 v45, v2
+    v47 = imul.i64 v46, v2
+    v48 = iadd.i64 v47, v2
+    v49 = bxor.i64 v48, v2
+    v50 = imul.i64 v49, v2
+    v51 = iadd.i64 v50, v2
+    v52 = bxor.i64 v51, v2
+    v53 = imul.i64 v52, v2
+    v54 = iadd.i64 v53, v2
+    v55 = bxor.i64 v54, v2
+    v56 = imul.i64 v55, v2
+    v57 = iadd.i64 v56, v2
+    v58 = bxor.i64 v57, v2
+    v59 = imul.i64 v58, v2
+    v60 = iadd.i64 v59, v2
+    v61 = bxor.i64 v60, v2
+    v62 = imul.i64 v61, v2
+    v63 = iadd.i64 v62, v2
+    v64 = bxor.i64 v63, v2
+    v65 = imul.i64 v64, v2
+    v66 = iadd.i64 v65, v2
+    v67 = bxor.i64 v66, v2
+    v68 = imul.i64 v67, v2
+    v69 = iadd.i64 v68, v2
+    v70 = bxor.i64 v69, v2
+    v71 = imul.i64 v70, v2
+    v72 = iadd.i64 v71, v2
+    v73 = bxor.i64 v72, v2
+    v74 = imul.i64 v73, v2
+    v75 = iadd.i64 v74, v2
+    v76 = bxor.i64 v75, v2
+    v77 = imul.i64 v76, v2
+    v78 = iadd.i64 v77, v2
+    v79 = bxor.i64 v78, v2
+    v80 = imul.i64 v79, v2
+    v81 = iadd.i64 v80, v2
+    v82 = bxor.i64 v81, v2
+    v83 = imul.i64 v82, v2
+    v84 = iadd.i64 v83, v2
+    v85 = bxor.i64 v84, v2
+    v86 = imul.i64 v85, v2
+    v87 = iadd.i64 v86, v2
+    v88 = bxor.i64 v87, v2
+    v89 = imul.i64 v88, v2
+    v90 = iadd.i64 v89, v2
+    v91 = bxor.i64 v90, v2
+    v92 = imul.i64 v91, v2
+    v93 = iadd.i64 v92, v2
+    v94 = bxor.i64 v93, v2
+    v95 = imul.i64 v94, v2
+    v96 = iadd.i64 v95, v2
+    v97 = bxor.i64 v96, v2
+    v98 = imul.i64 v97, v2
+    v99 = iadd.i64 v98, v2
+    v100 = bxor.i64 v99, v2
+    v101 = imul.i64 v100, v2
+    v102 = iadd.i64 v101, v2
+    v103 = bxor.i64 v102, v2
+    v104 = imul.i64 v103, v2
+    v105 = iadd.i64 v104, v2
+    v106 = bxor.i64 v105, v2
+    v107 = imul.i64 v106, v2
+    v108 = iadd.i64 v107, v2
+    v109 = bxor.i64 v108, v2
+    v110 = imul.i64 v109, v2
+    v111 = iadd.i64 v110, v2
+    v112 = bxor.i64 v111, v2
+    v113 = imul.i64 v112, v2
+    v114 = iadd.i64 v113, v2
+    v115 = bxor.i64 v114, v2
+    v116 = imul.i64 v115, v2
+    v117 = iadd.i64 v116, v2
+    v118 = bxor.i64 v117, v2
+    v119 = imul.i64 v118, v2
+    v120 = iadd.i64 v119, v2
+    v121 = bxor.i64 v120, v2
+    v122 = imul.i64 v121, v2
+    v123 = iadd.i64 v122, v2
+    jump block6(v123)
+block6(v124: i64):
+    return v124
+}
+func f1 "site_1" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    v3 = iconst.i64 11400714819323198485
+    v4 = imul.i64 v0, v3
+    store v0, [v1 + 0] align 8
+    store v4, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v4, [v1 + 24] align 8
+    v5 = iconst.i64 0
+    store v5, [v2 + 0] align 8
+    store v5, [v2 + 8] align 8
+    store v5, [v2 + 16] align 8
+    store v5, [v2 + 24] align 8
+    v6 = iconst.i64 8
+    v7 = call f0(v2, v1, v6)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = load.i64 [v2 + 8] align 8
+    v10 = load.i64 [v2 + 16] align 8
+    v11 = load.i64 [v2 + 24] align 8
+    v12 = bxor.i64 v8, v9
+    v13 = bxor.i64 v10, v11
+    v14 = iadd.i64 v12, v13
+    v15 = iadd.i64 v14, v7
+    return v15
+}
+func f2 "site_2" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    v3 = iconst.i64 11400714819323198485
+    v4 = imul.i64 v0, v3
+    store v0, [v1 + 0] align 8
+    store v4, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v4, [v1 + 24] align 8
+    v5 = iconst.i64 0
+    store v5, [v2 + 0] align 8
+    store v5, [v2 + 8] align 8
+    store v5, [v2 + 16] align 8
+    store v5, [v2 + 24] align 8
+    v6 = iconst.i64 16
+    v7 = call f0(v2, v1, v6)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = load.i64 [v2 + 8] align 8
+    v10 = load.i64 [v2 + 16] align 8
+    v11 = load.i64 [v2 + 24] align 8
+    v12 = bxor.i64 v8, v9
+    v13 = bxor.i64 v10, v11
+    v14 = iadd.i64 v12, v13
+    v15 = iadd.i64 v14, v7
+    return v15
+}
+func f3 "site_3" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    v3 = iconst.i64 11400714819323198485
+    v4 = imul.i64 v0, v3
+    store v0, [v1 + 0] align 8
+    store v4, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v4, [v1 + 24] align 8
+    v5 = iconst.i64 0
+    store v5, [v2 + 0] align 8
+    store v5, [v2 + 8] align 8
+    store v5, [v2 + 16] align 8
+    store v5, [v2 + 24] align 8
+    v6 = iconst.i64 24
+    v7 = call f0(v2, v1, v6)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = load.i64 [v2 + 8] align 8
+    v10 = load.i64 [v2 + 16] align 8
+    v11 = load.i64 [v2 + 24] align 8
+    v12 = bxor.i64 v8, v9
+    v13 = bxor.i64 v10, v11
+    v14 = iadd.i64 v12, v13
+    v15 = iadd.i64 v14, v7
+    return v15
+}
+func f4 "site_4" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    v3 = iconst.i64 11400714819323198485
+    v4 = imul.i64 v0, v3
+    store v0, [v1 + 0] align 8
+    store v4, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v4, [v1 + 24] align 8
+    v5 = iconst.i64 0
+    store v5, [v2 + 0] align 8
+    store v5, [v2 + 8] align 8
+    store v5, [v2 + 16] align 8
+    store v5, [v2 + 24] align 8
+    v6 = iconst.i64 32
+    v7 = call f0(v2, v1, v6)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = load.i64 [v2 + 8] align 8
+    v10 = load.i64 [v2 + 16] align 8
+    v11 = load.i64 [v2 + 24] align 8
+    v12 = bxor.i64 v8, v9
+    v13 = bxor.i64 v10, v11
+    v14 = iadd.i64 v12, v13
+    v15 = iadd.i64 v14, v7
+    return v15
+}
+func f5 "site_5" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    v3 = iconst.i64 11400714819323198485
+    v4 = imul.i64 v0, v3
+    store v0, [v1 + 0] align 8
+    store v4, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v4, [v1 + 24] align 8
+    v5 = iconst.i64 0
+    store v5, [v2 + 0] align 8
+    store v5, [v2 + 8] align 8
+    store v5, [v2 + 16] align 8
+    store v5, [v2 + 24] align 8
+    v6 = iconst.i64 8
+    v7 = call f0(v2, v1, v6)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = load.i64 [v2 + 8] align 8
+    v10 = load.i64 [v2 + 16] align 8
+    v11 = load.i64 [v2 + 24] align 8
+    v12 = bxor.i64 v8, v9
+    v13 = bxor.i64 v10, v11
+    v14 = iadd.i64 v12, v13
+    v15 = iadd.i64 v14, v7
+    return v15
+}
+func f6 "site_6" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    v3 = iconst.i64 11400714819323198485
+    v4 = imul.i64 v0, v3
+    store v0, [v1 + 0] align 8
+    store v4, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v4, [v1 + 24] align 8
+    v5 = iconst.i64 0
+    store v5, [v2 + 0] align 8
+    store v5, [v2 + 8] align 8
+    store v5, [v2 + 16] align 8
+    store v5, [v2 + 24] align 8
+    v6 = iconst.i64 16
+    v7 = call f0(v2, v1, v6)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = load.i64 [v2 + 8] align 8
+    v10 = load.i64 [v2 + 16] align 8
+    v11 = load.i64 [v2 + 24] align 8
+    v12 = bxor.i64 v8, v9
+    v13 = bxor.i64 v10, v11
+    v14 = iadd.i64 v12, v13
+    v15 = iadd.i64 v14, v7
+    return v15
+}
+func f7 "site_7" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    v3 = iconst.i64 11400714819323198485
+    v4 = imul.i64 v0, v3
+    store v0, [v1 + 0] align 8
+    store v4, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v4, [v1 + 24] align 8
+    v5 = iconst.i64 0
+    store v5, [v2 + 0] align 8
+    store v5, [v2 + 8] align 8
+    store v5, [v2 + 16] align 8
+    store v5, [v2 + 24] align 8
+    v6 = iconst.i64 24
+    v7 = call f0(v2, v1, v6)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = load.i64 [v2 + 8] align 8
+    v10 = load.i64 [v2 + 16] align 8
+    v11 = load.i64 [v2 + 24] align 8
+    v12 = bxor.i64 v8, v9
+    v13 = bxor.i64 v10, v11
+    v14 = iadd.i64 v12, v13
+    v15 = iadd.i64 v14, v7
+    return v15
+}
+func f8 "site_8" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    v3 = iconst.i64 11400714819323198485
+    v4 = imul.i64 v0, v3
+    store v0, [v1 + 0] align 8
+    store v4, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v4, [v1 + 24] align 8
+    v5 = iconst.i64 0
+    store v5, [v2 + 0] align 8
+    store v5, [v2 + 8] align 8
+    store v5, [v2 + 16] align 8
+    store v5, [v2 + 24] align 8
+    v6 = iconst.i64 32
+    v7 = call f0(v2, v1, v6)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = load.i64 [v2 + 8] align 8
+    v10 = load.i64 [v2 + 16] align 8
+    v11 = load.i64 [v2 + 24] align 8
+    v12 = bxor.i64 v8, v9
+    v13 = bxor.i64 v10, v11
+    v14 = iadd.i64 v12, v13
+    v15 = iadd.i64 v14, v7
+    return v15
+}
+func f9 "site_var" export default c (i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = stack_addr ss1 + 0
+    store v0, [v1 + 0] align 8
+    store v0, [v1 + 8] align 8
+    store v0, [v1 + 16] align 8
+    store v0, [v1 + 24] align 8
+    v3 = iconst.i64 31
+    v4 = band.i64 v0, v3
+    v5 = call f0(v2, v1, v4)
+    v6 = load.i64 [v2 + 0] align 8
+    v7 = iadd.i64 v6, v5
+    return v7
+}

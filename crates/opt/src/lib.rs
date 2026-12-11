@@ -408,7 +408,7 @@ thread_local! {
     static CYCLE_SCRATCH: std::cell::RefCell<CycleScratch> = const { std::cell::RefCell::new(CycleScratch::new()) };
 }
 
-fn has_cycle(body: &Body) -> bool {
+pub(crate) fn has_cycle(body: &Body) -> bool {
     if body.layout.len() <= 1 {
         return false;
     }

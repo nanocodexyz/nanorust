@@ -38,6 +38,10 @@ pub enum Canary {
     OptNoAlias,
     OptFill,
     OptClusterIgnoresOverlap,
+    OptUnrollSideExitEscapes,
+    OptUnrollRelativeOrder,
+    FoldBaseEqIgnoresOffset,
+    InlineSpecializedSiteIgnored,
     TemplateConstOffByOne,
     TemplateSlotEarlyReuse,
     TemplateKeepIgnoresUses,
@@ -282,6 +286,10 @@ impl Canary {
         Canary::OptNoAlias,
         Canary::OptFill,
         Canary::OptClusterIgnoresOverlap,
+        Canary::OptUnrollSideExitEscapes,
+        Canary::OptUnrollRelativeOrder,
+        Canary::FoldBaseEqIgnoresOffset,
+        Canary::InlineSpecializedSiteIgnored,
         Canary::TemplateConstOffByOne,
         Canary::TemplateSlotEarlyReuse,
         Canary::TemplateKeepIgnoresUses,
@@ -506,6 +514,10 @@ impl Canary {
             Canary::OptNoAlias => "opt-noalias",
             Canary::OptFill => "opt-fill",
             Canary::OptClusterIgnoresOverlap => "opt-cluster-ignores-overlap",
+            Canary::OptUnrollSideExitEscapes => "opt-unroll-side-exit-escapes",
+            Canary::OptUnrollRelativeOrder => "opt-unroll-relative-order",
+            Canary::FoldBaseEqIgnoresOffset => "fold-base-eq-ignores-offset",
+            Canary::InlineSpecializedSiteIgnored => "inline-specialized-site-ignored",
             Canary::TemplateConstOffByOne => "template-const-off-by-one",
             Canary::TemplateSlotEarlyReuse => "template-slot-early-reuse",
             Canary::TemplateKeepIgnoresUses => "template-keep-ignores-uses",
@@ -723,6 +735,10 @@ impl Canary {
             | Canary::OptNoAlias
             | Canary::OptFill
             | Canary::OptClusterIgnoresOverlap
+            | Canary::OptUnrollSideExitEscapes
+            | Canary::OptUnrollRelativeOrder
+            | Canary::FoldBaseEqIgnoresOffset
+            | Canary::InlineSpecializedSiteIgnored
             | Canary::OptSroaAliasBounds
             | Canary::OptCopyFactCallArg
             | Canary::OptLoopUnrollVectorThread

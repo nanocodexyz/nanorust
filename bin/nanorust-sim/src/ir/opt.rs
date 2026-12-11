@@ -160,6 +160,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_edge_decided_select(seed, stats)?;
     check_packed_cursor(seed, stats)?;
     check_hash_loop_inline(seed, stats)?;
+    check_chunk_site_inline(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -1361,6 +1362,143 @@ fn check_hash_loop_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation>
             "HashLoopNotInlined",
             seed,
             format!("{} keep their calls to hash_key", kept.join(", ")),
+            &optimized,
+        ));
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const CHUNK_SITE_LOOPS: &str = r#"func f10 "escaping_side_exit" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    jump block1(v2, v0)
+block1(v3: i64, v4: i64):
+    v5 = iconst.i64 4
+    v6 = icmp eq v3, v5
+    brif v6, block4, block2
+block2:
+    v7 = band.i64 v4, v1
+    brif v7, block4, block3
+block3:
+    v8 = iconst.i64 1
+    v9 = iadd.i64 v3, v8
+    v10 = imul.i64 v4, v0
+    jump block1(v9, v10)
+block4:
+    return v4
+}
+func f11 "relative_ult" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 32
+    v2 = iadd.i64 v0, v1
+    v3 = iconst.i64 0
+    jump block1(v0, v3)
+block1(v4: i64, v5: i64):
+    v6 = icmp ult v4, v2
+    brif v6, block2, block3
+block2:
+    v7 = iconst.i64 8
+    v8 = iadd.i64 v4, v7
+    v9 = iconst.i64 1
+    v10 = iadd.i64 v5, v9
+    jump block1(v8, v10)
+block3:
+    return v5
+}
+func f12 "base_offset_eq" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 5
+    v2 = iadd.i64 v0, v1
+    v3 = iconst.i64 13
+    v4 = iadd.i64 v0, v3
+    v5 = icmp eq v2, v4
+    v6 = zext.i64 v5
+    v7 = iconst.i64 16
+    v8 = iadd.i64 v2, v7
+    v9 = iconst.i64 21
+    v10 = iadd.i64 v0, v9
+    v11 = icmp eq v8, v10
+    v12 = zext.i64 v11
+    v13 = iconst.i64 2
+    v14 = imul.i64 v12, v13
+    v15 = iadd.i64 v6, v14
+    return v15
+}
+"#;
+
+pub fn chunk_site_module() -> String {
+    const SLOW_INSTS: usize = 100;
+    const LENGTHS: [u32; 8] = [8, 16, 24, 32, 8, 16, 24, 32];
+    let mut text = String::from(
+        "func f0 \"push_chunks\" local default c (ptr, ptr, i64) -> (i64) inline {\nblock0(v0: ptr, v1: ptr, v2: i64):\n    v3 = iconst.i64 3\n    v4 = ushr.i64 v2, v3\n    v5 = ishl.i64 v4, v3\n    v6 = bitcast.ptr v5\n    v7 = iadd.ptr v1, v6\n    v8 = bitcast.i64 v1\n    v9 = iconst.i64 0\n    jump block1(v8, v9)\nblock1(v10: i64, v11: i64):\n    v12 = bitcast.ptr v10\n    v13 = icmp eq v7, v12\n    brif v13, block4, block2\nblock2:\n    v14 = iconst.ptr 8\n    v15 = iadd.ptr v12, v14\n    v16 = bitcast.i64 v15\n    brif v10, block3, block4\nblock3:\n    v17 = load.i64 [v12 + 0] align 1\n    v18 = bswap.i64 v17\n    v19 = bitcast.ptr v11\n    v20 = iadd.ptr v0, v19\n    store v18, [v20 + 0] align 8\n    v21 = iconst.i64 8\n    v22 = iadd.i64 v11, v21\n    jump block1(v16, v22)\nblock4:\n    v23 = isub.i64 v2, v5\n    brif v23, block5, block6(v4)\nblock5:\n",
+    );
+    for step in 0..SLOW_INSTS {
+        let op = ["iadd", "bxor", "imul"][step % 3];
+        text.push_str(&format!("    v{} = {op}.i64 v{}, v2\n", 24 + step, 23 + step));
+    }
+    text.push_str(&format!(
+        "    jump block6(v{})\nblock6(v{}: i64):\n    return v{}\n}}\n",
+        23 + SLOW_INSTS,
+        24 + SLOW_INSTS,
+        24 + SLOW_INSTS
+    ));
+    for (index, length) in LENGTHS.iter().enumerate() {
+        let site = index + 1;
+        text.push_str(&format!(
+            "func f{site} \"site_{site}\" export default c (i64) -> (i64) {{\n    ss0 = slot 32 align 8\n    ss1 = slot 32 align 8\nblock0(v0: i64):\n    v1 = stack_addr ss0 + 0\n    v2 = stack_addr ss1 + 0\n    v3 = iconst.i64 -7046029254386353131\n    v4 = imul.i64 v0, v3\n    store v0, [v1 + 0] align 8\n    store v4, [v1 + 8] align 8\n    store v0, [v1 + 16] align 8\n    store v4, [v1 + 24] align 8\n    v5 = iconst.i64 0\n    store v5, [v2 + 0] align 8\n    store v5, [v2 + 8] align 8\n    store v5, [v2 + 16] align 8\n    store v5, [v2 + 24] align 8\n    v6 = iconst.i64 {length}\n    v7 = call f0(v2, v1, v6)\n    v8 = load.i64 [v2 + 0] align 8\n    v9 = load.i64 [v2 + 8] align 8\n    v10 = load.i64 [v2 + 16] align 8\n    v11 = load.i64 [v2 + 24] align 8\n    v12 = bxor.i64 v8, v9\n    v13 = bxor.i64 v10, v11\n    v14 = iadd.i64 v12, v13\n    v15 = iadd.i64 v14, v7\n    return v15\n}}\n"
+        ));
+    }
+    text.push_str(&format!(
+        "func f{} \"site_var\" export default c (i64) -> (i64) {{\n    ss0 = slot 32 align 8\n    ss1 = slot 32 align 8\nblock0(v0: i64):\n    v1 = stack_addr ss0 + 0\n    v2 = stack_addr ss1 + 0\n    store v0, [v1 + 0] align 8\n    store v0, [v1 + 8] align 8\n    store v0, [v1 + 16] align 8\n    store v0, [v1 + 24] align 8\n    v3 = iconst.i64 31\n    v4 = band.i64 v0, v3\n    v5 = call f0(v2, v1, v4)\n    v6 = load.i64 [v2 + 0] align 8\n    v7 = iadd.i64 v6, v5\n    return v7\n}}\n",
+        LENGTHS.len() + 1
+    ));
+    text.push_str(CHUNK_SITE_LOOPS);
+    text
+}
+
+fn check_chunk_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(&chunk_site_module()).expect("valid chunk site module");
+    verify_module(&module).expect("chunk site module verifies");
+    let input = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut calls: Vec<(String, Vec<u128>)> = (1..=8u128).map(|site| (format!("site_{site}"), vec![input ^ site])).collect();
+    calls.push(("site_var".to_string(), vec![input]));
+    calls.push(("escaping_side_exit".to_string(), vec![input | 1, 1 << (seed % 64)]));
+    calls.push(("relative_ult".to_string(), vec![u128::from(u64::MAX - 15)]));
+    calls.push(("relative_ult".to_string(), vec![input & 0xffff]));
+    calls.push(("base_offset_eq".to_string(), vec![input]));
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation("ChunkSiteTrap", seed, "chunk site module trapped".to_string(), &module));
+    }
+    for (name, pass) in [("chunk-site-unroll", Pass::Unroll), ("chunk-site-fold", Pass::Fold)] {
+        let mut single = module.clone();
+        nanorust_opt::run_pass(&mut single, pass);
+        compare(seed, name, &module, &single, &calls, &expected)?;
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "chunk-site", &module, &optimized, &calls, &expected)?;
+    let kept: Vec<String> = (1..=8)
+        .map(|site| format!("site_{site}"))
+        .filter(|name| {
+            let body = optimized
+                .funcs
+                .iter()
+                .find(|function| &function.name == name)
+                .and_then(|function| function.body.as_ref())
+                .expect("chunk site caller keeps its body");
+            body.layout
+                .iter()
+                .flat_map(|&block| body.blocks[block].insts.iter())
+                .any(|&inst| matches!(body.insts[inst], InstData::Call { .. } | InstData::Invoke { .. }))
+        })
+        .collect();
+    if !kept.is_empty() {
+        return Err(violation(
+            "ChunkSiteNotInlined",
+            seed,
+            format!("{} keep their calls to push_chunks", kept.join(", ")),
             &optimized,
         ));
     }
