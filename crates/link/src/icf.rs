@@ -504,6 +504,30 @@ fn is_drop_glue_name(name: &[u8]) -> bool {
     sym.starts_with(b"_ZN4core3ptr") && sym.windows(13).any(|w| w == b"drop_in_place")
 }
 
+#[inline]
+fn is_panic_format_name(name: &[u8]) -> bool {
+    let sym = name
+        .strip_prefix(b".text.unlikely.")
+        .or_else(|| name.strip_prefix(b".text.cold."))
+        .or_else(|| name.strip_prefix(b".text."));
+    let Some(sym) = sym else {
+        return false;
+    };
+    if sym.windows(9).any(|w| w == b"panic_fmt") {
+        return true;
+    }
+    if sym.windows(13).any(|w| w == b"assert_failed") {
+        return true;
+    }
+    if sym
+        .windows(16)
+        .any(|w| w == b"panic_bounds_chk" || w == b"panic_const_add_" || w == b"panic_const_sub_" || w == b"panic_const_mul_")
+    {
+        return true;
+    }
+    sym.windows(10).any(|w| w == b"expect_err" || w == b"unwrap_err")
+}
+
 fn is_safe_rodata_name(name: &[u8]) -> bool {
     let Some(rest) = name.strip_prefix(b".rodata.") else {
         return false;
@@ -533,6 +557,7 @@ fn is_safe_relro_name(name: &[u8]) -> bool {
         || rest.starts_with(b"__unnamed_")
         || rest.starts_with(b"__nanorust_")
         || rest.starts_with(b"vtable.")
+        || rest.starts_with(b"__vtable")
         || rest.starts_with(b"DW.ref.")
 }
 
@@ -1662,7 +1687,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             let kind_tag = if is_exec {
                 if mode == Icf::Safe && is_taken {
                     let name = object.section_name(section_index as u32);
-                    if !is_drop_glue_name(name) {
+                    if !is_drop_glue_name(name) && !is_panic_format_name(name) {
                         continue;
                     }
                     if has_synthetic_bounds && synthetic_bounds.binary_search(&name).is_ok() {

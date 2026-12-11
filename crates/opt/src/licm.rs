@@ -89,11 +89,11 @@ fn make_preheader(body: &mut Body, lp: &Loop, in_loop: &[bool]) -> bool {
     true
 }
 
-pub const INT_LIVE_BUDGET_CALL: usize = 8;
+pub const INT_LIVE_BUDGET_CALL: usize = 10;
 pub const FLOAT_LIVE_BUDGET_CALL: usize = 0;
-pub const INT_LIVE_BUDGET_NOCALL: usize = 12;
+pub const INT_LIVE_BUDGET_NOCALL: usize = 14;
 pub const FLOAT_LIVE_BUDGET_NOCALL: usize = 12;
-pub const CALL_CHEAP_HOIST_CAP: usize = 4;
+pub const CALL_CHEAP_HOIST_CAP: usize = 6;
 
 fn is_trivial_materializable(data: &InstData) -> bool {
     matches!(

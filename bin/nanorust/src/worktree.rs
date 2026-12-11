@@ -16,10 +16,18 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
+#[cfg(target_os = "linux")]
+const POSIX_FADV_SEQUENTIAL: i32 = 2;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+}
+
 pub const THREADS_MAX: usize = 64;
 pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
 const VALIDATE_CHUNK_ITEMS: usize = 256;
-const STAGE_FILES_CONCURRENT_MAX: usize = 48;
+const STAGE_FILES_CONCURRENT_MAX: usize = 64;
 const SNAPSHOT_HISTORY_MAX: usize = 64;
 const OUTPUT_STAMP_PLAIN: Stamp = Stamp {
     size: 0,
@@ -38,7 +46,7 @@ const EMPTY_DIGEST: Digest = Digest([
     0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
 ]);
 const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
-const PLAIN_BATCH_ITEMS: usize = 16;
+const PLAIN_BATCH_ITEMS: usize = 32;
 const MEMBER_GLOB_BUDGET: usize = 4096;
 #[cfg(target_os = "linux")]
 const PARENT_FD_CAP: usize = 64;
@@ -622,6 +630,11 @@ fn validate_opened_file(
     }
     if current.size == 0 {
         return (expected == EMPTY_DIGEST).then_some(current);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe { posix_fadvise(file.as_raw_fd(), 0, current.size as i64, POSIX_FADV_SEQUENTIAL) };
     }
     if buffer.is_empty() {
         buffer.resize(HASH_STACK_BYTES * 2, 0);

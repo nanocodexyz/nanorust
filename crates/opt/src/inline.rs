@@ -4,31 +4,31 @@ use nanorust_ir::{
 use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
 
-pub const INLINE_COST_MAX: u32 = 60;
-pub const INLINE_HINT_COST_MAX: u32 = 150;
+pub const INLINE_COST_MAX: u32 = 80;
+pub const INLINE_HINT_COST_MAX: u32 = 200;
 pub const INLINE_ALWAYS_COST_MAX: u32 = 4_000;
 pub const INLINE_SITE_COST_FACTOR: u32 = 2;
-pub const INLINE_SLOT_ARG_BONUS: u32 = 16;
-pub const INLINE_SRET_SLOT_BONUS: u32 = 48;
-pub const INLINE_CONST_ARG_BONUS: u32 = 8;
-pub const INLINE_FUNC_ARG_BONUS: u32 = 32;
-pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 260;
-pub const INLINE_SINGLE_SITE_SLOT_COST_MAX: u32 = 380;
-pub const INLINE_SINGLE_SITE_LOOP_COST_MAX: u32 = 520;
-pub const INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX: u32 = 760;
-pub const INLINE_MULTI_SITE_INSTS_MAX: usize = 96;
-pub const INLINE_MULTI_SITE_HINT_INSTS_MAX: usize = 220;
+pub const INLINE_SLOT_ARG_BONUS: u32 = 20;
+pub const INLINE_SRET_SLOT_BONUS: u32 = 56;
+pub const INLINE_CONST_ARG_BONUS: u32 = 12;
+pub const INLINE_FUNC_ARG_BONUS: u32 = 40;
+pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 360;
+pub const INLINE_SINGLE_SITE_SLOT_COST_MAX: u32 = 480;
+pub const INLINE_SINGLE_SITE_LOOP_COST_MAX: u32 = 680;
+pub const INLINE_SINGLE_SITE_LOOP_SLOT_COST_MAX: u32 = 960;
+pub const INLINE_MULTI_SITE_INSTS_MAX: usize = 128;
+pub const INLINE_MULTI_SITE_HINT_INSTS_MAX: usize = 280;
 pub const INLINE_INVOKE_CALL_PENALTY: u32 = 14;
-pub const INLINE_SCC_COST_MAX: u32 = 80;
-pub const INLINE_SCC_LOOP_COST_MAX: u32 = 160;
+pub const INLINE_SCC_COST_MAX: u32 = 100;
+pub const INLINE_SCC_LOOP_COST_MAX: u32 = 200;
 pub const INLINE_SCC_MEMBERS_MAX: usize = 16;
 pub const INLINE_SCC_SITES_MAX: usize = 4;
 pub const INLINE_COLD_INSTS_MAX: usize = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
-pub const CALLER_INSTS_MAX: usize = 2_400;
+pub const CALLER_INSTS_MAX: usize = 3_200;
 pub const CALLER_ALWAYS_INSTS_MAX: usize = 10_000;
-pub const CALLER_GROWTH_FACTOR: usize = 3;
-pub const CALLER_GROWTH_SLACK: usize = 500;
+pub const CALLER_GROWTH_FACTOR: usize = 4;
+pub const CALLER_GROWTH_SLACK: usize = 700;
 
 fn inst_cost(body: &Body, inst: Inst) -> u32 {
     match body.insts[inst.index()] {
@@ -1852,17 +1852,17 @@ fn should_inline(
                 }
                 if in_loop {
                     let next_loop = caller_loop_size.saturating_add(callee_hot as u32);
-                    if !single && caller_loop_size > 140 && callee_hot > 24 && next_loop > 280 {
+                    if !single && caller_loop_size > 180 && callee_hot > 32 && next_loop > 360 {
                         return false;
                     }
-                    if next_loop > 360 && callee_hot > 36 {
+                    if next_loop > 480 && callee_hot > 48 {
                         return false;
                     }
                 }
-                if caller_size > 1_600 && (cost > 36 || callee_hot > 24 || callee_has_loop) {
+                if caller_size > 2_000 && (cost > 48 || callee_hot > 32 || callee_has_loop) {
                     return false;
                 }
-                if caller_size > 900 && callee_has_loop && cost > 48 {
+                if caller_size > 1_200 && callee_has_loop && cost > 64 {
                     return false;
                 }
             }
@@ -1871,12 +1871,12 @@ fn should_inline(
     if profile == crate::OptProfile::Speed {
         if !single && !in_loop {
             let inst_cap = match callee_function.inline {
-                nanorust_ir::InlineHint::None => Some(if sites >= 6 { 64 } else { INLINE_MULTI_SITE_INSTS_MAX }),
-                nanorust_ir::InlineHint::Hint => Some(if sites >= 8 { 96 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
+                nanorust_ir::InlineHint::None => Some(if sites >= 6 { 80 } else { INLINE_MULTI_SITE_INSTS_MAX }),
+                nanorust_ir::InlineHint::Hint => Some(if sites >= 8 { 128 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
                 nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
             };
             if let Some(cap) = inst_cap {
-                let eff_cap = if has_sret_slot_arg && sites < 6 { cap + 64 } else { cap };
+                let eff_cap = if has_sret_slot_arg && sites < 6 { cap + 80 } else { cap };
                 if callee_hot > eff_cap {
                     return false;
                 }
@@ -1886,8 +1886,8 @@ fn should_inline(
             }
         } else if !single && in_loop && sites >= 4 && callee_has_hot_call {
             let loop_cap = match callee_function.inline {
-                nanorust_ir::InlineHint::None => Some(110),
-                nanorust_ir::InlineHint::Hint => Some(180),
+                nanorust_ir::InlineHint::None => Some(140),
+                nanorust_ir::InlineHint::Hint => Some(220),
                 nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
             };
             if let Some(cap) = loop_cap
@@ -1980,12 +1980,12 @@ fn should_inline(
         single_limit = single_limit.min(loop_single_cap);
     }
     if profile == crate::OptProfile::Speed && callee_function.inline != nanorust_ir::InlineHint::Always {
-        if caller_size > 1_100 {
+        if caller_size > 1_600 {
             limit /= 2;
-            single_limit = single_limit.min(120);
-        } else if caller_size > 600 {
+            single_limit = single_limit.min(180);
+        } else if caller_size > 900 {
             limit = (limit * 3) / 4;
-            single_limit = single_limit.min(260);
+            single_limit = single_limit.min(360);
         }
     }
     if cost <= limit {

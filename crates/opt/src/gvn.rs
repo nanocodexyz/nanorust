@@ -6,11 +6,11 @@ use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-pub const AVAILABLE_MAX: usize = 64;
-const PHI_PROMOTE_MAX: usize = 16;
+pub const AVAILABLE_MAX: usize = 96;
+const PHI_PROMOTE_MAX: usize = 24;
 const MEMSET_AVAIL_MAX: usize = 16;
 const MERGE_PREDS_MAX: usize = 8;
-const REGION_BLOCKS_MAX: usize = 64;
+const REGION_BLOCKS_MAX: usize = 96;
 const EMPTY_RANGE: u32 = u32::MAX;
 
 fn append_edge_arg(body: &mut Body, pred: Block, target: Block, arg: Value) {

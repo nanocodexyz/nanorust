@@ -4,9 +4,9 @@ use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, InstData, IntCC, Sta
 use nanorust_sim_core::{Canary, armed};
 
 pub const ROUNDS_MAX: u32 = 8;
-pub const THREAD_ROUNDS_MAX: u32 = 32;
-pub const THREAD_INSTS_MAX: usize = 12;
-pub const THREAD_COPIES_MAX: usize = 128;
+pub const THREAD_ROUNDS_MAX: u32 = 48;
+pub const THREAD_INSTS_MAX: usize = 16;
+pub const THREAD_COPIES_MAX: usize = 192;
 pub const FACT_DEPTH_MAX: u32 = 8;
 pub const DEDUP_PARAMS_MAX: usize = 64;
 

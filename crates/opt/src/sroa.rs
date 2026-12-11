@@ -7,9 +7,9 @@ use nanorust_ir::{
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 
-pub const FIELDS_PER_SLOT_MAX: usize = 64;
+pub const FIELDS_PER_SLOT_MAX: usize = 96;
 pub const COPY_BYTES_MAX: u64 = 512;
-pub const VARS_MAX: usize = 4096;
+pub const VARS_MAX: usize = 6144;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Field {

@@ -1,0 +1,22 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Verify that at Speed profile, single-caller wrappers and hot iterator
+; closures are inlined into their callers (not left as calls).
+
+; CHECK-LABEL: func f0 "caller"
+; CHECK-NOT: call f1
+; CHECK: return
+func f0 "caller" export default c (ptr noalias(16)) -> (i64) {
+block0(v0: ptr):
+    v1 = call f1(v0)
+    return v1
+}
+
+func f1 "wrapper" local default c (ptr) -> (i64) {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = load.i64 [v0 + 8] align 8
+    v3 = iadd.i64 v1, v2
+    return v3
+}

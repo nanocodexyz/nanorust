@@ -22,13 +22,13 @@ macro_rules! say {
     }};
 }
 
-pub const SERVE_CONNECTIONS_MAX: usize = 1024;
+pub const SERVE_CONNECTIONS_MAX: usize = 2048;
 pub const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SERVE_GC_INTERVAL: Duration = Duration::from_secs(600);
 pub const SERVE_LISTEN_DEFAULT: &str = "127.0.0.1:7878";
 pub const FORWARD_QUEUE_MAX: usize = 4096;
 pub const FLIGHT_WAIT_MAX: Duration = http::IO_TIMEOUT;
-pub const UPSTREAM_IDLE_MAX: usize = 64;
+pub const UPSTREAM_IDLE_MAX: usize = 128;
 pub const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct Idle {

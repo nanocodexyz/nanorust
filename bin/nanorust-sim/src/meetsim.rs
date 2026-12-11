@@ -7,12 +7,12 @@ use nanorust::sha256::{Digest, Sha256};
 use nanorust_sim_core::{Check, Prng};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const MACHINES_MAX: u64 = 6;
-pub const TIERS_MAX: u64 = 2;
-pub const KEYS_MAX: u64 = 3;
-pub const VERSIONS_MAX: u64 = 2;
-pub const UNITS_MIN: u64 = 4;
-pub const UNITS_MAX: u64 = 24;
+pub const MACHINES_MAX: u64 = 8;
+pub const TIERS_MAX: u64 = 3;
+pub const KEYS_MAX: u64 = 4;
+pub const VERSIONS_MAX: u64 = 3;
+pub const UNITS_MIN: u64 = 6;
+pub const UNITS_MAX: u64 = 48;
 pub const COMPILE_MILLISECONDS_MAX: u64 = 15 * 60 * 1000;
 pub const UPLOAD_MILLISECONDS_MAX: u64 = 2_000;
 pub const ARRIVAL_MILLISECONDS_MAX: u64 = 60 * 60 * 1000;
@@ -21,7 +21,7 @@ pub const IO_MILLISECONDS_MAX: u64 = 40;
 pub const RENEW_DELAY_MILLISECONDS_MAX: u64 = MEET_RENEW_MILLISECONDS / 2;
 pub const CLOCK_JUMPS_MAX: u64 = 4;
 pub const CLOCK_JUMP_MILLISECONDS_MAX: u64 = 2 * MEET_TTL_MILLISECONDS_DEFAULT;
-pub const EVENTS_MAX: u64 = 4_000_000;
+pub const EVENTS_MAX: u64 = 8_000_000;
 
 const _: () = assert!(MEET_RENEW_MILLISECONDS + RENEW_DELAY_MILLISECONDS_MAX + IO_MILLISECONDS_MAX < MEET_TTL_MILLISECONDS_DEFAULT);
 

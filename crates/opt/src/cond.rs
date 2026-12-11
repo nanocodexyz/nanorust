@@ -5,8 +5,8 @@ use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, Inst, InstData, IntC
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 
-const FACTS_MAX: usize = 64;
-const TRANSITIVE_FACTS_MAX: usize = 48;
+const FACTS_MAX: usize = 96;
+const TRANSITIVE_FACTS_MAX: usize = 72;
 const DIFF_HOPS_MAX: usize = 16;
 
 fn mask_covering(value: u128) -> u128 {

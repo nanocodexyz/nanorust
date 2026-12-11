@@ -5,13 +5,13 @@ use nanorust_ir::{BinaryOp, Block, BlockCall, Body, Inst, InstData, IntCC, Type,
 use nanorust_sim_core::{Canary, armed};
 
 pub const TRIPS_MAX: u64 = 32;
-pub const UNROLLED_INSTS_MAX: usize = 1024;
+pub const UNROLLED_INSTS_MAX: usize = 1536;
 pub const ROUNDS_MAX: u32 = 8;
 pub const EXITS_MAX: usize = 8;
 const RUNTIME_UNROLL_FACTOR: usize = 4;
-const RUNTIME_BODY_INSTS_MAX: usize = 36;
-const RUNTIME_BODY_INSTS_X4_MAX: usize = 24;
-const RUNTIME_LOOPS_MAX: usize = 8;
+const RUNTIME_BODY_INSTS_MAX: usize = 48;
+const RUNTIME_BODY_INSTS_X4_MAX: usize = 32;
+const RUNTIME_LOOPS_MAX: usize = 12;
 
 struct Plan {
     header: Block,

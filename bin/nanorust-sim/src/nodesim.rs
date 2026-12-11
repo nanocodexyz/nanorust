@@ -6,8 +6,8 @@ use nanorust::sha256::Digest;
 use nanorust_sim_core::{Check, Prng};
 use std::collections::BTreeMap;
 
-pub const STARTERS_MIN: u64 = 4;
-pub const STARTERS_MAX: u64 = 24;
+pub const STARTERS_MIN: u64 = 6;
+pub const STARTERS_MAX: u64 = 32;
 pub const CLUSTERS_MAX: u64 = 3;
 pub const ARRIVAL_MILLISECONDS_MAX: u64 = 120_000;
 pub const CLUSTER_MILLISECONDS_MAX: u64 = 40;

@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const ROUTE_KEYS: u64 = 512;
 pub const ROUTE_SERVERS_MAX: u64 = 8;
-pub const TIER_OBJECTS_MAX: u64 = 8;
-pub const TIER_REQUESTS_MAX: u64 = 12;
-pub const TIER_STEPS_MAX: u64 = 10_000;
+pub const TIER_OBJECTS_MAX: u64 = 16;
+pub const TIER_REQUESTS_MAX: u64 = 24;
+pub const TIER_STEPS_MAX: u64 = 50_000;
 
 fn violation(kind: &str, seed: u64, detail: String) -> Violation {
     Violation {

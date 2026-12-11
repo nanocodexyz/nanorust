@@ -351,6 +351,9 @@ pub struct SharedQueryCache<'tcx> {
     pub fn_ptr_instances: ShardedMap<(DefId, ty::GenericArgs<'tcx>), (Option<Instance<'tcx>>, DepNodeIndex)>,
     pub closure_instances: ShardedMap<(DefId, ty::GenericArgs<'tcx>), (Instance<'tcx>, DepNodeIndex)>,
     pub def_path_hashes: ShardedMap<DefId, (u64, u64)>,
+    pub needs_drop: ShardedMap<Ty<'tcx>, (bool, DepNodeIndex)>,
+    pub type_flags: ShardedMap<Ty<'tcx>, (u8, DepNodeIndex)>,
+    pub has_meta: ShardedMap<Ty<'tcx>, (bool, DepNodeIndex)>,
 }
 
 #[derive(Default)]
@@ -1343,8 +1346,9 @@ impl<'tcx> ModuleCx<'tcx> {
         {
             return false;
         }
-        self.local_query(
+        self.cached_query(
             |c| &mut c.has_meta,
+            |s| &s.has_meta,
             ty,
             || {
                 let env = ty::TypingEnv::fully_monomorphized();
@@ -1477,6 +1481,14 @@ impl<'tcx> ModuleCx<'tcx> {
             | ty::Ref(..)
             | ty::Str => false,
             ty::Tuple(fields) if fields.is_empty() => false,
+            ty::Tuple(fields) => {
+                for field in fields.iter() {
+                    if self.type_needs_drop(field) {
+                        return true;
+                    }
+                }
+                false
+            }
             ty::Array(elem, _) | ty::Slice(elem) => self.type_needs_drop(elem),
             _ => {
                 if let Some(flags) = self
@@ -1487,8 +1499,9 @@ impl<'tcx> ModuleCx<'tcx> {
                 {
                     return (flags & 2) != 0;
                 }
-                self.local_query(
+                self.cached_query(
                     |c| &mut c.needs_drop,
+                    |s| &s.needs_drop,
                     ty,
                     || ty.needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized()),
                 )
@@ -1589,8 +1602,12 @@ impl<'tcx> ModuleCx<'tcx> {
         {
             return 1;
         }
-        self.local_query(
+        if let ty::Array(elem, _) | ty::Slice(elem) = *ty.kind() {
+            return self.type_const_flags(elem);
+        }
+        self.cached_query(
             |c| &mut c.type_flags,
+            |s| &s.type_flags,
             ty,
             || {
                 let env = ty::TypingEnv::fully_monomorphized();

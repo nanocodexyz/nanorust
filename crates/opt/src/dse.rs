@@ -52,7 +52,7 @@ thread_local! {
 }
 
 const SLOT_BYTES_MAX: usize = 256;
-const DEAD_LOCS_MAX: usize = 32;
+const DEAD_LOCS_MAX: usize = 48;
 
 #[derive(Clone, Copy, Default)]
 struct ByteMask([u64; 4]);

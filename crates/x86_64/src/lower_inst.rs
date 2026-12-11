@@ -14,9 +14,10 @@ enum DirectArg {
     Symbol { target: SymbolRef, offset: i32 },
 }
 
-pub const INLINE_COPY_BYTES_MAX: u64 = 128;
+pub const INLINE_COPY_BYTES_MAX: u64 = 192;
 pub const INLINE_FILL_BYTES_MAX: u64 = 256;
-pub(crate) const INLINE_UNROLL_BYTES_MAX: u64 = 128;
+pub(crate) const INLINE_UNROLL_BYTES_MAX: u64 = 192;
+const _: () = assert!(INLINE_UNROLL_BYTES_MAX <= INLINE_COPY_BYTES_MAX && INLINE_UNROLL_BYTES_MAX <= INLINE_FILL_BYTES_MAX);
 pub const JUMP_TABLE_DENSITY: u128 = 4;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;

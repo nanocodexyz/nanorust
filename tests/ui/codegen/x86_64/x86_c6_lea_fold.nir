@@ -1,0 +1,29 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; Verify that scaled-index LEA folding works for a*3 and a*5 patterns.
+
+; CHECK-LABEL: <mul3_add>:
+; CHECK: leaq
+; CHECK-NOT: imulq
+; CHECK: retq
+func f0 "mul3_add" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 3
+    v3 = imul.i64 v0, v2
+    v4 = iadd.i64 v3, v1
+    return v4
+}
+
+; CHECK-LABEL: <mul5_offset>:
+; CHECK: leaq
+; CHECK-NOT: imulq
+; CHECK: retq
+func f1 "mul5_offset" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 5
+    v2 = imul.i64 v0, v1
+    v3 = iconst.i64 100
+    v4 = iadd.i64 v2, v3
+    return v4
+}

@@ -3,7 +3,7 @@ use crate::sha256::Digest;
 use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
 
-pub const LOOKUP_FRESH_MS: u64 = 10_000;
+pub const LOOKUP_FRESH_MS: u64 = 15_000;
 pub const FRESH_KEYS_MAX: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
