@@ -501,7 +501,7 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(after_elems);
             return Ok(true);
         }
-        Ok(false)
+        self.try_drop_sync_or_map(addr, ty, def, state)
     }
 
     pub(super) fn emit_vec_grow(
@@ -854,7 +854,7 @@ impl<'a> Lower<'a> {
         self.construct(tup_ty, NONE, &[va, vb])
     }
 
-    fn ptr_add(&mut self, addr: Value, off: u64) -> Value {
+    pub(super) fn ptr_add(&mut self, addr: Value, off: u64) -> Value {
         if off == 0 {
             addr
         } else {
@@ -2362,6 +2362,15 @@ impl<'a> Lower<'a> {
             {
                 return self.construct(ty, none_v, &[]).map(Some);
             }
+            let dpath = self.world.path(def);
+            if dpath == "core::hash::BuildHasherDefault" {
+                return Ok(Some(V::Zst));
+            }
+            if dpath == "std::collections::hash::map::HashMap"
+                && let Some(v) = self.try_lower_hashmap_default(ty, expr)?
+            {
+                return Ok(Some(v));
+            }
         }
         if self.world.tys.kind(ty) == K::Tuple {
             let elems = self.world.tys.args_small(ty);
@@ -2788,9 +2797,25 @@ impl<'a> Lower<'a> {
                     | "or_else"
                     | "unwrap_or_else"
                     | "ok_or_else"
+                    | "read"
+                    | "lock"
+                    | "into_inner"
+                    | "insert"
+                    | "contains_key"
+                    | "lt"
+                    | "le"
+                    | "gt"
+                    | "ge"
+                    | "build_hasher"
+                    | "len"
+                    | "is_empty"
             )
+            && let Some(v) = self.try_lower_std_method(def, values, ret_ty, expr)?
         {
-            return self.try_lower_std_method(def, values, ret_ty, expr);
+            return Ok(Some(v));
+        }
+        if let Some(v) = self.try_lower_sync_or_map_call(def, values, ret_ty, expr)? {
+            return Ok(Some(v));
         }
         Ok(None)
     }
@@ -4739,7 +4764,7 @@ impl<'a> Lower<'a> {
             return Ok(Some(val));
         }
 
-        Ok(None)
+        self.try_lower_sync_map_str_cmp_method(def, values, ret_ty, expr)
     }
 
     fn emit_str_search(&mut self, hptr: Value, hlen: Value, nptr: Value, nlen: Value, op: &str) -> Value {
@@ -6345,6 +6370,49 @@ impl<'a> Lower<'a> {
             let out = self.b.select(is_lt, ls_v, ge_or_eq);
             return Ok(Some(V::Scalar(out)));
         }
+        if let (Some((lptr, llen, lelem)), Some((rptr, rlen, relem))) =
+            (self.extract_slice_pair(lval, lty, li)?, self.extract_slice_pair(rval, rty, ri)?)
+            && lelem == Tys::U8
+            && relem == Tys::U8
+        {
+            let less = self.construct(ord_ty, less_v, &[])?;
+            let equal = self.construct(ord_ty, equal_v, &[])?;
+            let greater = self.construct(ord_ty, greater_v, &[])?;
+            let ls_v = self.scalar(less, ord_ty)?;
+            let eq_v = self.scalar(equal, ord_ty)?;
+            let gt_v = self.scalar(greater, ord_ty)?;
+            let l_shorter = self.b.icmp(IntCC::Ult, llen, rlen);
+            let min_len = self.b.select(l_shorter, llen, rlen);
+            let zero64 = self.b.iconst(Type::I64, 0);
+            let zero32 = self.b.iconst(Type::I32, 0);
+            let has_bytes = self.b.icmp(IntCC::Ne, min_len, zero64);
+            let cmp_var = self.b.declare_var(Type::I32);
+            self.b.def_var(cmp_var, zero32);
+            let do_cmp = self.b.create_block();
+            let after_cmp = self.b.create_block();
+            self.b.brif(has_bytes, do_cmp, &[], after_cmp, &[]);
+            self.b.switch_to_block(do_cmp);
+            let memcmp = self.ctx.get_or_declare_func(
+                self.module,
+                "memcmp",
+                Signature::new(&[Type::Ptr, Type::Ptr, Type::I64], &[Type::I32]),
+                Linkage::Import,
+                Visibility::Default,
+            );
+            let c = self.b.call(memcmp, &[lptr, rptr, min_len], &[Type::I32])[0];
+            self.b.def_var(cmp_var, c);
+            self.b.jump(after_cmp, &[]);
+            self.b.switch_to_block(after_cmp);
+            let cval = self.b.use_var(cmp_var);
+            let c_lt = self.b.icmp(IntCC::Slt, cval, zero32);
+            let c_gt = self.b.icmp(IntCC::Sgt, cval, zero32);
+            let len_gt = self.b.icmp(IntCC::Ugt, llen, rlen);
+            let len_ord = self.b.select(len_gt, gt_v, eq_v);
+            let len_ord = self.b.select(l_shorter, ls_v, len_ord);
+            let out = self.b.select(c_gt, gt_v, len_ord);
+            let out = self.b.select(c_lt, ls_v, out);
+            return Ok(Some(V::Scalar(out)));
+        }
         if ik == K::Tuple {
             let (lay, ftys) = self.field_layout(li, NONE)?;
             if ftys.is_empty() {
@@ -6644,7 +6712,7 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn extract_slice_pair(&mut self, val: V, ref_ty: Ty, inner: Ty) -> R<Option<(Value, Value, Ty)>> {
+    pub(super) fn extract_slice_pair(&mut self, val: V, ref_ty: Ty, inner: Ty) -> R<Option<(Value, Value, Ty)>> {
         match self.world.tys.kind(inner) {
             K::Str => {
                 let (p, l) = self.pair(val, ref_ty)?;

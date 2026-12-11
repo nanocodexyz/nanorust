@@ -172,17 +172,17 @@ pub struct Plan {
     pub llvm: bool,
     pub no_store: bool,
     pub toolchain: String,
-    custom_target: bool,
     worktree_cache: OnceLock<Option<(PathBuf, PathBuf, String)>>,
 }
 
 impl Plan {
+    pub fn target_root(&self, manifest: &Path) -> PathBuf {
+        crate::worktree::target_root_for(manifest, &self.cwd, &self.args)
+    }
+
     pub fn worktree(&self) -> Option<&(PathBuf, PathBuf, String)> {
         self.worktree_cache
             .get_or_init(|| {
-                if self.custom_target {
-                    return None;
-                }
                 let manifest = crate::worktree::manifest_root(&self.cwd)?;
                 let manifest_bytes = fs::read(manifest.join("Cargo.toml")).ok();
                 let ws = crate::worktree::workspace_scope_with_manifest(&manifest, manifest_bytes.as_deref());
@@ -272,7 +272,6 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     let (environment, movable_environment) = environment_digests();
     hasher.field("environment", &environment.0);
     let key = hasher.finish().hex();
-    let custom_target = args.iter().any(|arg| arg.starts_with("--target-dir"));
     Some(Plan {
         path: home.join("journal").join(&key[..32]),
         environment,
@@ -282,7 +281,6 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
         llvm,
         no_store,
         toolchain,
-        custom_target,
         worktree_cache: OnceLock::new(),
     })
 }
@@ -1026,7 +1024,7 @@ pub fn record(
                 .find(|directory| directory.join("CACHEDIR.TAG").is_file())
                 .map(Path::to_path_buf)
         })
-        .or_else(|| plan.worktree().map(|(_, manifest, _)| crate::worktree::target_root(manifest)));
+        .or_else(|| plan.worktree().map(|(_, manifest, _)| plan.target_root(manifest)));
     let path_vec: Vec<String> = paths.into_iter().collect();
     let rec_threads = parallelism()
         .min(STAT_THREADS_MAX)

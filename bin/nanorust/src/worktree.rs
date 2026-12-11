@@ -73,6 +73,56 @@ pub fn canonical_path(path: &Path) -> PathBuf {
     cleaned
 }
 
+pub fn parse_target_dir(args: &[String]) -> Option<&str> {
+    let mut found = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if let Some(value) = arg.strip_prefix("--target-dir=") {
+            if !value.is_empty() {
+                found = Some(value);
+            }
+        } else if arg == "--target-dir" {
+            if let Some(value) = args.get(index + 1)
+                && !value.is_empty()
+            {
+                found = Some(value.as_str());
+            }
+            index += 1;
+        }
+        index += 1;
+    }
+    found
+}
+
+pub fn normalized_args(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg.starts_with("--target-dir=") {
+            index += 1;
+            continue;
+        }
+        if arg == "--target-dir" {
+            index += 2;
+            continue;
+        }
+        out.push(arg);
+        index += 1;
+    }
+    out
+}
+
+pub fn target_root_for(manifest_root: &Path, cwd: &Path, args: &[String]) -> PathBuf {
+    if let Some(directory) = parse_target_dir(args) {
+        let path = PathBuf::from(directory);
+        let raw = if path.is_absolute() { path } else { cwd.join(path) };
+        return canonical_path(&raw);
+    }
+    target_root(manifest_root)
+}
+
 pub fn target_root(manifest_root: &Path) -> PathBuf {
     let raw = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(directory) if !directory.is_empty() => {
@@ -524,7 +574,7 @@ pub fn key(
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.field("relative", relative_cwd.as_bytes());
-    for arg in args {
+    for arg in normalized_args(args) {
         hasher.field("arg", arg.as_bytes());
     }
     hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
@@ -1017,7 +1067,7 @@ pub fn dep_bundle_key(plan: &Plan, manifest: &Path, store: &Store) -> Option<Dig
     let config = crate::config::Config::from_env();
     let mut hasher = Sha256::new();
     hasher.field("lock", &lock_bytes);
-    for arg in &plan.args {
+    for arg in normalized_args(&plan.args) {
         hasher.field("arg", arg.as_bytes());
     }
     hasher.field("llvm", &[u8::from(plan.llvm), u8::from(plan.no_store)]);
@@ -1419,7 +1469,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             Err(None) => {}
         }
     }
-    let target = target_root(manifest);
+    let target = plan.target_root(manifest);
     if !target.join("debug").join("deps").exists()
         && !target.join("debug").join("build").exists()
         && !target.join("release").join("deps").exists()
@@ -1474,7 +1524,7 @@ fn restore_from_view(
     }
 
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
-    let target = target_root(manifest);
+    let target = plan.target_root(manifest);
     let mut input_indices: Vec<usize> = Vec::with_capacity(count);
     let mut plain_outputs: Vec<(usize, Digest, bool)> = Vec::new();
     let mut non_plain_indices: Vec<usize> = Vec::new();

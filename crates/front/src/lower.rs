@@ -12,6 +12,8 @@ use nanorust_syntax::{N, T};
 
 #[path = "stdlib.rs"]
 mod stdlib;
+#[path = "stdlib_sync_map.rs"]
+mod stdlib_sync_map;
 
 #[derive(Clone, Copy, Debug)]
 pub enum V {
@@ -5041,6 +5043,12 @@ impl<'a> Lower<'a> {
             if matches!(op.as_str(), "==" | "!=")
                 && values.len() == 2
                 && let Some(val) = self.try_inline_eq(values[0], values[1], op == "!=", expr)?
+            {
+                return Ok(val);
+            }
+            if matches!(op.as_str(), "<" | "<=" | ">" | ">=")
+                && values.len() == 2
+                && let Some(val) = self.try_inline_partial_ord(values[0], values[1], op.as_str(), expr)?
             {
                 return Ok(val);
             }
@@ -11048,6 +11056,9 @@ impl<'a> Lower<'a> {
             }
             let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), v_addr, 0);
             return Ok(Some(V::Scalar(ptr)));
+        }
+        if let Some(v) = self.try_inline_sync_guard_deref(addr, cur_ty, target)? {
+            return Ok(Some(v));
         }
         Ok(None)
     }
