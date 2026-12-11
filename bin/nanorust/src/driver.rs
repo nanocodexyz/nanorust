@@ -829,6 +829,10 @@ pub fn cargo(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if std::env::var_os("CARGO_TARGET_DIR").is_none() && std::env::var("NANORUST_CONCURRENT_FALLBACK").is_ok_and(|v| v == "1") {
+        let pid_target = format!("target-{}", std::process::id());
+        prepared.command.env("CARGO_TARGET_DIR", &pid_target);
+    }
     note_backend_change(&Config::from_env(), llvm);
     let clock = Instant::now();
     let started_nanos = std::time::SystemTime::now()

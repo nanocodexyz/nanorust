@@ -2134,10 +2134,18 @@ fn restore_from_view(
                             .as_ref()
                             .and_then(|list| list.get(rpos))
                             .and_then(Option::as_ref)
-                            .and_then(|_| {
-                                if fs::rename(&spec.staging, &path).is_ok() {
-                                    fs::metadata(&path).ok()
-                                } else {
+                            .and_then(|_| match fs::rename(&spec.staging, &path) {
+                                Ok(()) => fs::metadata(&path).ok(),
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    let _ = fs::remove_file(&path);
+                                    if fs::rename(&spec.staging, &path).is_ok() {
+                                        fs::metadata(&path).ok()
+                                    } else {
+                                        let _ = fs::remove_file(&spec.staging);
+                                        None
+                                    }
+                                }
+                                Err(_) => {
                                     let _ = fs::remove_file(&spec.staging);
                                     None
                                 }

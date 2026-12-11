@@ -27,6 +27,105 @@ fn strict_mode() -> bool {
     std::env::var("NANORUST_STRICT_FASTPATH").is_ok_and(|value| value == "1")
 }
 
+enum UnitKind {
+    BuildScript,
+    ProcMacro,
+    Rlib,
+    Elf,
+    Staticlib,
+    Mixed,
+}
+
+fn classify_unit_fast(unit: &Unit) -> UnitKind {
+    if unit.is_build_script() {
+        return UnitKind::BuildScript;
+    }
+    let args = &unit.argv[1..];
+    let mut has_test = false;
+    let mut saw_crate_type = false;
+    let mut has_rlib = false;
+    let mut has_bin = false;
+    let mut has_cdylib = false;
+    let mut has_dylib = false;
+    let mut has_staticlib = false;
+    let mut has_proc_macro = false;
+    let mut has_optimized = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--test" {
+            has_test = true;
+        } else if arg == "--crate-type" {
+            if let Some(next) = args.get(i + 1) {
+                for ct in next.split(',') {
+                    saw_crate_type = true;
+                    match ct {
+                        "lib" | "rlib" => has_rlib = true,
+                        "bin" => has_bin = true,
+                        "cdylib" => has_cdylib = true,
+                        "dylib" => has_dylib = true,
+                        "staticlib" => has_staticlib = true,
+                        "proc-macro" => has_proc_macro = true,
+                        _ => {}
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = arg.strip_prefix("--crate-type=") {
+            for ct in rest.split(',') {
+                saw_crate_type = true;
+                match ct {
+                    "lib" | "rlib" => has_rlib = true,
+                    "bin" => has_bin = true,
+                    "cdylib" => has_cdylib = true,
+                    "dylib" => has_dylib = true,
+                    "staticlib" => has_staticlib = true,
+                    "proc-macro" => has_proc_macro = true,
+                    _ => {}
+                }
+            }
+        } else if arg == "-C" {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(val) = next.strip_prefix("opt-level=") {
+                    if !val.is_empty() && val != "0" {
+                        has_optimized = true;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("-Copt-level=") {
+            if !val.is_empty() && val != "0" {
+                has_optimized = true;
+            }
+        }
+        i += 1;
+    }
+    if has_proc_macro {
+        return UnitKind::ProcMacro;
+    }
+    if has_test || has_bin || has_cdylib || has_dylib {
+        if has_rlib || has_staticlib {
+            return UnitKind::Mixed;
+        }
+        return UnitKind::Elf;
+    }
+    if has_staticlib {
+        return UnitKind::Staticlib;
+    }
+    if has_rlib || (saw_crate_type && !has_bin && !has_cdylib && !has_dylib) {
+        if has_optimized {
+            return UnitKind::Mixed;
+        }
+        return UnitKind::Rlib;
+    }
+    if !saw_crate_type {
+        return UnitKind::Elf;
+    }
+    UnitKind::Mixed
+}
+
 struct StageTrace {
     crate_name: String,
     session_us: u128,
@@ -4244,55 +4343,62 @@ fn try_live_patch_root(
                 archive_targets.extend(outs);
             }
             if targets_ok && !is_root_bin {
+                let mut dep_full_parse: Vec<(usize, &crate::direct::Unit)> = Vec::new();
                 for &dep_idx in all_dirty {
                     if dep_idx == root_idx {
                         continue;
                     }
                     let unit = &units.units[dep_idx];
-                    if unit.is_build_script() {
-                        targets_ok = false;
-                        break;
-                    }
-                    let Ok(inv) = nanorust::invocation::parse(&unit.argv[1..]) else {
-                        targets_ok = false;
-                        break;
-                    };
-                    if is_optimized(&inv.args) {
-                        targets_ok = false;
-                        break;
-                    }
-                    let cts = crate_types(&inv.args);
-                    if cts.iter().any(|ct| ct == "proc-macro") {
-                        targets_ok = false;
-                        break;
-                    }
-                    let is_elf_dep = is_test_build(&inv.args) || cts.iter().any(|ct| ct == "bin" || ct == "cdylib" || ct == "dylib");
-                    let is_static_dep = !is_test_build(&inv.args) && cts.iter().any(|ct| ct == "staticlib");
-                    if is_elf_dep {
-                        let outs = binary_outputs_for_unit_indexed(unit, &mut idx);
-                        if outs.is_empty() {
+                    match classify_unit_fast(unit) {
+                        UnitKind::BuildScript | UnitKind::ProcMacro => {
                             targets_ok = false;
                             break;
                         }
-                        for (bin_out, state_path, image_path) in outs {
-                            let uplifts = matching_uplifts(unit, &bin_out);
-                            bin_targets.push(BinTarget {
-                                unit_idx: dep_idx,
-                                bin_out,
-                                uplifts,
-                                sess_key: None,
-                                state_path,
-                                image_path,
-                            });
+                        UnitKind::Rlib => {}
+                        UnitKind::Elf | UnitKind::Staticlib | UnitKind::Mixed => {
+                            dep_full_parse.push((dep_idx, unit));
                         }
                     }
-                    if is_static_dep {
-                        let outs = archive_outputs_for_unit(unit, ".a");
-                        if outs.is_empty() {
+                }
+                if targets_ok {
+                    for (dep_idx, unit) in dep_full_parse {
+                        let Ok(inv) = nanorust::invocation::parse(&unit.argv[1..]) else {
+                            targets_ok = false;
+                            break;
+                        };
+                        if is_optimized(&inv.args) {
                             targets_ok = false;
                             break;
                         }
-                        archive_targets.extend(outs);
+                        let cts = crate_types(&inv.args);
+                        let is_elf_dep = is_test_build(&inv.args) || cts.iter().any(|ct| ct == "bin" || ct == "cdylib" || ct == "dylib");
+                        let is_static_dep = !is_test_build(&inv.args) && cts.iter().any(|ct| ct == "staticlib");
+                        if is_elf_dep {
+                            let outs = binary_outputs_for_unit_indexed(unit, &mut idx);
+                            if outs.is_empty() {
+                                targets_ok = false;
+                                break;
+                            }
+                            for (bin_out, state_path, image_path) in outs {
+                                let uplifts = matching_uplifts(unit, &bin_out);
+                                bin_targets.push(BinTarget {
+                                    unit_idx: dep_idx,
+                                    bin_out,
+                                    uplifts,
+                                    sess_key: None,
+                                    state_path,
+                                    image_path,
+                                });
+                            }
+                        }
+                        if is_static_dep {
+                            let outs = archive_outputs_for_unit(unit, ".a");
+                            if outs.is_empty() {
+                                targets_ok = false;
+                                break;
+                            }
+                            archive_targets.extend(outs);
+                        }
                     }
                 }
             }
@@ -4779,25 +4885,48 @@ fn try_live_patch_root(
         archive_targets.extend(archive_outputs_for_unit(root_unit, ".rlib"));
     }
     if !is_root_bin {
+        let mut needs_full_parse: Vec<(usize, &crate::direct::Unit)> = Vec::new();
         for &idx in all_dirty {
             if idx == root_idx {
                 continue;
             }
             let unit = &units.units[idx];
-            if unit.is_build_script() {
-                refuse_body_edit(
-                    strict,
-                    trace,
-                    &stages,
-                    start,
-                    &root_inv.crate_name,
-                    &target_desc,
-                    changes,
-                    &only,
-                    "dependent unit is a build script",
-                );
-                return None;
+            match classify_unit_fast(unit) {
+                UnitKind::BuildScript => {
+                    refuse_body_edit(
+                        strict,
+                        trace,
+                        &stages,
+                        start,
+                        &root_inv.crate_name,
+                        &target_desc,
+                        changes,
+                        &only,
+                        "dependent unit is a build script",
+                    );
+                    return None;
+                }
+                UnitKind::ProcMacro => {
+                    refuse_body_edit(
+                        strict,
+                        trace,
+                        &stages,
+                        start,
+                        &root_inv.crate_name,
+                        &target_desc,
+                        changes,
+                        &only,
+                        "dependent unit is proc-macro",
+                    );
+                    return None;
+                }
+                UnitKind::Rlib => {}
+                UnitKind::Elf | UnitKind::Staticlib | UnitKind::Mixed => {
+                    needs_full_parse.push((idx, unit));
+                }
             }
+        }
+        for (idx, unit) in needs_full_parse {
             let Ok(inv) = nanorust::invocation::parse(&unit.argv[1..]) else {
                 refuse_body_edit(
                     strict,
@@ -4827,20 +4956,6 @@ fn try_live_patch_root(
                 return None;
             }
             let cts = crate_types(&inv.args);
-            if cts.iter().any(|ct| ct == "proc-macro") {
-                refuse_body_edit(
-                    strict,
-                    trace,
-                    &stages,
-                    start,
-                    &root_inv.crate_name,
-                    &target_desc,
-                    changes,
-                    &only,
-                    "dependent unit is proc-macro",
-                );
-                return None;
-            }
             let is_elf_dep = is_test_build(&inv.args) || cts.iter().any(|ct| ct == "bin" || ct == "cdylib" || ct == "dylib");
             let is_static_dep = !is_test_build(&inv.args) && cts.iter().any(|ct| ct == "staticlib");
             if is_elf_dep {

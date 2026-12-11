@@ -749,6 +749,9 @@ fn is_anon_rodata_name(name: &[u8]) -> bool {
         || rest.starts_with(b"anon.")
         || rest.starts_with(b"alloc_")
         || rest.starts_with(b"__unnamed_")
+        || rest.starts_with(b"local.")
+        || rest.starts_with(b"const.")
+        || rest.starts_with(b"switch.table.")
         || rest.starts_with(b"str")
         || rest.starts_with(b"cst")
 }

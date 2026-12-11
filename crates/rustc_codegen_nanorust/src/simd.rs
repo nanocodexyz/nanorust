@@ -3374,7 +3374,34 @@ fn try_wide_v128<'tcx>(
             for &c in &chunks[1..src.chunks] {
                 acc = vreduce_pair(fx, name, src.lanes, src.is_signed, acc, c);
             }
-            let mut scalar = vreduce_single_chunk(fx, name, src.lanes, src.is_signed, acc);
+            let mut scalar = if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 && !src.lanes.is_float() {
+                let arm_op = match (name, src.lanes, src.is_signed) {
+                    ("simd_reduce_add_ordered" | "simd_reduce_add_unordered", VLanes::I8x16, _) => Some(ArmOp::Addv8),
+                    ("simd_reduce_add_ordered" | "simd_reduce_add_unordered", VLanes::I16x8, _) => Some(ArmOp::Addv16),
+                    ("simd_reduce_add_ordered" | "simd_reduce_add_unordered", VLanes::I32x4, _) => Some(ArmOp::Addv32),
+                    ("simd_reduce_max", VLanes::I8x16, false) => Some(ArmOp::Umaxv8),
+                    ("simd_reduce_max", VLanes::I16x8, false) => Some(ArmOp::Umaxv16),
+                    ("simd_reduce_max", VLanes::I32x4, false) => Some(ArmOp::Umaxv32),
+                    ("simd_reduce_max", VLanes::I8x16, true) => Some(ArmOp::Smaxv8),
+                    ("simd_reduce_max", VLanes::I16x8, true) => Some(ArmOp::Smaxv16),
+                    ("simd_reduce_max", VLanes::I32x4, true) => Some(ArmOp::Smaxv32),
+                    ("simd_reduce_min", VLanes::I8x16, false) => Some(ArmOp::Uminv8),
+                    ("simd_reduce_min", VLanes::I16x8, false) => Some(ArmOp::Uminv16),
+                    ("simd_reduce_min", VLanes::I32x4, false) => Some(ArmOp::Uminv32),
+                    ("simd_reduce_min", VLanes::I8x16, true) => Some(ArmOp::Sminv8),
+                    ("simd_reduce_min", VLanes::I16x8, true) => Some(ArmOp::Sminv16),
+                    ("simd_reduce_min", VLanes::I32x4, true) => Some(ArmOp::Sminv32),
+                    _ => None,
+                };
+                if let Some(op) = arm_op {
+                    let raw = fx.b.arm(op, &[acc]);
+                    fx.convert_int(raw, src.lanes.lane(), false)?
+                } else {
+                    vreduce_single_chunk(fx, name, src.lanes, src.is_signed, acc)
+                }
+            } else {
+                vreduce_single_chunk(fx, name, src.lanes, src.is_signed, acc)
+            };
             if matches!(name, "simd_reduce_add_ordered" | "simd_reduce_mul_ordered") && values.len() > 1 {
                 let init = values[1].load_scalar(fx)?;
                 let init = fx.convert_int_or_bits(init, src.lanes.lane())?;

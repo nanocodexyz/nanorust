@@ -825,7 +825,7 @@ fn simple_jump_arm(
     }
     let insts = &body.blocks[block.index()].insts;
     let (term, rest) = insts.split_last()?;
-    if rest.len() > 3 {
+    if rest.len() > 5 {
         return None;
     }
     let mut loads = 0usize;
@@ -864,7 +864,7 @@ fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_sing
         return false;
     }
     let mut diffs = 0usize;
-    let mut pair: Option<(Value, Value)> = None;
+    let mut last_pair: Option<(Value, Value)> = None;
     for (&va, &vb) in a.iter().zip(b) {
         if va != vb {
             let ty = body.value_type(va);
@@ -872,15 +872,16 @@ fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_sing
                 return false;
             }
             diffs += 1;
-            if diffs > 1 {
+            if diffs > 4 {
                 return false;
             }
-            pair = Some((va, vb));
+            last_pair = Some((va, vb));
         }
     }
-    match pair {
-        None => true,
-        Some((va, vb)) => allow_any_single || is_min_max_select(body, cond, va, vb),
+    match (diffs, last_pair) {
+        (0, _) => true,
+        (1, Some((va, vb))) => allow_any_single || is_min_max_select(body, cond, va, vb),
+        _ => allow_any_single,
     }
 }
 
@@ -1127,7 +1128,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && !body.blocks[eb.index()].cold
         {
             let e_args = body.list(ec.args).to_vec();
-            let allow_any = (*t_loads == 0 && *t_len <= 1) || (*t_len > 0 && is_bool_diff(body, t_args, &e_args));
+            let allow_any = (*t_loads == 0 && *t_len <= 3) || (*t_len > 0 && is_bool_diff(body, t_args, &e_args));
             if selects_ok(body, cond, t_args, &e_args, allow_any) {
                 emit_select_jump(body, block, [Some(tb), None], cond, eb, t_args, &e_args);
                 consumed[tb.index()] = true;
@@ -1141,7 +1142,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && !body.blocks[tb.index()].cold
         {
             let t_args = body.list(tc.args).to_vec();
-            let allow_any = (*e_loads == 0 && *e_len <= 1) || (*e_len > 0 && is_bool_diff(body, &t_args, e_args));
+            let allow_any = (*e_loads == 0 && *e_len <= 3) || (*e_len > 0 && is_bool_diff(body, &t_args, e_args));
             if selects_ok(body, cond, &t_args, e_args, allow_any) {
                 emit_select_jump(body, block, [None, Some(eb)], cond, tb, &t_args, e_args);
                 consumed[eb.index()] = true;
@@ -1154,10 +1155,10 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && t_target == e_target
             && t_target != block
             && !body.blocks[t_target.index()].cold
-            && t_len + e_len <= 6
+            && t_len + e_len <= 10
         {
             let allow_any =
-                (t_loads == 0 && e_loads == 0 && t_len <= 1 && e_len <= 1) || (t_len + e_len > 0 && is_bool_diff(body, &t_args, &e_args));
+                (t_loads == 0 && e_loads == 0 && t_len + e_len <= 6) || (t_len + e_len > 0 && is_bool_diff(body, &t_args, &e_args));
             if selects_ok(body, cond, &t_args, &e_args, allow_any) {
                 emit_select_jump(body, block, [Some(tb), Some(eb)], cond, t_target, &t_args, &e_args);
                 consumed[tb.index()] = true;

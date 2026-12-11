@@ -2262,6 +2262,8 @@ impl<'l, 'a> Image<'l, 'a> {
                         if name.starts_with(b"anon.")
                             || name.starts_with(b"str.")
                             || name.starts_with(b"alloc_")
+                            || name.starts_with(b"const.")
+                            || name.starts_with(b"local.")
                             || name.starts_with(b"__nanorust_alloc.")
                             || name.starts_with(b"__nanorust_lsda.")
                             || name.starts_with(b"__nanorust_asm_anchor.")
@@ -2318,6 +2320,8 @@ impl<'l, 'a> Image<'l, 'a> {
                             || name.starts_with(b"str.")
                             || name.starts_with(b"alloc_")
                             || name.starts_with(b"__unnamed_")
+                            || name.starts_with(b"const.")
+                            || name.starts_with(b"local.")
                             || name.starts_with(b"switch.table.")
                             || name.starts_with(b"DW.ref."))
                     {

@@ -2608,9 +2608,19 @@ impl Store {
         let parent = destination.parent().expect("restore target has a parent");
         let temporary = parent.join(temporary_name("restore"));
         let alias = self.stage_relocated_blob(digest, &offsets, bytes, &temporary, executable, ws, None)?;
-        if let Err(error) = fs::rename(&temporary, destination) {
-            let _ = fs::remove_file(&temporary);
-            return Err(io_at(destination)(error));
+        match fs::rename(&temporary, destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(destination);
+                if let Err(e2) = fs::rename(&temporary, destination) {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(io_at(destination)(e2));
+                }
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(io_at(destination)(error));
+            }
         }
         self.note_written_relocated(destination, digest, &alias);
         Ok(())
@@ -2633,7 +2643,7 @@ impl Store {
         }
         let parent = destination.parent().expect("restore target has a parent");
         let temporary = parent.join(temporary_name("restore"));
-        let result = (|| {
+        let result = (|| -> io::Result<()> {
             let copied = copy_file_fast(&source, &temporary)?;
             if copied != bytes {
                 return Err(io::Error::new(
@@ -2642,7 +2652,14 @@ impl Store {
                 ));
             }
             fs::set_permissions(&temporary, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))?;
-            fs::rename(&temporary, destination)
+            match fs::rename(&temporary, destination) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(destination);
+                    fs::rename(&temporary, destination)
+                }
+                Err(error) => Err(error),
+            }
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -2907,6 +2924,16 @@ impl Store {
             return;
         }
         append_line(&self.layout.events(), line);
+    }
+
+    #[allow(dead_code)]
+    pub fn batch_blobs_by_shard(&self, digests: &[Digest], servers: &[String]) -> Vec<Vec<usize>> {
+        nanorust::shard::group_by_owner(digests, servers)
+    }
+
+    #[allow(dead_code)]
+    pub fn batch_blob_owners(&self, digests: &[Digest], servers: &[String]) -> Vec<usize> {
+        nanorust::shard::owners_batch(digests, servers)
     }
 }
 

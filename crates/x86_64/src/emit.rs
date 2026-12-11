@@ -4746,12 +4746,28 @@ fn emit_insts(
                 left: Reg::Physical(l),
                 right: Reg::Physical(r),
             } if l == r => {
-                let next_jcc = if inst + 1 < seg_end && copied == BLOCK_NONE {
+                let next_uses_eq_ne = if inst + 1 < seg_end && copied == BLOCK_NONE {
                     match code.func.insts[inst as usize + 1] {
                         MInst::Jcc {
-                            cond: c @ (Cond::E | Cond::Ne),
-                            ..
-                        } => Some(c),
+                            cond: Cond::E | Cond::Ne, ..
+                        }
+                        | MInst::Setcc {
+                            cond: Cond::E | Cond::Ne, ..
+                        }
+                        | MInst::Cmov {
+                            cond: Cond::E | Cond::Ne, ..
+                        }
+                        | MInst::CmovMem {
+                            cond: Cond::E | Cond::Ne, ..
+                        } => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                let next_jcc = if next_uses_eq_ne {
+                    match code.func.insts[inst as usize + 1] {
+                        MInst::Jcc { cond: c, .. } => Some(c),
                         _ => None,
                     }
                 } else {
@@ -4759,9 +4775,9 @@ fn emit_insts(
                 };
                 let redundant = match mirrors.flags {
                     Some((freg, fw, true)) if freg == l && fw == width => true,
-                    Some((freg, fw, false)) if freg == l && fw == width => next_jcc.is_some(),
-                    Some((freg, fw, _)) if freg == l && fw > width && mirrors.is_zext(l, width) => next_jcc.is_some(),
-                    Some((freg, fw, _)) if freg == l && fw < width && mirrors.is_zext(l, fw) => next_jcc.is_some(),
+                    Some((freg, fw, false)) if freg == l && fw == width => next_uses_eq_ne,
+                    Some((freg, fw, _)) if freg == l && fw > width && mirrors.is_zext(l, width) => next_uses_eq_ne,
+                    Some((freg, fw, _)) if freg == l && fw < width && mirrors.is_zext(l, fw) => next_uses_eq_ne,
                     _ => false,
                 };
                 if redundant {
@@ -4774,7 +4790,7 @@ fn emit_insts(
                     override_jcc = Some(if jcc_cond == Cond::Ne { cc } else { cc.invert() });
                 } else if !keeps_defs
                     && ((width == Width::W64 && mirrors.zext16.contains(l))
-                        || (next_jcc.is_some()
+                        || (next_uses_eq_ne
                             && ((width == Width::W64 && mirrors.zext32.contains(l))
                                 || (width == Width::W16 && mirrors.zext16.contains(l))
                                 || (width == Width::W8 && mirrors.zext8.contains(l) && (4..8).contains(&preg_gpr(l).number())))))

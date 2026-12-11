@@ -843,9 +843,6 @@ impl<'a> Cx<'a> {
         if sig.is_none() {
             return unsupported("fn whose signature did not lower", self.world.def_node[def as usize]);
         }
-        if self.world.kind(self.world.def_parent[def as usize]) == DefKind::Trait {
-            return unsupported("trait default method body", self.world.def_node[def as usize]);
-        }
         if self.world.async_fns.contains(&def) {
             return unsupported("async fn body", self.world.def_node[def as usize]);
         }

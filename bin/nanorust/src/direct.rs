@@ -1042,9 +1042,29 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
     }
     let target = infer_target_dir(&units);
     let live_sidecar = plan.path.with_extension("live");
+    let live_dirty = if only_rs_changed
+        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents)
+        && root_dirty.len() <= 4
+        && root_dirty
+            .iter()
+            .all(|idx| unit_is_rlib_only(&units.units[*idx]) && !units.units[*idx].build_script())
+    {
+        let mut pruned = root_dirty.clone();
+        for &idx in &dirty {
+            if root_dirty.contains(&idx) {
+                continue;
+            }
+            if !unit_is_rlib_only(&units.units[idx]) || unit_is_optimized(&units.units[idx]) {
+                pruned.insert(idx);
+            }
+        }
+        pruned
+    } else {
+        dirty.clone()
+    };
     if !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents)
         && let Some(target_dir) = target.as_deref()
-        && let Some((report, is_lib_edit)) = crate::fastpath::try_live_patch(&units, &deps, &root_dirty, &dirty, &changes, target_dir)
+        && let Some((report, is_lib_edit)) = crate::fastpath::try_live_patch(&units, &deps, &root_dirty, &live_dirty, &changes, target_dir)
     {
         if is_lib_edit {
             let mut patched_libs: BTreeSet<usize> = fs::read_to_string(&live_sidecar)
@@ -1450,6 +1470,33 @@ fn update_journals_live(
         }
         let _ = neutral_handle.join();
     });
+}
+
+fn unit_is_optimized(unit: &Unit) -> bool {
+    let args = &unit.argv[1..];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-O" {
+            return true;
+        } else if arg == "-C" {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(val) = next.strip_prefix("opt-level=") {
+                    if !val.is_empty() && val != "0" {
+                        return true;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("-Copt-level=") {
+            if !val.is_empty() && val != "0" {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn unit_is_rlib_only(unit: &Unit) -> bool {
