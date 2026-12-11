@@ -117,11 +117,18 @@ Landed in Cycle 16:
 2. **Multi-root fastpath dirty-set pruning (`bin/nanorust/src/fastpath.rs`):** intersect multi-root `sub_dirty` traversal with pruned `live_dirty` so intermediate rlib pruning is preserved during multi-root body edits.
 3. **Verification:** `171/171` UI tests pass (including `front/c16_cold_front_drop_fmt.rs` compiled and executed under `NANORUST_COLD_FRONT=1 NANORUST_NO_RUSTC=1`), `9/9` `nanorust-jit verify` suites pass, `168/168` `nanorust-sim` canaries caught (`0` survived), `0` failures across `seeds 0..8` and `seeds 0..32 --check ir,opt,native`.
 
-Active targets for Cycle 17:
-1. **Scale `crates/front` (`NANORUST_NO_RUSTC=1`) to more workspace crates:** lower `Vec::extend`/`resize`, `slice::copy_from_slice`/`fill`, `RefCell::{borrow,borrow_mut}`, `String::to_string`, `Iterator::zip`/`into_iter`, and remaining `drop_glue` externs targeting `nanorust_resolve` (`20 -> 0`) and further drops across `ir`/`object`/`syntax`/`template`.
-2. **Foundry `--workspace` Swarm CAS worktree snapshot (`bin/nanorust/src/{noop.rs,worktree.rs,driver.rs}`):** fix the snapshot skip on `cargo build --workspace` so clean worktrees restore in `< 50 ms` across `N=8..64` workers.
-3. **Mega-repo body edits `< 25 ms` (`bin/nanorust/src/{direct.rs,fastpath.rs}`):** eliminate remaining `try_live_patch` fallbacks on `nanocode`, `alloy-core`, `alloy`, `foundry`, and `tempo`.
-4. **Release runtime `<= 1.00x` -> `<= 0.85x` geomean & multi-binary release size `<= 0.75x`:** measure Cycle 14-16 head on bare metal across runtime, core/eco, and section-size breakdown, then attack top instruction, branch, spill, and section-size contributors.
+Landed in Cycle 17:
+1. **Cold-front stdlib coverage & local `impl Drop` soundness fix (`crates/front/src/{stdlib.rs,lower.rs,world.rs,deps.rs}`, `tests/ui/front/c17_cold_front_vec_zip_refcell.rs`):**
+   - Lower `TrustedRandomAccess`-ABI-exact `Iterator::zip` + `Zip::next` (handling `slice::Iter`, `slice::IterMut`, `ops::Range<int>`, and nested `Zip<A, B>`), generalize `Enumerate::next` over TRA iterators, and route `for`-loop `into_iter`/`next` through stdlib lowering before `abi_for`.
+   - Lower `Vec::{with_capacity,set_len,resize,extend,remove}`, `slice::{copy_from_slice,fill,contains}`, `str::{strip_prefix,strip_suffix,split_once}`, double-ref `to_string`/`to_owned`/`to_vec`, `RefCell::{borrow,borrow_mut}` + `Ref`/`RefMut` deref and drop borrow-count release, `core::ptr::{copy,copy_nonoverlapping}`, `core::slice::from_raw_parts{,_mut}`, `MaybeUninit::assume_init_{ref,mut}`, `bool::then_some`, and `Option::flatten`.
+   - Fix `World::has_drop_impl` and `World::needs_drop` so local structs with `impl Drop` (which have no external `def_hash`) are recognized and lowered inline via `trait_impls_by_adt`.
+   - Measured cold-front (`NANORUST_COLD_FRONT=1 NANORUST_NO_RUSTC=1`) `unresolved_ext` across 8 workspace crates: `nanorust_sim_core` stays **0** (`152,340`-byte `.rlib`), `nanorust_template` **130 -> 21** (**`-83.8%`**), `nanorust_object` **164 -> 104** (`-36.6%`), `nanorust_fncache` **78 -> 56** (`-28.2%`), `nanorust_ir` **225 -> 170** (`-24.4%`), `nanorust_export` **54 -> 44** (`-18.5%`), `nanorust_syntax` **276 -> 229** (`-17.0%`), `nanorust_resolve` **20 -> 18** (`-10.0%`) (**`947 -> 642`**, **`-32.2%`** across the 7 remaining crates, `0` refusals on 7/8 crates).
+2. **Verification:** `172/172` UI tests pass (including `front/c17_cold_front_vec_zip_refcell.rs` compiled and executed under `NANORUST_COLD_FRONT=1 NANORUST_NO_RUSTC=1`), `9/9` `nanorust-jit verify` suites pass, `168/168` `nanorust-sim` canaries caught (`0` survived), `0` failures across `seeds 0..8` and `seeds 0..32 --check ir,opt,native`.
+
+Active targets for Cycle 18:
+1. **Second 100% cold workspace crate (`nanorust_template` `21 -> 0` externs, `275` bodies):** lower `[T; N]::into_iter`, `Iterator::{flatten,chain,rev,skip}`, `from_fn`, remaining `drop_glue`/`Vec::extend`/`eq` externs in `crates/front` to compile `nanorust_template` end-to-end with zero `rustc` calls.
+2. **Foundry `--workspace` Swarm CAS worktree snapshot & mega-repo body edits `< 25 ms` (`bin/nanorust/src/{noop.rs,worktree.rs,direct.rs,fastpath.rs}`):** fix snapshot skip with custom target dirs / `cargo build --workspace` and eliminate remaining `try_live_patch` fallbacks on `nanocode`, `alloy-core`, `alloy`, `foundry`, and `tempo`.
+3. **Release runtime `<= 1.00x` -> `<= 0.85x` geomean & multi-binary release size `<= 0.75x`:** measure Cycle 14-18 head on bare metal across runtime, core/eco, and section-size breakdown, then attack top instruction, branch, spill, and section-size contributors.
 
 ### Build Wall-Clock & Artifact Sizes (`0a18f7e`, `--runs 2`, `LLVM / nanorust`)
 

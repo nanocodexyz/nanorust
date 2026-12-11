@@ -3174,12 +3174,7 @@ impl World {
                 if manually_drop || self.kind(def) == DefKind::Union {
                     false
                 } else {
-                    let drop_trait = self.ext.lang.get("drop").copied();
-                    let has_drop_impl = match (drop_trait, hash) {
-                        (Some(drop_trait), Some(hash)) => self.has_trait_impl(drop_trait, hash),
-                        _ => false,
-                    };
-                    if has_drop_impl {
+                    if self.has_drop_impl(def) {
                         true
                     } else {
                         if self.ext.def_src.contains_key(&def) && !self.load_adt(def) {

@@ -10226,14 +10226,19 @@ impl<'a> Lower<'a> {
             return Ok(V::Zst);
         }
         let held = self.hold_temp(value, iter_ty)?;
-        let into_args = self.world.tys.tuple(&[iter_ty]);
-        let into_abi = self.abi_for(into_iter, into_args, expr)?;
         let released: Vec<Value> = match held {
             V::Mem(addr) => vec![addr],
             _ => Vec::new(),
         };
-        self.release_held(&released);
-        let iterator = self.call_args(&into_abi, &[(held, iter_ty)], into_iter_ty)?;
+        let iterator = if let Some(inlined) = self.try_lower_std_method(into_iter, &[(held, iter_ty)], into_iter_ty, expr)? {
+            self.release_held(&released);
+            inlined
+        } else {
+            let into_args = self.world.tys.tuple(&[iter_ty]);
+            let into_abi = self.abi_for(into_iter, into_args, expr)?;
+            self.release_held(&released);
+            self.call_args(&into_abi, &[(held, iter_ty)], into_iter_ty)?
+        };
         if self.dead() {
             return Ok(V::Zst);
         }
@@ -10257,11 +10262,15 @@ impl<'a> Lower<'a> {
         self.b.jump(header, &[]);
         self.b.switch_to_block(header);
         let result = (|| -> R<()> {
-            let next_args = self.world.tys.tuple(&[into_iter_ty]);
-            let next_abi = self.abi_for(next, next_args, expr)?;
             let option_ty = self.world.tys.adt(option, &[item_ty]);
             let ref_ty = self.world.tys.reference(into_iter_ty, true);
-            let found = self.call_args(&next_abi, &[(V::Scalar(addr), ref_ty)], option_ty)?;
+            let found = if let Some(inlined) = self.try_lower_std_method(next, &[(V::Scalar(addr), ref_ty)], option_ty, expr)? {
+                inlined
+            } else {
+                let next_args = self.world.tys.tuple(&[into_iter_ty]);
+                let next_abi = self.abi_for(next, next_args, expr)?;
+                self.call_args(&next_abi, &[(V::Scalar(addr), ref_ty)], option_ty)?
+            };
             let place = self.spill(found, option_ty)?;
             let body_block = self.b.create_block();
             match self.variant_test(place, option_ty, some)? {
@@ -10982,10 +10991,25 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(ptr)));
             }
         }
+        if let Some((v_off, _, _, _)) = self.ref_guard_offsets(cur_ty)? {
+            let v_addr = if v_off == 0 {
+                addr
+            } else {
+                let off_p = self.b.iconst(Type::Ptr, v_off as u128);
+                self.b.binary(BinaryOp::Iadd, addr, off_p)
+            };
+            if matches!(target_kind, K::Slice | K::Str | K::Dyn) {
+                let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), v_addr, 0);
+                let meta = self.b.load(Type::I64, MemFlags::aligned(8), v_addr, 8);
+                return Ok(Some(V::Pair(ptr, meta)));
+            }
+            let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), v_addr, 0);
+            return Ok(Some(V::Scalar(ptr)));
+        }
         Ok(None)
     }
 
-    fn try_vec_or_string_ctor(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+    fn try_vec_or_string_ctor(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, _expr: u32) -> R<Option<V>> {
         if !self.world.ext.def_src.contains_key(&def) {
             return Ok(None);
         }
@@ -11004,33 +11028,21 @@ impl<'a> Lower<'a> {
             self.b.store(MemFlags::aligned(8), zero, slot, len_off as i32);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
-        if name == "with_capacity" && values.len() == 1 {
+        if name == "with_capacity" && values.len() == 1 && values[0].1 == Tys::USIZE {
             let Some((ptr_off, cap_off, len_off, elem_ty)) = self.vec_field_offsets(ret_ty)? else {
                 return Ok(None);
             };
-            let args = self.node_args(self.src.children(expr)[0]);
-            if self.world.ext_mono(def, if args.is_none() { Tys::UNIT } else { args }).is_some() {
-                return Ok(None);
-            }
-            let reserve_methods = self.world.ext_methods(ret_ty, "reserve", true);
-            if let Some(&(reserve_def, _)) = reserve_methods.first() {
-                let vec_args = if self.world.tys.kind(ret_ty) == K::Adt {
-                    let list = self.world.tys.args_of(ret_ty).to_vec();
-                    self.world.tys.tuple(&list)
-                } else {
-                    Tys::UNIT
-                };
-                if let Ok(reserve_abi) = self.abi_for(reserve_def, vec_args, expr) {
-                    let elem_lay = self.lay(elem_ty)?;
-                    let lay = self.lay(ret_ty)?;
-                    let slot = self.slot(lay.size, lay.align)?;
-                    let dangling = self.b.iconst(Type::Ptr, elem_lay.align.max(1) as u128);
-                    let zero = self.b.iconst(Type::I64, 0);
-                    self.b.store(MemFlags::aligned(8), dangling, slot, ptr_off as i32);
-                    self.b.store(MemFlags::aligned(8), zero, slot, cap_off as i32);
-                    self.b.store(MemFlags::aligned(8), zero, slot, len_off as i32);
-                    let ref_mut = self.world.tys.reference(ret_ty, true);
-                    let _ = self.call_args(&reserve_abi, &[(V::Scalar(slot), ref_mut), values[0]], Tys::UNIT)?;
+            let elem_lay = self.lay(elem_ty)?;
+            if elem_lay.size == 0 || (self.alloc_import("__rust_alloc").is_some() && self.alloc_import("__rust_realloc").is_some()) {
+                let lay = self.lay(ret_ty)?;
+                let slot = self.slot(lay.size, lay.align)?;
+                let dangling = self.b.iconst(Type::Ptr, elem_lay.align.max(1) as u128);
+                let zero = self.b.iconst(Type::I64, 0);
+                self.b.store(MemFlags::aligned(8), dangling, slot, ptr_off as i32);
+                self.b.store(MemFlags::aligned(8), zero, slot, cap_off as i32);
+                self.b.store(MemFlags::aligned(8), zero, slot, len_off as i32);
+                let cap_val = self.scalar(values[0].0, Tys::USIZE)?;
+                if self.emit_vec_grow(slot, ptr_off, cap_off, len_off, elem_ty, cap_val)? {
                     return self.canonical_owned(slot, ret_ty).map(Some);
                 }
             }

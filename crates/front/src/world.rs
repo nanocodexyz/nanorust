@@ -367,8 +367,10 @@ impl World {
     }
 
     pub fn has_drop_impl(&self, def: u32) -> bool {
-        if let (Some(&drop_trait), Some(&hash)) = (self.ext.lang.get("drop"), self.def_hash.get(&def)) {
-            if self.has_trait_impl(drop_trait, hash) {
+        if let Some(&drop_trait) = self.ext.lang.get("drop") {
+            if let Some(&hash) = self.def_hash.get(&def)
+                && self.has_trait_impl(drop_trait, hash)
+            {
                 return true;
             }
             if let Some(&trait_def) = self.ext.def_of_hash.get(&drop_trait)
