@@ -188,6 +188,7 @@ impl Compiler {
         self.compile_into(module, func)?;
         Ok(CompiledCode {
             code: self.encoder.bytes.clone(),
+            align: nanorust_aarch64::compile::FUNCTION_ALIGN_BYTES,
             relocs: self.reloc_buf.clone(),
             cfi: self.cfi.clone(),
             call_sites: Vec::new(),

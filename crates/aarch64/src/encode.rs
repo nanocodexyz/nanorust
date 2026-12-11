@@ -9,6 +9,8 @@ use std::fmt;
 
 pub const CODE_SIZE_MAX_BYTES: u32 = 1 << 30;
 pub const LABEL_COUNT_MAX: u32 = 1 << 24;
+pub const LOOP_ALIGN_BYTES: u32 = 64;
+const NOP_WORD: u32 = 0xd503_201f;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Label(pub u32);
@@ -935,6 +937,10 @@ pub struct Encoder {
     relax_work: Vec<(usize, u32, Inst)>,
     relax_pos: Vec<u32>,
     relax_buf: Vec<u8>,
+    loops: Vec<(Label, u32)>,
+    loop_ranges: Vec<(u32, u32)>,
+    pad_work: Vec<(u32, u32)>,
+    loop_aligned: bool,
 }
 
 impl Encoder {
@@ -943,6 +949,8 @@ impl Encoder {
         self.relocs.clear();
         self.labels.clear();
         self.fixups.clear();
+        self.loops.clear();
+        self.loop_aligned = false;
     }
 
     pub fn reserve(&mut self, bytes: usize, labels: usize) {
@@ -1027,6 +1035,20 @@ impl Encoder {
         self.emit(inst)
     }
 
+    pub fn mark_loop(&mut self, header: Label) {
+        let Some(start) = self.labels[header] else {
+            panic!("a loop header is bound before its latch");
+        };
+        assert!(start <= self.offset());
+        if start < self.offset() {
+            self.loops.push((header, self.offset()));
+        }
+    }
+
+    pub fn loop_aligned(&self) -> bool {
+        self.loop_aligned
+    }
+
     pub fn finish(&mut self) -> Result<(), EncodeError> {
         self.finish_remap(&mut [], &mut [])
     }
@@ -1036,91 +1058,13 @@ impl Encoder {
         cfi: &mut [(u32, nanorust_object::unwind::Cfi)],
         calls: &mut [(u32, u32, u32)],
     ) -> Result<(), EncodeError> {
-        if self.bytes.len() as u64 > u64::from(CODE_SIZE_MAX_BYTES) {
-            return Err(EncodeError::CodeTooLarge {
-                size_bytes: self.bytes.len() as u64,
-            });
-        }
+        self.check_size()?;
         loop {
-            self.relax_work.clear();
-            for (idx, fixup) in self.fixups.iter().enumerate() {
-                let Some(target) = self.labels[fixup.label] else {
-                    return Err(EncodeError::UnboundLabel { label: fixup.label });
-                };
-                let distance = i64::from(target) - i64::from(fixup.offset);
-                let inverted = match fixup.inst {
-                    Inst::Tbz { nonzero, rt, bit, .. } if !(-32768..=32764).contains(&distance) => Some(Inst::Tbz {
-                        nonzero: !nonzero,
-                        rt,
-                        bit,
-                        offset: 8,
-                    }),
-                    Inst::Cbz { nonzero, size, rt, .. } if !(-(1 << 20)..=((1 << 20) - 4)).contains(&distance) => Some(Inst::Cbz {
-                        nonzero: !nonzero,
-                        size,
-                        rt,
-                        offset: 8,
-                    }),
-                    Inst::BCond { cond, .. } if !(-(1 << 20)..=((1 << 20) - 4)).contains(&distance) => Some(Inst::BCond {
-                        cond: cond.invert(),
-                        offset: 8,
-                    }),
-                    _ => None,
-                };
-                if let Some(inv) = inverted {
-                    self.relax_work.push((idx, fixup.offset, inv));
-                }
-            }
-            if self.relax_work.is_empty() {
+            self.relax(cfi, calls)?;
+            if !self.pad_loops(cfi, calls) {
                 break;
             }
-            self.relax_work.sort_unstable_by_key(|&(_, off, _)| off);
-            self.relax_pos.clear();
-            self.relax_pos.extend(self.relax_work.iter().map(|&(_, off, _)| off));
-            let needed = self.bytes.len() + 4 * self.relax_work.len();
-            self.relax_buf.clear();
-            if self.relax_buf.capacity() < needed {
-                self.relax_buf.reserve(needed - self.relax_buf.len());
-            }
-            let mut cursor = 0usize;
-            let branch_placeholder = encode(&Inst::B { offset: 0 })?.to_le_bytes();
-            for &(_, off, inv) in &self.relax_work {
-                let at = off as usize;
-                self.relax_buf.extend_from_slice(&self.bytes[cursor..at]);
-                self.relax_buf.extend_from_slice(&encode(&inv)?.to_le_bytes());
-                self.relax_buf.extend_from_slice(&branch_placeholder);
-                cursor = at + 4;
-            }
-            self.relax_buf.extend_from_slice(&self.bytes[cursor..]);
-            std::mem::swap(&mut self.bytes, &mut self.relax_buf);
-            if self.bytes.len() as u64 > u64::from(CODE_SIZE_MAX_BYTES) {
-                return Err(EncodeError::CodeTooLarge {
-                    size_bytes: self.bytes.len() as u64,
-                });
-            }
-            let positions = &self.relax_pos;
-            let shift = |off: u32| -> u32 { off + 4 * positions.partition_point(|&pos| pos < off) as u32 };
-            for off in self.labels.iter_mut().flatten() {
-                *off = shift(*off);
-            }
-            for reloc in &mut self.relocs {
-                reloc.offset = shift(reloc.offset);
-            }
-            for (off, _) in cfi.iter_mut() {
-                *off = shift(*off);
-            }
-            for (start, end, _) in calls.iter_mut() {
-                *start = shift(*start);
-                *end = shift(*end);
-            }
-            for fixup in &mut self.fixups {
-                fixup.offset = shift(fixup.offset);
-            }
-            for &(idx, _, _) in &self.relax_work {
-                self.fixups[idx].offset += 4;
-                self.fixups[idx].base_word = 0x1400_0000;
-                self.fixups[idx].inst = Inst::B { offset: 0 };
-            }
+            self.check_size()?;
         }
         for fixup in &self.fixups {
             let Some(target) = self.labels[fixup.label] else {
@@ -1153,5 +1097,178 @@ impl Encoder {
         }
         self.fixups.clear();
         Ok(())
+    }
+
+    fn check_size(&self) -> Result<(), EncodeError> {
+        if self.bytes.len() as u64 > u64::from(CODE_SIZE_MAX_BYTES) {
+            return Err(EncodeError::CodeTooLarge {
+                size_bytes: self.bytes.len() as u64,
+            });
+        }
+        Ok(())
+    }
+
+    fn relax(&mut self, cfi: &mut [(u32, nanorust_object::unwind::Cfi)], calls: &mut [(u32, u32, u32)]) -> Result<(), EncodeError> {
+        loop {
+            self.relax_work.clear();
+            for (idx, fixup) in self.fixups.iter().enumerate() {
+                let Some(target) = self.labels[fixup.label] else {
+                    return Err(EncodeError::UnboundLabel { label: fixup.label });
+                };
+                let distance = i64::from(target) - i64::from(fixup.offset);
+                let inverted = match fixup.inst {
+                    Inst::Tbz { nonzero, rt, bit, .. } if !(-32768..=32764).contains(&distance) => Some(Inst::Tbz {
+                        nonzero: !nonzero,
+                        rt,
+                        bit,
+                        offset: 8,
+                    }),
+                    Inst::Cbz { nonzero, size, rt, .. } if !(-(1 << 20)..=((1 << 20) - 4)).contains(&distance) => Some(Inst::Cbz {
+                        nonzero: !nonzero,
+                        size,
+                        rt,
+                        offset: 8,
+                    }),
+                    Inst::BCond { cond, .. } if !(-(1 << 20)..=((1 << 20) - 4)).contains(&distance) => Some(Inst::BCond {
+                        cond: cond.invert(),
+                        offset: 8,
+                    }),
+                    _ => None,
+                };
+                if let Some(inv) = inverted {
+                    self.relax_work.push((idx, fixup.offset, inv));
+                }
+            }
+            if self.relax_work.is_empty() {
+                return Ok(());
+            }
+            self.relax_work.sort_unstable_by_key(|&(_, off, _)| off);
+            self.relax_pos.clear();
+            self.relax_pos.extend(self.relax_work.iter().map(|&(_, off, _)| off));
+            let needed = self.bytes.len() + 4 * self.relax_work.len();
+            self.relax_buf.clear();
+            if self.relax_buf.capacity() < needed {
+                self.relax_buf.reserve(needed - self.relax_buf.len());
+            }
+            let mut cursor = 0usize;
+            let branch_placeholder = encode(&Inst::B { offset: 0 })?.to_le_bytes();
+            for &(_, off, inv) in &self.relax_work {
+                let at = off as usize;
+                self.relax_buf.extend_from_slice(&self.bytes[cursor..at]);
+                self.relax_buf.extend_from_slice(&encode(&inv)?.to_le_bytes());
+                self.relax_buf.extend_from_slice(&branch_placeholder);
+                cursor = at + 4;
+            }
+            self.relax_buf.extend_from_slice(&self.bytes[cursor..]);
+            std::mem::swap(&mut self.bytes, &mut self.relax_buf);
+            self.check_size()?;
+            let positions = &self.relax_pos;
+            let shift = |off: u32| -> u32 { off + 4 * positions.partition_point(|&pos| pos < off) as u32 };
+            for off in self.labels.iter_mut().flatten() {
+                *off = shift(*off);
+            }
+            for reloc in &mut self.relocs {
+                reloc.offset = shift(reloc.offset);
+            }
+            for (off, _) in cfi.iter_mut() {
+                *off = shift(*off);
+            }
+            for (start, end, _) in calls.iter_mut() {
+                *start = shift(*start);
+                *end = shift(*end);
+            }
+            for fixup in &mut self.fixups {
+                fixup.offset = shift(fixup.offset);
+            }
+            for (_, end) in &mut self.loops {
+                *end = shift(*end);
+            }
+            for &(idx, _, _) in &self.relax_work {
+                self.fixups[idx].offset += 4;
+                self.fixups[idx].base_word = 0x1400_0000;
+                self.fixups[idx].inst = Inst::B { offset: 0 };
+            }
+        }
+    }
+
+    fn pad_loops(&mut self, cfi: &mut [(u32, nanorust_object::unwind::Cfi)], calls: &mut [(u32, u32, u32)]) -> bool {
+        self.loop_ranges.clear();
+        for &(header, end) in &self.loops {
+            let Some(start) = self.labels[header] else {
+                panic!("loop headers stay bound");
+            };
+            assert!(start < end);
+            if end - start <= LOOP_ALIGN_BYTES {
+                self.loop_ranges.push((start, end));
+            }
+        }
+        if self.loop_ranges.is_empty() {
+            return false;
+        }
+        self.loop_aligned = true;
+        self.loop_ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        self.pad_work.clear();
+        let mut covered = 0u32;
+        let mut added = 0u32;
+        for &(start, end) in &self.loop_ranges {
+            if start < covered {
+                continue;
+            }
+            covered = end;
+            let column = (start + added) % LOOP_ALIGN_BYTES;
+            if column + (end - start) > LOOP_ALIGN_BYTES {
+                added += LOOP_ALIGN_BYTES - column;
+                self.pad_work.push((start, added));
+            }
+        }
+        if self.pad_work.is_empty() {
+            return false;
+        }
+        let needed = self.bytes.len() + added as usize;
+        self.relax_buf.clear();
+        if self.relax_buf.capacity() < needed {
+            self.relax_buf.reserve(needed - self.relax_buf.len());
+        }
+        let mut cursor = 0usize;
+        let mut before = 0u32;
+        for &(at, total) in &self.pad_work {
+            let at = at as usize;
+            assert!(at % 4 == 0 && at >= cursor);
+            self.relax_buf.extend_from_slice(&self.bytes[cursor..at]);
+            for _ in 0..(total - before) / 4 {
+                self.relax_buf.extend_from_slice(&NOP_WORD.to_le_bytes());
+            }
+            before = total;
+            cursor = at;
+        }
+        self.relax_buf.extend_from_slice(&self.bytes[cursor..]);
+        std::mem::swap(&mut self.bytes, &mut self.relax_buf);
+        assert!(self.bytes.len() == needed);
+        let work = &self.pad_work;
+        let added_before = |count: usize| if count == 0 { 0 } else { work[count - 1].1 };
+        let from = |off: u32| off + added_before(work.partition_point(|&(pos, _)| pos <= off));
+        let after = |off: u32| off + added_before(work.partition_point(|&(pos, _)| pos < off));
+        for off in self.labels.iter_mut().flatten() {
+            *off = from(*off);
+        }
+        for reloc in &mut self.relocs {
+            reloc.offset = from(reloc.offset);
+        }
+        if !nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64LoopPadKeepsFixups) {
+            for fixup in &mut self.fixups {
+                fixup.offset = from(fixup.offset);
+            }
+        }
+        for (off, _) in cfi.iter_mut() {
+            *off = after(*off);
+        }
+        for (start, end, _) in calls.iter_mut() {
+            *start = from(*start);
+            *end = after(*end);
+        }
+        for (_, end) in &mut self.loops {
+            *end = after(*end);
+        }
+        true
     }
 }

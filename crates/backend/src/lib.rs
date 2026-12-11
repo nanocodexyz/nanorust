@@ -267,7 +267,7 @@ impl Aarch64Generator {
         }
         Ok(CompiledFunction {
             code: compiled.code,
-            align: nanorust_aarch64::compile::FUNCTION_ALIGN_BYTES,
+            align: compiled.align,
             relocs,
             cfi: compiled.cfi,
             call_sites: compiled.call_sites,

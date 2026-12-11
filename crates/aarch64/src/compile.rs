@@ -1,6 +1,6 @@
 use crate::abi::Abi;
 use crate::emit::{EMIT_SCRATCH, Emitted, Frame, WIDE_SCRATCH, emit_function};
-use crate::encode::Encoder;
+use crate::encode::{Encoder, LOOP_ALIGN_BYTES};
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
 use crate::minst::LANDING_PAD_NONE;
 use crate::minst::{float_preg, int_preg};
@@ -31,6 +31,7 @@ pub struct CodeReloc {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct CompiledCode {
     pub code: Vec<u8>,
+    pub align: u64,
     pub relocs: Vec<CodeReloc>,
     pub cfi: Vec<(u32, Cfi)>,
     pub call_sites: Vec<CallSite>,
@@ -240,6 +241,11 @@ impl Compiler {
             .collect();
         Ok(CompiledCode {
             code: self.encoder.bytes.clone(),
+            align: if self.encoder.loop_aligned() {
+                u64::from(LOOP_ALIGN_BYTES)
+            } else {
+                FUNCTION_ALIGN_BYTES
+            },
             relocs,
             cfi: emitted.cfi.clone(),
             call_sites,

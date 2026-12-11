@@ -84,6 +84,7 @@ pub enum Canary {
     Aarch64KernelSarFillsZero,
     Aarch64KernelFusedFlagInverted,
     Aarch64SelectKeepsInvertedFlags,
+    Aarch64LoopPadKeepsFixups,
     KernelDivSkipsAddBack,
     KernelDivSaturatedDigitLow,
     KernelDivPowerMaskKeepsBit,
@@ -326,6 +327,7 @@ impl Canary {
         Canary::Aarch64KernelSarFillsZero,
         Canary::Aarch64KernelFusedFlagInverted,
         Canary::Aarch64SelectKeepsInvertedFlags,
+        Canary::Aarch64LoopPadKeepsFixups,
         Canary::KernelDivSkipsAddBack,
         Canary::KernelDivSaturatedDigitLow,
         Canary::KernelDivPowerMaskKeepsBit,
@@ -548,6 +550,7 @@ impl Canary {
             Canary::Aarch64KernelSarFillsZero => "aarch64-kernel-sar-fills-zero",
             Canary::Aarch64KernelFusedFlagInverted => "aarch64-kernel-fused-flag-inverted",
             Canary::Aarch64SelectKeepsInvertedFlags => "aarch64-select-keeps-inverted-flags",
+            Canary::Aarch64LoopPadKeepsFixups => "aarch64-loop-pad-keeps-fixups",
             Canary::KernelDivSkipsAddBack => "kernel-div-skips-add-back",
             Canary::KernelDivSaturatedDigitLow => "kernel-div-saturated-digit-low",
             Canary::KernelDivPowerMaskKeepsBit => "kernel-div-power-mask-keeps-bit",
@@ -797,6 +800,7 @@ impl Canary {
             | Canary::Aarch64KernelSarFillsZero
             | Canary::Aarch64KernelFusedFlagInverted
             | Canary::Aarch64SelectKeepsInvertedFlags
+            | Canary::Aarch64LoopPadKeepsFixups
             | Canary::KernelDivSkipsAddBack
             | Canary::KernelDivSaturatedDigitLow
             | Canary::KernelDivPowerMaskKeepsBit

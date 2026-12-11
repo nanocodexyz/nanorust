@@ -2754,6 +2754,16 @@ fn is_bare_ret(target: u32, bare_ret: &DenseBitSet<usize>) -> bool {
     (target as usize) < bare_ret.domain_size() && bare_ret.contains(target as usize)
 }
 
+fn branch_targets(inst: &MInst) -> [Option<u32>; 2] {
+    match *inst {
+        MInst::Jump { target } => [Some(target), None],
+        MInst::CondJump { taken, not_taken, .. } | MInst::CbzJump { taken, not_taken, .. } | MInst::TbzJump { taken, not_taken, .. } => {
+            [Some(taken), Some(not_taken)]
+        }
+        _ => [None, None],
+    }
+}
+
 #[derive(Default)]
 pub struct Emitted {
     pub labels: Vec<Label>,
@@ -3170,6 +3180,18 @@ pub fn emit_function(
             edit_cursor = after_cursor;
             skip_mask >>= advance;
             inst += advance;
+        }
+        if block.insts_start < block.insts_end && !out.cold.contains(block_index) {
+            for target in branch_targets(&func.insts[(block.insts_end - 1) as usize]).into_iter().flatten() {
+                let target = resolve_target(target, redirect);
+                if target <= block_id
+                    && !is_bare_ret(target, bare_ret)
+                    && !out.cold.contains(target as usize)
+                    && emitter.encoder.label_offset(labels[target as usize]).is_some()
+                {
+                    emitter.encoder.mark_loop(labels[target as usize]);
+                }
+            }
         }
     }
     out.cfi = emitter.cfi;
