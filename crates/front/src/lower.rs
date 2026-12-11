@@ -12,6 +12,8 @@ use nanorust_syntax::{N, T};
 
 #[path = "stdlib.rs"]
 mod stdlib;
+#[path = "stdlib_iter_fmt.rs"]
+mod stdlib_iter_fmt;
 #[path = "stdlib_sync_map.rs"]
 mod stdlib_sync_map;
 
@@ -5885,6 +5887,11 @@ impl<'a> Lower<'a> {
                             let m_args = self.world.tys.tuple(&[w_inner]);
                             return self.lower_dyn_method_call(method, m_args, &[(w_val, w_ty), (arguments, args_ty)], ty, expr);
                         }
+                        if tag != 11
+                            && let Some(out) = self.try_lower_fmt_write_fmt(w_val, w_ty, w_inner, arguments, args_ty, ty, expr)?
+                        {
+                            return Ok(out);
+                        }
                         let trait_path = if tag == 11 { "std::io::Write" } else { "core::fmt::Write" };
                         let Some(write_trait) = self.world.path_def(trait_path) else {
                             return unsupported(trait_path, expr);
@@ -6431,18 +6438,6 @@ impl<'a> Lower<'a> {
             if !self.world.tys.kind(arg_ty).is_ref() {
                 return unsupported("format argument reference", arg_node);
             }
-            let inner_ty = self.world.tys.inner(arg_ty);
-            let val = self.operand(arg_node)?;
-            if self.dead() {
-                return Ok(V::Zst);
-            }
-            let ptr = match val {
-                V::Scalar(p) => p,
-                V::Pair(_, _) | V::Mem(_) | V::Zst => {
-                    let place = self.spill(val, arg_ty)?;
-                    self.place_addr(place, arg_ty, arg_node)?
-                }
-            };
             let trait_path = match spec_ty.as_str() {
                 "" => "core::fmt::Display",
                 "?" | "x?" | "X?" => "core::fmt::Debug",
@@ -6455,16 +6450,51 @@ impl<'a> Lower<'a> {
                 "E" => "core::fmt::UpperExp",
                 _ => return unsupported("format spec", arg_node),
             };
+            let mut cur_ty = arg_ty;
+            let mut cur_inner = self.world.tys.inner(cur_ty);
+            let mut cur_val = self.operand(arg_node)?;
+            if self.dead() {
+                return Ok(V::Zst);
+            }
+            if trait_path != "core::fmt::Pointer" {
+                while self.world.tys.kind(cur_inner).is_ref() {
+                    let p = self.scalar(cur_val, cur_ty)?;
+                    cur_val = self.read(Place::Mem(p, None), cur_inner)?;
+                    cur_ty = cur_inner;
+                    cur_inner = self.world.tys.inner(cur_ty);
+                }
+            }
+            let ptr = match cur_val {
+                V::Scalar(p) => p,
+                V::Pair(_, _) | V::Mem(_) | V::Zst => {
+                    let place = self.spill(cur_val, cur_ty)?;
+                    self.place_addr(place, cur_ty, arg_node)?
+                }
+            };
             let Some(trait_def) = self.world.path_def(trait_path) else {
                 return unsupported("format trait", arg_node);
             };
             let Some(fmt_method) = self.world.trait_method(trait_def, "fmt") else {
                 return unsupported("format trait fmt", arg_node);
             };
-            let fmt_self = if matches!(val, V::Pair(_, _)) { arg_ty } else { inner_ty };
-            let m_args = self.world.tys.tuple(&[fmt_self]);
-            let abi = self.abi_for(fmt_method, m_args, arg_node)?;
-            let fn_ptr = self.b.func_addr(abi.func);
+            let fn_ptr = if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
+                && cur_inner == Tys::STR
+                && matches!(cur_val, V::Pair(_, _))
+                && let Some(fp) = self.fmt_str_ref_thunk(fmt_method, trait_def, arg_node)?
+            {
+                fp
+            } else if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
+                && self.world.tys.kind(cur_inner) == K::Adt
+                && self.world.prelude_def("String", true) == Some(self.world.tys.a(cur_inner))
+                && let Some(fp) = self.fmt_string_thunk(cur_inner, fmt_method, trait_def, arg_node)?
+            {
+                fp
+            } else {
+                let fmt_self = if matches!(cur_val, V::Pair(_, _)) { cur_ty } else { cur_inner };
+                let m_args = self.world.tys.tuple(&[fmt_self]);
+                let abi = self.abi_for(fmt_method, m_args, arg_node)?;
+                self.b.func_addr(abi.func)
+            };
             evals.push((ptr, fn_ptr));
         }
         for &arg_node in &fmt_args[specs.len()..] {
@@ -8672,7 +8702,6 @@ impl<'a> Lower<'a> {
             .map(|&(d, _)| d)
             .ok_or(Error::Unsupported("Vec::truncate", expr))?;
         let trunc_args = self.world.tys.tuple(&vec_args);
-        let trunc_abi = self.abi_for(trunc_def, trunc_args, expr)?;
         let elem_lay = self.lay(elem_ty)?;
         let elem_ref = self.world.tys.reference(elem_ty, false);
         let tmp = if elem_lay.size > 0 {
@@ -8739,11 +8768,12 @@ impl<'a> Lower<'a> {
         self.b.jump(hdr, &[]);
         self.b.switch_to_block(exit);
         let final_len = self.b.use_var(write_var);
-        self.call_args(
-            &trunc_abi,
-            &[(V::Scalar(vec_addr), vec_ref_mut), (V::Scalar(final_len), Tys::USIZE)],
-            Tys::UNIT,
-        )
+        let trunc_vals = [(V::Scalar(vec_addr), vec_ref_mut), (V::Scalar(final_len), Tys::USIZE)];
+        if let Some(inlined) = self.try_lower_std_method(trunc_def, &trunc_vals, Tys::UNIT, expr)? {
+            return Ok(inlined);
+        }
+        let trunc_abi = self.abi_for(trunc_def, trunc_args, expr)?;
+        self.call_args(&trunc_abi, &trunc_vals, Tys::UNIT)
     }
 
     fn lower_partition_point(&mut self, receiver: u32, closure: u32, expr: u32) -> R<V> {

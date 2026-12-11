@@ -501,6 +501,9 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(after_elems);
             return Ok(true);
         }
+        if self.try_drop_iter_adt(addr, ty, def, state)? {
+            return Ok(true);
+        }
         self.try_drop_sync_or_map(addr, ty, def, state)
     }
 
@@ -872,7 +875,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn adt_field_by_name(&mut self, ty: Ty, field_name: &str) -> R<Option<(u64, Ty)>> {
+    pub(super) fn adt_field_by_name(&mut self, ty: Ty, field_name: &str) -> R<Option<(u64, Ty)>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
         }
@@ -1144,7 +1147,7 @@ impl<'a> Lower<'a> {
         Ok(false)
     }
 
-    fn iter_item_ty(&mut self, ty: Ty) -> R<Option<Ty>> {
+    pub(super) fn iter_item_ty(&mut self, ty: Ty) -> R<Option<Ty>> {
         if let Some((_, _, elem_ty, is_mut)) = self.slice_iter_offsets(ty)? {
             return Ok(Some(self.world.tys.reference(elem_ty, is_mut)));
         }
@@ -1213,7 +1216,7 @@ impl<'a> Lower<'a> {
                 return Ok(Some(self.world.tys.arg(r, 0)));
             }
         }
-        Ok(None)
+        self.iter_item_ty_extra(ty)
     }
 
     fn can_emit_iter_next_back(&mut self, ty: Ty) -> R<bool> {
@@ -1233,7 +1236,7 @@ impl<'a> Lower<'a> {
         Ok(false)
     }
 
-    fn emit_iter_next(&mut self, iter_addr: Value, iter_ty: Ty, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+    pub(super) fn emit_iter_next(&mut self, iter_addr: Value, iter_ty: Ty, ret_ty: Ty, expr: u32) -> R<Option<V>> {
         if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {
             return Ok(None);
         }
@@ -1791,7 +1794,7 @@ impl<'a> Lower<'a> {
             }
         }
 
-        Ok(None)
+        self.emit_iter_next_extra(iter_addr, iter_ty, ret_ty, some_v, none_v, expr)
     }
 
     fn emit_iter_next_back(&mut self, iter_addr: Value, iter_ty: Ty, ret_ty: Ty, expr: u32) -> R<Option<V>> {
@@ -2809,9 +2812,21 @@ impl<'a> Lower<'a> {
                     | "build_hasher"
                     | "len"
                     | "is_empty"
+                    | "collect"
+                    | "drain"
+                    | "swap"
+                    | "binary_search"
+                    | "split_first"
+                    | "split_first_mut"
+                    | "split_last"
+                    | "split_last_mut"
+                    | "write_fmt"
             )
             && let Some(v) = self.try_lower_std_method(def, values, ret_ty, expr)?
         {
+            return Ok(Some(v));
+        }
+        if let Some(v) = self.try_lower_iter_fmt_call(def, values, ret_ty, expr)? {
             return Ok(Some(v));
         }
         if let Some(v) = self.try_lower_sync_or_map_call(def, values, ret_ty, expr)? {
@@ -4764,6 +4779,9 @@ impl<'a> Lower<'a> {
             return Ok(Some(val));
         }
 
+        if let Some(v) = self.try_lower_iter_fmt_method(def, values, ret_ty, expr)? {
+            return Ok(Some(v));
+        }
         self.try_lower_sync_map_str_cmp_method(def, values, ret_ty, expr)
     }
 
@@ -5933,7 +5951,7 @@ impl<'a> Lower<'a> {
         Ok(None)
     }
 
-    fn emit_panic_msg(&mut self, msg: Option<(V, Ty)>, fallback: &str, expr: u32) -> R<()> {
+    pub(super) fn emit_panic_msg(&mut self, msg: Option<(V, Ty)>, fallback: &str, expr: u32) -> R<()> {
         if let Some(panic_def) = self.world.path_def("core::panicking::panic")
             && let Ok(abi) = self.abi_for(panic_def, Tys::UNIT, expr)
         {
@@ -6476,7 +6494,7 @@ impl<'a> Lower<'a> {
         Ok(None)
     }
 
-    fn emit_value_cmp(&mut self, lp: Place, rp: Place, ty: Ty, ord_ty: Ty, expr: u32) -> R<V> {
+    pub(super) fn emit_value_cmp(&mut self, lp: Place, rp: Place, ty: Ty, ord_ty: Ty, expr: u32) -> R<V> {
         let k = self.world.tys.kind(ty);
         if k.is_ref() {
             let inner = self.world.tys.inner(ty);
