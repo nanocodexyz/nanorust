@@ -2990,6 +2990,19 @@ impl Lower<'_> {
     }
 
     fn lower_select(&mut self, inst: IrInst, args: [Value; 3]) -> Lowered<()> {
+        let ty = self.value_type(args[1]);
+        if let Some((value, test)) = self.select_keeping_flags(inst, args, ty)? {
+            let test = if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64SelectKeepsInvertedFlags) {
+                test.invert()
+            } else {
+                test
+            };
+            self.recent_compare = Some((self.resolve(value), test, self.inst_index));
+        }
+        Ok(())
+    }
+
+    fn select_keeping_flags(&mut self, inst: IrInst, args: [Value; 3], ty: Type) -> Lowered<Option<(Value, Cond)>> {
         if let Some(Fused::CondSelOp {
             op,
             cond: cond_val,
@@ -3001,11 +3014,11 @@ impl Lower<'_> {
             let size = size_of(self.value_type(args[1]));
             let rn_reg = self.get_one(rn)?;
             let rm_reg = self.get_one(rm)?;
-            let cond = match self.deferred_condition(cond_val)? {
+            let test = match self.deferred_condition(cond_val)? {
                 Some(cond) => cond,
                 None => self.test_nonzero(cond_val)?,
             };
-            let cond = if invert { cond.invert() } else { cond };
+            let cond = if invert { test.invert() } else { test };
             let dst = self.result(inst, 0).one();
             self.rrr(
                 Inst::CondSel {
@@ -3020,169 +3033,179 @@ impl Lower<'_> {
                 rn_reg,
                 rm_reg,
             );
-            return Ok(());
+            return Ok(Some((cond_val, test)));
         }
         let cond = match self.deferred_condition(args[0])? {
             Some(cond) => cond,
             None => self.test_nonzero(args[0])?,
         };
-        let ty = self.value_type(args[1]);
         if ty.is_int() && ty != Type::I128 {
-            let size = size_of(ty);
-            let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
-            let ca = self.const_of(args[1]).map(|imm| imm as u64 & width_mask);
-            let cb = self.const_of(args[2]).map(|imm| imm as u64 & width_mask);
-            let dst = self.result(inst, 0).one();
-            match (ca, cb) {
-                (Some(1), Some(0)) => {
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinc,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: Hw::ZR,
-                            cond: cond.invert(),
-                        },
-                        &[def(dst)],
-                    );
-                    return Ok(());
-                }
-                (Some(0), Some(1)) => {
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinc,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst)],
-                    );
-                    return Ok(());
-                }
-                (Some(v), Some(0)) if v == width_mask => {
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinv,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: Hw::ZR,
-                            cond: cond.invert(),
-                        },
-                        &[def(dst)],
-                    );
-                    return Ok(());
-                }
-                (Some(0), Some(v)) if v == width_mask => {
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinv,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst)],
-                    );
-                    return Ok(());
-                }
-                (_, Some(0)) => {
-                    let a = self.get_one(args[1])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csel,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst), use_(a)],
-                    );
-                    return Ok(());
-                }
-                (Some(0), _) => {
-                    let b = self.get_one(args[2])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csel,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: x(1),
-                            cond,
-                        },
-                        &[def(dst), use_(b)],
-                    );
-                    return Ok(());
-                }
-                (_, Some(1)) => {
-                    let a = self.get_one(args[1])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinc,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst), use_(a)],
-                    );
-                    return Ok(());
-                }
-                (Some(1), _) => {
-                    let b = self.get_one(args[2])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinc,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond: cond.invert(),
-                        },
-                        &[def(dst), use_(b)],
-                    );
-                    return Ok(());
-                }
-                (_, Some(v)) if v == width_mask => {
-                    let a = self.get_one(args[1])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinv,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst), use_(a)],
-                    );
-                    return Ok(());
-                }
-                (Some(v), _) if v == width_mask => {
-                    let b = self.get_one(args[2])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinv,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond: cond.invert(),
-                        },
-                        &[def(dst), use_(b)],
-                    );
-                    return Ok(());
-                }
-                _ => {}
-            }
+            self.lower_int_select(inst, args, ty, cond)?;
+            return Ok(Some((args[0], cond)));
         }
+        self.lower_other_select(inst, args, ty, cond)?;
+        Ok(None)
+    }
+
+    fn lower_int_select(&mut self, inst: IrInst, args: [Value; 3], ty: Type, cond: Cond) -> Lowered<()> {
+        let size = size_of(ty);
+        let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
+        let ca = self.const_of(args[1]).map(|imm| imm as u64 & width_mask);
+        let cb = self.const_of(args[2]).map(|imm| imm as u64 & width_mask);
+        let dst = self.result(inst, 0).one();
+        match (ca, cb) {
+            (Some(1), Some(0)) => {
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinc,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: Hw::ZR,
+                        cond: cond.invert(),
+                    },
+                    &[def(dst)],
+                );
+                return Ok(());
+            }
+            (Some(0), Some(1)) => {
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinc,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst)],
+                );
+                return Ok(());
+            }
+            (Some(v), Some(0)) if v == width_mask => {
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinv,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: Hw::ZR,
+                        cond: cond.invert(),
+                    },
+                    &[def(dst)],
+                );
+                return Ok(());
+            }
+            (Some(0), Some(v)) if v == width_mask => {
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinv,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst)],
+                );
+                return Ok(());
+            }
+            (_, Some(0)) => {
+                let a = self.get_one(args[1])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csel,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst), use_(a)],
+                );
+                return Ok(());
+            }
+            (Some(0), _) => {
+                let b = self.get_one(args[2])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csel,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: x(1),
+                        cond,
+                    },
+                    &[def(dst), use_(b)],
+                );
+                return Ok(());
+            }
+            (_, Some(1)) => {
+                let a = self.get_one(args[1])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinc,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst), use_(a)],
+                );
+                return Ok(());
+            }
+            (Some(1), _) => {
+                let b = self.get_one(args[2])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinc,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond: cond.invert(),
+                    },
+                    &[def(dst), use_(b)],
+                );
+                return Ok(());
+            }
+            (_, Some(v)) if v == width_mask => {
+                let a = self.get_one(args[1])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinv,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst), use_(a)],
+                );
+                return Ok(());
+            }
+            (Some(v), _) if v == width_mask => {
+                let b = self.get_one(args[2])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinv,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond: cond.invert(),
+                    },
+                    &[def(dst), use_(b)],
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.lower_other_select(inst, args, ty, cond)
+    }
+
+    fn lower_other_select(&mut self, inst: IrInst, args: [Value; 3], ty: Type, cond: Cond) -> Lowered<()> {
         let a = self.get(args[1])?;
         let b = self.get(args[2])?;
         match (self.result(inst, 0), a, b) {
