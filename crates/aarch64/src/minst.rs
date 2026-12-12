@@ -209,6 +209,7 @@ pub enum MInst {
         defs: PRegSet,
         clobbers: PRegSet,
         landing_pad: u32,
+        partial: PRegSet,
     },
     TailCall {
         target: CallTarget,
@@ -417,5 +418,12 @@ impl MachInst for MInst {
                 | MInst::Ret { .. }
                 | MInst::Trap
         )
+    }
+
+    fn saved_clobbers(&self) -> PRegSet {
+        match self {
+            MInst::Call { clobbers, partial, .. } => PRegSet(clobbers.0 & !partial.0),
+            _ => self.clobbers(),
+        }
     }
 }

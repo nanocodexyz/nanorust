@@ -170,13 +170,32 @@ pub const TAIL_ITEMS: &str = r#"pub mod pn {
         let (p, q) = cold_pair(r, slot);
         mix(mix(r ^ p, q ^ a), mix(b ^ c ^ d, e ^ f ^ g))
     }
+
+    #[inline(never)]
+    pub extern "rust-preserve-none" fn float_keep(x: f64, n: u64) -> u64 {
+        let y = x * 1.5 + n as f64;
+        let w = churn(n, x.to_bits());
+        (y * 0.25).to_bits() ^ w
+    }
+
+    #[inline(never)]
+    pub fn float_call(x: f64, n: u64) -> u64 {
+        float_keep(x, n) ^ n
+    }
+
+    #[inline(never)]
+    pub fn float_hold(seed: u64, n: u64) -> u64 {
+        let a = (churn(seed, n) % 1000) as f64 * 0.75;
+        let r = float_call(a + 1.0, n);
+        mix(r, (a * 3.0 + (r % 1000) as f64).to_bits())
+    }
 }
 "#;
 
 const TAIL_WIDE: &str = "*h = mix(*h, pn::wide(x, y, x ^ y, x >> 1, y << 1, x.wrapping_add(y), 5, x | 1, y & 7));";
 const TAIL_MIXED: &str = "*h = mix(*h, pn::mixed(x as u8, y, (x >> 8) as u16, (y >> 3) as u32, x & 1 == 1, (x as u128) << 64 | y as u128, x as f64 * 0.25, y ^ 3, (y % 1000) as f32, (x >> 13) as i8));";
 const TAIL_CHAIN: &str = "*h = mix(*h, pn::step0(x, y % 2000, x as u8, &pn::TABLE));";
-const TAIL_HOLD: &str = "*h = mix(*h, pn::hold(x, y % 2000));";
+const TAIL_HOLD: &str = "*h = mix(*h, pn::hold(x, y % 2000) ^ pn::float_hold(x, y));";
 const TAIL_GUARDED: &str = "*h = mix(*h, pn::guarded(x, y % 2000));";
 const TAIL_DEPTH: &str = "*h = mix(*h, pn::depth(1000 + y % 1000));";
 const TAIL_ODD: &str =

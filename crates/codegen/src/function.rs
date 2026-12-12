@@ -50,6 +50,9 @@ pub trait MachInst {
     fn has_table_targets(&self) -> bool {
         false
     }
+    fn saved_clobbers(&self) -> PRegSet {
+        self.clobbers()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

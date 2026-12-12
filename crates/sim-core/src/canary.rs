@@ -227,6 +227,7 @@ pub enum Canary {
     FoldDropsTrappingEdge,
     Simd64HighLane,
     FoldConstLaneIgnoresIndex,
+    Aarch64CallFloatClobbersPartial,
 }
 
 impl Check {
@@ -479,6 +480,7 @@ impl Canary {
         Canary::FoldDropsTrappingEdge,
         Canary::Simd64HighLane,
         Canary::FoldConstLaneIgnoresIndex,
+        Canary::Aarch64CallFloatClobbersPartial,
     ];
 
     pub fn name(self) -> &'static str {
@@ -690,6 +692,7 @@ impl Canary {
             Canary::FoldDropsTrappingEdge => "fold-drops-trapping-edge",
             Canary::Simd64HighLane => "simd64-high-lane",
             Canary::FoldConstLaneIgnoresIndex => "fold-const-lane-ignores-index",
+            Canary::Aarch64CallFloatClobbersPartial => "aarch64-call-float-clobbers-partial",
         }
     }
 
@@ -860,7 +863,8 @@ impl Canary {
             | Canary::DarwinCompactLsdaBit
             | Canary::PreserveMostSaves
             | Canary::X86PreserveMostReturnSaved
-            | Canary::Simd64HighLane => Check::RustPrograms,
+            | Canary::Simd64HighLane
+            | Canary::Aarch64CallFloatClobbersPartial => Check::RustPrograms,
             Canary::FlightIgnoresBusy
             | Canary::FlightWaitsUnbounded
             | Canary::FlightKeepsStaleLease
@@ -909,7 +913,9 @@ impl Canary {
 
     pub fn needs_host(self) -> Option<&'static str> {
         match self {
-            Canary::Aarch64PreserveNoneOrder | Canary::Aarch64PreserveNoneSaves => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            Canary::Aarch64PreserveNoneOrder | Canary::Aarch64PreserveNoneSaves | Canary::Aarch64CallFloatClobbersPartial => {
+                (!cfg!(target_arch = "aarch64")).then_some("aarch64")
+            }
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }

@@ -3155,6 +3155,18 @@ impl<'a> Lower<'a> {
         set
     }
 
+    pub fn call_partial_for(&self, call_conv: CallConv) -> PRegSet {
+        let mut set = PRegSet::EMPTY;
+        if (self.vector && call_conv != CallConv::PreserveNone)
+            || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CallFloatClobbersPartial)
+        {
+            for number in CALLEE_SAVED_FLOAT_LOW_HALVES {
+                set.insert(float_preg(number));
+            }
+        }
+        set
+    }
+
     pub fn note_outgoing(&mut self, bytes: u32) {
         self.outgoing_bytes = self.outgoing_bytes.max(bytes);
     }
@@ -3286,6 +3298,7 @@ impl<'a> Lower<'a> {
                         defs: copy_defs,
                         clobbers: self.call_clobbers(),
                         landing_pad: LANDING_PAD_NONE,
+                        partial: self.call_partial_for(CallConv::C),
                     });
                 }
             }
@@ -3642,6 +3655,7 @@ impl<'a> Lower<'a> {
             defs,
             clobbers: self.call_clobbers_for(call_conv),
             landing_pad,
+            partial: self.call_partial_for(call_conv),
         });
         let Some(inst) = results else {
             self.arg_locs = returns;

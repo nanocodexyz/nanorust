@@ -3789,6 +3789,7 @@ impl Lower<'_> {
             defs,
             clobbers: crate::lower::caller_saved(),
             landing_pad: crate::minst::LANDING_PAD_NONE,
+            partial: nanorust_codegen::PRegSet::EMPTY,
         });
         let (raw_lo, raw_hi) = (self.int(), self.int());
         self.push(MInst::Copy {

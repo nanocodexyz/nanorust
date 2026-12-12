@@ -721,7 +721,7 @@ impl Allocator {
                 let before = self.operands.len();
                 out.operand_starts.push(out.operand_pregs.len() as u32);
                 machine.collect_operands(&mut self.operands);
-                used_mask |= machine.clobbers().0;
+                used_mask |= machine.saved_clobbers().0;
                 for &operand in &self.operands[before..] {
                     match operand.reg {
                         Reg::Physical(preg) => {
@@ -3121,10 +3121,10 @@ impl Allocator {
                 }
                 let has_targets = !targets.is_empty();
                 let hard_fixed = has_targets && is_term;
+                out.used.0 |= func.insts[inst as usize].saved_clobbers().0;
                 if !hard_fixed && clobbers.0.count_ones() >= 4 {
                     if self.call_clobber_set.is_empty() {
                         self.call_clobber_set = clobbers;
-                        out.used.0 |= clobbers.0;
                     }
                     if clobbers == self.call_clobber_set {
                         self.call_clobbers.push((def_at, inst));
@@ -3136,7 +3136,6 @@ impl Allocator {
                         continue;
                     }
                 }
-                out.used.0 |= clobbers.0;
                 let relevant = PRegSet(clobbers.0 & self.allocatable_mask);
                 for preg in relevant.iter() {
                     if !has_targets {

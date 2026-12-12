@@ -68,6 +68,7 @@ pub struct LocalAllocator {
     occupied: PRegSet,
     used_mask: u64,
     next_slot: u32,
+    saved: PRegSet,
 }
 
 impl Default for LocalAllocator {
@@ -102,6 +103,7 @@ impl Default for LocalAllocator {
             occupied: PRegSet::EMPTY,
             used_mask: 0,
             next_slot: 0,
+            saved: PRegSet::EMPTY,
         }
     }
 }
@@ -195,7 +197,7 @@ impl LocalAllocator {
         out.used.0 = if nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalAllocatorUsedSkipsClobbers) {
             self.used_mask
         } else {
-            self.used_mask | self.touched.0
+            self.used_mask | self.saved.0
         };
     }
 
@@ -206,7 +208,7 @@ impl LocalAllocator {
         for machine in &func.insts {
             out.operand_starts.push(out.operand_pregs.len() as u32);
             if !nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalAllocatorUsedSkipsClobbers) {
-                used_mask |= machine.clobbers().0;
+                used_mask |= machine.saved_clobbers().0;
             }
             self.operands.clear();
             machine.collect_operands(&mut self.operands);
@@ -310,6 +312,7 @@ impl LocalAllocator {
             self.sole_pred.clear();
         }
         self.touched = PRegSet::EMPTY;
+        self.saved = PRegSet::EMPTY;
         self.calls = false;
         self.any_global = false;
         self.any_phys_or_clobber = false;
@@ -339,6 +342,7 @@ impl LocalAllocator {
                 if !clobbers.is_empty() {
                     self.calls = true;
                     self.touched.0 |= clobbers.0;
+                    self.saved.0 |= machine.saved_clobbers().0;
                     self.any_phys_or_clobber = true;
                 }
                 for position in first..last {
@@ -351,6 +355,7 @@ impl LocalAllocator {
                             block_has_phys = true;
                             self.any_phys_or_clobber = true;
                             self.touched.insert(preg);
+                            self.saved.insert(preg);
                         }
                     }
                 }
