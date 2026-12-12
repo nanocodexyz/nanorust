@@ -2094,35 +2094,21 @@ fn const_imm<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> Op
     if let Some(value) = const_index(fx, operand) {
         return Some(value);
     }
-    let (Operand::Copy(place) | Operand::Move(place)) = operand else {
-        return None;
-    };
-    if !place.projection.is_empty() {
-        return None;
-    }
-    let mut found: Option<&'tcx Operand<'tcx>> = None;
-    for block in fx.mir.basic_blocks.iter() {
-        for statement in &block.statements {
-            let rustc_middle::mir::StatementKind::Assign(assign) = &statement.kind else {
-                continue;
+    let local = operand.place()?.as_local()?;
+    match find_unique_local_def(fx, local)? {
+        LocalDef::Assign(Rvalue::Use(source, _)) => const_index(fx, source),
+        LocalDef::Assign(Rvalue::Cast(CastKind::IntToInt, source, target)) => {
+            let bits = const_index(fx, source)?;
+            let ty = fx.monomorphize(source.ty(fx.mir, fx.tcx));
+            let bits = if ty.is_signed() {
+                fx.layout_of(ty).size.sign_extend(bits) as u128
+            } else {
+                bits
             };
-            let (target, rvalue) = &**assign;
-            if target.local != place.local {
-                continue;
-            }
-            let source = match rvalue {
-                Rvalue::Use(source @ Operand::Constant(_), _) | Rvalue::Cast(CastKind::IntToInt, source @ Operand::Constant(_), _) => {
-                    source
-                }
-                _ => return None,
-            };
-            if found.is_some() || !target.projection.is_empty() {
-                return None;
-            }
-            found = Some(source);
+            Some(fx.layout_of(fx.monomorphize(*target)).size.truncate(bits))
         }
+        _ => None,
     }
-    const_index(fx, found?)
 }
 
 fn function_features(fx: &FunctionCx<'_, '_>) -> u64 {
