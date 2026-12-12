@@ -24,6 +24,7 @@ pub enum Canary {
     None,
     SimMiscompilesRelease,
     SimMiscompilesNanorust,
+    SimMiscompilesBlaze,
     SimReducerKeepsEverything,
     OptFold,
     OptDce,
@@ -230,6 +231,7 @@ impl Canary {
     pub const PLANTED: &[Canary] = &[
         Canary::SimMiscompilesRelease,
         Canary::SimMiscompilesNanorust,
+        Canary::SimMiscompilesBlaze,
         Canary::SimReducerKeepsEverything,
         Canary::OptFold,
         Canary::OptDce,
@@ -414,6 +416,7 @@ impl Canary {
             Canary::ExportStaleShard => "export-stale-shard",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
+            Canary::SimMiscompilesBlaze => "sim-miscompiles-blaze",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
             Canary::OptFold => "opt-fold",
             Canary::OptDce => "opt-dce",
@@ -557,6 +560,7 @@ impl Canary {
             Canary::None => unreachable!("no planted bug"),
             Canary::SimMiscompilesRelease
             | Canary::SimMiscompilesNanorust
+            | Canary::SimMiscompilesBlaze
             | Canary::X86ForwardWrongTarget
             | Canary::CguSplitKeepsInternal
             | Canary::LinkRelativeAddend

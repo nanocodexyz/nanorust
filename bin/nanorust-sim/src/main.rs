@@ -1,3 +1,4 @@
+mod blaze;
 mod corpus_mode;
 mod export;
 mod flightsim;
@@ -62,6 +63,8 @@ pub struct Stats {
     pub incr_neutral_rebuilt: u64,
     pub smt_proofs: u64,
     pub smt_queries: u64,
+    pub blaze_built: u64,
+    pub blaze_skipped: u64,
     pub skipped: BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
     pub edits: BTreeMap<String, (u64, u64, u64)>,
@@ -71,7 +74,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn counters(&mut self) -> [(&'static str, &mut u64); 16] {
+    fn counters(&mut self) -> [(&'static str, &mut u64); 18] {
         [
             ("programs", &mut self.programs),
             ("runs", &mut self.runs),
@@ -89,6 +92,8 @@ impl Stats {
             ("incr_neutral_rebuilt", &mut self.incr_neutral_rebuilt),
             ("smt_proofs", &mut self.smt_proofs),
             ("smt_queries", &mut self.smt_queries),
+            ("blaze_built", &mut self.blaze_built),
+            ("blaze_skipped", &mut self.blaze_skipped),
         ]
     }
 
@@ -214,6 +219,12 @@ impl Stats {
             self.smt_proofs,
             self.smt_queries
         );
+        if self.blaze_built + self.blaze_skipped > 0 {
+            out.push_str(&format!(
+                "blaze: {} built, {} skipped (could not compile)\n",
+                self.blaze_built, self.blaze_skipped
+            ));
+        }
         for (construct, count) in &self.unsupported {
             out.push_str(&format!("unsupported {count}x: {construct}\n"));
         }
@@ -264,6 +275,7 @@ struct Options {
     reduce_budget: usize,
     rustc: Option<PathBuf>,
     forge: Option<PathBuf>,
+    blaze: Option<PathBuf>,
     backend: Option<PathBuf>,
     llvm_mc: Option<PathBuf>,
     bitwuzla: Option<PathBuf>,
@@ -277,6 +289,8 @@ struct Options {
     scoreboard: Option<PathBuf>,
     no_forge: bool,
     forge_strict: bool,
+    no_blaze: bool,
+    blaze_strict: bool,
     crates_optimize: Option<bool>,
     passthrough: Vec<String>,
 }
@@ -317,6 +331,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         reduce_budget: REDUCE_TESTS_DEFAULT,
         rustc: None,
         forge: None,
+        blaze: None,
         backend: None,
         llvm_mc: None,
         bitwuzla: None,
@@ -330,6 +345,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         scoreboard: None,
         no_forge: false,
         forge_strict: false,
+        no_blaze: false,
+        blaze_strict: false,
         crates_optimize: None,
         passthrough: Vec::new(),
     };
@@ -385,6 +402,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--reduce-budget" => options.reduce_budget = usize::try_from(parse_number(&value)?).map_err(|_| "budget too large")?,
             "--rustc" => options.rustc = Some(PathBuf::from(&value)),
             "--forge" => options.forge = Some(PathBuf::from(&value)),
+            "--blaze" => options.blaze = Some(PathBuf::from(&value)),
             "--backend" => options.backend = Some(PathBuf::from(&value)),
             "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
             "--bitwuzla" => options.bitwuzla = Some(PathBuf::from(&value)),
@@ -420,6 +438,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     "--no-reduce" => options.reduce = false,
                     "--no-forge" => options.no_forge = true,
                     "--forge-strict" => options.forge_strict = true,
+                    "--no-blaze" => options.no_blaze = true,
+                    "--blaze-strict" => options.blaze_strict = true,
                     other => return Err(format!("unknown argument {other}")),
                 }
             }
@@ -460,10 +480,24 @@ fn driver_path(configured: &Path) -> PathBuf {
         .unwrap_or_else(|| configured.to_path_buf())
 }
 
+fn blaze_path(options: &Options) -> Option<PathBuf> {
+    if options.no_blaze || !options.checks.contains(&Check::RustPrograms) {
+        return None;
+    }
+    blaze::discover(options.blaze.clone())
+}
+
 fn settings(options: &Options) -> Result<programs::Settings, String> {
     let mut toolchain = toolchain::Toolchain::discover(options.rustc.clone(), options.forge.clone(), options.backend.clone())?;
     if options.no_forge {
         toolchain.forge = None;
+    }
+    toolchain.blaze = blaze_path(options).map(|path| blaze::Blaze {
+        path,
+        strict: options.blaze_strict,
+    });
+    if toolchain.blaze.is_none() && !options.no_blaze && !options.child && options.checks.contains(&Check::RustPrograms) {
+        println!("blaze: not found, the Blaze oracle is skipped");
     }
     let tools = machine::Tools::discover(options.llvm_mc.clone(), options.bitwuzla.clone(), &toolchain.rustc);
     Ok(programs::Settings {
@@ -810,6 +844,10 @@ fn run_canaries(options: &Options) -> ExitCode {
         specs.retain(|(_, check)| *check != Check::Smt);
         println!("skipped smt canaries: no bitwuzla found");
     }
+    if blaze::discover(options.blaze.clone()).is_none() {
+        println!("skipped blaze canary: no blaze found");
+        specs.retain(|&(name, _)| name != Canary::SimMiscompilesBlaze.name());
+    }
     let total = specs.len();
     let mut order: Vec<usize> = (0..total).collect();
     order.sort_by_key(|&idx| (canary_weight(specs[idx].1), idx));
@@ -854,6 +892,9 @@ fn run_canaries(options: &Options) -> ExitCode {
                     }
                     if let Some(bitwuzla) = &options.bitwuzla {
                         command.arg("--bitwuzla").arg(bitwuzla);
+                    }
+                    if let Some(blaze) = &options.blaze {
+                        command.arg("--blaze").arg(blaze);
                     }
                     let output = command.stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("run canary");
                     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -915,7 +956,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax,smt] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--bitwuzla PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax,smt] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--blaze PATH | --no-blaze] [--blaze-strict] [--backend PATH] [--llvm-mc PATH] [--bitwuzla PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
             );
             return ExitCode::FAILURE;
         }
@@ -989,8 +1030,15 @@ fn main() -> ExitCode {
         let _ = std::fs::remove_dir_all(&work);
         return if passed || *machine { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
-    if options.child || options.jobs == 1 || options.seeds.1 - options.seeds.0 == 1 {
-        return run_inline(&options);
+    let code = if options.child || options.jobs == 1 || options.seeds.1 - options.seeds.0 == 1 {
+        run_inline(&options)
+    } else {
+        orchestrate(&options)
+    };
+    if !options.child
+        && let Some(path) = blaze_path(&options)
+    {
+        blaze::stop(&path);
     }
-    orchestrate(&options)
+    code
 }

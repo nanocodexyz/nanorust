@@ -242,8 +242,12 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
     }
     for config in settings.toolchain.configs().into_iter().skip(1) {
         let binary = match settings.toolchain.compile(config, dir, source, &build(program)) {
-            Ok(binary) => binary,
+            Ok(binary) => {
+                stats.blaze_built += u64::from(config.backend == Backend::Blaze);
+                binary
+            }
             Err(CompileError::Unsupported(construct)) => {
+                stats.blaze_skipped += u64::from(config.backend == Backend::Blaze);
                 *stats.unsupported.entry(construct).or_insert(0) += 1;
                 continue;
             }
@@ -307,6 +311,9 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
             );
             if config.backend == Backend::Forge {
                 found.kind = "ForgeMismatch".to_string();
+            }
+            if config.backend == Backend::Blaze {
+                found.kind = "BlazeMismatch".to_string();
             }
             found.reproducer = Some(reduced_or_original(settings, dir, program, Wanted::Mismatch(config), &mut found));
             return Err(found);

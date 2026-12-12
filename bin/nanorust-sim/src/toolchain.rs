@@ -13,6 +13,7 @@ pub const POLL_MILLISECONDS: u64 = 2;
 pub enum Backend {
     Llvm,
     Forge,
+    Blaze,
     Nanorust,
     LlvmAarch64,
     NanorustAarch64,
@@ -45,6 +46,7 @@ impl Backend {
         match self {
             Backend::Llvm => "llvm",
             Backend::Forge => "forge",
+            Backend::Blaze => "blaze",
             Backend::Nanorust => "nanorust",
             Backend::LlvmAarch64 => "llvm-a64",
             Backend::NanorustAarch64 => "nanorust-a64",
@@ -101,6 +103,7 @@ pub struct Toolchain {
     pub aarch64: bool,
     pub rustc: PathBuf,
     pub forge: Option<PathBuf>,
+    pub blaze: Option<crate::blaze::Blaze>,
     pub nanorust: Option<PathBuf>,
     pub linker: Option<PathBuf>,
 }
@@ -198,6 +201,7 @@ impl Toolchain {
             aarch64,
             rustc,
             forge,
+            blaze: None,
             nanorust,
             linker,
         })
@@ -219,6 +223,12 @@ impl Toolchain {
             configs.push(Config {
                 backend: Backend::Forge,
                 optimize: true,
+            });
+        }
+        if self.blaze.is_some() {
+            configs.push(Config {
+                backend: Backend::Blaze,
+                optimize: false,
             });
         }
         if self.nanorust.is_some() {
@@ -263,7 +273,8 @@ impl Toolchain {
     fn mutated(&self, backend: Backend, optimize: bool, source: &str) -> String {
         let release = backend == Backend::Llvm && optimize && armed(Canary::SimMiscompilesRelease);
         let nanorust = backend.is_nanorust() && armed(Canary::SimMiscompilesNanorust);
-        if release || nanorust {
+        let blaze = backend == Backend::Blaze && armed(Canary::SimMiscompilesBlaze);
+        if release || nanorust || blaze {
             source.replace("(h >> 29)", "(h >> 28)")
         } else {
             source.to_string()
@@ -291,6 +302,7 @@ impl Toolchain {
         }
         match backend {
             Backend::Llvm | Backend::LlvmAarch64 => {}
+            Backend::Blaze => unreachable!("blaze builds through cargo, not rustc"),
             Backend::Forge => {
                 let forge = self.forge.as_ref().expect("forge configured");
                 command.arg(format!("-Zcodegen-backend={}", forge.display()));
@@ -346,6 +358,10 @@ impl Toolchain {
     pub fn compile(&self, config: Config, dir: &Path, source: &str, build: &Build) -> Result<PathBuf, CompileError> {
         let mut source = self.mutated(config.backend, config.optimize, source);
         let dir = dir.join(config.name());
+        if config.backend == Backend::Blaze {
+            let blaze = self.blaze.as_ref().expect("blaze configured");
+            return crate::blaze::compile(blaze, &dir, &source, build);
+        }
         std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
         if config.backend == Backend::NanorustLinked
             && let Some((earlier, later)) = linked_versions(&source)
