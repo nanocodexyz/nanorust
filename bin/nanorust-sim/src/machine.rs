@@ -29,6 +29,7 @@ pub struct Tools {
     pub llvm_mc: Option<PathBuf>,
     pub readelf: Option<PathBuf>,
     pub llvm_readobj: Option<PathBuf>,
+    pub bitwuzla: Option<PathBuf>,
 }
 
 fn runs(program: &Path, argument: &str) -> bool {
@@ -41,7 +42,7 @@ fn runs(program: &Path, argument: &str) -> bool {
 }
 
 impl Tools {
-    pub fn discover(llvm_mc: Option<PathBuf>, rustc: &Path) -> Tools {
+    pub fn discover(llvm_mc: Option<PathBuf>, bitwuzla: Option<PathBuf>, rustc: &Path) -> Tools {
         let llvm_mc = llvm_mc.or_else(|| {
             LLVM_MC_NAMES
                 .iter()
@@ -52,12 +53,18 @@ impl Tools {
         let sysroot = rustc.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
         let readobj = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-readobj");
         let llvm_readobj = Some(readobj).filter(|candidate| runs(candidate, "--version"));
+        let bitwuzla = find_bitwuzla(bitwuzla);
         Tools {
             llvm_mc,
             readelf,
             llvm_readobj,
+            bitwuzla,
         }
     }
+}
+
+pub fn find_bitwuzla(configured: Option<PathBuf>) -> Option<PathBuf> {
+    configured.or_else(|| Some(PathBuf::from(crate::smt::BITWUZLA_NAME)).filter(|candidate| runs(candidate, "--version")))
 }
 
 fn violation(check: Check, kind: &str, seed: u64, detail: String) -> Violation {
@@ -70,7 +77,7 @@ fn violation(check: Check, kind: &str, seed: u64, detail: String) -> Violation {
     }
 }
 
-fn with_input(program: &Path, arguments: &[&str], input: &str) -> Result<(String, String, bool), String> {
+pub fn with_input(program: &Path, arguments: &[&str], input: &str) -> Result<(String, String, bool), String> {
     let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::piped())

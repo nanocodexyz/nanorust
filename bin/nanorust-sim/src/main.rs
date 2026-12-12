@@ -16,6 +16,7 @@ mod nodesim;
 mod programs;
 mod relocsim;
 mod rust;
+mod smt;
 mod swarm;
 mod syntax;
 mod toolchain;
@@ -59,6 +60,8 @@ pub struct Stats {
     pub incr_rebuilt: u64,
     pub incr_over: u64,
     pub incr_neutral_rebuilt: u64,
+    pub smt_proofs: u64,
+    pub smt_queries: u64,
     pub skipped: BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
     pub edits: BTreeMap<String, (u64, u64, u64)>,
@@ -66,7 +69,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    fn counters(&mut self) -> [(&'static str, &mut u64); 14] {
+    fn counters(&mut self) -> [(&'static str, &mut u64); 16] {
         [
             ("programs", &mut self.programs),
             ("runs", &mut self.runs),
@@ -82,6 +85,8 @@ impl Stats {
             ("incr_rebuilt", &mut self.incr_rebuilt),
             ("incr_over", &mut self.incr_over),
             ("incr_neutral_rebuilt", &mut self.incr_neutral_rebuilt),
+            ("smt_proofs", &mut self.smt_proofs),
+            ("smt_queries", &mut self.smt_queries),
         ]
     }
 
@@ -153,7 +158,7 @@ impl Stats {
     fn summary(&self, options: &Options, configs: &[String], failures: usize) -> String {
         let checks: Vec<&str> = options.checks.iter().map(|check| check.name()).collect();
         let mut out = format!(
-            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {} keys, {} edit steps ({} crates rebuilt, {} over-invalidated, {} after neutral edits), {failures} failures\n",
+            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {} keys, {} edit steps ({} crates rebuilt, {} over-invalidated, {} after neutral edits), {} rewrites proven ({} solver queries), {failures} failures\n",
             options.seeds.0,
             options.seeds.1,
             checks.join(","),
@@ -171,7 +176,9 @@ impl Stats {
             self.incr_steps,
             self.incr_rebuilt,
             self.incr_over,
-            self.incr_neutral_rebuilt
+            self.incr_neutral_rebuilt,
+            self.smt_proofs,
+            self.smt_queries
         );
         for (construct, count) in &self.unsupported {
             out.push_str(&format!("unsupported {count}x: {construct}\n"));
@@ -210,6 +217,7 @@ struct Options {
     forge: Option<PathBuf>,
     backend: Option<PathBuf>,
     llvm_mc: Option<PathBuf>,
+    bitwuzla: Option<PathBuf>,
     nir: Option<(PathBuf, bool)>,
     corpus: Option<PathBuf>,
     incr_corpus: Option<PathBuf>,
@@ -262,6 +270,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         forge: None,
         backend: None,
         llvm_mc: None,
+        bitwuzla: None,
         nir: None,
         corpus: None,
         incr_corpus: None,
@@ -329,6 +338,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--forge" => options.forge = Some(PathBuf::from(&value)),
             "--backend" => options.backend = Some(PathBuf::from(&value)),
             "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
+            "--bitwuzla" => options.bitwuzla = Some(PathBuf::from(&value)),
             "--corpus" => options.corpus = Some(PathBuf::from(&value)),
             "--incr-corpus" => options.incr_corpus = Some(PathBuf::from(&value)),
             "--export-corpus" => options.export_corpus = Some(PathBuf::from(&value)),
@@ -406,7 +416,7 @@ fn settings(options: &Options) -> Result<programs::Settings, String> {
     if options.no_forge {
         toolchain.forge = None;
     }
-    let tools = machine::Tools::discover(options.llvm_mc.clone(), &toolchain.rustc);
+    let tools = machine::Tools::discover(options.llvm_mc.clone(), options.bitwuzla.clone(), &toolchain.rustc);
     Ok(programs::Settings {
         tools,
         toolchain,
@@ -452,6 +462,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::Syntax => syntax::check(seed, settings, &mut stats)?,
             Check::Export => export::check(seed, settings, &mut stats)?,
             Check::Front => front::check(seed, settings, &mut stats)?,
+            Check::Smt => smt::check(seed, &settings.tools, &mut stats)?,
             Check::FunctionCache => {
                 ir::fncache::check(seed, &mut stats)?;
                 ir::lto::check(seed, &mut stats)?;
@@ -746,6 +757,10 @@ fn run_canaries(options: &Options) -> ExitCode {
     specs.push((machine::MACHO_FNID_NAME_MISMATCH_CANARY, Check::Objects));
     specs.push((machine::AARCH64_DARWIN_O0_COMPILE_CANARY, Check::Objects));
     specs.push((export::EXPORT_NESTED_CONST_MISSING_CANARY, Check::Export));
+    if machine::find_bitwuzla(options.bitwuzla.clone()).is_none() {
+        specs.retain(|(_, check)| *check != Check::Smt);
+        println!("skipped smt canaries: no bitwuzla found");
+    }
     let total = specs.len();
     let mut order: Vec<usize> = (0..total).collect();
     order.sort_by_key(|&idx| (canary_weight(specs[idx].1), idx));
@@ -787,6 +802,9 @@ fn run_canaries(options: &Options) -> ExitCode {
                     }
                     if let Some(backend) = &options.backend {
                         command.arg("--backend").arg(backend);
+                    }
+                    if let Some(bitwuzla) = &options.bitwuzla {
+                        command.arg("--bitwuzla").arg(bitwuzla);
                     }
                     let output = command.stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("run canary");
                     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -848,7 +866,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax,smt] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--bitwuzla PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
             );
             return ExitCode::FAILURE;
         }

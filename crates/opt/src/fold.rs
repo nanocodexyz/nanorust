@@ -552,6 +552,7 @@ fn magic_unsigned(bits: u32, d: u64) -> (u64, u32, bool) {
         }
     }
     let m = ((q2 + 1) & mask) as u64;
+    let m = if armed(Canary::OptMagicDivide) { m.wrapping_add(1) } else { m };
     let s = p - bits;
     assert!(!add || s >= 1);
     (m, s, add)
