@@ -1275,6 +1275,98 @@ impl<'a> Lower<'a> {
         self.emit_hashmap_init(&hm, ty, None, hb_val)
     }
 
+    pub(super) fn try_emit_exact_iter_len(&mut self, addr: Value, inner: Ty) -> R<Option<Value>> {
+        if self.world.tys.kind(inner) != K::Adt {
+            return Ok(None);
+        }
+        let adt = self.world.tys.a(inner);
+        if self.world.lang_def("Range") == Some(adt) && self.world.tys.args_of(inner).len() == 1 {
+            let elem = self.world.tys.arg(inner, 0);
+            let ek = self.world.tys.kind(elem);
+            if ek.is_int()
+                && !matches!(ek, K::I128 | K::U128)
+                && let (Some((s_off, _)), Some((e_off, _))) =
+                    (self.field_offset_by_name(inner, "start")?, self.field_offset_by_name(inner, "end")?)
+            {
+                let s_ptr = self.ptr_add(addr, s_off);
+                let e_ptr = self.ptr_add(addr, e_off);
+                let sv = self.read(Place::Mem(s_ptr, None), elem)?;
+                let ev = self.read(Place::Mem(e_ptr, None), elem)?;
+                let ss = self.scalar(sv, elem)?;
+                let es = self.scalar(ev, elem)?;
+                let cc = if ek.is_signed() { IntCC::Sge } else { IntCC::Uge };
+                let ge = self.b.icmp(cc, es, ss);
+                let diff = self.b.binary(BinaryOp::Isub, es, ss);
+                let ir_t = self.b.body.value_type(diff);
+                let zero = self.b.iconst(ir_t, 0);
+                let res = self.b.select(ge, diff, zero);
+                let out = if ir_t == Type::I64 {
+                    res
+                } else {
+                    self.b.cast(CastOp::Zext, Type::I64, res)
+                };
+                return Ok(Some(out));
+            }
+        }
+        if let Some(arr) = self.array_into_iter_offsets(inner)? {
+            let s = self.b.load(Type::I64, MemFlags::aligned(8), addr, arr.start_off as i32);
+            let e = self.b.load(Type::I64, MemFlags::aligned(8), addr, arr.end_off as i32);
+            let diff = self.b.binary(BinaryOp::Isub, e, s);
+            return Ok(Some(diff));
+        }
+        if let Some((ptr_off, end_off, elem_ty, _)) = self.slice_iter_offsets(inner)? {
+            let p = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
+            let e = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, end_off as i32);
+            let p64 = self.b.cast(CastOp::Bitcast, Type::I64, p);
+            let e64 = self.b.cast(CastOp::Bitcast, Type::I64, e);
+            let diff = self.b.binary(BinaryOp::Isub, e64, p64);
+            let elem_lay = self.lay(elem_ty)?;
+            let out = if elem_lay.size <= 1 {
+                diff
+            } else {
+                let es = self.b.iconst(Type::I64, elem_lay.size as u128);
+                self.b.binary(BinaryOp::Udiv, diff, es)
+            };
+            return Ok(Some(out));
+        }
+        if let Some(vi) = self.vec_into_iter_offsets(inner)? {
+            let p = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, vi.ptr_off as i32);
+            let e = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, vi.end_off as i32);
+            let p64 = self.b.cast(CastOp::Bitcast, Type::I64, p);
+            let e64 = self.b.cast(CastOp::Bitcast, Type::I64, e);
+            let diff = self.b.binary(BinaryOp::Isub, e64, p64);
+            let elem_lay = self.lay(vi.elem_ty)?;
+            let out = if elem_lay.size <= 1 {
+                diff
+            } else {
+                let es = self.b.iconst(Type::I64, elem_lay.size as u128);
+                self.b.binary(BinaryOp::Udiv, diff, es)
+            };
+            return Ok(Some(out));
+        }
+        if let Some(m) = self.map_iter_offsets(inner)? {
+            let sub = self.ptr_add(addr, m.iter_off);
+            return self.try_emit_exact_iter_len(sub, m.iter_ty);
+        }
+        if let Some((iter_off, _, inner_ty)) = self.enumerate_iter_offsets(inner)? {
+            let sub = self.ptr_add(addr, iter_off);
+            return self.try_emit_exact_iter_len(sub, inner_ty);
+        }
+        if let Some(rv) = self.rev_iter_offsets(inner)? {
+            let sub = self.ptr_add(addr, rv.iter_off);
+            return self.try_emit_exact_iter_len(sub, rv.inner_ty);
+        }
+        if let Some((_, _, idx_off, len_off, _, _)) = self.zip_iter_offsets(inner)? {
+            let idx = self.b.load(Type::I64, MemFlags::aligned(8), addr, idx_off as i32);
+            let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
+            let has = self.b.icmp(IntCC::Ugt, len, idx);
+            let diff = self.b.binary(BinaryOp::Isub, len, idx);
+            let zero = self.b.iconst(Type::I64, 0);
+            return Ok(Some(self.b.select(has, diff, zero)));
+        }
+        Ok(None)
+    }
+
     pub(super) fn try_lower_sync_or_map_call(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         let name = self.world.name(def).to_string();
         if name == "default"
@@ -1508,57 +1600,8 @@ impl<'a> Lower<'a> {
         if values.len() == 1 && name == "len" && ret_ty == Tys::USIZE && rk.is_ref() {
             let inner = self.world.tys.inner(recv_ty);
             if self.world.tys.kind(inner) == K::Adt {
-                let adt = self.world.tys.a(inner);
-                if self.world.lang_def("Range") == Some(adt) && self.world.tys.args_of(inner).len() == 1 {
-                    let elem = self.world.tys.arg(inner, 0);
-                    let ek = self.world.tys.kind(elem);
-                    if ek.is_int() && !matches!(ek, K::I128 | K::U128) {
-                        let addr = self.scalar(values[0].0, recv_ty)?;
-                        if let (Some((s_off, _)), Some((e_off, _))) =
-                            (self.field_offset_by_name(inner, "start")?, self.field_offset_by_name(inner, "end")?)
-                        {
-                            let s_ptr = self.ptr_add(addr, s_off);
-                            let e_ptr = self.ptr_add(addr, e_off);
-                            let sv = self.read(Place::Mem(s_ptr, None), elem)?;
-                            let ev = self.read(Place::Mem(e_ptr, None), elem)?;
-                            let ss = self.scalar(sv, elem)?;
-                            let es = self.scalar(ev, elem)?;
-                            let cc = if ek.is_signed() { IntCC::Sge } else { IntCC::Uge };
-                            let ge = self.b.icmp(cc, es, ss);
-                            let diff = self.b.binary(BinaryOp::Isub, es, ss);
-                            let ir_t = self.b.body.value_type(diff);
-                            let zero = self.b.iconst(ir_t, 0);
-                            let res = self.b.select(ge, diff, zero);
-                            let out = if ir_t == Type::I64 {
-                                res
-                            } else {
-                                self.b.cast(CastOp::Zext, Type::I64, res)
-                            };
-                            return Ok(Some(V::Scalar(out)));
-                        }
-                    }
-                }
-                if let Some(arr) = self.array_into_iter_offsets(inner)? {
-                    let addr = self.scalar(values[0].0, recv_ty)?;
-                    let s = self.b.load(Type::I64, MemFlags::aligned(8), addr, arr.start_off as i32);
-                    let e = self.b.load(Type::I64, MemFlags::aligned(8), addr, arr.end_off as i32);
-                    let diff = self.b.binary(BinaryOp::Isub, e, s);
-                    return Ok(Some(V::Scalar(diff)));
-                }
-                if let Some((ptr_off, end_off, elem_ty, _)) = self.slice_iter_offsets(inner)? {
-                    let addr = self.scalar(values[0].0, recv_ty)?;
-                    let p = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
-                    let e = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, end_off as i32);
-                    let p64 = self.b.cast(CastOp::Bitcast, Type::I64, p);
-                    let e64 = self.b.cast(CastOp::Bitcast, Type::I64, e);
-                    let diff = self.b.binary(BinaryOp::Isub, e64, p64);
-                    let elem_lay = self.lay(elem_ty)?;
-                    let out = if elem_lay.size <= 1 {
-                        diff
-                    } else {
-                        let es = self.b.iconst(Type::I64, elem_lay.size as u128);
-                        self.b.binary(BinaryOp::Udiv, diff, es)
-                    };
+                let addr = self.scalar(values[0].0, recv_ty)?;
+                if let Some(out) = self.try_emit_exact_iter_len(addr, inner)? {
                     return Ok(Some(V::Scalar(out)));
                 }
             }

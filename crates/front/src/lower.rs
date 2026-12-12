@@ -750,7 +750,7 @@ impl<'a> Lower<'a> {
         let drop_in_place = self.world.lang_def("drop_glue").or_else(|| self.world.lang_def("drop_in_place"));
         let args = self.world.tys.tuple(&[ty]);
         let has_ext_mono = drop_in_place.is_some_and(|d| self.world.ext_mono(d, args).is_some());
-        if !has_ext_mono && state.depth < 8 && state.budget > 0 && !state.visiting.contains(&ty) {
+        if !has_ext_mono && state.depth < 16 && state.budget > 0 && !state.visiting.contains(&ty) {
             state.budget -= 1;
             state.visiting.push(ty);
             let handled = self.drop_glue_inline(addr, ty, kind, state)?;
@@ -4218,6 +4218,19 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn place_addr_or_spill(&mut self, place: Place, ty: Ty, _node: u32) -> R<Value> {
+        match place {
+            Place::Mem(addr, None) => Ok(addr),
+            _ => {
+                let lay = self.lay(ty)?;
+                let v = self.read(place, ty)?;
+                let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+                self.store(Place::Mem(slot, None), v, ty)?;
+                Ok(slot)
+            }
+        }
+    }
+
     fn test_const_val(&mut self, val: &ConstVal, place: Place, ty: Ty, fail: Block, pat: u32) -> R<()> {
         let kind = self.world.tys.kind(ty);
         if let ConstVal::Str(s) = val {
@@ -4225,6 +4238,121 @@ impl<'a> Lower<'a> {
         }
         if let ConstVal::Bytes(b) = val {
             return self.test_bytes_pat(b, place, ty, fail, pat);
+        }
+        match val {
+            ConstVal::Tuple(elems) if kind == K::Tuple => {
+                let elem_tys = self.world.tys.args_small(ty);
+                if elems.len() != elem_tys.len() {
+                    return unsupported("tuple constant pattern arity", pat);
+                }
+                let lay = self.lay(ty)?;
+                let base = if lay.size == 0 {
+                    None
+                } else {
+                    Some(self.place_addr_or_spill(place, ty, pat)?)
+                };
+                for (idx, (ev, &et)) in elems.iter().zip(&*elem_tys).enumerate() {
+                    let elay = self.lay(et)?;
+                    let fp = if elay.size == 0 {
+                        Place::Zst
+                    } else {
+                        let b = base.unwrap();
+                        let off = lay.offsets[idx];
+                        let addr = if off == 0 {
+                            b
+                        } else {
+                            let o = self.b.iconst(Type::Ptr, off as u128);
+                            self.b.binary(BinaryOp::Iadd, b, o)
+                        };
+                        Place::Mem(addr, None)
+                    };
+                    self.test_const_val(ev, fp, et, fail, pat)?;
+                }
+                return Ok(());
+            }
+            ConstVal::Array(elems) if kind == K::Array => {
+                let len = self.world.tys.b(ty) as usize;
+                let et = self.world.tys.inner(ty);
+                if elems.len() != len {
+                    return unsupported("array constant pattern length", pat);
+                }
+                let elay = self.lay(et)?;
+                let base = if elay.size == 0 || len == 0 {
+                    None
+                } else {
+                    Some(self.place_addr_or_spill(place, ty, pat)?)
+                };
+                for (idx, ev) in elems.iter().enumerate() {
+                    let fp = if elay.size == 0 {
+                        Place::Zst
+                    } else {
+                        let b = base.unwrap();
+                        let off = (idx as u64) * elay.size;
+                        let addr = if off == 0 {
+                            b
+                        } else {
+                            let o = self.b.iconst(Type::Ptr, off as u128);
+                            self.b.binary(BinaryOp::Iadd, b, o)
+                        };
+                        Place::Mem(addr, None)
+                    };
+                    self.test_const_val(ev, fp, et, fail, pat)?;
+                }
+                return Ok(());
+            }
+            ConstVal::Struct(def, fields) if kind == K::Adt => {
+                let adt = self.world.tys.a(ty);
+                self.world.load_adt(adt);
+                let variant = if self.world.kind(*def) == DefKind::Variant {
+                    Some(*def)
+                } else {
+                    None
+                };
+                let owner = variant.unwrap_or(adt);
+                if let Some(vdef) = variant
+                    && self.world.def_variants[adt as usize].len() > 1
+                    && let Some(cond) = self.variant_test(place, ty, vdef)?
+                {
+                    let next = self.b.create_block();
+                    self.b.brif(cond, next, &[], fail, &[]);
+                    self.b.switch_to_block(next);
+                }
+                let targs = self.world.tys.args_small(ty);
+                let field_defs = self.world.def_fields[owner as usize].clone();
+                if fields.len() != field_defs.len() {
+                    return unsupported("struct constant pattern fields", pat);
+                }
+                if fields.is_empty() {
+                    return Ok(());
+                }
+                let (lay, _) = self.field_layout(ty, owner)?;
+                let base = if lay.size == 0 {
+                    None
+                } else {
+                    Some(self.place_addr_or_spill(place, ty, pat)?)
+                };
+                for (idx, (fv, fd)) in fields.iter().zip(&field_defs).enumerate() {
+                    let ft = self.world.subst_ty(fd.ty, &targs);
+                    let ft = self.world.normalize_deep(ft);
+                    let flay = self.lay(ft)?;
+                    let fp = if flay.size == 0 {
+                        Place::Zst
+                    } else {
+                        let b = base.unwrap();
+                        let off = lay.offsets[idx];
+                        let addr = if off == 0 {
+                            b
+                        } else {
+                            let o = self.b.iconst(Type::Ptr, off as u128);
+                            self.b.binary(BinaryOp::Iadd, b, o)
+                        };
+                        Place::Mem(addr, None)
+                    };
+                    self.test_const_val(fv, fp, ft, fail, pat)?;
+                }
+                return Ok(());
+            }
+            _ => {}
         }
         if !kind.is_int() && kind != K::Bool && kind != K::Char {
             return unsupported("non-scalar constant pattern", pat);
@@ -5370,6 +5498,11 @@ impl<'a> Lower<'a> {
     }
 
     fn call_args(&mut self, abi: &FnAbi, arg_values: &[(V, Ty)], ret_ty: Ty) -> R<V> {
+        let pad = if abi.can_unwind { self.cleanup_pad()? } else { None };
+        self.call_args_with_pad(abi, arg_values, ret_ty, pad)
+    }
+
+    pub(super) fn call_args_with_pad(&mut self, abi: &FnAbi, arg_values: &[(V, Ty)], ret_ty: Ty, pad: Option<Block>) -> R<V> {
         let mut args = Vec::new();
         let ret_lay = self.lay(ret_ty)?;
         let sret = if abi.ret == Pass::Indirect {
@@ -5454,7 +5587,6 @@ impl<'a> Lower<'a> {
             }
         }
         let returns = abi.sig.return_types();
-        let pad = if abi.can_unwind { self.cleanup_pad()? } else { None };
         let results = if let Some(fixed_ir_params) = abi.sig.variadic {
             let mut full_params = abi.sig.params.clone();
             for &(value, ty) in &arg_values[abi.args.len()..] {
@@ -7469,6 +7601,18 @@ impl<'a> Lower<'a> {
     }
 
     fn call_callable_val(&mut self, callee_val: V, callee_ty: Ty, arg_vals: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<V> {
+        self.call_callable_val_with_pad(callee_val, callee_ty, arg_vals, ret_ty, None, expr)
+    }
+
+    pub(super) fn call_callable_val_with_pad(
+        &mut self,
+        callee_val: V,
+        callee_ty: Ty,
+        arg_vals: &[(V, Ty)],
+        ret_ty: Ty,
+        pad_override: Option<Block>,
+        expr: u32,
+    ) -> R<V> {
         match self.world.tys.kind(callee_ty) {
             K::Closure => {
                 let lay = self.lay(callee_ty)?;
@@ -7482,21 +7626,35 @@ impl<'a> Lower<'a> {
                     self.store(Place::Mem(slot, None), callee_val, callee_ty)?;
                     Place::Mem(slot, None)
                 };
-                self.call_closure_place(place, callee_ty, arg_vals, expr)
+                self.call_closure_place_with_pad(place, callee_ty, arg_vals, pad_override, expr)
             }
-            K::FnPtr => self.call_fn_ptr_values(callee_val, callee_ty, arg_vals, ret_ty, expr),
+            K::FnPtr => self.call_fn_ptr_values_with_pad(callee_val, callee_ty, arg_vals, ret_ty, pad_override, expr),
             K::FnDef => {
                 let def = self.world.tys.a(callee_ty);
                 let fargs = self.world.tys.args_small(callee_ty);
                 let args_tuple = self.world.tys.tuple(&fargs);
                 let abi = self.abi_for(def, args_tuple, expr)?;
-                self.call_args(&abi, arg_vals, ret_ty)
+                match pad_override {
+                    Some(pad) => self.call_args_with_pad(&abi, arg_vals, ret_ty, Some(pad)),
+                    None => self.call_args(&abi, arg_vals, ret_ty),
+                }
             }
             _ => unsupported("callable value target", expr),
         }
     }
 
     fn call_closure_place(&mut self, place: Place, closure_ty: Ty, arg_vals: &[(V, Ty)], expr: u32) -> R<V> {
+        self.call_closure_place_with_pad(place, closure_ty, arg_vals, None, expr)
+    }
+
+    pub(super) fn call_closure_place_with_pad(
+        &mut self,
+        place: Place,
+        closure_ty: Ty,
+        arg_vals: &[(V, Ty)],
+        pad_override: Option<Block>,
+        expr: u32,
+    ) -> R<V> {
         let id = self.world.tys.a(closure_ty);
         let cargs = self.world.tys.args_small(closure_ty);
         let key_ty = self.world.tys.tuple(&cargs);
@@ -7528,10 +7686,25 @@ impl<'a> Lower<'a> {
             }
         }
         call_values.extend_from_slice(arg_vals);
-        self.call_args(&abi, &call_values, ret_ty)
+        match pad_override {
+            Some(pad) => self.call_args_with_pad(&abi, &call_values, ret_ty, Some(pad)),
+            None => self.call_args(&abi, &call_values, ret_ty),
+        }
     }
 
     fn call_fn_ptr_values(&mut self, callee_val: V, callee_ty: Ty, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<V> {
+        self.call_fn_ptr_values_with_pad(callee_val, callee_ty, values, ret_ty, None, expr)
+    }
+
+    fn call_fn_ptr_values_with_pad(
+        &mut self,
+        callee_val: V,
+        callee_ty: Ty,
+        values: &[(V, Ty)],
+        ret_ty: Ty,
+        pad_override: Option<Block>,
+        expr: u32,
+    ) -> R<V> {
         let callee_ptr = self.scalar(callee_val, callee_ty)?;
         let ret_lay = self.lay(ret_ty)?;
         let mut params = Vec::new();
@@ -7597,7 +7770,24 @@ impl<'a> Lower<'a> {
         };
         let ret_types = sig.return_types();
         let sig_id = self.module.add_sig(sig);
-        let results = self.b.call_indirect(sig_id, callee_ptr, &ir_args, &ret_types);
+        let pad = match pad_override {
+            Some(pad) => Some(pad),
+            None => self.cleanup_pad()?,
+        };
+        let results = match pad {
+            Some(pad) => {
+                let mut all = Vec::with_capacity(ir_args.len() + 1);
+                all.push(callee_ptr);
+                all.extend_from_slice(&ir_args);
+                let next = self.b.create_block();
+                let res = self
+                    .b
+                    .invoke(nanorust_ir::Callee::Indirect(sig_id), &all, &ret_types, (next, &[]), (pad, &[]));
+                self.b.switch_to_block(next);
+                res
+            }
+            None => self.b.call_indirect(sig_id, callee_ptr, &ir_args, &ret_types),
+        };
         match ret_pass {
             Pass::Ignore => Ok(V::Zst),
             Pass::Direct => Ok(V::Scalar(results[0])),
@@ -11299,7 +11489,13 @@ impl<'a> Lower<'a> {
                             self.ctx.mono_fns.insert((orig_def, orig_args), std::rc::Rc::clone(&abi));
                         }
                         self.ctx.unresolved_extern_calls += 1;
-                        *self.ctx.unresolved_extern_counts.entry(self.world.path(def)).or_default() += 1;
+                        let path = self.world.path(def);
+                        let ext_key = if path == "core::ptr::drop_glue" || path == "core::ptr::drop_in_place" {
+                            format!("{path}{}", self.format_missing_ty(args))
+                        } else {
+                            path
+                        };
+                        *self.ctx.unresolved_extern_counts.entry(ext_key).or_default() += 1;
                         return Ok(abi);
                     }
                 }

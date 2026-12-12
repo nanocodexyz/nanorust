@@ -3704,7 +3704,36 @@ fn discover_alloc_shim_prefix(syslib: &Path) -> Option<String> {
     std::str::from_utf8(&bytes[start..pos]).ok().map(str::to_string)
 }
 
+fn discover_std_symbol_by_suffix(syslib: &Path, needle: &[u8]) -> Option<String> {
+    let entries = fs::read_dir(syslib).ok()?;
+    let std_rlib = entries.flatten().map(|entry| entry.path()).find(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".rlib"))
+    })?;
+    let bytes = fs::read(&std_rlib).ok()?;
+    let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
+    let start = bytes[..pos]
+        .iter()
+        .rposition(|&b| b == 0 || b == b'\n' || b == b' ')
+        .map_or(0, |idx| idx + 1);
+    let end = pos + needle.len() - 1;
+    std::str::from_utf8(&bytes[start..end]).ok().map(str::to_string)
+}
+
 static ALLOC_SHIM_PREFIX_CACHE: std::sync::OnceLock<(PathBuf, Option<String>)> = std::sync::OnceLock::new();
+static CATCH_UNWIND_CLEANUP_CACHE: std::sync::OnceLock<(PathBuf, Option<String>)> = std::sync::OnceLock::new();
+
+fn cached_catch_unwind_cleanup(syslib: &Path) -> Option<String> {
+    if let Some((cached_dir, cached)) = CATCH_UNWIND_CLEANUP_CACHE.get()
+        && *cached_dir == syslib
+    {
+        return cached.clone();
+    }
+    let found = discover_std_symbol_by_suffix(syslib, b"9panicking12catch_unwind7cleanup\0");
+    let _ = CATCH_UNWIND_CLEANUP_CACHE.set((syslib.to_path_buf(), found.clone()));
+    found
+}
 static ALLOC_SHIM_CACHE: std::sync::OnceLock<(PathBuf, Vec<u8>)> = std::sync::OnceLock::new();
 
 fn cached_alloc_shim_prefix(syslib: &Path) -> Option<String> {
@@ -4333,6 +4362,15 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
                 nanorust_ir::Signature::new(&[nanorust_ir::Type::I64, nanorust_ir::Type::I64], &[nanorust_ir::Type::Ptr]),
             ),
         );
+        if let Some(cleanup_sym) = cached_catch_unwind_cleanup(&syslib) {
+            panic_symbols.insert(
+                "__std_catch_unwind_cleanup".to_string(),
+                (
+                    cleanup_sym,
+                    nanorust_ir::Signature::new(&[nanorust_ir::Type::Ptr], &[nanorust_ir::Type::Ptr, nanorust_ir::Type::Ptr]),
+                ),
+            );
+        }
     }
     let cold_config = nanorust_front::program::ColdConfig {
         crate_name: crate_name.clone(),
