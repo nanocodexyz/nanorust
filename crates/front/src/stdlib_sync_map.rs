@@ -49,7 +49,7 @@ pub(super) struct MutexOffsets {
 }
 
 impl<'a> Lower<'a> {
-    fn field_offset_by_name(&mut self, ty: Ty, field_name: &str) -> R<Option<(u64, Ty)>> {
+    pub(super) fn field_offset_by_name(&mut self, ty: Ty, field_name: &str) -> R<Option<(u64, Ty)>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
         }
@@ -1375,6 +1375,9 @@ impl<'a> Lower<'a> {
         {
             return Ok(Some(v));
         }
+        if let Some(v) = self.try_lower_btree_call(def, values, ret_ty, expr)? {
+            return Ok(Some(v));
+        }
         if name == "new" && values.len() == 1 {
             if let Some(rw) = self.rwlock_offsets(ret_ty)?
                 && values[0].1 == rw.data_ty
@@ -1584,6 +1587,9 @@ impl<'a> Lower<'a> {
             && matches!(name.as_str(), "lt" | "le" | "gt" | "ge")
             && let Some(v) = self.try_inline_partial_ord(values[0], values[1], name.as_str(), expr)?
         {
+            return Ok(Some(v));
+        }
+        if let Some(v) = self.try_lower_btree_method(def, values, ret_ty, expr)? {
             return Ok(Some(v));
         }
 

@@ -12,6 +12,8 @@ use nanorust_syntax::{N, T};
 
 #[path = "stdlib.rs"]
 mod stdlib;
+#[path = "stdlib_btree.rs"]
+mod stdlib_btree;
 #[path = "stdlib_iter_fmt.rs"]
 mod stdlib_iter_fmt;
 #[path = "stdlib_sync_map.rs"]
@@ -2459,6 +2461,9 @@ impl<'a> Lower<'a> {
                 };
                 let output = self.node_ty(expr);
                 if let Some(inlined) = self.try_lower_vec_index(place, base_ty, index, index_ty, output, expr)? {
+                    return Ok(inlined);
+                }
+                if !mutable && let Some(inlined) = self.try_lower_btree_index(place, base_ty, index, index_ty, output, expr)? {
                     return Ok(inlined);
                 }
                 let addr = self.place_addr(place, base_ty, expr)?;
@@ -6619,6 +6624,10 @@ impl<'a> Lower<'a> {
                 && self.world.tys.kind(cur_inner) == K::Adt
                 && self.world.prelude_def("String", true) == Some(self.world.tys.a(cur_inner))
                 && let Some(fp) = self.fmt_string_thunk(cur_inner, fmt_method, trait_def, arg_node)?
+            {
+                fp
+            } else if trait_path == "core::fmt::Debug"
+                && let Some(fp) = self.fmt_btree_debug_thunk(cur_inner, arg_node)?
             {
                 fp
             } else {

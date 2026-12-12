@@ -3444,6 +3444,18 @@ impl<'a> Cx<'a> {
                         K::Adt | K::Str => {
                             let index = self.check_expr(children[1], Expect::None)?;
                             let index_kind = self.kind_of(index);
+                            if k == K::Adt
+                                && !self.world.tys.args_of(s).is_empty()
+                                && matches!(self.world.name(self.world.tys.a(s)), "BTreeMap" | "HashMap")
+                                && index_kind.is_ref()
+                            {
+                                let k_ty = self.resolve_vars(self.world.tys.arg(s, 0));
+                                let idx_s = self.shallow(index);
+                                let q_ty = self.shallow(self.world.tys.inner(idx_s));
+                                if self.world.tys.kind(k_ty).is_int() && self.world.tys.kind(q_ty) == K::IntVar {
+                                    let _ = self.unify(q_ty, k_ty);
+                                }
+                            }
                             if index_kind == K::IntVar {
                                 self.unify(index, Tys::USIZE);
                             }
@@ -5888,6 +5900,46 @@ impl<'a> Cx<'a> {
                     self.mark_place_mut_capture(receiver);
                 }
                 self.check_args_for_def(method, &generic, &raw_inputs[1..], &args, &inputs[1..], expr)?;
+                if args.len() == 1
+                    && self.world.tys.kind(s) == K::Adt
+                    && !self.world.tys.args_of(s).is_empty()
+                    && matches!(
+                        self.world.name(self.world.tys.a(s)),
+                        "BTreeMap" | "BTreeSet" | "HashMap" | "HashSet"
+                    )
+                {
+                    let k_ty = self.resolve_vars(self.world.tys.arg(s, 0));
+                    if self.world.tys.kind(k_ty).is_int() {
+                        if matches!(
+                            name_text,
+                            "get" | "get_mut" | "get_key_value" | "contains_key" | "remove" | "remove_entry" | "contains" | "take"
+                        ) {
+                            let arg_in = self.shallow(inputs[1]);
+                            if self.world.tys.kind(arg_in).is_ref() {
+                                let q_ty = self.shallow(self.world.tys.inner(arg_in));
+                                if self.world.tys.kind(q_ty) == K::IntVar {
+                                    let _ = self.unify(q_ty, k_ty);
+                                }
+                            }
+                        } else if matches!(name_text, "range" | "range_mut") {
+                            let r_ty = self.shallow(inputs[1]);
+                            if matches!(self.world.tys.kind(r_ty), K::Adt | K::Tuple) {
+                                let r_args = self.world.tys.args_of(r_ty).to_vec();
+                                for ra in r_args {
+                                    let ra_s = self.shallow(ra);
+                                    if self.world.tys.kind(ra_s) == K::IntVar {
+                                        let _ = self.unify(ra_s, k_ty);
+                                    } else if self.world.tys.kind(ra_s).is_ref() {
+                                        let inner = self.shallow(self.world.tys.inner(ra_s));
+                                        if self.world.tys.kind(inner) == K::IntVar {
+                                            let _ = self.unify(inner, k_ty);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if name_text == "into"
                     && args.is_empty()
                     && self.has_unresolved(output)
