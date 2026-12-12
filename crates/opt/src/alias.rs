@@ -1759,6 +1759,10 @@ pub fn is_readonly_import(name: &str) -> bool {
     )
 }
 
+pub fn call_may_unwind(callee: Callee, nounwind: &[bool]) -> bool {
+    !matches!(callee, Callee::Direct(func) if nounwind.get(func.index()).copied().unwrap_or(false))
+}
+
 pub fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> bool {
     match data {
         InstData::Call {

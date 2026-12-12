@@ -1,6 +1,6 @@
-use crate::alias::{Loc, Memory, NO_OWNER, Root, root_of};
+use crate::alias::{Loc, Memory, NO_OWNER, Root, call_may_unwind, root_of};
 use crate::util::iconst_of;
-use nanorust_ir::{Body, Callee, DataId, InstData, Module};
+use nanorust_ir::{Body, DataId, InstData, Module};
 use std::cell::RefCell;
 
 struct DseScratch {
@@ -1060,10 +1060,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
                         }
                     }
                     InstData::Call { callee, .. } => {
-                        let may_unwind = !matches!(
-                            callee,
-                            Callee::Direct(func) if nounwind.get(func.index()).copied().unwrap_or(false)
-                        );
+                        let may_unwind = call_may_unwind(callee, nounwind);
                         dead_locs.retain(|entry| !memory.call_observes(*entry, may_unwind));
                         for arg in body.inst_args(inst) {
                             let s = memory.slot_of_value(arg);

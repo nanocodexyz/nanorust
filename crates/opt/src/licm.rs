@@ -1,4 +1,4 @@
-use crate::alias::{Loc, LoopMemoryBase, Memory, Root, escapes_with_owners_nc, root_of};
+use crate::alias::{Loc, LoopMemoryBase, Memory, Root, call_may_unwind, escapes_with_owners_nc, root_of};
 use crate::cfg::Cfg;
 use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
 use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, Type, Value};
@@ -370,7 +370,7 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
 }
 
 pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
-    run_with_facts(module, body, noalias, readonly, &[])
+    run_with_facts(module, body, noalias, &[], readonly, &[])
 }
 
 fn is_rotatable_inst(data: &InstData) -> bool {
@@ -687,7 +687,14 @@ fn rotate_one_loop(body: &mut Body) -> bool {
     false
 }
 
-pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool], nocapture: &[u64]) -> bool {
+pub fn run_with_facts(
+    module: &Module,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+) -> bool {
     remove_unreachable(body);
     let mut changed = false;
     for _ in 0..8 {
@@ -698,7 +705,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
     }
     let max_rounds = if body.blocks.len() > 256 { 4 } else { ROUNDS_MAX };
     for _ in 0..max_rounds {
-        let (round, restart) = round(module, body, noalias, readonly, nocapture);
+        let (round, restart) = round(module, body, noalias, nounwind, readonly, nocapture);
         changed |= round;
         if !restart {
             break;
@@ -1118,7 +1125,14 @@ thread_local! {
     static LICM_SCRATCH: std::cell::RefCell<LicmScratch> = const { std::cell::RefCell::new(LicmScratch::new()) };
 }
 
-fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool], nocapture: &[u64]) -> (bool, bool) {
+fn round(
+    module: &Module,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+) -> (bool, bool) {
     let cfg = crate::cfg::borrow_cfg(body);
     let loops = find_loops(body, &cfg);
     if loops.is_empty() {
@@ -1260,6 +1274,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                         Some(pre),
                         defined_in,
                         noalias,
+                        nounwind,
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
                     ) || forward_loop_loads(
@@ -1291,6 +1306,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                         None,
                         defined_in,
                         noalias,
+                        nounwind,
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
                     )
@@ -1385,12 +1401,14 @@ fn promote(
     pre: Option<Block>,
     defined_in: &[u32],
     noalias: &[Option<u32>],
+    nounwind: &[bool],
     dom_nonnull: &[bool],
     dom_derefs: &[(Loc, u32)],
 ) -> bool {
     let mut accesses: Vec<Access> = Vec::new();
     let mut memops: Vec<(Loc, Option<Loc>)> = Vec::new();
     let mut has_calls = false;
+    let mut may_unwind = false;
     for block in &lp.blocks {
         for inst in &body.blocks[block.index()].insts {
             let (addr, offset, ty, flags, store) = match body.insts[inst.index()] {
@@ -1404,8 +1422,9 @@ fn promote(
                     memops.push((mem_span(body, args[0], args[2]), None));
                     continue;
                 }
-                InstData::Call { .. } | InstData::TailCall { .. } => {
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => {
                     has_calls = true;
+                    may_unwind |= call_may_unwind(callee, nounwind);
                     continue;
                 }
                 InstData::Invoke { .. }
@@ -1463,6 +1482,9 @@ fn promote(
         if tested[cand_idx] || !invariant(candidate.addr) {
             continue;
         }
+        if has_calls && memory.call_observes(candidate.loc, may_unwind) {
+            continue;
+        }
         let same = |other: &Access| other.loc == candidate.loc && other.ty == candidate.ty;
         let mut group: Vec<Access> = Vec::new();
         let mut has_store = false;
@@ -1471,9 +1493,6 @@ fn promote(
             Root::Slot(slot) => {
                 let size = i64::from(body.slots[slot as usize].size);
                 if candidate.loc.offset < 0 || candidate.loc.offset + i64::from(candidate.ty.bytes()) > size {
-                    continue;
-                }
-                if has_calls && memory.escaped[slot as usize] {
                     continue;
                 }
                 if !memory.escaped[slot as usize] && candidate.loc.offset == 0 && size == i64::from(candidate.ty.bytes()) {
@@ -1500,9 +1519,6 @@ fn promote(
                 }
             }
             Root::Value(v) => {
-                if has_calls && memory.call_clobbers(candidate.loc) {
-                    continue;
-                }
                 for &i in &other_accesses {
                     let other = accesses[i];
                     if same(&other) {

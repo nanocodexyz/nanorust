@@ -294,6 +294,7 @@ fn step_facts(
     pass: Pass,
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
+    nounwind: &[bool],
     readonly: &[bool],
     nocapture: &[u64],
 ) -> bool {
@@ -303,7 +304,7 @@ fn step_facts(
     observer.before(pass);
     let changed = match pass {
         Pass::Gvn => gvn::run_with_facts(module, body, noalias, readonly, nocapture),
-        Pass::Licm => licm::run_with_facts(module, body, noalias, readonly, nocapture),
+        Pass::Licm => licm::run_with_facts(module, body, noalias, nounwind, readonly, nocapture),
         Pass::Escape => escape::run(module, body, nocapture),
         _ => run_function_pass(module, body, pass, noalias),
     };
@@ -312,7 +313,7 @@ fn step_facts(
 }
 
 fn step_ro(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
-    step_facts(module, body, pass, observer, noalias, readonly, &[])
+    step_facts(module, body, pass, observer, noalias, &[], readonly, &[])
 }
 
 fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
@@ -360,7 +361,7 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    let gvn_changed = step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
+    let gvn_changed = step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
     if gvn_changed {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
@@ -372,7 +373,7 @@ fn early(
     }
     if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, nocapture) {
         dirty = true;
-        step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
+        step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
         step(module, body, Pass::Fold, observer, noalias);
     }
     dirty |= dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
@@ -401,7 +402,7 @@ fn early(
     }
     if branchy(body) && escape::has_alloc_call(module, body) && (!module.func(func).cold || body.blocks.len() <= 64) {
         for _ in 0..8 {
-            if !step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+            if !step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                 break;
             }
             step(module, body, Pass::Fold, observer, noalias);
@@ -419,7 +420,7 @@ fn early(
             dirty = true;
         }
     }
-    if step_facts(module, body, Pass::Escape, observer, noalias, readonly, nocapture) {
+    if step_facts(module, body, Pass::Escape, observer, noalias, nounwind, readonly, nocapture) {
         dirty = true;
         if branchy(body) {
             if profile.is_size() {
@@ -430,7 +431,7 @@ fn early(
         }
         step(module, body, Pass::Sroa, observer, noalias);
         step(module, body, Pass::Fold, observer, noalias);
-        if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+        if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
             step(module, body, Pass::Fold, observer, noalias);
         }
         dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
@@ -545,12 +546,12 @@ fn late(
     let size_opt = profile.is_size();
     if !branchy(body) {
         let mut single_changed = sroa::forward_slot_copies(module, body, noalias, nocapture);
-        if step_facts(module, body, Pass::Escape, observer, noalias, readonly, nocapture) {
+        if step_facts(module, body, Pass::Escape, observer, noalias, nounwind, readonly, nocapture) {
             single_changed = true;
             step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
         }
-        if !body.slots.is_empty() && step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+        if !body.slots.is_empty() && step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             single_changed = true;
         }
@@ -619,7 +620,7 @@ fn late(
         };
         if threaded {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
             if step_ro(module, body, Pass::Cond, observer, noalias, readonly) && memcmp::run(module, body, profile) {
@@ -641,7 +642,7 @@ fn late(
         }
         if branchy(body) && escape::has_alloc_call(module, body) && (!is_cold || body.blocks.len() <= 64) {
             for _ in 0..8 {
-                if !step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+                if !step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                     break;
                 }
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
@@ -660,7 +661,7 @@ fn late(
             }
             cyc = has_cycle(body);
         }
-        if step_facts(module, body, Pass::Escape, observer, noalias, readonly, nocapture) {
+        if step_facts(module, body, Pass::Escape, observer, noalias, nounwind, readonly, nocapture) {
             changed = true;
             if branchy(body) {
                 if size_opt {
@@ -671,7 +672,7 @@ fn late(
             }
             step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
             dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
@@ -723,13 +724,13 @@ fn late(
                     cyc = has_cycle(body);
                 }
             }
-            let hoisted = step_facts(module, body, Pass::Licm, observer, noalias, readonly, nocapture);
+            let hoisted = step_facts(module, body, Pass::Licm, observer, noalias, nounwind, readonly, nocapture);
             if hoisted {
                 changed = true;
                 loop_changed = true;
                 step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-                step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
+                step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
                 step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                 changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
                 if vecopt::run(body) {
@@ -768,7 +769,7 @@ fn late(
     if changed || fwd_changed {
         if !ran_thread_cleanup || loop_changed || fwd_changed {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
         }
@@ -783,7 +784,7 @@ fn late(
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         if loop_changed && body.blocks.len() <= 1024 && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
+            step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
             if step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
                 if memcmp::run(module, body, profile) {
                     step_ro(module, body, Pass::Fold, observer, noalias, readonly);
@@ -800,7 +801,7 @@ fn late(
             step_ro(module, body, Pass::Cfg, observer, noalias, readonly)
         };
         if cfg_changed {
-            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture)
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture)
                 | step_ro(module, body, Pass::Fold, observer, noalias, readonly)
             {
                 if size_opt {
@@ -820,7 +821,7 @@ fn late(
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
         }
-        if step_facts(module, body, Pass::Escape, observer, noalias, readonly, nocapture) {
+        if step_facts(module, body, Pass::Escape, observer, noalias, nounwind, readonly, nocapture) {
             if branchy(body) {
                 if size_opt {
                     cfgopt::run_for_size(module, body, noalias);
@@ -830,7 +831,7 @@ fn late(
             }
             step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
             dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
