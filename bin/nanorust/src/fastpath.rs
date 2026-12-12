@@ -3755,6 +3755,11 @@ fn try_rustc_delta_live_patch(
         }
         return None;
     }
+    let dep_info = tmp_out.join(Path::new(root_unit.dep_info()?).file_name()?);
+    let deps = nanorust::depinfo::parse(&fs::read_to_string(dep_info).ok()?).ok()?;
+    if deps.env.iter().any(|(name, _)| crate::noop::volatile(name)) {
+        return None;
+    }
     let session_dir_new = newest_other_session_dir(&staged_crate_inc, base_session_name)?;
     let (new_objs, _) = snapshot_session_objects(&session_dir_new, false);
     if new_objs.len() < old_objs.len() {

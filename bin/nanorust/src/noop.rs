@@ -1,7 +1,7 @@
 use crate::config::{Config, nanorust_home};
 use nanorust::journal::{self, MappedBytes, Stamp, View};
 use nanorust::json::{self, Value};
-use nanorust::sha256::{Digest, Sha256};
+use nanorust::sha256::{DIGEST_BYTES, Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::FileExt;
@@ -226,20 +226,51 @@ fn subcommand(args: &[String]) -> Option<&str> {
         .find(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
 }
 
+pub fn volatile(name: &str) -> bool {
+    VOLATILE.contains(&name) || name.starts_with("PYRAMID_")
+}
+
+fn volatile_digest(names: &str) -> Digest {
+    let mut hasher = Sha256::new();
+    for name in names.split_terminator('\0') {
+        hasher.field("name", name.as_bytes());
+        if let Some(value) = std::env::var_os(name) {
+            hasher.field("value", value.as_encoded_bytes());
+        }
+    }
+    hasher.finish()
+}
+
+pub fn append_env(bytes: &mut Vec<u8>, names: &str) {
+    let len = u32::try_from(names.len()).expect("environment names fit u32");
+    bytes.extend_from_slice(names.as_bytes());
+    bytes.extend_from_slice(&volatile_digest(names).0);
+    bytes.extend_from_slice(&len.to_le_bytes());
+}
+
+pub fn check_env(bytes: &[u8]) -> Option<(&[u8], &str)> {
+    let (body, len) = bytes.split_last_chunk::<4>()?;
+    let (body, digest) = body.split_last_chunk::<DIGEST_BYTES>()?;
+    let (data, names) = body.split_at(body.len().checked_sub(u32::from_le_bytes(*len) as usize)?);
+    let names = std::str::from_utf8(names).ok()?;
+    (volatile_digest(names).0 == *digest).then_some((data, names))
+}
+
 fn environment_digests() -> (Digest, Digest) {
-    let mut variables: Vec<(String, String)> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(name, _)| !VOLATILE.contains(&name.as_str()) && !name.starts_with("PYRAMID_"))
+    let mut variables: Vec<_> = std::env::vars_os()
+        .filter(|(name, _)| !name.to_str().is_some_and(volatile))
         .collect();
     variables.sort();
     let mut full = Sha256::new();
     let mut movable = Sha256::new();
+    full.field("env-dep", b"v1");
+    movable.field("env-dep", b"v1");
     for (name, value) in &variables {
-        full.field("name", name.as_bytes());
-        full.field("value", value.as_bytes());
+        full.field("name", name.as_encoded_bytes());
+        full.field("value", value.as_encoded_bytes());
         if name != "CARGO_TARGET_DIR" && name != "NANORUST_HOME" && name != "NANORUST_STORE" {
-            movable.field("name", name.as_bytes());
-            movable.field("value", value.as_bytes());
+            movable.field("name", name.as_encoded_bytes());
+            movable.field("value", value.as_encoded_bytes());
         }
     }
     (full.finish(), movable.finish())
@@ -531,7 +562,7 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
     let Ok(bytes) = MappedBytes::open(&plan.path) else {
         return Err(StaleInfo::default());
     };
-    let Some(view) = View::open(&bytes) else {
+    let Some(view) = check_env(&bytes).and_then(|(data, _)| View::open(data)) else {
         return Err(StaleInfo::default());
     };
     if view.environment != plan.environment || view.is_empty() {
@@ -895,6 +926,37 @@ fn resolve(relative: &str, package: &Path, manifest_root: Option<&Path>, alias_r
     clean_path_buf(&package.join(relative)).to_string_lossy().into_owned()
 }
 
+fn intermediate_reads(path: &Path, package: &str, deps: &mut nanorust::depinfo::DepInfo) -> Result<(), String> {
+    let directory = path.parent().ok_or("missing profile directory")?;
+    let profile = if directory.ends_with("examples") {
+        directory.parent().ok_or("missing profile directory")?
+    } else {
+        directory
+    };
+    let build = profile.join("build").join(package);
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("missing dep-info name")?
+        .replace('-', "_");
+    let mut found = false;
+    for entry in fs::read_dir(&build).map_err(|error| format!("{}: {error}", build.display()))? {
+        let candidate = entry.map_err(|error| error.to_string())?.path().join("out").join(&name);
+        let text = match fs::read_to_string(&candidate) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{}: {error}", candidate.display())),
+        };
+        let parsed = nanorust::depinfo::parse(&text).map_err(|error| format!("{}: {error}", candidate.display()))?;
+        deps.env.extend(parsed.env);
+        found = true;
+    }
+    if !found {
+        return Err(format!("no rustc dep-info for {}", path.display()));
+    }
+    Ok(())
+}
+
 pub fn record(
     plan: &Plan,
     units: &Units,
@@ -945,9 +1007,26 @@ pub fn record(
         .collect();
     let mut script_excluded_files: BTreeSet<String> = BTreeSet::new();
     let mut script_excluded_dirs: Vec<String> = Vec::new();
+    let mut reads = BTreeSet::new();
     for (dep_info, (manifest, custom_build)) in &dep_infos {
         let text = fs::read_to_string(dep_info).map_err(|error| format!("{dep_info}: {error}"))?;
-        let parsed = nanorust::depinfo::parse(&text).map_err(|error| format!("{dep_info}: {error}"))?;
+        let mut parsed = nanorust::depinfo::parse(&text).map_err(|error| format!("{dep_info}: {error}"))?;
+        if text.lines().nth(1).is_none() {
+            let (id, _) = units
+                .manifests
+                .iter()
+                .find(|(_, path)| *path == manifest)
+                .ok_or("missing package")?;
+            intermediate_reads(Path::new(dep_info), &crate::runfast::package_name(id, manifest), &mut parsed)?;
+        }
+        for (name, _) in parsed.env {
+            if volatile(&name) {
+                if name.contains('\\') {
+                    return Err("escaped volatile variable name".to_string());
+                }
+                reads.insert(name);
+            }
+        }
         paths.insert(dep_info.clone());
         let base = Path::new(manifest).parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
         for file in parsed.files {
@@ -969,25 +1048,24 @@ pub fn record(
             .into_iter()
             .find_map(|path| fs::read_to_string(path).ok())
             .ok_or_else(|| format!("no recorded output for the build script of {package}"))?;
-        match journal::rerun_paths(&stdout) {
-            Some(watched) => {
-                for path in watched {
-                    let full = clean_path_buf(&directory.join(&path));
-                    if full.is_dir() {
-                        script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&full.to_string_lossy()));
-                        walk(&full, &mut paths)?;
-                    } else {
-                        let text = full.to_string_lossy().into_owned();
-                        script_excluded_files.insert(nanorust_syntax::crate_table::normalize(&text));
-                        paths.insert(text);
-                    }
-                }
+        let directives = nanorust::derive::directives(&stdout);
+        reads.extend(directives.env.into_iter().filter(|name| volatile(name)));
+        if directives.changed.is_empty() {
+            if build_script_reads_files(&directory) {
+                script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&directory.to_string_lossy()));
             }
-            None => {
-                if build_script_reads_files(&directory) {
-                    script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&directory.to_string_lossy()));
+            walk(&directory, &mut paths)?;
+        } else {
+            for path in directives.changed {
+                let full = clean_path_buf(&directory.join(&path));
+                if full.is_dir() {
+                    script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&full.to_string_lossy()));
+                    walk(&full, &mut paths)?;
+                } else {
+                    let text = full.to_string_lossy().into_owned();
+                    script_excluded_files.insert(nanorust_syntax::crate_table::normalize(&text));
+                    paths.insert(text);
                 }
-                walk(&directory, &mut paths)?;
             }
         }
     }
@@ -1146,7 +1224,13 @@ pub fn record(
     }
     let entries: Vec<(String, Stamp)> = path_vec.into_iter().zip(stamps).collect();
     let count = entries.len();
-    let bytes = journal::encode(&plan.environment, &entries);
+    let mut env = String::new();
+    for name in reads {
+        env.push_str(&name);
+        env.push('\0');
+    }
+    let mut bytes = journal::encode(&plan.environment, &entries);
+    append_env(&mut bytes, &env);
     crate::store::write_atomic(&plan.path, &bytes, 0o644).map_err(|error| error.to_string())?;
     let neutral_file = neutral_path(plan);
     let mut neutral_digests: BTreeMap<String, Digest> = BTreeMap::new();
@@ -1193,11 +1277,11 @@ pub fn record(
             .flat_map(|(_, files)| files.iter().cloned())
             .collect();
         let (outcome, dep_outcome) = std::thread::scope(|scope| {
-            let wt_handle = scope.spawn(|| crate::worktree::record(&store, ws, key, &all, &units.outputs, target, &neutral_digests));
+            let wt_handle = scope.spawn(|| crate::worktree::record(&store, ws, key, &all, &units.outputs, target, &neutral_digests, &env));
             let dep_res = if dep_outputs.is_empty() {
                 None
             } else {
-                crate::worktree::record_dep_bundle(plan, &store, ws, manifest, target, &dep_outputs)
+                crate::worktree::record_dep_bundle(plan, &store, ws, manifest, target, &dep_outputs, &env)
             };
             let wt_res = wt_handle.join().unwrap_or_else(|_| Err("worktree record panicked".to_string()));
             (wt_res, dep_res)

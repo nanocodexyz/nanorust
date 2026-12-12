@@ -749,6 +749,7 @@ fn push_rel_path(scratch: &mut PathBuf, ws: &Path, rel: &[u8]) {
     scratch.push(std::ffi::OsStr::from_bytes(rel));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn record(
     store: &Store,
     ws: &Path,
@@ -757,6 +758,7 @@ pub fn record(
     outputs: &BTreeSet<String>,
     target: &Path,
     neutral_digests: &BTreeMap<String, Digest>,
+    env: &str,
 ) -> Result<usize, String> {
     let needle = ws.as_os_str().as_encoded_bytes();
     let target_needle = target.as_os_str().as_encoded_bytes();
@@ -1048,7 +1050,8 @@ pub fn record(
         crate::neutral::encode_journal(&relative_neutral)
     };
 
-    let encoded = journal::encode_tree_bundle(&rows, ws_end, ext_end, &reloc_refs, &neutral_bytes);
+    let mut encoded = journal::encode_tree_bundle(&rows, ws_end, ext_end, &reloc_refs, &neutral_bytes);
+    crate::noop::append_env(&mut encoded, env);
     let snap_hex = nanorust::sha256::digest(&encoded).hex()[..32].to_string();
     let dir = snapshot_dir(store, key);
     let snap_path = dir.join(format!("{snap_hex}.nrw"));
@@ -1081,7 +1084,15 @@ pub fn dep_bundle_key(plan: &Plan, manifest: &Path, store: &Store) -> Option<Dig
     Some(hasher.finish())
 }
 
-pub fn record_dep_bundle(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, target: &Path, dep_outputs: &[String]) -> Option<usize> {
+pub fn record_dep_bundle(
+    plan: &Plan,
+    store: &Store,
+    ws: &Path,
+    manifest: &Path,
+    target: &Path,
+    dep_outputs: &[String],
+    env: &str,
+) -> Option<usize> {
     let key = dep_bundle_key(plan, manifest, store)?;
     if store.layout.bundle(&key).is_file() {
         return None;
@@ -1161,7 +1172,7 @@ pub fn record_dep_bundle(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         return None;
     }
     let count = rows.len();
-    store.write_dep_bundle(&key, &rows).ok()?;
+    store.write_dep_bundle(&key, &rows, env).ok()?;
     Some(count)
 }
 
@@ -1399,7 +1410,8 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         .map(|hex| snapshot_dir(store, key).join(format!("{hex}.nrw")));
     if let Some(ref snap_path) = latest_path
         && let Ok(mapped) = MappedBytes::open(snap_path)
-        && let Some(view) = TreeBundleView::open(&mapped)
+        && let Some((data, env)) = crate::noop::check_env(&mapped)
+        && let Some(view) = TreeBundleView::open(data)
     {
         match restore_from_view(
             plan,
@@ -1410,6 +1422,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             manifest,
             hint,
             &view,
+            env,
             None,
             false,
             clock,
@@ -1430,7 +1443,10 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         let Ok(mapped) = MappedBytes::open(snap_path) else {
             continue;
         };
-        let Some(view) = TreeBundleView::open(&mapped) else {
+        let Some((data, env)) = crate::noop::check_env(&mapped) else {
+            continue;
+        };
+        let Some(view) = TreeBundleView::open(data) else {
             continue;
         };
         if !stale_checks.is_empty()
@@ -1458,6 +1474,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             manifest,
             hint,
             &view,
+            env,
             legacy_neutral.as_deref(),
             defer_staging,
             clock,
@@ -1490,6 +1507,7 @@ fn restore_from_view(
     manifest: &Path,
     hint: Option<&Path>,
     view: &TreeBundleView<'_>,
+    env: &str,
     legacy_neutral: Option<&Path>,
     defer_staging: bool,
     clock: Instant,
@@ -2397,7 +2415,8 @@ fn restore_from_view(
 
     let embedded_neutral = view.neutral();
     let has_neutral = crate::neutral::enabled() && (embedded_neutral.is_some() || legacy_neutral.is_some_and(Path::is_file));
-    let journal_bytes = journal::encode_arena(&plan.environment, &arena, &entries);
+    let mut journal_bytes = journal::encode_arena(&plan.environment, &arena, &entries);
+    crate::noop::append_env(&mut journal_bytes, env);
     if has_neutral || local_stage_dir.is_some() {
         std::thread::scope(|scope| {
             let cleanup_handle = local_stage_dir.as_ref().map(|dir| {

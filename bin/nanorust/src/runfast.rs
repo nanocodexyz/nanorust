@@ -324,7 +324,7 @@ fn collect(directory: &Path) -> Option<Vec<Captured>> {
     Some(captured)
 }
 
-fn package_name(package_id: &str, manifest: &str) -> String {
+pub(crate) fn package_name(package_id: &str, manifest: &str) -> String {
     let fallback = || {
         Path::new(manifest)
             .parent()

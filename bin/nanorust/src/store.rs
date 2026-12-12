@@ -2669,14 +2669,15 @@ impl Store {
         Ok(())
     }
 
-    pub fn write_dep_bundle(&self, key: &Digest, rows: &[nanorust::journal::DepBundleRow]) -> Result<(), StoreError> {
+    pub fn write_dep_bundle(&self, key: &Digest, rows: &[nanorust::journal::DepBundleRow], env: &str) -> Result<(), StoreError> {
         if rows.is_empty() {
             return Ok(());
         }
         let mut sorted = rows.to_vec();
         sorted.sort_by(|left, right| left.path.cmp(&right.path));
         sorted.dedup_by(|left, right| left.path == right.path);
-        let bytes = nanorust::journal::encode_dep_bundle(&sorted);
+        let mut bytes = nanorust::journal::encode_dep_bundle(&sorted);
+        crate::noop::append_env(&mut bytes, env);
         let path = self.layout.bundle(key);
         if path.is_file() {
             return Ok(());
@@ -2688,7 +2689,7 @@ impl Store {
         use std::os::unix::ffi::OsStrExt;
         let path = self.layout.bundle(key);
         let mapped = nanorust::journal::MappedBytes::open(&path).ok()?;
-        let view = nanorust::journal::DepBundleView::open(&mapped)?;
+        let view = nanorust::journal::DepBundleView::open(crate::noop::check_env(&mapped)?.0)?;
         let count = view.len();
         if count == 0 {
             return Some(0);

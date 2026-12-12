@@ -44,7 +44,7 @@ impl Unit {
         self.outputs.join(&UNIT_FIELD.to_string())
     }
 
-    fn dep_info(&self) -> Option<&String> {
+    pub(crate) fn dep_info(&self) -> Option<&String> {
         self.outputs.iter().find(|output| output.ends_with(".d"))
     }
 
@@ -620,7 +620,7 @@ fn resolve(path: &str, cwd: &str) -> String {
 fn changed(plan: &Plan) -> Option<Vec<String>> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = fs::read(&plan.path).ok()?;
-    let view = View::open(&bytes)?;
+    let view = View::open(crate::noop::check_env(&bytes)?.0)?;
     if view.environment != plan.environment {
         return None;
     }
@@ -1411,7 +1411,7 @@ fn update_journals_live(
         if !journal_patched && let Ok(mut bytes) = fs::read(&plan.path) {
             let mut patches: Vec<(usize, Stamp)> = Vec::with_capacity(changes.len() + patched_paths.len());
             let mut count = 0usize;
-            if let Some(view) = View::open(&bytes) {
+            if let Some(view) = crate::noop::check_env(&bytes).and_then(|(data, _)| View::open(data)) {
                 count = view.len();
                 let hint_used = if let Some(info) = hint
                     && let Some(list) = &info.changed_rs
@@ -1843,6 +1843,9 @@ fn unit_rmeta_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {
 
 fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes: &[String], target: Option<&Path>) {
     let bytes = fs::read(&plan.path).unwrap_or_default();
+    let Some((bytes, env)) = crate::noop::check_env(&bytes) else {
+        return;
+    };
     let mut dep_paths: BTreeSet<String> = BTreeSet::new();
     let mut refresh_paths: BTreeSet<String> = changes.iter().cloned().collect();
     for index in dirty {
@@ -1854,23 +1857,36 @@ fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes:
             refresh_paths.insert(src.clone());
             refresh_paths.insert(dst.clone());
         }
-        if let Some(dep_info) = unit.dep_info() {
-            refresh_paths.insert(dep_info.to_string());
-            if let Ok(text) = fs::read_to_string(dep_info)
-                && let Ok(parsed) = nanorust::depinfo::parse(&text)
-            {
-                for file in &parsed.files {
-                    let resolved = resolve(file, &unit.cwd);
-                    if target.is_some_and(|t| Path::new(&resolved).starts_with(t)) {
-                        refresh_paths.insert(resolved.clone());
-                    }
-                    dep_paths.insert(resolved);
-                }
+        let Some(dep_info) = unit.dep_info() else {
+            crate::noop::forget(plan);
+            return;
+        };
+        refresh_paths.insert(dep_info.to_string());
+        let Some(parsed) = fs::read_to_string(dep_info)
+            .ok()
+            .and_then(|text| nanorust::depinfo::parse(&text).ok())
+        else {
+            crate::noop::forget(plan);
+            return;
+        };
+        if parsed
+            .env
+            .iter()
+            .any(|(name, _)| crate::noop::volatile(name) && !env.split_terminator('\0').any(|tracked| tracked == name))
+        {
+            crate::noop::forget(plan);
+            return;
+        }
+        for file in &parsed.files {
+            let resolved = resolve(file, &unit.cwd);
+            if target.is_some_and(|t| Path::new(&resolved).starts_with(t)) {
+                refresh_paths.insert(resolved.clone());
             }
+            dep_paths.insert(resolved);
         }
     }
     let mut patched_in_place = false;
-    if let Some(view) = View::open(&bytes)
+    if let Some(view) = View::open(bytes)
         && view.len() >= 128
     {
         let mut dep_hits = 0usize;
@@ -1896,7 +1912,7 @@ fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes:
     }
     if !patched_in_place {
         let mut paths: BTreeSet<String> = BTreeSet::new();
-        if let Some(view) = View::open(&bytes) {
+        if let Some(view) = View::open(bytes) {
             for index in 0..view.len() {
                 paths.insert(String::from_utf8_lossy(view.path(index)).into_owned());
             }
@@ -1945,7 +1961,9 @@ fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes:
             });
             path_list.into_iter().zip(stamps).collect()
         };
-        let _ = crate::store::write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+        let mut updated = journal::encode(&plan.environment, &entries);
+        crate::noop::append_env(&mut updated, env);
+        let _ = crate::store::write_atomic(&plan.path, &updated, 0o644);
     }
     let neutral_file = crate::noop::neutral_path(plan);
     if let Ok(existing_bytes) = fs::read(&neutral_file)
