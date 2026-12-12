@@ -9,6 +9,7 @@ pub const THREAD_INSTS_MAX: usize = 16;
 pub const THREAD_COPIES_MAX: usize = 192;
 pub const FACT_DEPTH_MAX: u32 = 8;
 pub const DEDUP_PARAMS_MAX: usize = 64;
+const SPEC_PATH_BLOCKS_MAX: usize = 24;
 
 pub(crate) fn is_cold_symbol(name: &str) -> bool {
     name == "_Unwind_Resume"
@@ -1152,7 +1153,7 @@ fn load_range(body: &Body, addr: Value, offset: i64, ty: Type) -> Option<(Value,
     Some((base, start, end))
 }
 
-fn is_spec_barrier(data: InstData) -> bool {
+pub(crate) fn is_spec_barrier(data: InstData) -> bool {
     matches!(
         data,
         InstData::Call { .. }
@@ -1220,6 +1221,26 @@ fn block_has_spec_barrier(body: &Body, blk: Block) -> bool {
         .any(|&inst| is_spec_barrier(body.insts[inst.index()]))
 }
 
+pub(crate) fn paths_have_spec_barrier(body: &Body, cfg: &Cfg, dom: Block, preds: impl Iterator<Item = Block>) -> bool {
+    let mut visited = Vec::new();
+    let mut stack: Vec<_> = preds.filter(|&b| b != dom).collect();
+    while let Some(b) = stack.pop() {
+        if visited.contains(&b) {
+            continue;
+        }
+        if visited.len() >= SPEC_PATH_BLOCKS_MAX || block_has_spec_barrier(body, b) {
+            return true;
+        }
+        visited.push(b);
+        for &p in cfg.preds(b) {
+            if p != dom && !visited.contains(&p) {
+                stack.push(p);
+            }
+        }
+    }
+    false
+}
+
 fn dom_covers_load(body: &Body, cfg: &Cfg, pred: Block, base: Value, start: i64, end: i64) -> bool {
     let (covered, pred_barrier) = block_covers_load_after_barrier(body, pred, base, start, end);
     if covered {
@@ -1236,31 +1257,7 @@ fn dom_covers_load(body: &Body, cfg: &Cfg, pred: Block, base: Value, start: i64,
         }
         let (dom_covered, _) = block_covers_load_after_barrier(body, idom, base, start, end);
         if dom_covered {
-            let mut visited: Vec<Block> = Vec::new();
-            let mut stack: Vec<Block> = cfg.preds(pred).to_vec();
-            let mut clean = true;
-            while let Some(b) = stack.pop() {
-                if b == idom {
-                    continue;
-                }
-                if visited.contains(&b) {
-                    continue;
-                }
-                if visited.len() >= 24 || block_has_spec_barrier(body, b) {
-                    clean = false;
-                    break;
-                }
-                visited.push(b);
-                for &p in cfg.preds(b) {
-                    if p != idom && !visited.contains(&p) {
-                        stack.push(p);
-                    }
-                }
-            }
-            if clean {
-                return true;
-            }
-            return false;
+            return !paths_have_spec_barrier(body, cfg, idom, cfg.preds(pred).iter().copied());
         }
         if block_has_spec_barrier(body, idom) {
             break;

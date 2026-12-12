@@ -1,5 +1,6 @@
 use crate::alias::{Loc, LoopMemoryBase, Memory, Root, call_may_unwind, escapes_with_owners_nc, root_of};
 use crate::cfg::Cfg;
+use crate::cfgopt::{is_spec_barrier, paths_have_spec_barrier};
 use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
 use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, Type, Value};
 use nanorust_sim_core::{Canary, armed};
@@ -895,24 +896,18 @@ fn collect_dom_derefs(
         if parent == cur || in_loop[parent.index()] {
             break;
         }
-        let mut block_barrier = false;
+        if !saw_barrier {
+            let preds = cfg.preds(cur).iter().copied().filter(|b| cur != lp.header || !in_loop[b.index()]);
+            saw_barrier = paths_have_spec_barrier(body, cfg, parent, preds);
+        }
         for &inst in body.blocks[parent.index()].insts.iter().rev() {
             match body.insts[inst.index()] {
-                InstData::Call { .. }
-                | InstData::TailCall { .. }
-                | InstData::Invoke { .. }
-                | InstData::AtomicLoad { .. }
-                | InstData::AtomicStore { .. }
-                | InstData::AtomicRmw { .. }
-                | InstData::AtomicCas { .. }
-                | InstData::Fence { .. } => {
-                    block_barrier = true;
-                }
+                data if is_spec_barrier(data) => saw_barrier = true,
                 InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                     let (root, base) = root_of(body, addr, i64::from(offset));
                     let stable =
                         matches!(root, Root::Slot(_)) || matches!(root, Root::Value(v) if memory.noalias_param_bytes(v, noalias).is_some());
-                    if (!saw_barrier && !block_barrier) || stable {
+                    if !saw_barrier || stable {
                         derefs.push((
                             Loc {
                                 root,
@@ -927,7 +922,7 @@ fn collect_dom_derefs(
                     let (root, base) = root_of(body, args[1], i64::from(offset));
                     let stable =
                         matches!(root, Root::Slot(_)) || matches!(root, Root::Value(v) if memory.noalias_param_bytes(v, noalias).is_some());
-                    if (!saw_barrier && !block_barrier) || stable {
+                    if !saw_barrier || stable {
                         derefs.push((
                             Loc {
                                 root,
@@ -943,9 +938,6 @@ fn collect_dom_derefs(
             if derefs.len() >= 64 {
                 return;
             }
-        }
-        if block_barrier {
-            saw_barrier = true;
         }
         cur = parent;
     }
