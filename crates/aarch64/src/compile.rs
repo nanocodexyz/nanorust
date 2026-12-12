@@ -17,7 +17,7 @@ pub const ALLOCATABLE_FLOATS: [u8; 32] = [
 ];
 pub const SCRATCH_INT: u8 = 17;
 pub const SCRATCH_FLOAT: u8 = 31;
-pub const FUNCTION_ALIGN_BYTES: u64 = 16;
+pub const FUNCTION_ALIGN_BYTES: u64 = 4;
 pub const PERSONALITY: &str = "rust_eh_personality";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
