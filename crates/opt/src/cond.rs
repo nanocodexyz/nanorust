@@ -2021,6 +2021,15 @@ fn is_nonzero_backedge(body: &Body, latch: Block, header: Block, next_val: Value
     is_nonzero_branch(body, latch, header, next_val)
 }
 
+fn loop_body_entry(cfg: &Cfg, header: Block, latch: Block, tb: Block, eb: Block) -> Option<Block> {
+    let entry = match (cfg.dominates(tb, latch), cfg.dominates(eb, latch)) {
+        (true, false) => tb,
+        (false, true) => eb,
+        _ => return None,
+    };
+    (cfg.preds(entry) == [header]).then_some(entry)
+}
+
 fn is_nonzero_header_guard(body: &Body, cfg: &Cfg, header: Block, latch: Block, iv: Value) -> bool {
     let Some(term) = body.terminator(header) else {
         return false;
@@ -2030,14 +2039,7 @@ fn is_nonzero_header_guard(body: &Body, cfg: &Cfg, header: Block, latch: Block, 
     };
     let tb = body.block_call(then_dest).block;
     let eb = body.block_call(else_dest).block;
-    let body_entry = if tb != eb && cfg.dominates(tb, latch) && !cfg.dominates(eb, latch) {
-        tb
-    } else if tb != eb && cfg.dominates(eb, latch) && !cfg.dominates(tb, latch) {
-        eb
-    } else {
-        return false;
-    };
-    is_nonzero_branch(body, header, body_entry, iv)
+    loop_body_entry(cfg, header, latch, tb, eb).is_some_and(|entry| is_nonzero_branch(body, header, entry, iv))
 }
 
 fn branch_upper_bound(body: &Body, cfg: &Cfg, facts: &Facts, from: Block, to: Block, target_val: Value) -> Option<(Option<u128>, bool)> {
@@ -2977,14 +2979,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
         {
             let tb = body.block_call(then_dest).block;
             let eb = body.block_call(else_dest).block;
-            let body_entry = if tb != eb && cfg.dominates(tb, latch) && !cfg.dominates(eb, latch) {
-                Some(tb)
-            } else if tb != eb && cfg.dominates(eb, latch) && !cfg.dominates(tb, latch) {
-                Some(eb)
-            } else {
-                None
-            };
-            if let Some(entry) = body_entry {
+            if let Some(entry) = loop_body_entry(cfg, block, latch, tb, eb) {
                 let direct_bound = branch_upper_bound(body, cfg, facts, block, entry, iv);
                 let next_bound = if direct_bound.is_none() {
                     branch_upper_bound(body, cfg, facts, block, entry, next_val)
