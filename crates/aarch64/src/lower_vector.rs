@@ -244,6 +244,11 @@ impl Lower<'_> {
         }
         let lo = bits as u64;
         let hi = (bits >> 64) as u64;
+        if hi == 0 {
+            let src = self.imm_reg(lo, Size::X);
+            self.gpr_to_low(dst, src);
+            return;
+        }
         if lo == hi {
             let word = lo as u32;
             if lane_pattern(Elem::S, u64::from(word)) == bits {

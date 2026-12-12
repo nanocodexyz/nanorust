@@ -225,6 +225,8 @@ pub enum Canary {
     SimplifySkipsUnroll,
     GvnPreIgnoresJoinStores,
     FoldDropsTrappingEdge,
+    Simd64HighLane,
+    FoldConstLaneIgnoresIndex,
 }
 
 impl Check {
@@ -475,6 +477,8 @@ impl Canary {
         Canary::SimplifySkipsUnroll,
         Canary::GvnPreIgnoresJoinStores,
         Canary::FoldDropsTrappingEdge,
+        Canary::Simd64HighLane,
+        Canary::FoldConstLaneIgnoresIndex,
     ];
 
     pub fn name(self) -> &'static str {
@@ -684,6 +688,8 @@ impl Canary {
             Canary::SimplifySkipsUnroll => "simplify-skips-unroll",
             Canary::GvnPreIgnoresJoinStores => "gvn-pre-ignores-join-stores",
             Canary::FoldDropsTrappingEdge => "fold-drops-trapping-edge",
+            Canary::Simd64HighLane => "simd64-high-lane",
+            Canary::FoldConstLaneIgnoresIndex => "fold-const-lane-ignores-index",
         }
     }
 
@@ -759,7 +765,8 @@ impl Canary {
             | Canary::CondIgnoresNonzeroRange
             | Canary::SimplifySkipsUnroll
             | Canary::GvnPreIgnoresJoinStores
-            | Canary::FoldDropsTrappingEdge => Check::Opt,
+            | Canary::FoldDropsTrappingEdge
+            | Canary::FoldConstLaneIgnoresIndex => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv
@@ -852,7 +859,8 @@ impl Canary {
             | Canary::BecomePlainCall
             | Canary::DarwinCompactLsdaBit
             | Canary::PreserveMostSaves
-            | Canary::X86PreserveMostReturnSaved => Check::RustPrograms,
+            | Canary::X86PreserveMostReturnSaved
+            | Canary::Simd64HighLane => Check::RustPrograms,
             Canary::FlightIgnoresBusy
             | Canary::FlightWaitsUnbounded
             | Canary::FlightKeepsStaleLease

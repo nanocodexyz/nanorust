@@ -162,6 +162,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_hash_loop_inline(seed, stats)?;
     check_chunk_site_inline(seed, stats)?;
     check_dead_edge_fold(seed, stats)?;
+    check_const_lane_fold(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -1545,6 +1546,67 @@ block2:
     unreachable
 }
 "#;
+
+pub const CONST_LANE_MODULE: &str = r#"func f0 "low_after_insert" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 7
+    v2 = splat.i64x2 v1
+    v3 = iconst.i64 9
+    v4 = insert_lane.i64x2 v2, v3, 1
+    v5 = extract_lane.i64x2 v4, 0
+    v6 = iadd.i64 v0, v5
+    return v6
+}
+func f1 "splat_lane" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i8 18
+    v2 = splat.i8x16 v1
+    v3 = iconst.i8 52
+    v4 = insert_lane.i8x16 v2, v3, 5
+    v5 = extract_lane.i32x4 v4, 1
+    v6 = zext.i64 v5
+    v7 = bxor.i64 v0, v6
+    return v7
+}
+"#;
+
+fn check_const_lane_fold(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(CONST_LANE_MODULE).expect("valid const lane module");
+    verify_module(&module).expect("const lane module verifies");
+    let inputs = [0, 1, u128::from(seed), u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))];
+    let calls: Vec<(String, Vec<u128>)> = ["low_after_insert", "splat_lane"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|&input| (name.to_string(), vec![input])))
+        .collect();
+    let expected = interpret(&module, &calls);
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "const-lane", &module, &optimized, &calls, &expected)?;
+    for function in &optimized.funcs {
+        let Some(body) = &function.body else { continue };
+        let lanes = body
+            .layout
+            .iter()
+            .flat_map(|&block| body.blocks[block].insts.iter())
+            .filter(|&&inst| {
+                matches!(
+                    body.insts[inst],
+                    InstData::Splat { .. } | InstData::InsertLane { .. } | InstData::ExtractLane { .. }
+                )
+            })
+            .count();
+        if lanes != 0 {
+            return Err(violation(
+                "ConstLaneKept",
+                seed,
+                format!("{} keeps {lanes} lane operations on constants", function.name),
+                &optimized,
+            ));
+        }
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
 
 fn check_dead_edge_fold(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let module = parse_module(DEAD_EDGE_MODULE).expect("valid dead edge module");

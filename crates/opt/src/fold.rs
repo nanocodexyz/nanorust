@@ -999,6 +999,32 @@ impl Folder<'_> {
                 }
                 Action::Keep
             }
+            InstData::ExtractLane { lanes, lane, arg } => {
+                let Some(bits) = const_vector(body, arg) else {
+                    return Action::Keep;
+                };
+                if lanes.is_float() {
+                    return Action::Keep;
+                }
+                let lane = if armed(Canary::FoldConstLaneIgnoresIndex) {
+                    0
+                } else {
+                    u32::from(lane)
+                };
+                self.const_result(body, inst, lanes.lane(), lanes.get(bits, lane))
+            }
+            InstData::InsertLane { lanes, lane, args }
+                if !lanes.is_float() && const_vector(body, args[0]).is_some() && iconst_of(body, args[1]).is_some() =>
+            {
+                let bits = const_vector(body, args[0]).expect("checked");
+                let value = iconst_of(body, args[1]).expect("checked");
+                let lane = if armed(Canary::FoldConstLaneIgnoresIndex) {
+                    0
+                } else {
+                    u32::from(lane)
+                };
+                self.const_result(body, inst, Type::V128, lanes.set(bits, lane, value))
+            }
             InstData::InsertLane { lanes, lane, args }
                 if def_data(body, args[1]) == Some(InstData::ExtractLane { lanes, lane, arg: args[0] }) =>
             {
@@ -3305,6 +3331,17 @@ fn edge_decides(body: &Body, cond: Value, taken: bool, pick: Value) -> Option<bo
         Some(!taken)
     } else {
         None
+    }
+}
+
+fn const_vector(body: &Body, value: Value) -> Option<u128> {
+    match def_data(body, value)? {
+        InstData::Iconst { ty: Type::V128, imm } => Some(imm),
+        InstData::Splat { lanes, arg } if !lanes.is_float() => {
+            let lane = iconst_of(body, arg)?;
+            Some((0..lanes.count()).fold(0, |bits, index| lanes.set(bits, index, lane)))
+        }
+        _ => None,
     }
 }
 

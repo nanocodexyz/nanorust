@@ -1,6 +1,7 @@
 use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::{CPlace, CValue, CValueInner};
 use nanorust_ir::{BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, X86Op};
+use nanorust_sim_core::{Canary, armed};
 use rustc_abi::BackendRepr;
 use rustc_middle::mir::interpret::GlobalAlloc;
 use rustc_middle::mir::{ConstValue, Operand};
@@ -1828,11 +1829,39 @@ fn half_lanes<'tcx>(fx: &FunctionCx<'_, 'tcx>, ty: Ty<'tcx>) -> Option<(VLanes, 
 fn v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
     let (ptr, _) = value.force_stack(fx)?;
     let raw = fx.b.load(Type::I64, MemFlags::aligned(1), ptr, 0);
-    let wide = fx.b.cast(CastOp::Zext, Type::I128, raw);
-    Ok(fx.b.cast(CastOp::Bitcast, Type::V128, wide))
+    let wide = fx.b.splat(VLanes::I64x2, raw);
+    let zero = fx.b.iconst(Type::I64, 0);
+    Ok(fx.b.insert_lane(VLanes::I64x2, wide, zero, 1))
+}
+
+fn write_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>, result: Value) -> R<()> {
+    let lane = if armed(Canary::Simd64HighLane) { 1 } else { 0 };
+    let narrow = fx.b.extract_lane(VLanes::I64x2, result, lane);
+    let target = if dest.is_vars() {
+        CPlace::new_stack_slot(fx, dest.layout)?
+    } else {
+        dest
+    };
+    let (ptr, _) = target.addr()?;
+    fx.b.store(MemFlags::aligned(1), narrow, ptr, 0);
+    if dest.is_vars() {
+        let value = target.to_cvalue(fx)?;
+        dest.write_cvalue(fx, value)?;
+    }
+    Ok(())
 }
 
 fn try_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    if name == "simd_splat" && is_simd64(dest.layout) && values.len() == 1 {
+        let Some((lanes, _)) = half_lanes(fx, dest.layout.ty) else {
+            return Ok(false);
+        };
+        let scalar = values[0].load_scalar(fx)?;
+        let scalar = fx.convert(scalar, lanes.lane())?;
+        let result = fx.b.splat(lanes, scalar);
+        write_v64(fx, dest, result)?;
+        return Ok(true);
+    }
     if !is_simd64(dest.layout) || values.len() != 2 || !values.iter().all(|value| is_simd64(value.layout)) {
         return Ok(false);
     }
@@ -1875,19 +1904,7 @@ fn try_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tc
     if matches!(name, "simd_ne" | "simd_le" | "simd_ge") {
         result = vnot(fx, result);
     }
-    let wide = fx.b.cast(CastOp::Bitcast, Type::I128, result);
-    let narrow = fx.b.cast(CastOp::Trunc, Type::I64, wide);
-    let target = if dest.is_vars() {
-        CPlace::new_stack_slot(fx, dest.layout)?
-    } else {
-        dest
-    };
-    let (ptr, _) = target.addr()?;
-    fx.b.store(MemFlags::aligned(1), narrow, ptr, 0);
-    if dest.is_vars() {
-        let value = target.to_cvalue(fx)?;
-        dest.write_cvalue(fx, value)?;
-    }
+    write_v64(fx, dest, result)?;
     Ok(true)
 }
 

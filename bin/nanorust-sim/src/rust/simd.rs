@@ -254,6 +254,28 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
     pub fn group_match(group: &[u8], tag: u8) -> u32 {
         (0..16).fold(0, |m, i| if group[i] == tag { m | 1 << i } else { m })
     }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn group8(group: &[u8], tag: u8) -> (u64, u64) {
+        use core::arch::aarch64::*;
+        assert!(group.len() >= 8);
+        unsafe {
+            let g = vld1_u8(group.as_ptr());
+            let hits = vget_lane_u64::<0>(vreinterpret_u64_u8(vceq_u8(g, vdup_n_u8(tag))));
+            let special = vget_lane_u64::<0>(vreinterpret_u64_u8(vcltz_s8(vreinterpret_s8_u8(g))));
+            (hits & 0x8080_8080_8080_8080, special)
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    pub fn group8(group: &[u8], tag: u8) -> (u64, u64) {
+        assert!(group.len() >= 8);
+        (0..8).fold((0, 0), |(hits, special), i| {
+            let hits = if group[i] == tag { hits | 0x80 << (8 * i) } else { hits };
+            let special = if group[i] >= 0x80 { special | 0xff << (8 * i) } else { special };
+            (hits, special)
+        })
+    }
 }
 "#;
 
@@ -262,9 +284,10 @@ pub const SIMD_FILL_MAX: u64 = 60;
 
 impl Gen {
     pub fn simd_stmt(&mut self, out: &mut Vec<Stmt>) {
-        match self.prng.below(3) {
+        match self.prng.below(4) {
             0 => self.simd_chain(out),
             1 => self.simd_probe(out),
+            2 => self.simd_probe8(out),
             _ => self.simd_scalar(out),
         }
     }
@@ -287,6 +310,15 @@ impl Gen {
         let fill = self.between(0, SIMD_FILL_MAX);
         out.push(Stmt::line(
             format!("{{ let seed: u64 = $0; let mut ctrl = [0xffu8; 80]; for i in 0..{fill}u64 {{ let pos = (seed.wrapping_add(i).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize; ctrl[pos] = (seed.wrapping_mul(i + 3) >> 57) as u8; if pos < 16 {{ ctrl[64 + pos] = ctrl[pos]; }} }} let tag = (seed >> 57) as u8; let mut pos = (seed % 64) as usize; let mut found: Vec<u64> = Vec::new(); for _ in 0..5 {{ let hits = vx::group_match(&ctrl[pos..], tag); let empty = vx::group_match(&ctrl[pos..], 0xff); let mut bits = hits; while bits != 0 {{ found.push(((pos + bits.trailing_zeros() as usize) % 64) as u64); bits &= bits - 1; }} if empty != 0 {{ found.push(1000 + empty.trailing_zeros() as u64); break; }} pos = (pos + 16) % 64; }} *h = mix(*h, g_fold(&found, tag as u64)); }}"),
+            vec![seed],
+        ));
+    }
+
+    fn simd_probe8(&mut self, out: &mut Vec<Stmt>) {
+        let seed = self.expr(&Ty::u64(), 2);
+        let fill = self.between(0, SIMD_FILL_MAX);
+        out.push(Stmt::line(
+            format!("{{ let seed: u64 = $0; let mut ctrl = [0xffu8; 72]; for i in 0..{fill}u64 {{ let pos = (seed.wrapping_add(i).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize; ctrl[pos] = if i % 7 == 3 {{ 0x80 }} else {{ (seed.wrapping_mul(i + 3) >> 57) as u8 }}; if pos < 8 {{ ctrl[64 + pos] = ctrl[pos]; }} }} let tag = (seed >> 57) as u8; let mut pos = (seed % 64) as usize; let mut found: Vec<u64> = Vec::new(); for _ in 0..9 {{ let (hits, special) = vx::group8(&ctrl[pos..], tag); let mut bits = hits; while bits != 0 {{ found.push(((pos + bits.trailing_zeros() as usize / 8) % 64) as u64); bits &= bits - 1; }} if special != 0 {{ found.push(1000 + special.trailing_zeros() as u64 / 8); found.push(special); break; }} pos = (pos + 8) % 64; }} *h = mix(*h, g_fold(&found, tag as u64)); }}"),
             vec![seed],
         ));
     }
