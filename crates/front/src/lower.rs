@@ -6627,7 +6627,8 @@ impl<'a> Lower<'a> {
             {
                 fp
             } else if trait_path == "core::fmt::Debug"
-                && let Some(fp) = self.fmt_btree_debug_thunk(cur_inner, arg_node)?
+                && !matches!(cur_val, V::Pair(_, _))
+                && let Some(fp) = self.fmt_debug_thunk(cur_inner, arg_node)?
             {
                 fp
             } else {
@@ -11501,6 +11502,8 @@ impl<'a> Lower<'a> {
                         let path = self.world.path(def);
                         let ext_key = if path == "core::ptr::drop_glue" || path == "core::ptr::drop_in_place" {
                             format!("{path}{}", self.format_missing_ty(args))
+                        } else if path.contains("::::") {
+                            self.format_missing_callee(def, args, orig_def, orig_args)
                         } else {
                             path
                         };

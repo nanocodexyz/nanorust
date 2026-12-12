@@ -2210,8 +2210,35 @@ impl<'a> Lower<'a> {
         Ok(Some(V::Scalar(out)))
     }
 
-    pub(super) fn fmt_btree_debug_thunk(&mut self, inner_ty: Ty, node: u32) -> R<Option<Value>> {
-        if self.btree_map_layout(inner_ty)?.is_none() && self.btree_set_layout(inner_ty)?.is_none() {
+    pub(super) fn fmt_debug_thunk(&mut self, inner_ty: Ty, node: u32) -> R<Option<Value>> {
+        let sk = self.world.tys.kind(inner_ty);
+        let supported =
+            if self.btree_map_layout(inner_ty)?.is_some() || self.btree_set_layout(inner_ty)?.is_some() || self.is_hash_map(inner_ty)? {
+                true
+            } else if sk == K::Array {
+                !matches!(self.world.tys.kind(self.world.tys.inner(inner_ty)), K::Slice | K::Str | K::Dyn)
+            } else if sk == K::Tuple {
+                !self
+                    .world
+                    .tys
+                    .args_of(inner_ty)
+                    .iter()
+                    .any(|&t| matches!(self.world.tys.kind(t), K::Slice | K::Str | K::Dyn))
+            } else if sk == K::Adt {
+                let adt = self.world.tys.a(inner_ty);
+                if self.world.prelude_def("Option", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 1 {
+                    !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
+                } else if self.world.prelude_def("String", true) != Some(adt)
+                    && let Some((_, _, _, elem_ty)) = self.vec_field_offsets(inner_ty)?
+                {
+                    !matches!(self.world.tys.kind(elem_ty), K::Slice | K::Str | K::Dyn)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+        if !supported {
             return Ok(None);
         }
         let Some(fmt_def) = self.world.path_def("core::fmt::Formatter") else {
@@ -2242,7 +2269,7 @@ impl<'a> Lower<'a> {
             _ => return Ok(None),
         };
         let tsig = Signature::new(&[Type::Ptr, Type::Ptr], &ret_ir);
-        let name = format!("__front_fmt_btree_debug_{}", inner_ty.0);
+        let name = format!("__front_fmt_debug_{}", inner_ty.0);
         let thunk_id = self
             .ctx
             .get_or_declare_func(self.module, &name, tsig.clone(), Linkage::Local, Visibility::Default);
@@ -2264,7 +2291,7 @@ impl<'a> Lower<'a> {
             let entry = self.b.entry_block();
             let ps = self.b.block_params(entry).to_vec();
             let recv_ty = self.world.tys.reference(inner_ty, false);
-            let res = self.try_lower_btree_debug_fmt((V::Scalar(ps[0]), recv_ty), (V::Scalar(ps[1]), fmt_ty), ret_ty, 0, node);
+            let res = self.try_lower_debug_fmt((V::Scalar(ps[0]), recv_ty), (V::Scalar(ps[1]), fmt_ty), ret_ty, 0, node);
             let built = match res {
                 Ok(Some(v)) => match self.scalar(v, ret_ty) {
                     Ok(rv) => {
