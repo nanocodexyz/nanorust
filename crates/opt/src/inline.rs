@@ -325,6 +325,11 @@ pub fn resume_func(module: &Module) -> Option<FuncId> {
         .map(|(index, _)| FuncId(index as u32))
 }
 
+pub(crate) fn is_no_alloc_shim_symbol(name: &str) -> bool {
+    matches!(name, "__rust_no_alloc_shim_is_unstable_v2" | "___rust_no_alloc_shim_is_unstable_v2")
+        || (name.contains("7___rustc") && name.ends_with("35___rust_no_alloc_shim_is_unstable_v2"))
+}
+
 fn is_trivial_resume(body: &Body, target: Block, resume: FuncId) -> bool {
     let mut cur = target;
     let params = body.block_params(cur);
@@ -2497,10 +2502,15 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
     let mut is_noop = vec![false; count];
     let mut any_noop = false;
     for (idx, func) in module.funcs.iter().enumerate() {
-        if !matches!(func.linkage, Linkage::Local | Linkage::Export | Linkage::Weak)
-            || func.inline == nanorust_ir::InlineHint::Never
-            || !func.sig.returns.is_empty()
-        {
+        if !func.sig.returns.is_empty() {
+            continue;
+        }
+        if func.linkage == Linkage::Import && func.sig.params.is_empty() && is_no_alloc_shim_symbol(&func.name) {
+            is_noop[idx] = true;
+            any_noop = true;
+            continue;
+        }
+        if !matches!(func.linkage, Linkage::Local | Linkage::Export | Linkage::Weak) || func.inline == nanorust_ir::InlineHint::Never {
             continue;
         }
         let Some(body) = &func.body else { continue };

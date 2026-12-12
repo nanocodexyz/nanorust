@@ -506,6 +506,9 @@ fn late(
     }
     let is_cold = module.func(func).cold;
     let mut changed = step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+    if changed && memcmp::run(module, body, profile) {
+        step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+    }
     let mut cyc = has_cycle(body);
     let mut ran_thread_cleanup = false;
     let mut loop_changed = false;
@@ -554,7 +557,9 @@ fn late(
             if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
-            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            if step_ro(module, body, Pass::Cond, observer, noalias, readonly) && memcmp::run(module, body, profile) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            }
             changed = true;
             ran_thread_cleanup = true;
             cyc = has_cycle(body);
@@ -654,7 +659,11 @@ fn late(
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture);
             if step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
-                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+                if memcmp::run(module, body, profile) {
+                    step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+                } else {
+                    step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+                }
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
@@ -757,6 +766,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
         return optimize_observed_with_profile_and_facts(module, profile, facts, &mut Quiet);
     }
     resolve_all(module);
+    inline::strip_noop_calls(module);
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
@@ -901,6 +911,7 @@ pub fn optimize_observed_with_profile_and_facts(
     observer: &mut dyn Observer,
 ) {
     resolve_all(module);
+    inline::strip_noop_calls(module);
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);

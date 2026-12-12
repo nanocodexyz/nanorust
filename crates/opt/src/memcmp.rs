@@ -97,6 +97,12 @@ fn collect_zero_cmps(body: &Body, val: Value) -> Option<Vec<Inst>> {
                 } if (x == val && is_zero_const(body, y)) || (y == val && is_zero_const(body, x)) => {
                     cmps.push(inst);
                 }
+                InstData::Brif { cond, .. } if cond == val => {
+                    cmps.push(inst);
+                }
+                InstData::Select { args: [c, _, _] } if c == val => {
+                    cmps.push(inst);
+                }
                 _ => return None,
             }
         }
@@ -216,12 +222,45 @@ fn expand_site(body: &mut Body, site: &MemcmpSite) {
     };
     let (zero_i, zero) = make_inst_unplaced(body, InstData::Iconst { ty: acc_ty, imm: 0 }, &[acc_ty]);
     inserted.push(zero_i);
+    let cmps = site.cmps.as_deref().unwrap_or(&[]);
+    let needs_bool = cmps
+        .iter()
+        .any(|&i| matches!(body.insts[i.index()], InstData::Brif { .. } | InstData::Select { .. }));
+    let ne_val = if needs_bool {
+        let (ne_i, ne_v) = make_inst_unplaced(
+            body,
+            InstData::Icmp {
+                cond: IntCC::Ne,
+                args: [acc, zero],
+            },
+            &[Type::I8],
+        );
+        inserted.push(ne_i);
+        Some(ne_v)
+    } else {
+        None
+    };
     let block_insts = &mut body.blocks[site.block.index()].insts;
     let pos = block_insts.iter().position(|&i| i == site.inst).expect("memcmp call in block");
     block_insts.splice(pos..=pos, inserted);
-    for &cmp_inst in site.cmps.as_deref().unwrap_or(&[]) {
-        if let InstData::Icmp { cond, .. } = body.insts[cmp_inst.index()] {
-            body.insts[cmp_inst.index()] = InstData::Icmp { cond, args: [acc, zero] };
+    for &cmp_inst in cmps {
+        match body.insts[cmp_inst.index()] {
+            InstData::Icmp { cond, .. } => {
+                body.insts[cmp_inst.index()] = InstData::Icmp { cond, args: [acc, zero] };
+            }
+            InstData::Brif { then_dest, else_dest, .. } => {
+                body.insts[cmp_inst.index()] = InstData::Brif {
+                    cond: ne_val.expect("ne_val for brif"),
+                    then_dest,
+                    else_dest,
+                };
+            }
+            InstData::Select { args: [_, t, e] } => {
+                body.insts[cmp_inst.index()] = InstData::Select {
+                    args: [ne_val.expect("ne_val for select"), t, e],
+                };
+            }
+            _ => {}
         }
     }
 }

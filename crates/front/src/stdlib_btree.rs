@@ -49,6 +49,28 @@ pub(super) struct BTreeRangeLayout {
     pub(super) back_tag: Option<OptDirectTag>,
 }
 
+pub(super) struct BTreeIterLayout {
+    pub(super) bt: BTreeLayout,
+    pub(super) length_off: u64,
+    pub(super) front_opt_off: u64,
+    pub(super) front_opt_ty: Ty,
+    pub(super) back_opt_off: u64,
+    pub(super) back_opt_ty: Ty,
+    pub(super) opt_some_v: u32,
+    pub(super) opt_none_v: u32,
+    pub(super) lazy_ty: Ty,
+    pub(super) lazy_root_v: u32,
+    pub(super) lazy_edge_v: u32,
+    pub(super) root_ty: Ty,
+    pub(super) root_node_off: u64,
+    pub(super) root_height_off: u64,
+    pub(super) edge_ty: Ty,
+    pub(super) edge_node_off: u64,
+    pub(super) edge_height_off: u64,
+    pub(super) edge_idx_off: u64,
+    pub(super) is_mut: bool,
+}
+
 enum BoundSpec {
     Unbounded,
     Included(V, Ty),
@@ -235,6 +257,111 @@ impl<'a> Lower<'a> {
             return Ok(None);
         };
         Ok(Some((map_off, map_ty, bt)))
+    }
+
+    pub(super) fn btree_iter_layout(&mut self, ty: Ty) -> R<Option<BTreeIterLayout>> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(None);
+        }
+        let def = self.world.tys.a(ty);
+        let p = self.world.path(def);
+        let is_mut = match p.as_str() {
+            "alloc::collections::btree::map::Iter" => false,
+            "alloc::collections::btree::map::IterMut" => true,
+            _ => return Ok(None),
+        };
+        let args = self.world.tys.args_of(ty).to_vec();
+        if args.len() < 2 {
+            return Ok(None);
+        }
+        let (k_ty, v_ty) = if args.len() >= 3 && self.world.tys.kind(args[0]) == K::Region {
+            (args[1], args[2])
+        } else {
+            (args[0], args[1])
+        };
+        let Some((range_off, range_ty)) = self.field_offset_by_name(ty, "range")? else {
+            return Ok(None);
+        };
+        let Some((length_off, _)) = self.field_offset_by_name(ty, "length")? else {
+            return Ok(None);
+        };
+        let Some((f_rel, front_opt_ty)) = self.field_offset_by_name(range_ty, "front")? else {
+            return Ok(None);
+        };
+        let Some((b_rel, back_opt_ty)) = self.field_offset_by_name(range_ty, "back")? else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(front_opt_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(front_opt_ty)) {
+            return Ok(None);
+        }
+        let opt_def = self.world.tys.a(front_opt_ty);
+        let Some(opt_some_v) = self.adt_variant_by_name(opt_def, "Some") else {
+            return Ok(None);
+        };
+        let Some(opt_none_v) = self.adt_variant_by_name(opt_def, "None") else {
+            return Ok(None);
+        };
+        let lazy_ty = self.world.tys.arg(front_opt_ty, 0);
+        if self.world.tys.kind(lazy_ty) != K::Adt {
+            return Ok(None);
+        }
+        let lazy_def = self.world.tys.a(lazy_ty);
+        self.world.load_adt(lazy_def);
+        let Some(lazy_root_v) = self.adt_variant_by_name(lazy_def, "Root") else {
+            return Ok(None);
+        };
+        let Some(lazy_edge_v) = self.adt_variant_by_name(lazy_def, "Edge") else {
+            return Ok(None);
+        };
+        let (_, root_ftys) = self.field_layout(lazy_ty, lazy_root_v)?;
+        let (_, edge_ftys) = self.field_layout(lazy_ty, lazy_edge_v)?;
+        if root_ftys.len() != 1 || edge_ftys.len() != 1 {
+            return Ok(None);
+        }
+        let root_ty = root_ftys[0];
+        let edge_ty = edge_ftys[0];
+        let Some((root_node_off, _)) = self.field_offset_by_name(root_ty, "node")? else {
+            return Ok(None);
+        };
+        let Some((root_height_off, _)) = self.field_offset_by_name(root_ty, "height")? else {
+            return Ok(None);
+        };
+        let Some((en_rel, en_ty)) = self.field_offset_by_name(edge_ty, "node")? else {
+            return Ok(None);
+        };
+        let Some((edge_idx_off, _)) = self.field_offset_by_name(edge_ty, "idx")? else {
+            return Ok(None);
+        };
+        let Some((enn_off, _)) = self.field_offset_by_name(en_ty, "node")? else {
+            return Ok(None);
+        };
+        let Some((enh_off, _)) = self.field_offset_by_name(en_ty, "height")? else {
+            return Ok(None);
+        };
+        let Some(bt) = self.btree_node_layout(k_ty, v_ty)? else {
+            return Ok(None);
+        };
+        Ok(Some(BTreeIterLayout {
+            bt,
+            length_off,
+            front_opt_off: range_off + f_rel,
+            front_opt_ty,
+            back_opt_off: range_off + b_rel,
+            back_opt_ty,
+            opt_some_v,
+            opt_none_v,
+            lazy_ty,
+            lazy_root_v,
+            lazy_edge_v,
+            root_ty,
+            root_node_off,
+            root_height_off,
+            edge_ty,
+            edge_node_off: en_rel + enn_off,
+            edge_height_off: en_rel + enh_off,
+            edge_idx_off,
+            is_mut,
+        }))
     }
 
     fn btree_range_layout(&mut self, ty: Ty) -> R<Option<BTreeRangeLayout>> {
@@ -466,7 +593,7 @@ impl<'a> Lower<'a> {
             return Ok(q_ty == k_ty);
         }
         let q_inner = self.world.tys.inner(q_ty);
-        if q_inner == k_ty {
+        if q_inner == k_ty || (self.world.tys.kind(k_ty).is_ref() && self.world.tys.inner(k_ty) == q_inner) {
             return Ok(true);
         }
         if q_inner == Tys::STR
@@ -511,6 +638,13 @@ impl<'a> Lower<'a> {
             let q_ptr = self.scalar(qv, q_ty)?;
             let ord_v = self.emit_value_cmp(Place::Mem(k_ptr, None), Place::Mem(q_ptr, None), k_ty, ord_ty, expr)?;
             return self.scalar(ord_v, ord_ty).map(Some);
+        }
+        if self.world.tys.kind(k_ty).is_ref() && self.world.tys.inner(k_ty) == q_inner {
+            let kv = self.read(Place::Mem(k_ptr, None), k_ty)?;
+            if let Some(ord_v) = self.try_inline_cmp((kv, k_ty), (qv, q_ty), ord_ty, expr)? {
+                return self.scalar(ord_v, ord_ty).map(Some);
+            }
+            return Ok(None);
         }
         if q_inner == Tys::STR
             && self.world.tys.kind(k_ty) == K::Adt
@@ -1743,6 +1877,190 @@ impl<'a> Lower<'a> {
         self.canonical_owned(out_slot, ret_ty).map(Some)
     }
 
+    pub(super) fn emit_btree_iter_init(&mut self, map_ptr: Value, bt: &BTreeLayout, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let Some(il) = self.btree_iter_layout(ret_ty)? else {
+            return Ok(None);
+        };
+        let lay = self.lay(ret_ty)?;
+        let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+        let len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
+        self.b.store(MemFlags::aligned(8), len, slot, il.length_off as i32);
+        let zero64 = self.b.iconst(Type::I64, 0);
+        let is_empty = self.b.icmp(IntCC::Eq, len, zero64);
+        let empty_bb = self.b.create_block();
+        let non_empty_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.brif(is_empty, empty_bb, &[], non_empty_bb, &[]);
+
+        self.b.switch_to_block(empty_bb);
+        let nf = self.construct(il.front_opt_ty, il.opt_none_v, &[])?;
+        let nb = self.construct(il.back_opt_ty, il.opt_none_v, &[])?;
+        let fp = self.ptr_add(slot, il.front_opt_off);
+        let bp = self.ptr_add(slot, il.back_opt_off);
+        self.store(Place::Mem(fp, None), nf, il.front_opt_ty)?;
+        self.store(Place::Mem(bp, None), nb, il.back_opt_ty)?;
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(non_empty_bb);
+        let root = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, bt.root_node_off as i32);
+        let height = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.root_height_off as i32);
+        let f_leaf = self.btree_first_leaf(root, height, bt);
+        let b_leaf = self.btree_last_leaf(root, height, bt);
+        let b_len = self.btree_load_len(b_leaf, bt);
+        let edge_lay = self.lay(il.edge_ty)?;
+        let fe_slot = self.slot(edge_lay.size.max(1), edge_lay.align.max(1))?;
+        self.b.store(MemFlags::aligned(8), f_leaf, fe_slot, il.edge_node_off as i32);
+        self.b.store(MemFlags::aligned(8), zero64, fe_slot, il.edge_height_off as i32);
+        self.b.store(MemFlags::aligned(8), zero64, fe_slot, il.edge_idx_off as i32);
+        let fe_v = self.canonical_owned(fe_slot, il.edge_ty)?;
+        let fl_v = self.construct(il.lazy_ty, il.lazy_edge_v, &[fe_v])?;
+        let fopt = self.construct(il.front_opt_ty, il.opt_some_v, &[fl_v])?;
+        let fp2 = self.ptr_add(slot, il.front_opt_off);
+        self.store(Place::Mem(fp2, None), fopt, il.front_opt_ty)?;
+
+        let be_slot = self.slot(edge_lay.size.max(1), edge_lay.align.max(1))?;
+        self.b.store(MemFlags::aligned(8), b_leaf, be_slot, il.edge_node_off as i32);
+        self.b.store(MemFlags::aligned(8), zero64, be_slot, il.edge_height_off as i32);
+        self.b.store(MemFlags::aligned(8), b_len, be_slot, il.edge_idx_off as i32);
+        let be_v = self.canonical_owned(be_slot, il.edge_ty)?;
+        let bl_v = self.construct(il.lazy_ty, il.lazy_edge_v, &[be_v])?;
+        let bopt = self.construct(il.back_opt_ty, il.opt_some_v, &[bl_v])?;
+        let bp2 = self.ptr_add(slot, il.back_opt_off);
+        self.store(Place::Mem(bp2, None), bopt, il.back_opt_ty)?;
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(done_bb);
+        let _ = expr;
+        self.canonical_owned(slot, ret_ty).map(Some)
+    }
+
+    pub(super) fn emit_btree_iter_step(
+        &mut self,
+        iter_ptr: Value,
+        il: &BTreeIterLayout,
+        is_back: bool,
+        ret_ty: Ty,
+        expr: u32,
+    ) -> R<Option<V>> {
+        if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {
+            return Ok(None);
+        }
+        let opt_def = self.world.tys.a(ret_ty);
+        let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") else {
+            return Ok(None);
+        };
+        let Some(none_v) = self.adt_variant_by_name(opt_def, "None") else {
+            return Ok(None);
+        };
+        let Some(&tuple_ty) = self.world.tys.args_of(ret_ty).first() else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(tuple_ty) != K::Tuple || self.world.tys.args_of(tuple_ty).len() != 2 {
+            return Ok(None);
+        }
+
+        let len = self.b.load(Type::I64, MemFlags::aligned(8), iter_ptr, il.length_off as i32);
+        let zero64 = self.b.iconst(Type::I64, 0);
+        let one64 = self.b.iconst(Type::I64, 1);
+        let is_empty = self.b.icmp(IntCC::Eq, len, zero64);
+
+        let dest = self.dest(ret_ty)?;
+        let empty_bb = self.b.create_block();
+        let step_bb = self.b.create_block();
+        let root_bb = self.b.create_block();
+        let edge_bb = self.b.create_block();
+        let advance_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.brif(is_empty, empty_bb, &[], step_bb, &[]);
+
+        self.b.switch_to_block(empty_bb);
+        let nv = self.construct(ret_ty, none_v, &[])?;
+        if let Some(d) = dest {
+            self.store(d, nv, ret_ty)?;
+        }
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(step_bb);
+        let new_len = self.b.binary(BinaryOp::Isub, len, one64);
+        self.b.store(MemFlags::aligned(8), new_len, iter_ptr, il.length_off as i32);
+        let (opt_off, opt_ty) = if is_back {
+            (il.back_opt_off, il.back_opt_ty)
+        } else {
+            (il.front_opt_off, il.front_opt_ty)
+        };
+        let opt_addr = self.ptr_add(iter_ptr, opt_off);
+        let opt_place = Place::Mem(opt_addr, None);
+        let lazy_place = self.project_field_any(opt_place, opt_ty, il.opt_some_v, 0, expr)?;
+        let node_var = self.b.declare_var(Type::Ptr);
+        let idx_var = self.b.declare_var(Type::I64);
+        if let Some(is_root) = self.variant_test(lazy_place, il.lazy_ty, il.lazy_root_v)? {
+            self.b.brif(is_root, root_bb, &[], edge_bb, &[]);
+        } else {
+            self.b.jump(edge_bb, &[]);
+        }
+
+        self.b.switch_to_block(root_bb);
+        let r_place = self.project_field_any(lazy_place, il.lazy_ty, il.lazy_root_v, 0, expr)?;
+        let r_addr = self.place_addr(r_place, il.root_ty, expr)?;
+        let r_node = self.b.load(Type::Ptr, MemFlags::aligned(8), r_addr, il.root_node_off as i32);
+        let r_height = self.b.load(Type::I64, MemFlags::aligned(8), r_addr, il.root_height_off as i32);
+        if is_back {
+            let bl = self.btree_last_leaf(r_node, r_height, &il.bt);
+            let blen = self.btree_load_len(bl, &il.bt);
+            self.b.def_var(node_var, bl);
+            self.b.def_var(idx_var, blen);
+        } else {
+            let fl = self.btree_first_leaf(r_node, r_height, &il.bt);
+            self.b.def_var(node_var, fl);
+            self.b.def_var(idx_var, zero64);
+        }
+        self.b.jump(advance_bb, &[]);
+
+        self.b.switch_to_block(edge_bb);
+        let e_place = self.project_field_any(lazy_place, il.lazy_ty, il.lazy_edge_v, 0, expr)?;
+        let e_addr = self.place_addr(e_place, il.edge_ty, expr)?;
+        let e_node = self.b.load(Type::Ptr, MemFlags::aligned(8), e_addr, il.edge_node_off as i32);
+        let e_idx = self.b.load(Type::I64, MemFlags::aligned(8), e_addr, il.edge_idx_off as i32);
+        self.b.def_var(node_var, e_node);
+        self.b.def_var(idx_var, e_idx);
+        self.b.jump(advance_bb, &[]);
+
+        self.b.switch_to_block(advance_bb);
+        let (kp, vp) = if is_back {
+            self.btree_advance_back(node_var, idx_var, &il.bt)
+        } else {
+            self.btree_advance_front(node_var, idx_var, &il.bt)
+        };
+        let next_node = self.b.use_var(node_var);
+        let next_idx = self.b.use_var(idx_var);
+        let edge_lay = self.lay(il.edge_ty)?;
+        let ne_slot = self.slot(edge_lay.size.max(1), edge_lay.align.max(1))?;
+        self.b.store(MemFlags::aligned(8), next_node, ne_slot, il.edge_node_off as i32);
+        self.b.store(MemFlags::aligned(8), zero64, ne_slot, il.edge_height_off as i32);
+        self.b.store(MemFlags::aligned(8), next_idx, ne_slot, il.edge_idx_off as i32);
+        let ne_v = self.canonical_owned(ne_slot, il.edge_ty)?;
+        let nl_v = self.construct(il.lazy_ty, il.lazy_edge_v, &[ne_v])?;
+        let nopt = self.construct(opt_ty, il.opt_some_v, &[nl_v])?;
+        self.store(opt_place, nopt, opt_ty)?;
+
+        let tup_lay = self.lay(tuple_ty)?;
+        let tup_slot = self.slot(tup_lay.size.max(1), tup_lay.align.max(1))?;
+        self.b.store(MemFlags::aligned(8), kp, tup_slot, tup_lay.offsets[0] as i32);
+        self.b.store(MemFlags::aligned(8), vp, tup_slot, tup_lay.offsets[1] as i32);
+        let tup_val = self.canonical_owned(tup_slot, tuple_ty)?;
+        let sv = self.construct(ret_ty, some_v, &[tup_val])?;
+        if let Some(d) = dest {
+            self.store(d, sv, ret_ty)?;
+        }
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(done_bb);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
     fn emit_btree_range_step(&mut self, range_ptr: Value, rl: &BTreeRangeLayout, is_back: bool, ret_ty: Ty, _expr: u32) -> R<Option<V>> {
         if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {
             return Ok(None);
@@ -2543,6 +2861,15 @@ impl<'a> Lower<'a> {
                 return self.emit_btree_range_step(range_ptr, &rl, true, ret_ty, expr);
             }
         }
+        if let Some(il) = self.btree_iter_layout(inner_ty)? {
+            let iter_ptr = self.scalar(values[0].0, recv_ty)?;
+            if values.len() == 1 && name == "next" {
+                return self.emit_btree_iter_step(iter_ptr, &il, false, ret_ty, expr);
+            }
+            if values.len() == 1 && name == "next_back" {
+                return self.emit_btree_iter_step(iter_ptr, &il, true, ret_ty, expr);
+            }
+        }
 
         if let Some(bt) = self.btree_map_layout(inner_ty)? {
             let map_ptr = self.scalar(values[0].0, recv_ty)?;
@@ -2612,6 +2939,9 @@ impl<'a> Lower<'a> {
                     if self.emit_btree_clear(map_ptr, &bt, &mut state)? {
                         return Ok(Some(V::Zst));
                     }
+                }
+                "iter" | "iter_mut" | "into_iter" if values.len() == 1 => {
+                    return self.emit_btree_iter_init(map_ptr, &bt, ret_ty, expr);
                 }
                 "range" | "range_mut" if values.len() == 2 => {
                     return self.emit_btree_range_init(map_ptr, &bt, values[1].0, values[1].1, ret_ty, expr);

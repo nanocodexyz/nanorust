@@ -1,0 +1,38 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+data d0 "dot" local default align 1 const bytes "2e"
+data d1 "dotdot" local default align 1 const bytes "2e2e"
+
+func f0 "memcmp" import default c (ptr, ptr, ptr) -> (i32)
+
+; CHECK-LABEL: func f1 "check_dot_component"
+; CHECK-NOT: call f0
+; CHECK: iconst.i8 46
+; CHECK: iconst.i16 11822
+func f1 "check_dot_component" export default c (ptr, i64) -> (i32) {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 1
+    v3 = icmp eq v1, v2
+    brif v3, block1, block2
+block1:
+    v4 = data_addr d0 + 0
+    v5 = bitcast.ptr v1
+    v6 = call f0(v0, v4, v5)
+    brif v6, block2, block4
+block2:
+    v7 = iconst.i64 2
+    v8 = icmp eq v1, v7
+    brif v8, block3, block5
+block3:
+    v9 = data_addr d1 + 0
+    v10 = bitcast.ptr v1
+    v11 = call f0(v0, v9, v10)
+    brif v11, block5, block4
+block4:
+    v12 = iconst.i32 1
+    return v12
+block5:
+    v13 = iconst.i32 0
+    return v13
+}

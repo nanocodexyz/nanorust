@@ -88,9 +88,14 @@ pub(super) struct PeekableIterOffsets {
 
 pub(super) struct ChunksIterOffsets {
     pub(super) v_off: u64,
-    pub(super) v_ty: Ty,
+    pub(super) item_ty: Ty,
     pub(super) cs_off: u64,
     pub(super) elem_ty: Ty,
+}
+
+pub(super) struct CharsIterOffsets {
+    pub(super) ptr_off: u64,
+    pub(super) end_off: u64,
 }
 
 pub(super) struct SplitWhitespaceIterOffsets {
@@ -608,16 +613,20 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "core::slice::iter::Chunks" {
-            return Ok(None);
-        }
+        let p = self.world.path(adt);
+        let is_mut = match p.as_str() {
+            "core::slice::iter::Chunks" => false,
+            "core::slice::iter::ChunksMut" => true,
+            _ => return Ok(None),
+        };
         let Some((v_off, v_ty)) = self.adt_field_by_name(ty, "v")? else {
             return Ok(None);
         };
         let Some((cs_off, _)) = self.adt_field_by_name(ty, "chunk_size")? else {
             return Ok(None);
         };
-        if !self.world.tys.kind(v_ty).is_ref() {
+        let vk = self.world.tys.kind(v_ty);
+        if !(vk.is_ref() || vk.is_ptr()) {
             return Ok(None);
         }
         let sl = self.world.tys.inner(v_ty);
@@ -625,11 +634,35 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let elem_ty = self.world.tys.inner(sl);
+        let item_ty = self.world.tys.reference(sl, is_mut);
         Ok(Some(ChunksIterOffsets {
             v_off,
-            v_ty,
+            item_ty,
             cs_off,
             elem_ty,
+        }))
+    }
+
+    pub(super) fn chars_iter_offsets(&mut self, ty: Ty) -> R<Option<CharsIterOffsets>> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(None);
+        }
+        let adt = self.world.tys.a(ty);
+        if self.world.path(adt) != "core::str::iter::Chars" {
+            return Ok(None);
+        }
+        let Some((it_off, it_ty)) = self.adt_field_by_name(ty, "iter")? else {
+            return Ok(None);
+        };
+        let Some((ptr_rel, end_rel, elem_ty, _)) = self.slice_iter_offsets(it_ty)? else {
+            return Ok(None);
+        };
+        if elem_ty != Tys::U8 {
+            return Ok(None);
+        }
+        Ok(Some(CharsIterOffsets {
+            ptr_off: it_off + ptr_rel,
+            end_off: it_off + end_rel,
         }))
     }
 
@@ -781,7 +814,15 @@ impl<'a> Lower<'a> {
             return Ok(Some(r.elem_ty));
         }
         if let Some(ck) = self.chunks_iter_offsets(ty)? {
-            return Ok(Some(ck.v_ty));
+            return Ok(Some(ck.item_ty));
+        }
+        if self.chars_iter_offsets(ty)?.is_some() {
+            return Ok(Some(Tys::CHAR));
+        }
+        if let Some(il) = self.btree_iter_layout(ty)? {
+            let kr = self.world.tys.reference(il.bt.k_ty, false);
+            let vr = self.world.tys.reference(il.bt.v_ty, il.is_mut);
+            return Ok(Some(self.world.tys.tuple(&[kr, vr])));
         }
         if let Some(pk) = self.peekable_iter_offsets(ty)?
             && self.iter_item_ty(pk.iter_ty)?.is_some()
@@ -813,6 +854,101 @@ impl<'a> Lower<'a> {
             return Ok(Some(out_ty));
         }
         Ok(None)
+    }
+
+    fn emit_decode_utf8_char(&mut self, p0: Value) -> (Value, Value) {
+        let b0 = self.b.load(Type::I8, MemFlags::aligned(1), p0, 0);
+        let b0_32 = self.b.cast(CastOp::Zext, Type::I32, b0);
+        let c80 = self.b.iconst(Type::I32, 0x80);
+        let is_ascii = self.b.icmp(IntCC::Ult, b0_32, c80);
+        let ch_var = self.b.declare_var(Type::I32);
+        let w_var = self.b.declare_var(Type::I64);
+        let one64 = self.b.iconst(Type::I64, 1);
+        self.b.def_var(ch_var, b0_32);
+        self.b.def_var(w_var, one64);
+        let non_ascii_bb = self.b.create_block();
+        let b2_bb = self.b.create_block();
+        let b34_bb = self.b.create_block();
+        let b3_bb = self.b.create_block();
+        let b4_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.brif(is_ascii, done_bb, &[], non_ascii_bb, &[]);
+
+        self.b.switch_to_block(non_ascii_bb);
+        let ce0 = self.b.iconst(Type::I32, 0xe0);
+        let is_2 = self.b.icmp(IntCC::Ult, b0_32, ce0);
+        self.b.brif(is_2, b2_bb, &[], b34_bb, &[]);
+
+        self.b.switch_to_block(b2_bb);
+        let b1_2 = self.b.load(Type::I8, MemFlags::aligned(1), p0, 1);
+        let b1_2_32 = self.b.cast(CastOp::Zext, Type::I32, b1_2);
+        let m1f = self.b.iconst(Type::I32, 0x1f);
+        let m3f = self.b.iconst(Type::I32, 0x3f);
+        let s6 = self.b.iconst(Type::I32, 6);
+        let t2 = self.b.binary(BinaryOp::Band, b0_32, m1f);
+        let hi2 = self.b.binary(BinaryOp::Ishl, t2, s6);
+        let lo2 = self.b.binary(BinaryOp::Band, b1_2_32, m3f);
+        let ch2 = self.b.binary(BinaryOp::Bor, hi2, lo2);
+        let two64 = self.b.iconst(Type::I64, 2);
+        self.b.def_var(ch_var, ch2);
+        self.b.def_var(w_var, two64);
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(b34_bb);
+        let cf0 = self.b.iconst(Type::I32, 0xf0);
+        let is_3 = self.b.icmp(IntCC::Ult, b0_32, cf0);
+        self.b.brif(is_3, b3_bb, &[], b4_bb, &[]);
+
+        self.b.switch_to_block(b3_bb);
+        let b1_3 = self.b.load(Type::I8, MemFlags::aligned(1), p0, 1);
+        let b2_3 = self.b.load(Type::I8, MemFlags::aligned(1), p0, 2);
+        let b1_3_32 = self.b.cast(CastOp::Zext, Type::I32, b1_3);
+        let b2_3_32 = self.b.cast(CastOp::Zext, Type::I32, b2_3);
+        let m0f = self.b.iconst(Type::I32, 0x0f);
+        let m3f3 = self.b.iconst(Type::I32, 0x3f);
+        let s12 = self.b.iconst(Type::I32, 12);
+        let s6_3 = self.b.iconst(Type::I32, 6);
+        let m0_3 = self.b.binary(BinaryOp::Band, b0_32, m0f);
+        let p0_3 = self.b.binary(BinaryOp::Ishl, m0_3, s12);
+        let m1_3 = self.b.binary(BinaryOp::Band, b1_3_32, m3f3);
+        let p1_3 = self.b.binary(BinaryOp::Ishl, m1_3, s6_3);
+        let p2_3 = self.b.binary(BinaryOp::Band, b2_3_32, m3f3);
+        let t01_3 = self.b.binary(BinaryOp::Bor, p0_3, p1_3);
+        let ch3 = self.b.binary(BinaryOp::Bor, t01_3, p2_3);
+        let three64 = self.b.iconst(Type::I64, 3);
+        self.b.def_var(ch_var, ch3);
+        self.b.def_var(w_var, three64);
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(b4_bb);
+        let b1_4 = self.b.load(Type::I8, MemFlags::aligned(1), p0, 1);
+        let b2_4 = self.b.load(Type::I8, MemFlags::aligned(1), p0, 2);
+        let b3_4 = self.b.load(Type::I8, MemFlags::aligned(1), p0, 3);
+        let b1_4_32 = self.b.cast(CastOp::Zext, Type::I32, b1_4);
+        let b2_4_32 = self.b.cast(CastOp::Zext, Type::I32, b2_4);
+        let b3_4_32 = self.b.cast(CastOp::Zext, Type::I32, b3_4);
+        let m07 = self.b.iconst(Type::I32, 0x07);
+        let m3f4 = self.b.iconst(Type::I32, 0x3f);
+        let s18 = self.b.iconst(Type::I32, 18);
+        let s12_4 = self.b.iconst(Type::I32, 12);
+        let s6_4 = self.b.iconst(Type::I32, 6);
+        let m0_4 = self.b.binary(BinaryOp::Band, b0_32, m07);
+        let p0_4 = self.b.binary(BinaryOp::Ishl, m0_4, s18);
+        let m1_4 = self.b.binary(BinaryOp::Band, b1_4_32, m3f4);
+        let p1_4 = self.b.binary(BinaryOp::Ishl, m1_4, s12_4);
+        let m2_4 = self.b.binary(BinaryOp::Band, b2_4_32, m3f4);
+        let p2_4 = self.b.binary(BinaryOp::Ishl, m2_4, s6_4);
+        let p3_4 = self.b.binary(BinaryOp::Band, b3_4_32, m3f4);
+        let t01 = self.b.binary(BinaryOp::Bor, p0_4, p1_4);
+        let t23 = self.b.binary(BinaryOp::Bor, p2_4, p3_4);
+        let ch4 = self.b.binary(BinaryOp::Bor, t01, t23);
+        let four64 = self.b.iconst(Type::I64, 4);
+        self.b.def_var(ch_var, ch4);
+        self.b.def_var(w_var, four64);
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(done_bb);
+        (self.b.use_var(ch_var), self.b.use_var(w_var))
     }
 
     fn emit_decode_utf8_ws(&mut self, hs_ptr: Value, pos: Value) -> (Value, Value) {
@@ -956,9 +1092,46 @@ impl<'a> Lower<'a> {
             let inner_addr = self.ptr_add(iter_addr, o.inner_off);
             return self.emit_iter_next(inner_addr, o.inner_ty, ret_ty, expr);
         }
+        if let Some(il) = self.btree_iter_layout(iter_ty)? {
+            return self.emit_btree_iter_step(iter_addr, &il, false, ret_ty, expr);
+        }
         if let Some(b) = self.str_bytes_iter_offsets(iter_ty)? {
             let inner_addr = self.ptr_add(iter_addr, b.inner_off);
             return self.emit_iter_next(inner_addr, b.inner_ty, ret_ty, expr);
+        }
+        if let Some(ch) = self.chars_iter_offsets(iter_ty)? {
+            let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), iter_addr, ch.ptr_off as i32);
+            let end = self.b.load(Type::Ptr, MemFlags::aligned(8), iter_addr, ch.end_off as i32);
+            let has = self.b.icmp(IntCC::Ne, ptr, end);
+            let dest = self.dest(ret_ty)?;
+            let some_bb = self.b.create_block();
+            let none_bb = self.b.create_block();
+            let join = self.b.create_block();
+            self.b.brif(has, some_bb, &[], none_bb, &[]);
+
+            self.b.switch_to_block(some_bb);
+            let (code, width) = self.emit_decode_utf8_char(ptr);
+            let w_p = self.b.cast(CastOp::Bitcast, Type::Ptr, width);
+            let next_ptr = self.b.binary(BinaryOp::Iadd, ptr, w_p);
+            self.b.store(MemFlags::aligned(8), next_ptr, iter_addr, ch.ptr_off as i32);
+            let sval = self.construct(ret_ty, some_v, &[V::Scalar(code)])?;
+            if let Some(d) = dest {
+                self.store(d, sval, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+
+            self.b.switch_to_block(none_bb);
+            let nval = self.construct(ret_ty, none_v, &[])?;
+            if let Some(d) = dest {
+                self.store(d, nval, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+
+            self.b.switch_to_block(join);
+            return match dest {
+                Some(d) => self.read(d, ret_ty).map(Some),
+                None => Ok(Some(V::Zst)),
+            };
         }
         if let Some(c) = self.copied_iter_offsets(iter_ty)? {
             let ref_ty = self.world.tys.reference(c.elem_ty, false);
@@ -3718,7 +3891,23 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        if name == "chunks"
+        if name == "chars"
+            && values.len() == 1
+            && rk.is_ref()
+            && self.world.tys.inner(recv_ty) == Tys::STR
+            && let Some(ch) = self.chars_iter_offsets(ret_ty)?
+        {
+            let (sptr, slen) = self.pair(values[0].0, recv_ty)?;
+            let len_p = self.b.cast(CastOp::Bitcast, Type::Ptr, slen);
+            let end = self.b.binary(BinaryOp::Iadd, sptr, len_p);
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+            self.b.store(MemFlags::aligned(8), sptr, slot, ch.ptr_off as i32);
+            self.b.store(MemFlags::aligned(8), end, slot, ch.end_off as i32);
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+
+        if matches!(name.as_str(), "chunks" | "chunks_mut")
             && values.len() == 2
             && self.world.tys.kind(values[0].1).is_ref()
             && values[1].1 == Tys::USIZE

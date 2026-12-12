@@ -1,0 +1,15 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "_RNvCsc4aNUjb6LIV_7___rustc35___rust_no_alloc_shim_is_unstable_v2" import default c () -> ()
+func f1 "real_alloc" import default c (i64) -> (ptr)
+
+; CHECK-LABEL: func f2 "alloc_wrapper"
+; CHECK-NOT: call f0
+; CHECK: call f1
+func f2 "alloc_wrapper" export default c (i64) -> (ptr) {
+block0(v0: i64):
+    call f0()
+    v1 = call f1(v0)
+    return v1
+}

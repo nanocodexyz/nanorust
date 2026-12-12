@@ -3320,8 +3320,103 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     } if !flags.volatile => {
                         facts.mark_nonzero(addr);
                     }
-                    InstData::Store { args, offset: 0, flags } if !flags.volatile => {
-                        facts.mark_nonzero(args[1]);
+                    InstData::Store { mut args, offset, flags } => {
+                        if offset == 0 && !flags.volatile {
+                            facts.mark_nonzero(args[1]);
+                        }
+                        let val_ty = body.value_type(args[0]);
+                        if val_ty.is_int()
+                            && val_ty != Type::Ptr
+                            && iconst_of(body, args[0]).is_none()
+                            && let Some(k) = facts.exact_const(body, args[0])
+                            && fits_imm32(val_ty, k)
+                        {
+                            args[0] = iconst(body, &mut out, val_ty, k);
+                            body.insts[inst.index()] = InstData::Store { args, offset, flags };
+                            changed = true;
+                        }
+                    }
+                    InstData::Memcpy { mut args } => {
+                        if iconst_of(body, args[2]).is_none()
+                            && let Some(k) = facts.exact_const(body, args[2])
+                        {
+                            args[2] = iconst(body, &mut out, body.value_type(args[2]), k);
+                            body.insts[inst.index()] = InstData::Memcpy { args };
+                            changed = true;
+                        }
+                    }
+                    InstData::Memmove { mut args } => {
+                        if iconst_of(body, args[2]).is_none()
+                            && let Some(k) = facts.exact_const(body, args[2])
+                        {
+                            args[2] = iconst(body, &mut out, body.value_type(args[2]), k);
+                            body.insts[inst.index()] = InstData::Memmove { args };
+                            changed = true;
+                        }
+                    }
+                    InstData::Memset { mut args } => {
+                        let mut updated = false;
+                        if iconst_of(body, args[1]).is_none()
+                            && let Some(k) = facts.exact_const(body, args[1])
+                        {
+                            args[1] = iconst(body, &mut out, body.value_type(args[1]), k);
+                            updated = true;
+                        }
+                        if iconst_of(body, args[2]).is_none()
+                            && let Some(k) = facts.exact_const(body, args[2])
+                        {
+                            args[2] = iconst(body, &mut out, body.value_type(args[2]), k);
+                            updated = true;
+                        }
+                        if updated {
+                            body.insts[inst.index()] = InstData::Memset { args };
+                            changed = true;
+                        }
+                    }
+                    InstData::Call { args, .. }
+                    | InstData::TailCall { args, .. }
+                    | InstData::Invoke { args, .. }
+                    | InstData::Return { args } => {
+                        for idx in args.range() {
+                            let arg = body.pool[idx];
+                            let ty = body.value_type(arg);
+                            if ty.is_int()
+                                && ty != Type::Ptr
+                                && iconst_of(body, arg).is_none()
+                                && let Some(k) = facts.exact_const(body, arg)
+                                && fits_imm32(ty, k)
+                            {
+                                body.pool[idx] = iconst(body, &mut out, ty, k);
+                                changed = true;
+                            } else if ty == Type::Ptr
+                                && let Some(InstData::Cast {
+                                    op: CastOp::Bitcast,
+                                    to: Type::Ptr,
+                                    arg: inner,
+                                }) = def_data(body, arg)
+                            {
+                                let inner_ty = body.value_type(inner);
+                                if inner_ty.is_int()
+                                    && inner_ty != Type::Ptr
+                                    && iconst_of(body, inner).is_none()
+                                    && let Some(k) = facts.exact_const(body, inner)
+                                    && fits_imm32(inner_ty, k)
+                                {
+                                    let c = iconst(body, &mut out, inner_ty, k);
+                                    let bc = body.make_inst(
+                                        InstData::Cast {
+                                            op: CastOp::Bitcast,
+                                            to: Type::Ptr,
+                                            arg: c,
+                                        },
+                                        &[Type::Ptr],
+                                    );
+                                    out.push(bc);
+                                    body.pool[idx] = body.inst_results(bc)[0];
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                     InstData::Binary { op, args } => {
                         let res = body.inst_results(inst)[0];
@@ -3749,6 +3844,17 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                                     changed = true;
                                 }
                             }
+                        } else if op == CastOp::Bitcast
+                            && to == Type::Ptr
+                            && from.is_int()
+                            && from != Type::Ptr
+                            && iconst_of(body, arg).is_none()
+                            && let Some(v) = facts.exact_const(body, arg)
+                            && fits_imm32(from, v)
+                        {
+                            let c = iconst(body, &mut out, from, v);
+                            body.insts[inst.index()] = InstData::Cast { op, to, arg: c };
+                            changed = true;
                         }
                     }
                     InstData::Switch { arg, table } => {
@@ -3896,4 +4002,9 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     });
     repl.apply(body);
     changed
+}
+
+fn fits_imm32(ty: Type, k: u128) -> bool {
+    let masked = k & ty.mask();
+    masked <= u32::MAX as u128 || i32::try_from(ty.sign_extend(masked)).is_ok()
 }

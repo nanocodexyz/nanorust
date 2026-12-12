@@ -519,6 +519,10 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[O
     {
         changed |= forward_params(body);
     }
+    if fold_eq_chains_to_switch(body) {
+        remove_unreachable(body);
+        changed = true;
+    }
     if dedup_cold_traps(body) {
         remove_unreachable(body);
         changed = true;
@@ -2412,4 +2416,279 @@ pub fn sink_constants(body: &mut Body) -> bool {
         }
         true
     })
+}
+
+fn switchable_int_ty(ty: Type) -> bool {
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+}
+
+fn extract_eq_const_cmp(body: &Body, cond: Value, want_eq: bool) -> Option<(Value, u128)> {
+    let InstData::Icmp { cond: cc, args } = crate::util::def_data(body, cond)? else {
+        return None;
+    };
+    let expected = if want_eq { IntCC::Eq } else { IntCC::Ne };
+    if cc != expected {
+        return None;
+    }
+    let a = body.resolve(args[0]);
+    let b = body.resolve(args[1]);
+    let ty = body.value_type(a);
+    if !switchable_int_ty(ty) {
+        return None;
+    }
+    if let Some(k) = crate::util::iconst_of(body, b) {
+        Some((a, k & ty.mask()))
+    } else if let Some(k) = crate::util::iconst_of(body, a) {
+        Some((b, k & ty.mask()))
+    } else {
+        None
+    }
+}
+
+fn collect_eq_tree(body: &Body, val: Value, want_eq: bool, depth: u32, out_arg: &mut Option<Value>, out_keys: &mut Vec<u128>) -> bool {
+    if depth > 32 || out_keys.len() >= 64 {
+        return false;
+    }
+    let val = body.resolve(val);
+    if let Some((arg, k)) = extract_eq_const_cmp(body, val, want_eq) {
+        if let Some(prev) = *out_arg {
+            if prev != arg {
+                return false;
+            }
+        } else {
+            *out_arg = Some(arg);
+        }
+        out_keys.push(k);
+        return true;
+    }
+    let combine = if want_eq { BinaryOp::Bor } else { BinaryOp::Band };
+    if let Some(InstData::Binary { op, args }) = crate::util::def_data(body, val)
+        && op == combine
+    {
+        return collect_eq_tree(body, args[0], want_eq, depth + 1, out_arg, out_keys)
+            && collect_eq_tree(body, args[1], want_eq, depth + 1, out_arg, out_keys);
+    }
+    false
+}
+
+fn extract_brif_eq_set(
+    body: &Body,
+    cond: Value,
+    then_dest: BlockCall,
+    else_dest: BlockCall,
+) -> Option<(Value, Vec<u128>, BlockCall, BlockCall)> {
+    let mut arg = None;
+    let mut keys = Vec::new();
+    if collect_eq_tree(body, cond, true, 0, &mut arg, &mut keys)
+        && let Some(a) = arg
+    {
+        return Some((a, keys, then_dest, else_dest));
+    }
+    arg = None;
+    keys.clear();
+    if collect_eq_tree(body, cond, false, 0, &mut arg, &mut keys)
+        && let Some(a) = arg
+    {
+        return Some((a, keys, else_dest, then_dest));
+    }
+    None
+}
+
+fn block_defines_any_call_arg(body: &Body, block: Block, call: BlockCall) -> bool {
+    let args = body.block_call_args(call);
+    if args.is_empty() {
+        return false;
+    }
+    let insts = &body.blocks[block.index()].insts;
+    for &arg in args {
+        let resolved = body.resolve(arg);
+        if let ValueDef::Result(def_inst, _) = body.values[resolved.index()].def
+            && insts.contains(&def_inst)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn pure_eq_chain_block(body: &Body, block: Block) -> bool {
+    let insts = &body.blocks[block.index()].insts;
+    let Some((_, rest)) = insts.split_last() else {
+        return false;
+    };
+    if rest.len() > 24 {
+        return false;
+    }
+    rest.iter().all(|&i| {
+        matches!(
+            body.insts[i.index()],
+            InstData::Iconst { .. }
+                | InstData::Icmp { .. }
+                | InstData::Binary {
+                    op: BinaryOp::Bor | BinaryOp::Band,
+                    ..
+                }
+        )
+    })
+}
+
+fn fold_eq_chains_to_switch(body: &mut Body) -> bool {
+    if body.layout.len() <= 1 {
+        return false;
+    }
+    let edges_in = edge_counts(body);
+    let mut candidates = Vec::new();
+    for &block in &body.layout {
+        if block != body.entry()
+            && edges_in[block.index()] == 1
+            && body.blocks[block.index()].params.is_empty()
+            && !body.blocks[block.index()].cold
+            && !body.blocks[block.index()].catch
+            && pure_eq_chain_block(body, block)
+        {
+            candidates.push(block);
+        }
+    }
+    let used_elsewhere = if candidates.is_empty() {
+        vec![false; body.blocks.len()]
+    } else {
+        values_used_elsewhere(body, &candidates)
+    };
+    let mut consumed = vec![false; body.blocks.len()];
+    let mut changed = false;
+    let order = body.layout.clone();
+    for block in order {
+        if consumed[block.index()] {
+            continue;
+        }
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        let InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } = body.insts[term.index()]
+        else {
+            continue;
+        };
+        let Some((arg, first_keys, first_hit, mut cur_next)) = extract_brif_eq_set(body, cond, then_dest, else_dest) else {
+            continue;
+        };
+        let ty = body.value_type(arg);
+        let mask = ty.mask();
+        let mut map: std::collections::BTreeMap<u128, BlockCall> = std::collections::BTreeMap::new();
+        for k in first_keys {
+            map.entry(k & mask).or_insert(first_hit);
+        }
+        let mut absorbed: Vec<Block> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(block);
+        while absorbed.len() < 64 {
+            let next_call = body.block_call(cur_next);
+            if !body.list(next_call.args).is_empty() {
+                break;
+            }
+            let nb = next_call.block;
+            if nb == body.entry()
+                || consumed[nb.index()]
+                || !seen.insert(nb)
+                || edges_in[nb.index()] != 1
+                || !body.blocks[nb.index()].params.is_empty()
+                || body.blocks[nb.index()].cold
+                || body.blocks[nb.index()].catch
+                || used_elsewhere[nb.index()]
+                || !pure_eq_chain_block(body, nb)
+            {
+                break;
+            }
+            let Some(nterm) = body.terminator(nb) else {
+                break;
+            };
+            match body.insts[nterm.index()] {
+                InstData::Brif {
+                    cond: ncond,
+                    then_dest: nt,
+                    else_dest: ne,
+                } => {
+                    let Some((narg, nkeys, nhit, nnext)) = extract_brif_eq_set(body, ncond, nt, ne) else {
+                        break;
+                    };
+                    if narg != arg || block_defines_any_call_arg(body, nb, nhit) || block_defines_any_call_arg(body, nb, nnext) {
+                        break;
+                    }
+                    for k in nkeys {
+                        map.entry(k & mask).or_insert(nhit);
+                    }
+                    absorbed.push(nb);
+                    cur_next = nnext;
+                }
+                InstData::Switch { arg: sarg, table } => {
+                    if body.resolve(sarg) != arg {
+                        break;
+                    }
+                    let tdata = body.jump_tables[table.index()].clone();
+                    if block_defines_any_call_arg(body, nb, tdata.default)
+                        || tdata.cases.iter().any(|(_, c)| block_defines_any_call_arg(body, nb, *c))
+                    {
+                        break;
+                    }
+                    for (k, c) in tdata.cases {
+                        map.entry(k & mask).or_insert(c);
+                    }
+                    absorbed.push(nb);
+                    cur_next = tdata.default;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let default_dest = cur_next;
+        let mut cases: Vec<(u128, BlockCall)> = Vec::with_capacity(map.len());
+        let mut uniq_calls: Vec<BlockCall> = Vec::new();
+        for (k, call) in map {
+            if same_block_call(body, call, default_dest) {
+                continue;
+            }
+            let canon = uniq_calls
+                .iter()
+                .copied()
+                .find(|&existing| same_block_call(body, existing, call))
+                .unwrap_or_else(|| {
+                    uniq_calls.push(call);
+                    call
+                });
+            cases.push((k, canon));
+        }
+        let count = cases.len() as u64;
+        if count < 3 {
+            continue;
+        }
+        let ulow = cases[0].0;
+        let uhigh = cases[cases.len() - 1].0;
+        let uspan = uhigh - ulow + 1;
+        let all_same = uniq_calls.len() == 1;
+        let bitmask_ok = all_same && uspan <= 64 && i32::try_from(ulow as i64).is_ok() && ulow <= i32::MAX as u128;
+        let table_ok = !absorbed.is_empty()
+            && (count >= 8
+                || (count >= 4 && {
+                    let low = ty.sign_extend(ulow);
+                    let high = ty.sign_extend(uhigh);
+                    high >= low
+                        && (high - low) as u128 + 1 <= u128::from(count) * 4
+                        && (high - low) as u128 + 1 <= 256
+                        && i32::try_from(low).is_ok()
+                }));
+        if !bitmask_ok && !table_ok {
+            continue;
+        }
+        let table = body.make_jump_table(cases, default_dest);
+        body.insts[term.index()] = InstData::Switch { arg, table };
+        for nb in absorbed {
+            consumed[nb.index()] = true;
+            remove_block(body, nb);
+        }
+        changed = true;
+    }
+    changed
 }

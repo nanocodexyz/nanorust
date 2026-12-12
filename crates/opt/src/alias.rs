@@ -1206,6 +1206,9 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -
 }
 
 pub fn is_readonly_import(name: &str) -> bool {
+    if crate::inline::is_no_alloc_shim_symbol(name) {
+        return true;
+    }
     matches!(
         name,
         "memcmp"

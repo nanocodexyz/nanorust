@@ -763,12 +763,19 @@ impl Lower<'_> {
         let default_unreachable = self.unreachable_block(data.default);
         if count >= 3 && !default_unreachable {
             let first = data.cases[0].1;
-            if first != data.default && data.cases.iter().all(|(_, call)| *call == first) {
+            if !same_block_call(self.body, first, data.default)
+                && data.cases.iter().all(|(_, call)| same_block_call(self.body, *call, first))
+            {
                 let ulow = data.cases[0].0;
                 let uhigh = data.cases[data.cases.len() - 1].0;
                 let uspan = uhigh - ulow + 1;
                 if uspan <= 64 && i32::try_from(ulow as i64).is_ok() && ulow <= i32::MAX as u128 {
-                    return self.lower_switch_bitmask(ty, reg, ulow as i32, uspan as u32, first, data);
+                    let (low, span) = if uhigh < 32 {
+                        (0i32, (uhigh + 1) as u32)
+                    } else {
+                        (ulow as i32, uspan as u32)
+                    };
+                    return self.lower_switch_bitmask(ty, reg, low, span, first, data);
                 }
             }
         }
@@ -802,16 +809,19 @@ impl Lower<'_> {
             mask |= 1u64 << bit;
         }
         let wide = self.widen(false, ty, reg);
-        let idx = self.int();
-        self.copy(RegClass::Int, idx, wide);
-        if low != 0 {
+        let idx = if low != 0 {
+            let idx = self.int();
+            self.copy(RegClass::Int, idx, wide);
             self.push(MInst::AluImm {
                 op: AluOp::Sub,
                 width: Width::W64,
                 dst: virt(idx),
                 imm: low,
             });
-        }
+            idx
+        } else {
+            wide
+        };
         let default = self.block_target(data.default, false)?;
         let test = self.new_block_id();
         self.s.func.edge(test, &[]);
@@ -3492,4 +3502,10 @@ fn invert_int_cc(cc: IntCC) -> IntCC {
         IntCC::Ugt => IntCC::Ule,
         IntCC::Uge => IntCC::Ult,
     }
+}
+
+fn same_block_call(body: &nanorust_ir::Body, a: nanorust_ir::BlockCall, b: nanorust_ir::BlockCall) -> bool {
+    let ca = body.block_call(a);
+    let cb = body.block_call(b);
+    ca.block == cb.block && body.list(ca.args) == body.list(cb.args)
 }

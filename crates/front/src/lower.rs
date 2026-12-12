@@ -374,6 +374,7 @@ pub struct Lower<'a> {
     subst_cache: FastMap<Ty, Ty>,
     resume_chain: Option<Block>,
     cached_scope_pad: (u32, usize, Option<Block>),
+    in_unwind_cleanup: bool,
 }
 
 pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
@@ -639,6 +640,7 @@ impl<'a> Lower<'a> {
             subst_cache: scratch.subst_cache,
             resume_chain: None,
             cached_scope_pad: (u32::MAX, usize::MAX, None),
+            in_unwind_cleanup: false,
         }
     }
 
@@ -891,7 +893,10 @@ impl<'a> Lower<'a> {
             self.b.set_cold(run);
             self.b.brif(live, run, &[], next_blk, &[exc]);
             self.b.switch_to_block(run);
-            if let Err(err) = self.drop_glue(addr, ty, None) {
+            let prev_uc = std::mem::replace(&mut self.in_unwind_cleanup, true);
+            let res = self.drop_glue(addr, ty, None);
+            self.in_unwind_cleanup = prev_uc;
+            if let Err(err) = res {
                 if let Some(saved) = saved {
                     self.b.switch_to_block(saved);
                 }
@@ -899,7 +904,10 @@ impl<'a> Lower<'a> {
             }
             self.b.jump(next_blk, &[exc]);
         } else {
-            if let Err(err) = self.drop_glue(addr, ty, None) {
+            let prev_uc = std::mem::replace(&mut self.in_unwind_cleanup, true);
+            let res = self.drop_glue(addr, ty, None);
+            self.in_unwind_cleanup = prev_uc;
+            if let Err(err) = res {
                 if let Some(saved) = saved {
                     self.b.switch_to_block(saved);
                 }
@@ -2461,6 +2469,9 @@ impl<'a> Lower<'a> {
                 };
                 let output = self.node_ty(expr);
                 if let Some(inlined) = self.try_lower_vec_index(place, base_ty, index, index_ty, output, expr)? {
+                    return Ok(inlined);
+                }
+                if let Some(inlined) = self.try_lower_str_index(place, base_ty, index, index_ty, output, expr)? {
                     return Ok(inlined);
                 }
                 if !mutable && let Some(inlined) = self.try_lower_btree_index(place, base_ty, index, index_ty, output, expr)? {
