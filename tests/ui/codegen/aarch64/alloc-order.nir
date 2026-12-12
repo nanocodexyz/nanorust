@@ -1,0 +1,7 @@
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.o"
+; RUN: %llvm-objdump -t "%t.o" | %FileCheck "%s"
+; CHECK: ___nanorust_alloc.01
+; CHECK: ___nanorust_alloc.02
+
+data d0 "__nanorust_alloc.02" local default align 1 const bytes "bb"
+data d1 "__nanorust_alloc.01" local default align 1 const bytes "aa"

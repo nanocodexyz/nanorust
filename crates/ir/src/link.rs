@@ -112,8 +112,18 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     out.datas.reserve(data_total / 2);
     let mut func_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(func_total / 2);
     let mut data_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(data_total / 2);
+    let mut func_order = Vec::new();
     for (module_index, module) in modules.iter_mut().enumerate() {
-        for (index, function) in module.funcs.iter_mut().enumerate() {
+        let base = func_map.len();
+        func_map.resize(base + module.funcs.len(), FuncId::new(0));
+        func_order.clear();
+        func_order.extend(0..module.funcs.len());
+        func_order.sort_by_key(|&index| {
+            let function = &module.funcs[index];
+            (function.linkage == Linkage::Import).then_some(function.name.as_str())
+        });
+        for &index in &func_order {
+            let function = &mut module.funcs[index];
             if function.linkage == Linkage::Local {
                 let name = if !taken.contains_key(&function.name) {
                     std::mem::take(&mut function.name)
@@ -133,7 +143,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                 });
                 taken.insert(name, ());
                 func_source.push(Some((module_index, index)));
-                func_map.push(id);
+                func_map[base + index] = id;
                 continue;
             }
             match names.get(&function.name) {
@@ -158,7 +168,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                             });
                         }
                     }
-                    func_map.push(id);
+                    func_map[base + index] = id;
                 }
                 Some(SymbolRef::Data(_)) => {
                     return Err(LinkError::KindMismatch {
@@ -180,7 +190,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     });
                     names.insert(name, SymbolRef::Func(id));
                     func_source.push((function.linkage != Linkage::Import).then_some((module_index, index)));
-                    func_map.push(id);
+                    func_map[base + index] = id;
                 }
             }
         }

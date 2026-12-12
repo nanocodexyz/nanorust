@@ -1896,6 +1896,7 @@ fn icf_funcs_equal(
 
 fn run_object_icf(
     icf: &mut IcfScratch,
+    data_order: &[usize],
     module: &Module,
     target: Target,
     compiled: &[Option<CompiledFunction>],
@@ -1998,7 +1999,7 @@ fn run_object_icf(
 
         if n_datas >= 2 {
             icf.table.reset(n_datas);
-            for d in 0..n_datas {
+            for &d in data_order {
                 if icf.data_alias[d] as usize != d {
                     continue;
                 }
@@ -2158,6 +2159,7 @@ struct ObjectScratch {
     func_symbols: Vec<Option<SymbolId>>,
     func_sections: Vec<Option<(SectionId, u64, u64)>>,
     copy_jobs: Vec<(usize, u32, usize)>,
+    data_order: Vec<usize>,
     data_symbols: Vec<Option<SymbolId>>,
     data_sections: Vec<Option<(SectionId, u64)>>,
     matched: Vec<Option<SymbolId>>,
@@ -2173,6 +2175,7 @@ impl ObjectScratch {
             func_symbols: Vec::new(),
             func_sections: Vec::new(),
             copy_jobs: Vec::new(),
+            data_order: Vec::new(),
             data_symbols: Vec::new(),
             data_sections: Vec::new(),
             matched: Vec::new(),
@@ -2241,7 +2244,14 @@ fn write_object_with_scratch(
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.slice().len() == module.funcs.len(), "one compile result per function");
-    run_object_icf(&mut scratch.icf, module, target, compiled.slice(), precompiled);
+    let data_order = &mut scratch.data_order;
+    data_order.clear();
+    data_order.extend(0..module.datas.len());
+    data_order.sort_by_key(|&index| {
+        let data = &module.datas[index];
+        (data.section.is_none() && data.name.starts_with(ICF_ALLOC_PREFIX)).then_some(data.name.as_str())
+    });
+    run_object_icf(&mut scratch.icf, data_order, module, target, compiled.slice(), precompiled);
     let local_branches = target.arch() == nanorust_object::Arch::X86_64;
     let is_elf = target.format() == nanorust_object::Format::Elf;
     let stub_bytes: &[u8] = if local_branches { &X86_JMP_STUB } else { &A64_B_STUB };
@@ -2601,26 +2611,21 @@ fn write_object_with_scratch(
     }
 
     scratch.data_symbols.clear();
-    scratch.data_symbols.reserve(module.datas.len());
+    scratch.data_symbols.resize(module.datas.len(), None);
     scratch.data_sections.clear();
-    scratch.data_sections.reserve(module.datas.len());
+    scratch.data_sections.resize(module.datas.len(), None);
     let mut has_data_aliases = false;
-    for (index, data) in module.datas.iter().enumerate() {
+    for &index in data_order.iter() {
+        let data = &module.datas[index];
         if scratch.icf.data_alias[index] as usize != index {
-            scratch.data_symbols.push(None);
-            scratch.data_sections.push(None);
             continue;
         }
         let kind = if data.tls { SymbolKind::Tls } else { SymbolKind::Data };
         let Some(init) = &data.init else {
-            scratch.data_symbols.push(None);
-            scratch.data_sections.push(None);
             continue;
         };
         if matches!(init, DataInit::Alias(_)) {
             has_data_aliases = true;
-            scratch.data_symbols.push(None);
-            scratch.data_sections.push(None);
             continue;
         }
         let align = u64::from(data.align);
@@ -2675,11 +2680,12 @@ fn write_object_with_scratch(
         };
         let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
         object.symbol_mut(symbol).visibility = visibility(data.visibility);
-        scratch.data_symbols.push(Some(symbol));
-        scratch.data_sections.push(Some((section, offset)));
+        scratch.data_symbols[index] = Some(symbol);
+        scratch.data_sections[index] = Some((section, offset));
     }
     if has_data_aliases {
-        for (index, data) in module.datas.iter().enumerate() {
+        for &index in data_order.iter() {
+            let data = &module.datas[index];
             if !matches!(data.init, Some(DataInit::Alias(_))) {
                 continue;
             }
@@ -3034,7 +3040,8 @@ fn write_object_with_scratch(
         }
     }
 
-    for (index, data) in module.datas.iter().enumerate() {
+    for &index in data_order.iter() {
+        let data = &module.datas[index];
         let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, scratch.data_sections[index]) else {
             continue;
         };

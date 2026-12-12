@@ -21,8 +21,8 @@ const MONO_MAGIC: u32 = u32::from_le_bytes(*b"NRMC");
 const MONO_VERSION: u32 = 5;
 const MONO_KEY_DOMAIN: &[u8] = b"NRMPv6";
 const MONO_IR_MAGIC: u32 = u32::from_le_bytes(*b"NRMI");
-const MONO_IR_VERSION: u32 = 3;
-const MONO_IR_DOMAIN: &[u8] = b"NRMIv3";
+const MONO_IR_VERSION: u32 = 4;
+const MONO_IR_DOMAIN: &[u8] = b"NRMIv4";
 pub const MONO_IR_LOCAL_PREFIX: &str = ".Lmi.";
 const MONO_IR_RECORD_BYTES_MAX: usize = 512 * 1024;
 const MONO_IR_DATAS_MAX: usize = 128;
@@ -1746,6 +1746,13 @@ impl<'a, 's> IrExtractCx<'a, 's> {
         match &data.init {
             Some(DataInit::Bytes { relocs, .. }) => {
                 for reloc in relocs {
+                    let name = match reloc.target {
+                        SymbolRef::Func(fid) => &self.module.func(fid).name,
+                        SymbolRef::Data(did) => &self.module.data(did).name,
+                    };
+                    if classify_ir_symbol(self.local_sfx, name).1 == REF_FLAG_LOCAL_INST {
+                        return None;
+                    }
                     match reloc.target {
                         SymbolRef::Func(fid) => {
                             self.intern_func(fid)?;
