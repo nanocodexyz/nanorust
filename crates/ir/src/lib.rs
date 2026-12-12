@@ -21,7 +21,7 @@ pub use entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, Stack
 pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
 pub use hash::{FastHasher, FastMap, FastSet};
 pub use inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
-pub use link::{LinkError, link_modules, link_modules_owned, link_modules_owned_threads};
+pub use link::{LinkError, link_linked_modules_owned, link_modules, link_modules_owned, link_modules_owned_threads};
 pub use module::{
     AbiParam, CallConv, Data, DataInit, Function, InlineHint, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility, features,
 };

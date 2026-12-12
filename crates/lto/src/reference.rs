@@ -4,7 +4,7 @@ use crate::thin::{CrossCguInput, ThinProfile, extract_summaries, optimize_cross_
 use crate::{DataTable, FxBuild};
 use nanorust_backend::{CompiledFunction, Precompiled};
 use nanorust_fncache::{FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, Stats, encode_fnids, generate_functions_threads, link_id};
-use nanorust_ir::{Body, Callee, DataId, DataInit, FuncId, InstData, Linkage, Module, SymbolRef, link_modules_owned};
+use nanorust_ir::{Body, Callee, DataId, DataInit, FuncId, InstData, Linkage, Module, SymbolRef, link_linked_modules_owned};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -193,7 +193,7 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
         }
     }
 
-    let mut linked = link_modules_owned(vec![input.upstream, input.own]).map_err(LtoError::Link)?;
+    let mut linked = link_linked_modules_owned(vec![input.upstream, input.own]).map_err(LtoError::Link)?;
     let own_func_ids: Vec<FuncId> = is_own_func
         .iter()
         .enumerate()

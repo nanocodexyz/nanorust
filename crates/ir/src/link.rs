@@ -78,7 +78,15 @@ fn remap_body(body: &mut Body, funcs: &[FuncId], datas: &[DataId], sigs: &[SigId
     }
 }
 
-pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> Result<Module, LinkError> {
+pub fn link_modules_owned_threads(modules: Vec<Module>, threads: usize) -> Result<Module, LinkError> {
+    link(modules, threads, true)
+}
+
+pub fn link_linked_modules_owned(modules: Vec<Module>) -> Result<Module, LinkError> {
+    link(modules, 1, false)
+}
+
+fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Result<Module, LinkError> {
     assert!(threads >= 1);
     if modules.len() > LINK_MODULES_MAX {
         return Err(LinkError::TooManyModules { count: modules.len() });
@@ -118,10 +126,12 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
         func_map.resize(base + module.funcs.len(), FuncId::new(0));
         func_order.clear();
         func_order.extend(0..module.funcs.len());
-        func_order.sort_by_key(|&index| {
-            let function = &module.funcs[index];
-            (function.linkage == Linkage::Import).then_some(function.name.as_str())
-        });
+        if imports_by_name {
+            func_order.sort_by_key(|&index| {
+                let function = &module.funcs[index];
+                (function.linkage == Linkage::Import).then_some(function.name.as_str())
+            });
+        }
         for &index in &func_order {
             let function = &mut module.funcs[index];
             if function.linkage == Linkage::Local {
