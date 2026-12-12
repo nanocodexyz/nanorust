@@ -1680,6 +1680,33 @@ impl Folder<'_> {
                     return self.replace(body, inst, inner[1]);
                 }
             }
+            if let Some(InstData::Binary {
+                op: BinaryOp::Band,
+                args: inner,
+            }) = def_data(body, b)
+            {
+                let other = if inner[0] == a {
+                    Some(inner[1])
+                } else if inner[1] == a {
+                    Some(inner[0])
+                } else {
+                    None
+                };
+                if let Some(mask_val) = other
+                    && let Some(c) = iconst_of(body, mask_val)
+                {
+                    let inv = (!c) & mask;
+                    let cval = crate::util::new_value(body, out, InstData::Iconst { ty, imm: inv }, ty);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: [a, cval],
+                        },
+                    );
+                }
+            }
         }
         if op == BinaryOp::Iadd && cb.is_none() {
             for (x, y) in [(a, b), (b, a)] {

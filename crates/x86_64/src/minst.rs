@@ -124,6 +124,7 @@ pub enum Extend {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallTarget {
     Symbol(Symbol),
+    GotSymbol(Symbol),
     Reg(Reg),
 }
 

@@ -1031,12 +1031,16 @@ fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_sing
         return false;
     }
     let mut diffs = 0usize;
+    let mut all_const = true;
     let mut last_pair: Option<(Value, Value)> = None;
     for (&va, &vb) in a.iter().zip(b) {
         if va != vb {
             let ty = body.value_type(va);
             if ty != body.value_type(vb) || !select_supported(ty) {
                 return false;
+            }
+            if iconst_of(body, va).is_none() || iconst_of(body, vb).is_none() {
+                all_const = false;
             }
             diffs += 1;
             if diffs > 2 {
@@ -1048,7 +1052,8 @@ fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_sing
     match (diffs, last_pair) {
         (0, _) => true,
         (1, Some((va, vb))) => allow_any_single || is_min_max_select(body, cond, va, vb),
-        _ => allow_any_single,
+        (2, _) => allow_any_single && all_const,
+        _ => false,
     }
 }
 
@@ -2646,19 +2651,23 @@ fn fold_eq_chains_to_switch(body: &mut Body) -> bool {
         let default_dest = cur_next;
         let mut cases: Vec<(u128, BlockCall)> = Vec::with_capacity(map.len());
         let mut uniq_calls: Vec<BlockCall> = Vec::new();
+        let mut used_ids: Vec<BlockCall> = Vec::with_capacity(map.len());
         for (k, call) in map {
             if same_block_call(body, call, default_dest) {
                 continue;
             }
-            let canon = uniq_calls
-                .iter()
-                .copied()
-                .find(|&existing| same_block_call(body, existing, call))
-                .unwrap_or_else(|| {
-                    uniq_calls.push(call);
-                    call
-                });
-            cases.push((k, canon));
+            if !uniq_calls.iter().any(|&existing| same_block_call(body, existing, call)) {
+                uniq_calls.push(call);
+            }
+            let dest = if used_ids.contains(&call) || call == default_dest {
+                let target = body.block_call(call).block;
+                let args: Vec<Value> = body.block_call_args(call).to_vec();
+                body.make_block_call(target, &args)
+            } else {
+                call
+            };
+            used_ids.push(dest);
+            cases.push((k, dest));
         }
         let count = cases.len() as u64;
         if count < 3 {

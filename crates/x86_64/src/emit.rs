@@ -8452,6 +8452,13 @@ impl Emitter<'_> {
                 let start = self.encoder.offset();
                 match target {
                     CallTarget::Symbol(symbol) => self.put(Inst::Call { target: symbol }),
+                    CallTarget::GotSymbol(symbol) => self.put(Inst::CallM {
+                        target: Mem::Symbol {
+                            symbol,
+                            addend: 0,
+                            access: crate::SymbolAccess::Got,
+                        },
+                    }),
                     CallTarget::Reg(reg) => self.put(Inst::CallR { target: gpr(reg) }),
                 }
                 let end = self.encoder.offset();
@@ -8472,6 +8479,13 @@ impl Emitter<'_> {
                     }
                     match target {
                         CallTarget::Symbol(target) => self.put(Inst::JmpSym { target }),
+                        CallTarget::GotSymbol(symbol) => self.put(Inst::JmpM {
+                            target: Mem::Symbol {
+                                symbol,
+                                addend: 0,
+                                access: crate::SymbolAccess::Got,
+                            },
+                        }),
                         CallTarget::Reg(reg) => self.put(Inst::JmpR { target: gpr(reg) }),
                     }
                 }
@@ -9129,6 +9143,7 @@ fn hash_phys_inst(
         MInst::Call { target, landing_pad, .. } => {
             let t = match target {
                 CallTarget::Symbol(sym) => sym.0 as u64,
+                CallTarget::GotSymbol(sym) => (1u64 << 31) | (sym.0 as u64),
                 CallTarget::Reg(_) => u64::MAX,
             };
             let lp = if *landing_pad != LANDING_PAD_NONE {
@@ -9491,6 +9506,10 @@ fn tail_merge_blocks(
                 target: CallTarget::Symbol(target),
                 ..
             } => (4u64 << 33) | cold_bit | u64::from(target.0),
+            MInst::TailCall {
+                target: CallTarget::GotSymbol(target),
+                ..
+            } => (5u64 << 33) | cold_bit | u64::from(target.0),
             _ => continue,
         };
         groups.push((key, bu));

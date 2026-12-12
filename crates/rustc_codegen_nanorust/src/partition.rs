@@ -477,7 +477,11 @@ fn balance_cold_partition<'tcx>(tcx: TyCtxt<'tcx>, partitions: MonoItemPartition
     let mut base_units: Vec<CodegenUnit<'tcx>> = partitions.codegen_units.iter().map(|cgu| copy(tcx, cgu)).collect();
     let mut mir_weights: MirWeightCache<'tcx> = MirWeightCache::default();
     let dedup_changed = dedup_cold_inlined(tcx, &mut base_units, &mut mir_weights);
-    let allow_split = std::env::var("NANORUST_SPLIT_CGUS").as_deref() != Ok("0");
+    let allow_split = match std::env::var("NANORUST_SPLIT_CGUS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => tcx.sess.lto() != rustc_session::config::Lto::No || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No,
+    };
     let mut split_changed = false;
     let mut final_units: Vec<CodegenUnit<'tcx>> = Vec::new();
     let total_items: usize = base_units.iter().map(|cgu| cgu.items().len()).sum();

@@ -404,7 +404,9 @@ fn write_with_scratch(
         if section.retain {
             flags |= SHF_GNU_RETAIN;
         }
-        if section.kind == SectionKind::Unallocated && section.name == ".nanorust.opt.size" {
+        if section.kind == SectionKind::Unallocated
+            && matches!(section.name.as_str(), ".nanorust.opt.size" | ".nanorust.fnid" | ".nanorust.ir")
+        {
             flags |= SHF_EXCLUDE;
         }
         let name = if section.relocations.is_empty() {

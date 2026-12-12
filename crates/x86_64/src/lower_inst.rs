@@ -1531,7 +1531,7 @@ impl Lower<'_> {
             });
             crate::minst::CallTarget::Reg(gpr_reg(Gpr::R10))
         } else if let nanorust_ir::Callee::Direct(callee_id) = callee {
-            crate::minst::CallTarget::Symbol(self.func_symbol(callee_id))
+            self.direct_call_target(callee_id)
         } else {
             unreachable!("direct tail call has a function id");
         };
@@ -1719,8 +1719,7 @@ impl Lower<'_> {
             let nanorust_ir::Callee::Direct(func) = callee else {
                 unreachable!("checked");
             };
-            let symbol = self.func_symbol(func);
-            crate::minst::CallTarget::Symbol(symbol)
+            self.direct_call_target(func)
         };
         for &(dst, src, class) in &moves {
             self.push(MInst::Copy {

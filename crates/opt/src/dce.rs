@@ -236,6 +236,9 @@ pub fn run(body: &mut Body) -> bool {
             changed = true;
             for edge_idx in s..e {
                 let edge = sc.in_edges[edge_idx];
+                if sc.in_edges[s..edge_idx].iter().any(|prev| prev.call == edge.call) {
+                    continue;
+                }
                 let skip = usize::from(edge.cleanup);
                 sc.kept.clear();
                 for (index, &value) in body.block_call_args(edge.call).iter().enumerate() {

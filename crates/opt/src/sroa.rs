@@ -3184,6 +3184,8 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize
         if has_any_params && let Some(term) = body.terminator(block) {
             succ_calls.clear();
             crate::cfg::for_each_successor(body, term, |call| succ_calls.push(call));
+            succ_calls.sort_unstable_by_key(|c| c.0);
+            succ_calls.dedup();
             for &call in &succ_calls {
                 let target = body.block_calls[call.index()].block;
                 let target_params = &params_at[target.index()];

@@ -224,9 +224,28 @@ Landed in Cycle 27:
    - Measured cold-front (`NANORUST_COLD_FRONT=1`): **`nanorust_backend` (`39 -> 0` unresolved externs, `bodies=180 lowered=157 mono=19 obj=2023656B`)** and **`nanorust_ir` (`46 -> 0` unresolved externs, `bodies=744 lowered=639 mono=197 obj=2990288B`)** both compile 100% cleanly via cold-front — now **12/20** eligible workspace library crates 100% cold-front clean (`nanorust_sim_core`, `nanorust_codegen`, `nanorust_object`, `nanorust_aarch64`, `nanorust_x86_64`, `nanorust_backend`, `nanorust_ir`, `nanorust_export`, `nanorust_resolve`, `nanorust_template`, `nanorust_interp`, `nanorust_fncache`), with bonus reductions on `nanorust_lto` (`45 -> 26`) and `nanorust_opt` (`63 -> 41`).
    - Verification: `192/192` UI tests pass, `9/9` `nanorust-jit verify` suites pass, `168/168` canaries caught (`0` survived), `0` failures across `seeds 0..8`, zero warnings on `RUSTFLAGS='-D warnings' cargo check --workspace --all-targets`.
 
-Active targets for Cycle 28:
-1. **Run full 96-core bare-metal `nanorust-bench runtime` (6 specs) + `opt-level = "s"` size benchmark** across stacked Cycles 25-27, profile remaining `nanocode-sim` / `hl` / `nanograde-sim` / `nanoversion-sim` gaps, and drive runtime geomean below `1.00x` LLVM `-O3`.
-2. **Scale `crates/front` (`NANORUST_NO_RUSTC=1`) from 12/20 to 14-15/20 workspace library crates** (targeting `nanorust_lto` `26` ext, `nanorust_opt` `41` ext, and `nanorust_asm` `44` ext).
+Landed in Cycle 28:
+1. **Release runtime breakthrough (`1.035x` 6-spec geomean, all 6/6 specs PASS `<= 1.10x`), `-323 MB` binary size reduction, and `rustpython-vm` ICE fix (`crates/opt/src/{cfgopt.rs,sroa.rs,dce.rs,inline.rs,fold.rs}`, `crates/object/src/{elf.rs,strip.rs}`, `crates/rustc_codegen_nanorust/src/{module.rs,partition.rs}`, `crates/x86_64/src/{minst.rs,lower.rs,lower_inst.rs,lower_libcall.rs,emit.rs}`, `tests/ui/codegen/x86_64/c28_switch_sroa_dce_and_fold.nir`):**
+   - **Fix `dce.rs:242` ICE on `rustpython-vm` (`crates/opt/src/{cfgopt.rs,sroa.rs,dce.rs}`):** allocate distinct `BlockCall` IDs per `JumpTable` arm in `fold_eq_chains_to_switch` and deduplicate `succ_calls`/`in_edges` in `sroa.rs` and `dce.rs`.
+   - **Strip unreferenced IR/fnid metadata from linked ELF binaries (`crates/object/src/{elf.rs,strip.rs}`):** set `SHF_EXCLUDE` on `.nanorust.fnid` and `.nanorust.ir` sections (and strip `.nanorust.fnid` in `strip.rs`), cutting stripped `nanocode-sim` release binary size by **`-323 MB`** (`530 MB -> 207.1 MB`, **`0.96x` LLVM**; 4-binary stripped size geomean **`0.91x` LLVM**).
+   - **Expand implied x86 target features & tune inlining (`crates/rustc_codegen_nanorust/src/module.rs`, `crates/opt/src/inline.rs`):** expand implied x86 feature bits (`ssse3 -> sse3`, `sse4.1 -> ssse3|sse3`, `sse4.2`, `avx`, `avx2`, `fma`) in both `feature_bit` and `expand_features`, unblocking SIMD intrinsic inlining into `blake3::sse41::hash4` / `avx2::hash8`; raise `CALLER_ALWAYS_INSTS_MAX` `10_000 -> 24_000`; use `site_hot` and `const_folded_tiny` bypasses under `OptProfile::Size`/`SizeMin` while keeping multi-call (`callee_hot_calls >= 2`) size caps tight; restore Speed big-caller caps (`96`/`48`/`1_600`) and tighten multi-site nested loop `leaf_loop_cap` (`64`/`40`).
+   - **Non-LTO CGU partitioning, direct GOT calls, and `fold`/`cfgopt` refinements (`crates/rustc_codegen_nanorust/src/partition.rs`, `crates/x86_64/src/{minst.rs,lower.rs,lower_inst.rs,lower_libcall.rs,emit.rs}`, `crates/opt/src/{cfgopt.rs,fold.rs}`):** skip `split_cgu_lpt` by default for non-LTO optimized builds to preserve intra-CGU inlining; emit direct `R_X86_64_GOTPCRELX` `call/jmp [rip+sym@GOTPCREL]` (`CallTarget::GotSymbol`) for external C/libc imports and `call_extern` libcalls to eliminate `@plt` trampolines; fold `x - (x & c) -> x & (!c & mask)` in `fold.rs`; restrict 2-value diamond if-conversion in `selects_ok` to pure-constant pairs to avoid `slice::Iter::next` regressions.
+   - **Measured on 96-core x86_64 Linux bare-metal (`nanorust-bench runtime --runs 5`, 6/6 deterministic stdout hash match, ZERO regressions, ALL 6/6 PASS `<= 1.10x`):**
+     - **6-spec geomean:** `1.108x` (Cycle 27 baseline) -> **`1.035x` LLVM `-O3`** (worst spec `1.28x` -> **`1.08x`**).
+     - `harnesslang`: `1334.1 ms (1.09x)` -> **`1284.8 ms (1.05x)`**; stripped binary **`6.75 MB` (`0.94x` LLVM)**.
+     - `nanocode-sim --seeds 0..16`: `1215.7 ms (1.28x)` -> **`1034.1 ms (1.08x)` (`-14.9%`, 19% fewer branch-misses than LLVM)**; stripped binary **`207.1 MB` (`0.96x` LLVM, `-323 MB`)**.
+     - `nanocode-sim --scenario turns --seeds 0..16`: `17.3 ms (1.15x)` -> **`15.6 ms (1.01x)`**.
+     - `nanocode-sim --scenario executor --seeds 0..16`: `3004.0 ms (1.00x)` -> **`3003.3 ms (1.00x)`**.
+     - `nanograde-sim --seeds 64`: `3922.5 ms (1.07x)` -> **`3792.2 ms (1.04x)`**; stripped binary **`1.18 MB` (`0.72x` LLVM)**.
+     - `nanoversion-sim --seeds 0..32`: `19249.3 ms (1.07x)` -> **`18555.6 ms (1.03x)`**; stripped binary **`2.09 MB` (`1.05x` LLVM)**.
+2. **13th & 14th/20 100% cold workspace crates under `NANORUST_COLD_FRONT=1` (`crates/front/src/{lower.rs,stdlib.rs,stdlib_btree.rs,stdlib_iter_fmt.rs,stdlib_sync_map.rs}`, `tests/ui/front/c28_cold_front_lto_opt_stdlib.rs`):**
+   - Populate vtable slot 0 (`drop_in_place`) via `__front_vtable_drop_<ty>` in `ensure_vtable` (with sorted relocation insertion), route all allocator calls through `self.alloc_import`, and lower remaining stdlib surfaces required by `nanorust_lto` and `nanorust_opt`.
+   - Measured cold-front (`NANORUST_COLD_FRONT=1`): **`nanorust_lto` (`bodies=274 lowered=208 mono=116 obj=3385160B`)** and **`nanorust_opt` (`bodies=654 lowered=643 mono=169 obj=7432232B`)** both compile 100% cleanly via cold-front (0 unresolved, 0 refused) — now **14/20** eligible workspace library crates 100% cold-front clean (`nanorust_sim_core`, `nanorust_codegen`, `nanorust_object`, `nanorust_aarch64`, `nanorust_x86_64`, `nanorust_backend`, `nanorust_ir`, `nanorust_lto`, `nanorust_opt`, `nanorust_export`, `nanorust_resolve`, `nanorust_template`, `nanorust_interp`, `nanorust_fncache`).
+   - Verification: `194/194` UI tests pass, `9/9` `nanorust-jit verify` suites pass, `168/168` canaries caught (`0` survived), `0` failures across `seeds 0..8`, zero warnings on `RUSTFLAGS='-D warnings' cargo check --workspace --all-targets`.
+
+Active targets for Cycle 29:
+1. **Break the `<= 1.00x` LLVM `-O3` runtime geomean gate** (from `1.035x` -> `<= 1.00x`, worst `<= 1.05x`) by profiling the remaining `nanocode-sim` (`1.08x`), `harnesslang` (`1.05x`), `nanograde-sim` (`1.04x`), and `nanoversion-sim` (`1.03x`) hot functions, plus pushing stripped release binary sizes below `0.75x` LLVM.
+2. **Scale `crates/front` (`NANORUST_NO_RUSTC=1`) from 14/20 to 16+/20 workspace library crates** (targeting `nanorust_asm`, `nanorust_syntax`, `nanorust_link`, and `nanorust_jit`).
 
 ### Build Wall-Clock & Artifact Sizes (`0a18f7e`, `--runs 2`, `LLVM / nanorust`)
 
@@ -247,23 +266,24 @@ All **10/10** built repos passed end-to-end with **`0` nanorust fallbacks**.
 | `reth` | — | blocked (host LLVM 23) | — | — | — | Both arms need `LLVM_SYS_231_PREFIX` for `evm2-jit-llvm v1.0.0` |
 | **North-Star** | — | **`<=5s` nanocode** | **`<=12s` nanocode** | **`<15-25ms` body** | **`<50ms` CAS** | **`<=0.75x` LLVM** |
 
-### Generated-Code Release Runtime (`nanorust-bench runtime`, `0a18f7e`, median of 3 runs)
+### Generated-Code Release Runtime (`nanorust-bench runtime`, Cycle 28, median of 5 runs)
 
-Both arms (LLVM `-O3` and nanorust `0a18f7e`) measured together in the same
-run on the same box and commit. All **6/6** specs ran and matched LLVM `-O3`
-stdout FNV-1a hash (`hash_match = yes`). 6-spec geomean: **`1.076x`**
-(`harnesslang` `1.08x -> 1.06x`; `nanoversion` `1.07x -> 1.06x`; 5/6 specs
-`<= 1.10x`). Target: **`<= 0.85x` geomean** (`<= 0.95x` worst-case spec;
-intermediate gate `<= 1.00x`).
+Both arms (LLVM `-O3` and nanorust Cycle 28) measured together in the same
+run on the same 96-core x86_64 Linux box. All **6/6** specs ran and matched
+LLVM `-O3` stdout FNV-1a hash (`hash_match = yes`). 6-spec geomean:
+**`1.035x`** (worst **`1.08x`**, **6/6 PASS `<= 1.10x`**); 4-binary stripped
+release size geomean **`0.91x`** LLVM (`nanocode-sim` **`0.96x`**, `-323 MB`).
+Target: **`<= 0.85x` geomean** (`<= 0.95x` worst-case spec; intermediate gate
+`<= 1.00x`).
 
-| Repo | Spec | LLVM `-O3` | nanorust `0a18f7e` | nanorust / LLVM | `<= 1.10x` | Hash match |
+| Repo | Spec | LLVM `-O3` | nanorust Cycle 28 | nanorust / LLVM | `<= 1.10x` | Hash match |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| `harnesslang` | `hl sim --target cloudflare --seeds 0..200 examples/agent.hl` | 1227.8 ms | **1296.0 ms** | **1.06x** | PASS | yes |
-| `nanograde` | `nanograde-sim --seeds 64` | 3654.3 ms | **3824.5 ms** | **1.05x** | PASS | yes |
-| `nanoversion` | `nanoversion-sim --seeds 0..32` | 17982.2 ms | **19028.3 ms** | **1.06x** | PASS | yes |
-| `nanocode` | `nanocode-sim --seeds 0..16` | 961.1 ms | **1189.2 ms** | **1.24x** | FAIL | yes |
-| `nanocode` | `nanocode-sim --scenario turns --seeds 0..16` | 15.9 ms | **16.9 ms** | **1.07x** | PASS | yes |
-| `nanocode` | `nanocode-sim --scenario executor --seeds 0..16` | 2993.1 ms | **2993.9 ms** | **1.00x** | PASS | yes |
+| `harnesslang` | `hl sim --target cloudflare --seeds 0..200 examples/agent.hl` | 1223.6 ms | **1284.8 ms** | **1.05x** | PASS | yes |
+| `nanograde` | `nanograde-sim --seeds 64` | 3646.3 ms | **3792.2 ms** | **1.04x** | PASS | yes |
+| `nanoversion` | `nanoversion-sim --seeds 0..32` | 18015.1 ms | **18555.6 ms** | **1.03x** | PASS | yes |
+| `nanocode` | `nanocode-sim --seeds 0..16` | 957.5 ms | **1034.1 ms** | **1.08x** | PASS | yes |
+| `nanocode` | `nanocode-sim --scenario turns --seeds 0..16` | 15.4 ms | **15.6 ms** | **1.01x** | PASS | yes |
+| `nanocode` | `nanocode-sim --scenario executor --seeds 0..16` | 3003.3 ms | **3003.3 ms** | **1.00x** | PASS | yes |
 
 ### JIT Microbenchmarks (`nanorust-jit bench`, `dd36597`)
 

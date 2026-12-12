@@ -6724,7 +6724,7 @@ impl<'a> Lower<'a> {
             return Ok(id);
         }
         let lay = self.lay(concrete_ty)?;
-        let (total_bytes, relocs) = if let Some((ck, inputs, output)) = self.world.dyn_fn_sig(dyn_id)
+        let (total_bytes, mut relocs) = if let Some((ck, inputs, output)) = self.world.dyn_fn_sig(dyn_id)
             && matches!(self.world.tys.kind(concrete_ty), K::Closure | K::FnDef)
         {
             let (abi, has_env) = if self.world.tys.kind(concrete_ty) == K::Closure {
@@ -6811,6 +6811,37 @@ impl<'a> Lower<'a> {
             }
             ((3 + methods.len()) * 8, relocs)
         };
+        if self.needs_drop(concrete_ty)? {
+            let drop_sig = Signature::new(&[Type::Ptr], &[]);
+            let drop_name = format!("__front_vtable_drop_{}", concrete_ty.0);
+            let drop_id = self
+                .ctx
+                .get_or_declare_func(self.module, &drop_name, drop_sig.clone(), Linkage::Local, Visibility::Default);
+            if self.module.func(drop_id).body.is_none() {
+                let saved_b = std::mem::replace(&mut self.b, FunctionBuilder::new(&drop_sig));
+                let entry = self.b.entry_block();
+                let ptr = self.b.block_params(entry)[0];
+                let res = self.drop_glue(ptr, concrete_ty, None);
+                if res.is_ok() {
+                    if !self.dead() {
+                        self.b.ret(&[]);
+                    }
+                    let finished = std::mem::replace(&mut self.b, saved_b).finish();
+                    self.module.funcs[drop_id.index()].body = Some(finished);
+                } else {
+                    self.b = saved_b;
+                    res?;
+                }
+            }
+            relocs.insert(
+                0,
+                Reloc {
+                    offset: 0,
+                    target: SymbolRef::Func(drop_id),
+                    addend: 0,
+                },
+            );
+        }
         let mut bytes = vec![0u8; total_bytes];
         bytes[8..16].copy_from_slice(&lay.size.to_le_bytes());
         bytes[16..24].copy_from_slice(&(lay.align as u64).to_le_bytes());

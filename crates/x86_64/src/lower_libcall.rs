@@ -43,8 +43,13 @@ impl Lower<'_> {
         for index in 0..float_rets.len() {
             defs.insert(xmm_preg(index as u8));
         }
+        let target = if self.use_got_call_extern() {
+            CallTarget::GotSymbol(symbol)
+        } else {
+            CallTarget::Symbol(symbol)
+        };
         self.push(MInst::Call {
-            target: CallTarget::Symbol(symbol),
+            target,
             uses,
             defs,
             clobbers: caller_saved(),

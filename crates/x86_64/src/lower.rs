@@ -3760,12 +3760,34 @@ impl<'a> Lower<'a> {
         });
     }
 
+    pub fn use_got_call_func(&self, func: FuncId) -> bool {
+        if self.fast || !self.s.allow_tail_calls {
+            return false;
+        }
+        let function = self.module.func(func);
+        function.linkage == Linkage::Import
+            && function.body.is_none()
+            && function.visibility == Visibility::Default
+            && !function.name.starts_with("_ZN")
+            && !function.name.starts_with("_R")
+    }
+
+    pub fn use_got_call_extern(&self) -> bool {
+        !self.fast && self.s.allow_tail_calls
+    }
+
+    pub fn direct_call_target(&mut self, func: FuncId) -> CallTarget {
+        let symbol = self.func_symbol(func);
+        if self.use_got_call_func(func) {
+            CallTarget::GotSymbol(symbol)
+        } else {
+            CallTarget::Symbol(symbol)
+        }
+    }
+
     pub fn call_target(&mut self, callee: Callee, args: &[Value]) -> Lowered<(CallTarget, usize)> {
         match callee {
-            Callee::Direct(func) => {
-                let symbol = self.func_symbol(func);
-                Ok((CallTarget::Symbol(symbol), 0))
-            }
+            Callee::Direct(func) => Ok((self.direct_call_target(func), 0)),
             Callee::Indirect(_) => {
                 let target = self.get_one(args[0])?;
                 Ok((CallTarget::Reg(Reg::Virtual(target)), 1))
