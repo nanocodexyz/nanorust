@@ -4,8 +4,11 @@ use nanorust_ir::{
     ArmOp, BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, VectorShiftOp, X86Op,
 };
 use rustc_abi::BackendRepr;
+use rustc_index::IndexVec;
+use rustc_middle::middle::resolve_bound_vars::Set1;
 use rustc_middle::mir::interpret::GlobalAlloc;
-use rustc_middle::mir::{ConstValue, Operand};
+use rustc_middle::mir::visit::{MutatingUseContext, PlaceContext, Visitor};
+use rustc_middle::mir::{Body, CastKind, ConstValue, DefLocation, Local, Location, Operand, Place, Rvalue, TerminatorKind, traversal};
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, Ty};
 use rustc_span::Spanned;
@@ -2108,8 +2111,9 @@ fn const_imm<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> Op
                 continue;
             }
             let source = match rvalue {
-                rustc_middle::mir::Rvalue::Use(source @ Operand::Constant(_), _)
-                | rustc_middle::mir::Rvalue::Cast(rustc_middle::mir::CastKind::IntToInt, source @ Operand::Constant(_), _) => source,
+                Rvalue::Use(source @ Operand::Constant(_), _) | Rvalue::Cast(CastKind::IntToInt, source @ Operand::Constant(_), _) => {
+                    source
+                }
                 _ => return None,
             };
             if found.is_some() || !target.projection.is_empty() {
@@ -2227,9 +2231,7 @@ fn peel_source_local<'tcx>(fx: &FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -
     let mut local = place.local;
     for _ in 0..8 {
         let next = match find_unique_local_def(fx, local) {
-            Some(LocalDef::Assign(
-                rustc_middle::mir::Rvalue::Use(op, _) | rustc_middle::mir::Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, op, _),
-            )) => op,
+            Some(LocalDef::Assign(Rvalue::Use(op, _) | Rvalue::Cast(CastKind::Transmute, op, _))) => op,
             Some(LocalDef::Call(func, call_args)) if call_args.len() == 1 => {
                 let ty::FnDef(def_id, _) = *fx.monomorphize(func.ty(fx.mir, fx.tcx)).kind() else {
                     return Some(local);
@@ -2262,37 +2264,88 @@ fn same_source_operand<'tcx>(fx: &FunctionCx<'_, 'tcx>, a: &Operand<'tcx>, b: &O
 }
 
 enum LocalDef<'tcx> {
-    Assign(&'tcx rustc_middle::mir::Rvalue<'tcx>),
+    Argument,
+    Assign(&'tcx Rvalue<'tcx>),
     Call(&'tcx Operand<'tcx>, &'tcx [Spanned<Operand<'tcx>>]),
 }
 
-fn find_unique_local_def<'tcx>(fx: &FunctionCx<'_, 'tcx>, local: rustc_middle::mir::Local) -> Option<LocalDef<'tcx>> {
-    let mut found: Option<LocalDef<'tcx>> = None;
-    for block in fx.mir.basic_blocks.iter() {
-        for statement in &block.statements {
-            if let rustc_middle::mir::StatementKind::Assign(assign) = &statement.kind {
-                let (target, rvalue) = &**assign;
-                if target.local == local {
-                    if !target.projection.is_empty() || found.is_some() {
-                        return None;
-                    }
-                    found = Some(LocalDef::Assign(rvalue));
-                }
+pub struct LocalDefs<'tcx> {
+    mir: &'tcx Body<'tcx>,
+    defs: IndexVec<Local, Set1<DefLocation>>,
+}
+
+impl<'tcx> Visitor<'tcx> for LocalDefs<'tcx> {
+    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
+        let def = &mut self.defs[place.local];
+        match context {
+            PlaceContext::MutatingUse(MutatingUseContext::Store) if place.projection.is_empty() => {
+                def.insert(DefLocation::Assignment(location));
             }
-        }
-        if let Some(term) = &block.terminator
-            && let rustc_middle::mir::TerminatorKind::Call {
-                func, args, destination, ..
-            } = &term.kind
-            && destination.local == local
-        {
-            if !destination.projection.is_empty() || found.is_some() {
-                return None;
+            PlaceContext::MutatingUse(MutatingUseContext::Call) if place.projection.is_empty() => {
+                let call = location.block;
+                let TerminatorKind::Call { target, .. } = self.mir.basic_blocks[call].terminator().kind else {
+                    unreachable!()
+                };
+                def.insert(DefLocation::CallReturn { call, target });
             }
-            found = Some(LocalDef::Call(func, args));
+            _ if context.is_mutating_use() || context.may_observe_address() => *def = Set1::Many,
+            _ if context.is_use() && !matches!(*def, Set1::One(d) if d.dominates(location, self.mir.basic_blocks.dominators())) => {
+                *def = Set1::Many;
+            }
+            _ => {}
         }
     }
-    found
+}
+
+fn find_unique_local_def<'tcx>(fx: &FunctionCx<'_, 'tcx>, local: Local) -> Option<LocalDef<'tcx>> {
+    let mir = fx.mir;
+    let scan = fx.simd_defs.get_or_init(|| {
+        let mut scan = LocalDefs {
+            mir,
+            defs: IndexVec::from_elem(Set1::Empty, &mir.local_decls),
+        };
+        for arg in mir.args_iter() {
+            scan.defs[arg] = Set1::One(DefLocation::Argument);
+        }
+        for (bb, data) in traversal::reverse_postorder(mir) {
+            scan.visit_basic_block_data(bb, data);
+        }
+        scan
+    });
+    let Set1::One(def) = scan.defs[local] else {
+        return None;
+    };
+    match def {
+        DefLocation::Argument => Some(LocalDef::Argument),
+        DefLocation::Assignment(loc) => {
+            let (_, rvalue) = mir.basic_blocks[loc.block].statements[loc.statement_index].kind.as_assign()?;
+            Some(LocalDef::Assign(rvalue))
+        }
+        DefLocation::CallReturn { call, .. } => {
+            let TerminatorKind::Call { func, args, .. } = &mir.basic_blocks[call].terminator().kind else {
+                return None;
+            };
+            Some(LocalDef::Call(func, args))
+        }
+    }
+}
+
+fn is_lane_width<'tcx>(fx: &FunctionCx<'_, 'tcx>, op: &Operand<'tcx>, elem_bytes: usize) -> bool {
+    fx.layout_of(fx.monomorphize(op.ty(fx.mir, fx.tcx))).size.bytes() == elem_bytes as u64
+}
+
+fn is_lane_splat<'tcx>(fx: &FunctionCx<'_, 'tcx>, path: &str, op: &Operand<'tcx>, elem_bytes: usize) -> bool {
+    is_lane_width(fx, op, elem_bytes)
+        && (path.ends_with("::simd_splat")
+            || (path.contains("::simd::") && path.ends_with("::splat"))
+            || path.ends_with("::_mm256_set1_epi8")
+            || path.ends_with("::_mm256_set1_epi16")
+            || path.ends_with("::_mm256_set1_epi32")
+            || path.ends_with("::_mm256_set1_epi64x")
+            || path.ends_with("::_mm512_set1_epi8")
+            || path.ends_with("::_mm512_set1_epi16")
+            || path.ends_with("::_mm512_set1_epi32")
+            || path.ends_with("::_mm512_set1_epi64"))
 }
 
 fn read_const_bytes<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>, expected_bytes: usize) -> Option<Vec<u8>> {
@@ -2343,22 +2396,16 @@ fn const_vector_lanes<'tcx>(
         }
         return Some(out);
     }
-    let (Operand::Copy(place) | Operand::Move(place)) = operand else {
-        return None;
-    };
-    if !place.projection.is_empty() {
-        return None;
-    }
-    match find_unique_local_def(fx, place.local)? {
+    let local = operand.place()?.as_local()?;
+    match find_unique_local_def(fx, local)? {
+        LocalDef::Argument => None,
         LocalDef::Assign(rvalue) => match rvalue {
-            rustc_middle::mir::Rvalue::Use(op, _) | rustc_middle::mir::Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, op, _) => {
-                const_vector_lanes(fx, op, elem_bytes, count, depth - 1)
-            }
-            rustc_middle::mir::Rvalue::Repeat(op, _) => {
+            Rvalue::Use(op, _) | Rvalue::Cast(CastKind::Transmute, op, _) => const_vector_lanes(fx, op, elem_bytes, count, depth - 1),
+            Rvalue::Repeat(op, _) if is_lane_width(fx, op, elem_bytes) => {
                 let v = const_imm(fx, op)?;
                 Some(vec![v; count])
             }
-            rustc_middle::mir::Rvalue::Aggregate(_, fields) => {
+            Rvalue::Aggregate(_, fields) => {
                 if fields.len() == 1 {
                     return const_vector_lanes(fx, &fields[rustc_abi::FieldIdx::ZERO], elem_bytes, count, depth - 1);
                 }
@@ -2410,18 +2457,7 @@ fn const_vector_lanes<'tcx>(
                 }
                 return Some(out);
             }
-            if call_args.len() == 1
-                && (path.ends_with("::simd_splat")
-                    || (path.contains("::simd::") && path.ends_with("::splat"))
-                    || (path.ends_with("::_mm256_set1_epi8") && elem_bytes == 1)
-                    || (path.ends_with("::_mm256_set1_epi16") && elem_bytes == 2)
-                    || (path.ends_with("::_mm256_set1_epi32") && elem_bytes == 4)
-                    || (path.ends_with("::_mm256_set1_epi64x") && elem_bytes == 8)
-                    || (path.ends_with("::_mm512_set1_epi8") && elem_bytes == 1)
-                    || (path.ends_with("::_mm512_set1_epi16") && elem_bytes == 2)
-                    || (path.ends_with("::_mm512_set1_epi32") && elem_bytes == 4)
-                    || (path.ends_with("::_mm512_set1_epi64") && elem_bytes == 8))
-            {
+            if call_args.len() == 1 && is_lane_splat(fx, &path, &call_args[0].node, elem_bytes) {
                 let v = const_imm(fx, &call_args[0].node)?;
                 return Some(vec![v; count]);
             }
@@ -2447,18 +2483,12 @@ fn uniform_lane_value<'tcx>(
         }
         return None;
     }
-    let (Operand::Copy(place) | Operand::Move(place)) = operand else {
-        return None;
-    };
-    if !place.projection.is_empty() {
-        return None;
-    }
-    match find_unique_local_def(fx, place.local)? {
+    let local = operand.place()?.as_local()?;
+    match find_unique_local_def(fx, local)? {
+        LocalDef::Argument => None,
         LocalDef::Assign(rvalue) => match rvalue {
-            rustc_middle::mir::Rvalue::Use(op, _) | rustc_middle::mir::Rvalue::Cast(rustc_middle::mir::CastKind::Transmute, op, _) => {
-                uniform_lane_value(fx, op, elem_bytes, count, depth - 1)
-            }
-            rustc_middle::mir::Rvalue::Repeat(_, _) => Some(UniformLane::DynamicFirstLane),
+            Rvalue::Use(op, _) | Rvalue::Cast(CastKind::Transmute, op, _) => uniform_lane_value(fx, op, elem_bytes, count, depth - 1),
+            Rvalue::Repeat(op, _) if is_lane_width(fx, op, elem_bytes) => Some(UniformLane::DynamicFirstLane),
             _ => None,
         },
         LocalDef::Call(func, call_args) => {
@@ -2469,18 +2499,7 @@ fn uniform_lane_value<'tcx>(
             if call_args.len() == 1 && (path.contains("core_arch") || path.contains("arch::x86")) && path.contains("::as_") {
                 return uniform_lane_value(fx, &call_args[0].node, elem_bytes, count, depth - 1);
             }
-            if call_args.len() == 1
-                && (path.ends_with("::simd_splat")
-                    || (path.contains("::simd::") && path.ends_with("::splat"))
-                    || (path.ends_with("::_mm256_set1_epi8") && elem_bytes == 1)
-                    || (path.ends_with("::_mm256_set1_epi16") && elem_bytes == 2)
-                    || (path.ends_with("::_mm256_set1_epi32") && elem_bytes == 4)
-                    || (path.ends_with("::_mm256_set1_epi64x") && elem_bytes == 8)
-                    || (path.ends_with("::_mm512_set1_epi8") && elem_bytes == 1)
-                    || (path.ends_with("::_mm512_set1_epi16") && elem_bytes == 2)
-                    || (path.ends_with("::_mm512_set1_epi32") && elem_bytes == 4)
-                    || (path.ends_with("::_mm512_set1_epi64") && elem_bytes == 8))
-            {
+            if call_args.len() == 1 && is_lane_splat(fx, &path, &call_args[0].node, elem_bytes) {
                 if let Some(v) = const_imm(fx, &call_args[0].node) {
                     return Some(UniformLane::Const(v));
                 }
