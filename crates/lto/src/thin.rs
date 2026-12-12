@@ -2340,7 +2340,7 @@ fn should_inline_site(
         }
         if is_drop_callee_name(callee_name) && !is_drop_caller_name(caller_name) {
             let drop_cap = match profile {
-                ThinProfile::Size => 40,
+                ThinProfile::Size => 24,
                 ThinProfile::SizeMin => 16,
                 ThinProfile::Speed => {
                     if in_loop {
@@ -2366,7 +2366,7 @@ fn should_inline_site(
                     THIN_OWN_COST_HINT_MAX
                 }
             }
-            ThinProfile::Size => 100,
+            ThinProfile::Size => 48,
             ThinProfile::SizeMin => 12,
         },
         InlineHint::None => match profile {
@@ -2377,35 +2377,31 @@ fn should_inline_site(
                     THIN_OWN_COST_NORMAL_MAX
                 }
             }
-            ThinProfile::Size => 44,
+            ThinProfile::Size => 22,
             ThinProfile::SizeMin => 10,
         },
         InlineHint::Never => return false,
     };
     let is_wrapper = (summary.flags & THIN_FLAG_IS_WRAPPER) != 0;
     if callee_func.inline != InlineHint::Always && profile.is_size() {
-        let arg_bonus = if profile == ThinProfile::Size {
-            (args.len() as u32).min(6)
-        } else {
-            (args.len() as u32).min(4)
-        };
+        let arg_bonus = (args.len() as u32).min(4);
         budget = budget.saturating_add(arg_bonus);
         if !from_upstream && single_caller && callee_func.linkage == Linkage::Local {
-            budget = budget.saturating_add(if profile == ThinProfile::Size { 500 } else { 220 });
+            budget = budget.saturating_add(if profile == ThinProfile::Size { 160 } else { 80 });
         }
         if is_wrapper && !callee_cold {
-            budget = budget.saturating_add(if profile == ThinProfile::Size { 16 } else { 4 });
+            budget = budget.saturating_add(if profile == ThinProfile::Size { 8 } else { 4 });
         }
-        if in_loop && !cold_block && !callee_cold && (is_leaf || call_sites <= 4) && profile == ThinProfile::Size {
-            budget = budget.saturating_add(32);
+        if in_loop && !cold_block && !callee_cold && is_leaf && call_sites <= 2 && profile == ThinProfile::Size {
+            budget = budget.saturating_add(12);
         }
         if is_leaf && !callee_cold && profile == ThinProfile::Size {
-            budget = budget.saturating_add(10);
+            budget = budget.saturating_add(6);
         }
         if callee_func.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret))
             && args.first().is_some_and(|a| matches!(known[a.index()], KnownVal::Stack(_, _)))
         {
-            budget = budget.saturating_add(if profile == ThinProfile::Size { 28 } else { 6 });
+            budget = budget.saturating_add(if profile == ThinProfile::Size { 12 } else { 6 });
         }
         if summary.const_param_mask != 0 {
             let has_const_branch = (summary.flags & THIN_FLAG_HAS_CONST_BRANCH) != 0;
@@ -2415,14 +2411,38 @@ fn should_inline_site(
                     continue;
                 }
                 match known[arg.index()] {
-                    KnownVal::Func(_) => const_bonus = const_bonus.saturating_add(if profile == ThinProfile::Size { 24 } else { 8 }),
+                    KnownVal::Func(_) => const_bonus = const_bonus.saturating_add(if profile == ThinProfile::Size { 12 } else { 6 }),
                     KnownVal::Int(_, _) if has_const_branch => {
-                        const_bonus = const_bonus.saturating_add(if profile == ThinProfile::Size { 24 } else { 8 });
+                        const_bonus = const_bonus.saturating_add(if profile == ThinProfile::Size { 12 } else { 6 });
                     }
                     _ => {}
                 }
             }
-            budget = budget.saturating_add(const_bonus.min(if profile == ThinProfile::Size { 40 } else { 12 }));
+            budget = budget.saturating_add(const_bonus.min(if profile == ThinProfile::Size { 18 } else { 10 }));
+        }
+        if !single_caller && !is_wrapper {
+            if profile == ThinProfile::Size {
+                if call_sites >= 16 {
+                    budget = budget.min(14);
+                } else if call_sites >= 8 {
+                    budget = budget.min(18);
+                } else if call_sites >= 4 {
+                    budget = (budget.saturating_mul(3) / 5).min(26);
+                } else if call_sites >= 2 {
+                    budget = (budget.saturating_mul(4) / 5).min(38);
+                }
+            } else if call_sites >= 4 {
+                budget = budget.min(10);
+            } else if call_sites >= 2 {
+                budget = budget.min(14);
+            }
+        }
+        if !single_caller && profile == ThinProfile::Size {
+            if current_insts > 550 {
+                budget = budget.min(18);
+            } else if current_insts > 350 {
+                budget = budget.min(26);
+            }
         }
         if is_invoke && !single_caller && !is_leaf {
             budget = budget.saturating_sub(12);
@@ -3076,7 +3096,7 @@ fn inline_into_body(
     let mut caller_slots = body_slot_bytes(body);
     let (growth_max, total_max) = match profile {
         ThinProfile::Speed => (THIN_CALLER_GROWTH_MAX, THIN_CALLER_TOTAL_MAX),
-        ThinProfile::Size => (380, 1_000),
+        ThinProfile::Size => (180, 560),
         ThinProfile::SizeMin => (80, 400),
     };
     let growth_limit = initial_insts.saturating_add(growth_max).min(total_max);
@@ -3133,8 +3153,10 @@ fn inline_into_body(
                 !remap_sigs && call_counts.get(callee_id.index()).copied().unwrap_or(0) == 1 && callee_func.linkage == Linkage::Local;
             let caller_cap = if callee_func.inline == InlineHint::Always {
                 THIN_CALLER_ALWAYS_TOTAL_MAX
-            } else if is_tiny || (profile.is_size() && single_local && summary.cost <= 600) {
+            } else if is_tiny {
                 THIN_CALLER_TINY_TOTAL_MAX
+            } else if profile.is_size() && single_local && summary.cost <= 200 {
+                total_max.max(initial_insts.saturating_add(240))
             } else {
                 growth_limit
             };
@@ -3193,7 +3215,7 @@ fn inline_into_body(
             if callee_func.inline != InlineHint::Always {
                 let single_caller = !remap_sigs && call_sites == 1 && callee_func.linkage == Linkage::Local;
                 let callee_loops = body_has_loop(callee_body);
-                let size_loop_cap = if profile == ThinProfile::Size { 400 } else { 140 };
+                let size_loop_cap = if profile == ThinProfile::Size { 110 } else { 64 };
                 if profile.is_size() && callee_loops && (!single_caller || summary.cost > size_loop_cap) {
                     pos += 1;
                     continue;
