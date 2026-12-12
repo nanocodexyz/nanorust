@@ -2221,18 +2221,12 @@ enum UniformLane {
     DynamicFirstLane,
 }
 
-fn peel_source_local<'tcx>(fx: &FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> Option<rustc_middle::mir::Local> {
-    let (Operand::Copy(place) | Operand::Move(place)) = operand else {
-        return None;
-    };
-    if !place.projection.is_empty() {
-        return None;
-    }
-    let mut local = place.local;
+fn peel_source_local<'tcx>(fx: &FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> Option<Local> {
+    let mut local = operand.place()?.as_local()?;
     for _ in 0..8 {
-        let next = match find_unique_local_def(fx, local) {
-            Some(LocalDef::Assign(Rvalue::Use(op, _) | Rvalue::Cast(CastKind::Transmute, op, _))) => op,
-            Some(LocalDef::Call(func, call_args)) if call_args.len() == 1 => {
+        let next = match find_unique_local_def(fx, local)? {
+            LocalDef::Assign(Rvalue::Use(op, _) | Rvalue::Cast(CastKind::Transmute, op, _)) => op,
+            LocalDef::Call(func, call_args) if call_args.len() == 1 => {
                 let ty::FnDef(def_id, _) = *fx.monomorphize(func.ty(fx.mir, fx.tcx)).kind() else {
                     return Some(local);
                 };
@@ -2245,15 +2239,12 @@ fn peel_source_local<'tcx>(fx: &FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -
             }
             _ => return Some(local),
         };
-        let (Operand::Copy(p) | Operand::Move(p)) = next else {
+        let Some(source) = next.place().and_then(|p| p.as_local()) else {
             return Some(local);
         };
-        if !p.projection.is_empty() {
-            return Some(local);
-        }
-        local = p.local;
+        local = source;
     }
-    Some(local)
+    None
 }
 
 fn same_source_operand<'tcx>(fx: &FunctionCx<'_, 'tcx>, a: &Operand<'tcx>, b: &Operand<'tcx>) -> bool {
