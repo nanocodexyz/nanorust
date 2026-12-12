@@ -748,9 +748,136 @@ fn peel_ptr_offset(body: &Body, mut addr: Value, mut offset: i64) -> Option<(Val
     Some((addr, offset))
 }
 
+fn load_range(body: &Body, addr: Value, offset: i64, ty: Type) -> Option<(Value, i64, i64)> {
+    let (base, start) = peel_ptr_offset(body, addr, offset)?;
+    let end = start.checked_add(i64::from(ty.bytes()))?;
+    Some((base, start, end))
+}
+
+fn is_spec_barrier(data: InstData) -> bool {
+    matches!(
+        data,
+        InstData::Call { .. }
+            | InstData::TailCall { .. }
+            | InstData::Invoke { .. }
+            | InstData::AtomicLoad { .. }
+            | InstData::AtomicStore { .. }
+            | InstData::AtomicRmw { .. }
+            | InstData::AtomicCas { .. }
+            | InstData::Fence { .. }
+            | InstData::Trap
+            | InstData::Unreachable
+            | InstData::Arm { .. }
+            | InstData::X86 { .. }
+    ) || matches!(
+        data,
+        InstData::Load { flags, .. } | InstData::Store { flags, .. } if flags.volatile
+    )
+}
+
+fn block_covers_load_before_barrier(body: &Body, blk: Block, base: Value, start: i64, end: i64) -> bool {
+    for &inst in &body.blocks[blk.index()].insts {
+        let data = body.insts[inst.index()];
+        if is_spec_barrier(data) {
+            return false;
+        }
+        if let InstData::Load { ty, flags, addr, offset } = data
+            && !flags.volatile
+            && let Some((b, s, e)) = load_range(body, addr, i64::from(offset), ty)
+            && b == base
+            && s <= start
+            && end <= e
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn block_covers_load_after_barrier(body: &Body, blk: Block, base: Value, start: i64, end: i64) -> (bool, bool) {
+    let mut saw_barrier = false;
+    for &inst in body.blocks[blk.index()].insts.iter().rev() {
+        let data = body.insts[inst.index()];
+        if is_spec_barrier(data) {
+            saw_barrier = true;
+            break;
+        }
+        if let InstData::Load { ty, flags, addr, offset } = data
+            && !flags.volatile
+            && let Some((b, s, e)) = load_range(body, addr, i64::from(offset), ty)
+            && b == base
+            && s <= start
+            && end <= e
+        {
+            return (true, false);
+        }
+    }
+    (false, saw_barrier)
+}
+
+fn block_has_spec_barrier(body: &Body, blk: Block) -> bool {
+    body.blocks[blk.index()]
+        .insts
+        .iter()
+        .any(|&inst| is_spec_barrier(body.insts[inst.index()]))
+}
+
+fn dom_covers_load(body: &Body, cfg: &Cfg, pred: Block, base: Value, start: i64, end: i64) -> bool {
+    let (covered, pred_barrier) = block_covers_load_after_barrier(body, pred, base, start, end);
+    if covered {
+        return true;
+    }
+    if pred_barrier {
+        return false;
+    }
+    let mut cur = pred;
+    for _ in 0..8 {
+        let Some(idom) = cfg.idom_of(cur) else { break };
+        if idom == cur {
+            break;
+        }
+        let (dom_covered, _) = block_covers_load_after_barrier(body, idom, base, start, end);
+        if dom_covered {
+            let mut visited: Vec<Block> = Vec::new();
+            let mut stack: Vec<Block> = cfg.preds(pred).to_vec();
+            let mut clean = true;
+            while let Some(b) = stack.pop() {
+                if b == idom {
+                    continue;
+                }
+                if visited.contains(&b) {
+                    continue;
+                }
+                if visited.len() >= 24 || block_has_spec_barrier(body, b) {
+                    clean = false;
+                    break;
+                }
+                visited.push(b);
+                for &p in cfg.preds(b) {
+                    if p != idom && !visited.contains(&p) {
+                        stack.push(p);
+                    }
+                }
+            }
+            if clean {
+                return true;
+            }
+            return false;
+        }
+        if block_has_spec_barrier(body, idom) {
+            break;
+        }
+        cur = idom;
+    }
+    false
+}
+
 fn safe_speculate_load(
     module: Option<&nanorust_ir::Module>,
     body: &Body,
+    cfg: &mut Option<crate::cfg::PooledCfg>,
+    pred: Block,
+    merge: Block,
     flags: nanorust_ir::MemFlags,
     addr: Value,
     offset: i64,
@@ -763,7 +890,7 @@ fn safe_speculate_load(
         return false;
     };
     let size = i64::from(ty.bytes());
-    match crate::util::def_data(body, base) {
+    let static_ok = match crate::util::def_data(body, base) {
         Some(InstData::StackAddr { slot, offset: base_off }) => {
             let Some(start) = i64::from(base_off).checked_add(total_off) else {
                 return false;
@@ -786,10 +913,28 @@ fn safe_speculate_load(
             start >= 0 && start.checked_add(size).is_some_and(|end| (end as u64) <= init.size())
         }
         _ => false,
+    };
+    if static_ok {
+        return true;
     }
+    let Some(end) = total_off.checked_add(size) else {
+        return false;
+    };
+    if merge != pred && block_covers_load_before_barrier(body, merge, base, total_off, end) {
+        return true;
+    }
+    let cfg_ref = cfg.get_or_insert_with(|| crate::cfg::borrow_cfg(body));
+    dom_covers_load(body, cfg_ref, pred, base, total_off, end)
 }
 
-fn safe_speculate_inst(module: Option<&nanorust_ir::Module>, body: &Body, data: InstData) -> Option<bool> {
+fn safe_speculate_inst(
+    module: Option<&nanorust_ir::Module>,
+    body: &Body,
+    cfg: &mut Option<crate::cfg::PooledCfg>,
+    pred: Block,
+    merge: Block,
+    data: InstData,
+) -> Option<bool> {
     match data {
         InstData::Iconst { .. }
         | InstData::Fconst { .. }
@@ -812,7 +957,7 @@ fn safe_speculate_inst(module: Option<&nanorust_ir::Module>, body: &Body, data: 
             }
         }
         InstData::Load { ty, flags, addr, offset } => {
-            if safe_speculate_load(module, body, flags, addr, i64::from(offset), ty) {
+            if safe_speculate_load(module, body, cfg, pred, merge, flags, addr, i64::from(offset), ty) {
                 Some(true)
             } else {
                 None
@@ -825,6 +970,8 @@ fn safe_speculate_inst(module: Option<&nanorust_ir::Module>, body: &Body, data: 
 fn simple_jump_arm(
     module: Option<&nanorust_ir::Module>,
     body: &Body,
+    cfg: &mut Option<crate::cfg::PooledCfg>,
+    pred: Block,
     edges_in: &[usize],
     used_elsewhere: &[bool],
     block: Block,
@@ -843,21 +990,22 @@ fn simple_jump_arm(
     if rest.len() > 3 {
         return None;
     }
-    let mut loads = 0usize;
-    for &inst in rest {
-        let is_load = safe_speculate_inst(module, body, body.insts[inst.index()])?;
-        if is_load {
-            loads += 1;
-            if loads > 1 {
-                return None;
-            }
-        }
-    }
     let InstData::Jump { dest } = body.insts[term.index()] else {
         return None;
     };
     let call = body.block_call(dest);
-    Some((call.block, body.list(call.args).to_vec(), rest.len(), loads))
+    let target = call.block;
+    let mut loads = 0usize;
+    for &inst in rest {
+        let is_load = safe_speculate_inst(module, body, cfg, pred, target, body.insts[inst.index()])?;
+        if is_load {
+            loads += 1;
+            if loads > 2 {
+                return None;
+            }
+        }
+    }
+    Some((target, body.list(call.args).to_vec(), rest.len(), loads))
 }
 
 fn is_min_max_select(body: &Body, cond: Value, va: Value, vb: Value) -> bool {
@@ -1103,6 +1251,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
     };
     let mut changed = false;
     let mut consumed = vec![false; body.blocks.len()];
+    let mut cfg_cache: Option<crate::cfg::PooledCfg> = None;
     for block in body.layout.clone() {
         if consumed[block.index()] {
             continue;
@@ -1124,6 +1273,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             let t_args = body.list(tc.args).to_vec();
             let e_args = body.list(ec.args).to_vec();
             if selects_ok(body, cond, &t_args, &e_args, true) {
+                cfg_cache = None;
                 emit_select_jump(body, block, [None, None], cond, tb, &t_args, &e_args);
                 changed = true;
             }
@@ -1133,18 +1283,21 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             continue;
         }
         let t_arm = (!consumed[tb.index()])
-            .then(|| simple_jump_arm(module, body, &edges_in, &used_elsewhere, tb))
+            .then(|| simple_jump_arm(module, body, &mut cfg_cache, block, &edges_in, &used_elsewhere, tb))
             .flatten();
         let e_arm = (!consumed[eb.index()])
-            .then(|| simple_jump_arm(module, body, &edges_in, &used_elsewhere, eb))
+            .then(|| simple_jump_arm(module, body, &mut cfg_cache, block, &edges_in, &used_elsewhere, eb))
             .flatten();
         if let Some((t_target, t_args, t_len, t_loads)) = &t_arm
             && *t_target == eb
             && !body.blocks[eb.index()].cold
         {
             let e_args = body.list(ec.args).to_vec();
-            let allow_any = (*t_loads == 0 && *t_len <= 1) || (*t_len > 0 && is_bool_diff(body, t_args, &e_args));
-            if selects_ok(body, cond, t_args, &e_args, allow_any) {
+            let bool_diff = is_bool_diff(body, t_args, &e_args);
+            let loads_ok = *t_loads <= 1 || bool_diff;
+            let allow_any = (*t_loads == 0 && *t_len <= 1) || (*t_len > 0 && bool_diff);
+            if loads_ok && selects_ok(body, cond, t_args, &e_args, allow_any) {
+                cfg_cache = None;
                 emit_select_jump(body, block, [Some(tb), None], cond, eb, t_args, &e_args);
                 consumed[tb.index()] = true;
                 remove_block(body, tb);
@@ -1157,8 +1310,11 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && !body.blocks[tb.index()].cold
         {
             let t_args = body.list(tc.args).to_vec();
-            let allow_any = (*e_loads == 0 && *e_len <= 1) || (*e_len > 0 && is_bool_diff(body, &t_args, e_args));
-            if selects_ok(body, cond, &t_args, e_args, allow_any) {
+            let bool_diff = is_bool_diff(body, &t_args, e_args);
+            let loads_ok = *e_loads <= 1 || bool_diff;
+            let allow_any = (*e_loads == 0 && *e_len <= 1) || (*e_len > 0 && bool_diff);
+            if loads_ok && selects_ok(body, cond, &t_args, e_args, allow_any) {
+                cfg_cache = None;
                 emit_select_jump(body, block, [None, Some(eb)], cond, tb, &t_args, e_args);
                 consumed[eb.index()] = true;
                 remove_block(body, eb);
@@ -1180,11 +1336,14 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
                     .skip(1)
                     .all(|&i| matches!(body.insts[i.index()], InstData::Iconst { .. } | InstData::Fconst { .. }))
             };
+            let bool_diff = is_bool_diff(body, &t_args, &e_args);
+            let loads_ok = (t_loads <= 1 && e_loads <= 1) || (t_loads + e_loads <= 2 && bool_diff);
             let allow_any = (t_loads == 0
                 && e_loads == 0
                 && ((t_len <= 1 && e_len <= 1) || (t_len <= 2 && e_len <= 2 && const_only(tb) && const_only(eb))))
-                || (t_len + e_len > 0 && is_bool_diff(body, &t_args, &e_args));
-            if selects_ok(body, cond, &t_args, &e_args, allow_any) {
+                || (t_len + e_len > 0 && bool_diff);
+            if loads_ok && selects_ok(body, cond, &t_args, &e_args, allow_any) {
+                cfg_cache = None;
                 emit_select_jump(body, block, [Some(tb), Some(eb)], cond, t_target, &t_args, &e_args);
                 consumed[tb.index()] = true;
                 consumed[eb.index()] = true;
@@ -1198,6 +1357,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && let Some((c2, m_then, m_else, mid_empty)) = simple_brif_arm(body, &edges_in, &used_elsewhere, tb)
         {
             if same_block_call(body, m_else, else_dest) && (mid_empty || !is_cold_dest(body, m_then) || is_cold_dest(body, else_dest)) {
+                cfg_cache = None;
                 emit_short_circuit_brif(body, block, tb, cond, false, c2, false, false, m_then, else_dest);
                 consumed[tb.index()] = true;
                 remove_block(body, tb);
@@ -1205,6 +1365,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
                 continue;
             }
             if same_block_call(body, m_then, else_dest) && (mid_empty || !is_cold_dest(body, m_else) || is_cold_dest(body, else_dest)) {
+                cfg_cache = None;
                 emit_short_circuit_brif(body, block, tb, cond, false, c2, true, false, m_else, else_dest);
                 consumed[tb.index()] = true;
                 remove_block(body, tb);
@@ -1216,6 +1377,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
             && let Some((c2, m_then, m_else, mid_empty)) = simple_brif_arm(body, &edges_in, &used_elsewhere, eb)
         {
             if same_block_call(body, m_then, then_dest) && (mid_empty || !is_cold_dest(body, m_else) || is_cold_dest(body, then_dest)) {
+                cfg_cache = None;
                 emit_short_circuit_brif(body, block, eb, cond, false, c2, false, true, then_dest, m_else);
                 consumed[eb.index()] = true;
                 remove_block(body, eb);
@@ -1223,6 +1385,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
                 continue;
             }
             if same_block_call(body, m_else, then_dest) && (mid_empty || !is_cold_dest(body, m_then) || is_cold_dest(body, then_dest)) {
+                cfg_cache = None;
                 emit_short_circuit_brif(body, block, eb, cond, true, c2, false, false, m_then, then_dest);
                 consumed[eb.index()] = true;
                 remove_block(body, eb);

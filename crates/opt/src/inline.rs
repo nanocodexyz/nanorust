@@ -798,14 +798,19 @@ fn slot_bytes(body: &Body) -> u32 {
 }
 
 fn calls_self(body: &Body, func: FuncId) -> bool {
+    self_call_count(body, func) > 0
+}
+
+fn self_call_count(body: &Body, func: FuncId) -> usize {
+    let mut count = 0usize;
     for &block in &body.layout {
         for &inst in &body.blocks[block.index()].insts {
             if body.callee_of(inst) == Some(Callee::Direct(func)) {
-                return true;
+                count += 1;
             }
         }
     }
-    false
+    count
 }
 
 fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> (u32, u32) {
@@ -1930,6 +1935,12 @@ fn should_inline(
                     return false;
                 }
             }
+        }
+    }
+    if callee_function.inline != nanorust_ir::InlineHint::Always {
+        let callee_self_calls = self_call_count(callee_body, callee);
+        if callee_self_calls >= 2 || (callee_self_calls == 1 && (in_loop || callee_hot > 24 || profile != crate::OptProfile::Speed)) {
+            return false;
         }
     }
     let recursive_caller = graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller);

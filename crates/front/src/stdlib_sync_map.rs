@@ -1194,13 +1194,69 @@ impl<'a> Lower<'a> {
         let Some(equal_v) = self.adt_variant_by_name(ord_def, "Equal") else {
             return Ok(None);
         };
-        let Some(ord_val) = self.try_inline_cmp((lval, lty), (rval, rty), ord_ty, expr)? else {
-            return Ok(None);
+        let ord_val = if let Some(v) = self.try_inline_cmp((lval, lty), (rval, rty), ord_ty, expr)? {
+            Some(v)
+        } else if li == ri
+            && !matches!(self.world.tys.kind(li), K::Str | K::Slice | K::Dyn)
+            && let Some(ord_trait) = self.world.path_def("core::cmp::Ord")
+            && let Some(cmp_def) = self.world.trait_method(ord_trait, "cmp")
+            && let Some((impl_fn, rlist)) = self.world.resolve_trait_call(cmp_def, &[li])
+            && {
+                let rargs = self.world.tys.tuple(&rlist);
+                !self.world.ext.def_src.contains_key(&impl_fn) || self.world.ext_mono(impl_fn, rargs).is_some()
+            }
+        {
+            let rargs = self.world.tys.tuple(&rlist);
+            let ref_ty = self.world.tys.reference(li, false);
+            let abi = self.abi_for(impl_fn, rargs, expr)?;
+            Some(self.call_args(&abi, &[(lval, ref_ty), (rval, ref_ty)], ord_ty)?)
+        } else {
+            None
         };
-        let ord_s = self.scalar(ord_val, ord_ty)?;
-        let eq_v = self.construct(ord_ty, equal_v, &[])?;
-        let eq_s = self.scalar(eq_v, ord_ty)?;
-        Ok(Some(V::Scalar(self.b.icmp(int_cc, ord_s, eq_s))))
+        if let Some(ord_val) = ord_val {
+            let ord_s = self.scalar(ord_val, ord_ty)?;
+            let eq_v = self.construct(ord_ty, equal_v, &[])?;
+            let eq_s = self.scalar(eq_v, ord_ty)?;
+            return Ok(Some(V::Scalar(self.b.icmp(int_cc, ord_s, eq_s))));
+        }
+        if !matches!(self.world.tys.kind(li), K::Str | K::Slice | K::Dyn)
+            && !matches!(self.world.tys.kind(ri), K::Str | K::Slice | K::Dyn)
+            && let Some(pord_trait) = self.world.path_def("core::cmp::PartialOrd")
+            && let Some(pcmp_def) = self.world.trait_method(pord_trait, "partial_cmp")
+            && let Some((impl_fn, rlist)) = self.world.resolve_trait_call(pcmp_def, &[li, ri])
+            && let Some(opt_def) = self.world.prelude_def("Option", true)
+            && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+        {
+            let rargs = self.world.tys.tuple(&rlist);
+            if !self.world.ext.def_src.contains_key(&impl_fn) || self.world.ext_mono(impl_fn, rargs).is_some() {
+                let lref = self.world.tys.reference(li, false);
+                let rref = self.world.tys.reference(ri, false);
+                let opt_ord_ty = self.world.tys.adt(opt_def, &[ord_ty]);
+                let abi = self.abi_for(impl_fn, rargs, expr)?;
+                let opt_val = self.call_args(&abi, &[(lval, lref), (rval, rref)], opt_ord_ty)?;
+                let opt_p = self.spill(opt_val, opt_ord_ty)?;
+                if let Some(is_some) = self.variant_test(opt_p, opt_ord_ty, some_v)? {
+                    let res_var = self.b.declare_var(Type::I8);
+                    let fval = self.b.iconst(Type::I8, 0);
+                    self.b.def_var(res_var, fval);
+                    let some_bb = self.b.create_block();
+                    let join = self.b.create_block();
+                    self.b.brif(is_some, some_bb, &[], join, &[]);
+                    self.b.switch_to_block(some_bb);
+                    let ord_p = self.project_field_any(opt_p, opt_ord_ty, some_v, 0, expr)?;
+                    let ov = self.read(ord_p, ord_ty)?;
+                    let os = self.scalar(ov, ord_ty)?;
+                    let eq_v = self.construct(ord_ty, equal_v, &[])?;
+                    let eq_s = self.scalar(eq_v, ord_ty)?;
+                    let cmp_b = self.b.icmp(int_cc, os, eq_s);
+                    self.b.def_var(res_var, cmp_b);
+                    self.b.jump(join, &[]);
+                    self.b.switch_to_block(join);
+                    return Ok(Some(V::Scalar(self.b.use_var(res_var))));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn try_drop_sync_or_map(&mut self, addr: Value, ty: Ty, def: u32, state: &mut DropState) -> R<bool> {

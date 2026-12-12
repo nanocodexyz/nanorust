@@ -23,7 +23,7 @@ struct Plan {
     trips: u64,
 }
 
-pub fn run(body: &mut Body) -> bool {
+pub fn run_fixed(body: &mut Body) -> bool {
     remove_unreachable(body);
     let mut changed = false;
     if !armed(Canary::OptUnroll) && split_shared_tail(body) {
@@ -37,6 +37,11 @@ pub fn run(body: &mut Body) -> bool {
         remove_unreachable(body);
         changed = true;
     }
+    changed
+}
+
+pub fn run(body: &mut Body) -> bool {
+    let mut changed = run_fixed(body);
     if !armed(Canary::OptUnroll) && body.layout.len() <= 256 {
         let cfg = crate::cfg::borrow_cfg(body);
         if runtime_unroll(body, &cfg) {

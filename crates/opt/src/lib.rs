@@ -675,6 +675,15 @@ fn late(
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
+        if !is_cold && !size_opt && has_cycle(body) && unroll::run_fixed(body) {
+            early(
+                module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, profile,
+            );
+            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+        }
         if branchy(body) {
             cfgopt::mark_cold(module, body);
             cfgopt::sink_to_cold(body);

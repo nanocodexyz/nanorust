@@ -451,7 +451,7 @@ pub fn char_value(text: &str) -> Option<u32> {
     Some(value as u32)
 }
 
-fn ir_scalar(scalar: Scalar) -> Type {
+pub(super) fn ir_scalar(scalar: Scalar) -> Type {
     scalar.prim.ir()
 }
 
@@ -11272,6 +11272,15 @@ impl<'a> Lower<'a> {
 
     fn try_inline_deref(&mut self, addr: Value, cur_ty: Ty, target: Ty) -> R<Option<V>> {
         let target_kind = self.world.tys.kind(target);
+        if self.world.tys.kind(cur_ty).is_ref() && self.world.tys.inner(cur_ty) == target {
+            if matches!(target_kind, K::Slice | K::Str | K::Dyn) {
+                let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
+                let meta = self.b.load(Type::I64, MemFlags::aligned(8), addr, 8);
+                return Ok(Some(V::Pair(ptr, meta)));
+            }
+            let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
+            return Ok(Some(V::Scalar(ptr)));
+        }
         if matches!(target_kind, K::Slice | K::Str)
             && let Some((ptr_off, _, len_off, _)) = self.vec_field_offsets(cur_ty)?
         {

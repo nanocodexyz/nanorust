@@ -1143,30 +1143,33 @@ impl Facts {
             return None;
         }
         let mask = ty.mask();
-        let check_add_le = |base: Value, n: Value, k: u128, limit: Value| -> bool {
+        let check_add_le = |base: Value, n: Value, k: u128, limit: Value| -> Option<bool> {
             let rn = self.eval_range(body, n, 0);
             if !rn.is_valid() || rn.hi > mask.saturating_sub(k) {
-                return false;
+                return None;
             }
             if !self.known_ule(base, limit) {
-                return false;
+                return None;
             }
             let diff_ok = |d: Value| -> bool {
                 matches!(
                     def_data(body, d),
                     Some(InstData::Binary { op: BinaryOp::Isub, args })
-                        if args[1] == base && (args[0] == limit || self.known_ule(args[0], limit))
+                        if args[1] == base && (args[0] == limit || (self.known_ule(args[0], limit) && self.known_ule(base, args[0])))
                 )
             };
             if k == 0 && diff_ok(n) {
-                return true;
+                return Some(false);
             }
-            let mut reached = [base; DIFF_HOPS_MAX];
+            let mut reached = [(base, false); DIFF_HOPS_MAX];
             let mut reached_len = 0usize;
+            let mut best: Option<bool> = None;
             for f in self.list.iter().rev() {
-                let (lhs, rhs) = match f.cond {
-                    IntCC::Ule | IntCC::Ult | IntCC::Eq => (f.a, f.b),
-                    IntCC::Uge | IntCC::Ugt => (f.b, f.a),
+                let (lhs, rhs, hop_strict) = match f.cond {
+                    IntCC::Ult => (f.a, f.b, true),
+                    IntCC::Ule | IntCC::Eq => (f.a, f.b, false),
+                    IntCC::Ugt => (f.b, f.a, true),
+                    IntCC::Uge => (f.b, f.a, false),
                     _ => continue,
                 };
                 let matches_nk = if k == 0 {
@@ -1184,10 +1187,17 @@ impl Facts {
                     continue;
                 }
                 if diff_ok(rhs) {
-                    return true;
+                    if hop_strict {
+                        return Some(true);
+                    }
+                    best = Some(false);
                 }
-                if reached_len < DIFF_HOPS_MAX && !reached[..reached_len].contains(&rhs) {
-                    reached[reached_len] = rhs;
+                if let Some(pos) = reached[..reached_len].iter().position(|&(v, _)| v == rhs) {
+                    if hop_strict {
+                        reached[pos].1 = true;
+                    }
+                } else if reached_len < DIFF_HOPS_MAX {
+                    reached[reached_len] = (rhs, hop_strict);
                     reached_len += 1;
                 }
             }
@@ -1198,24 +1208,44 @@ impl Facts {
                     break;
                 }
                 for f in self.list.iter().rev() {
-                    let (lhs, rhs) = match f.cond {
-                        IntCC::Ule | IntCC::Ult | IntCC::Eq => (f.a, f.b),
-                        IntCC::Uge | IntCC::Ugt => (f.b, f.a),
+                    let (lhs, rhs, hop_strict) = match f.cond {
+                        IntCC::Ult => (f.a, f.b, true),
+                        IntCC::Ule | IntCC::Eq => (f.a, f.b, false),
+                        IntCC::Ugt => (f.b, f.a, true),
+                        IntCC::Uge => (f.b, f.a, false),
                         _ => continue,
                     };
-                    if reached[start..end].contains(&lhs) {
-                        if diff_ok(rhs) {
-                            return true;
+                    let mut matched_strict: Option<bool> = None;
+                    for &(rv, rstrict) in &reached[start..end] {
+                        if rv == lhs {
+                            let s = rstrict || hop_strict;
+                            matched_strict = Some(matched_strict.unwrap_or(false) || s);
                         }
-                        if reached_len < DIFF_HOPS_MAX && !reached[..reached_len].contains(&rhs) {
-                            reached[reached_len] = rhs;
+                    }
+                    if let Some(strict) = matched_strict {
+                        if diff_ok(rhs) {
+                            if strict {
+                                return Some(true);
+                            }
+                            best = Some(false);
+                        }
+                        if let Some(pos) = reached[..reached_len].iter().position(|&(v, _)| v == rhs) {
+                            if strict && !reached[pos].1 {
+                                reached[pos].1 = true;
+                                if pos < end && reached_len < DIFF_HOPS_MAX {
+                                    reached[reached_len] = (rhs, true);
+                                    reached_len += 1;
+                                }
+                            }
+                        } else if reached_len < DIFF_HOPS_MAX {
+                            reached[reached_len] = (rhs, strict);
                             reached_len += 1;
                         }
                     }
                 }
                 start = end;
             }
-            false
+            best
         };
         let check_const_diff = |base: Value, k: u128, limit_opt: Option<Value>| -> bool {
             if k == 0 {
@@ -1302,7 +1332,7 @@ impl Facts {
                                 args: sub_args,
                             }) = def_data(body, cand)
                                 && sub_args[1] == base
-                                && check_add_le(base, n, k, sub_args[0])
+                                && check_add_le(base, n, k, sub_args[0]).is_some()
                             {
                                 let known = if k > 0 { IntCC::Ult } else { IntCC::Eq };
                                 if let Some(ans) = implies(known, cond) {
@@ -1338,7 +1368,7 @@ impl Facts {
                                 args: sub_args,
                             }) = def_data(body, cand)
                                 && sub_args[1] == base
-                                && check_add_le(base, n, k, sub_args[0])
+                                && check_add_le(base, n, k, sub_args[0]).is_some()
                             {
                                 let known = if k > 0 { IntCC::Ugt } else { IntCC::Eq };
                                 if let Some(ans) = implies(known, cond) {
@@ -1359,8 +1389,13 @@ impl Facts {
                     }) = def_data(body, args[0])
                 {
                     for (base, n) in [(inner[0], inner[1]), (inner[1], inner[0])] {
-                        if check_add_le(base, n, k, limit_val) {
-                            let known = if swapped { IntCC::Uge } else { IntCC::Ule };
+                        if let Some(strict) = check_add_le(base, n, k, limit_val) {
+                            let known = match (swapped, strict) {
+                                (false, true) => IntCC::Ult,
+                                (false, false) => IntCC::Ule,
+                                (true, true) => IntCC::Ugt,
+                                (true, false) => IntCC::Uge,
+                            };
                             if let Some(ans) = implies(known, cond) {
                                 return Some(ans);
                             }
@@ -1368,8 +1403,13 @@ impl Facts {
                     }
                 }
                 for (base, n) in [(args[0], args[1]), (args[1], args[0])] {
-                    if check_add_le(base, n, 0, limit_val) {
-                        let known = if swapped { IntCC::Uge } else { IntCC::Ule };
+                    if let Some(strict) = check_add_le(base, n, 0, limit_val) {
+                        let known = match (swapped, strict) {
+                            (false, true) => IntCC::Ult,
+                            (false, false) => IntCC::Ule,
+                            (true, true) => IntCC::Ugt,
+                            (true, false) => IntCC::Uge,
+                        };
                         if let Some(ans) = implies(known, cond) {
                             return Some(ans);
                         }
@@ -2052,34 +2092,60 @@ fn branch_upper_bound(body: &Body, cfg: &Cfg, facts: &Facts, from: Block, to: Bl
     }
 }
 
-fn edge_icmp(body: &Body, cfg: &Cfg, from: Block, to: Block) -> Option<(Value, Value, IntCC)> {
+fn collect_cond_icmps(body: &Body, cond: Value, truth: bool, depth: u8, out: &mut Vec<(Value, Value, IntCC)>) {
+    if depth == 0 || out.len() >= 8 {
+        return;
+    }
+    match def_data(body, cond) {
+        Some(InstData::Icmp { cond: cc, args }) => {
+            let cc = if truth { cc } else { invert_cond(cc) };
+            out.push((args[0], args[1], cc));
+        }
+        Some(InstData::Binary { op: BinaryOp::Band, args }) if truth => {
+            collect_cond_icmps(body, args[0], true, depth - 1, out);
+            collect_cond_icmps(body, args[1], true, depth - 1, out);
+        }
+        Some(InstData::Binary { op: BinaryOp::Bor, args }) if !truth => {
+            collect_cond_icmps(body, args[0], false, depth - 1, out);
+            collect_cond_icmps(body, args[1], false, depth - 1, out);
+        }
+        _ => {}
+    }
+}
+
+fn edge_icmps(body: &Body, cfg: &Cfg, from: Block, to: Block) -> Vec<(Value, Value, IntCC)> {
+    let mut out = Vec::new();
     let mut src = from;
     let mut dst = to;
-    let term = body.terminator(src)?;
+    let Some(term) = body.terminator(src) else {
+        return out;
+    };
     if matches!(body.insts[term.index()], InstData::Jump { .. }) && cfg.edges_in[src.index()] == 1 {
         dst = src;
         src = cfg.preds(src)[0];
     }
-    let term = body.terminator(src)?;
+    let Some(term) = body.terminator(src) else {
+        return out;
+    };
     let InstData::Brif {
         cond,
         then_dest,
         else_dest,
     } = body.insts[term.index()]
     else {
-        return None;
+        return out;
     };
     let tb = body.block_call(then_dest).block;
     let eb = body.block_call(else_dest).block;
     if tb == eb || (tb != dst && eb != dst) {
-        return None;
+        return out;
     }
-    let truth = tb == dst;
-    let InstData::Icmp { cond: cc, args } = def_data(body, cond)? else {
-        return None;
-    };
-    let cc = if truth { cc } else { invert_cond(cc) };
-    Some((args[0], args[1], cc))
+    collect_cond_icmps(body, cond, tb == dst, 4, &mut out);
+    out
+}
+
+fn edge_icmp(body: &Body, cfg: &Cfg, from: Block, to: Block) -> Option<(Value, Value, IntCC)> {
+    edge_icmps(body, cfg, from, to).into_iter().next()
 }
 
 fn value_dominates(body: &Body, cfg: &Cfg, inst_block: &[u32], val: Value, block: Block) -> bool {
@@ -2164,13 +2230,18 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
         return;
     }
     let mut calls: Vec<nanorust_ir::BlockCall> = Vec::with_capacity(preds.len());
-    let mut cmps: Vec<Option<(Value, Value, IntCC)>> = Vec::with_capacity(preds.len());
+    let mut cmps: Vec<Vec<(Value, Value, IntCC)>> = Vec::with_capacity(preds.len());
     for &pred in preds {
         let Some(call) = unique_edge(body, pred, block) else {
             return;
         };
         calls.push(call);
-        cmps.push(edge_icmp(body, cfg, pred, block).map(|(a, b, cc)| (repl.get(a), repl.get(b), cc)));
+        cmps.push(
+            edge_icmps(body, cfg, pred, block)
+                .into_iter()
+                .map(|(a, b, cc)| (repl.get(a), repl.get(b), cc))
+                .collect(),
+        );
     }
     let mut param_vals: Vec<Vec<Value>> = Vec::with_capacity(params.len());
     for idx in 0..params.len() {
@@ -2185,25 +2256,110 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
         let vals = &param_vals[idx];
         let mut common: Option<(IntCC, Value)> = None;
         let mut ok = true;
+        let mut deferred: Vec<usize> = Vec::new();
+        let mut has_entry = false;
         for (p_i, &v) in vals.iter().enumerate() {
-            let Some(cmp) = cmps[p_i] else {
-                ok = false;
-                break;
-            };
-            let Some((cc, rhs)) = edge_rel_for(body, cmp, v) else {
-                ok = false;
-                break;
-            };
+            let is_back = cfg.dominates(block, preds[p_i]);
+            if !is_back {
+                has_entry = true;
+            }
+            if is_back && v == param {
+                deferred.push(p_i);
+                continue;
+            }
+            if is_back
+                && cmps[p_i]
+                    .iter()
+                    .any(|&cmp| edge_rel_for(body, cmp, v).is_some_and(|(_, rhs)| rhs == param))
+            {
+                deferred.push(p_i);
+                continue;
+            }
             if let Some((prev_cc, prev_rhs)) = common {
-                let same_rhs =
-                    prev_rhs == rhs || (iconst_of(body, prev_rhs).is_some() && iconst_of(body, prev_rhs) == iconst_of(body, rhs));
-                let Some(merged) = same_rhs.then(|| merge_edge_cc(prev_cc, cc)).flatten() else {
+                let matched = cmps[p_i].iter().find_map(|&cmp| {
+                    let (cc, rhs) = edge_rel_for(body, cmp, v)?;
+                    let same_rhs =
+                        prev_rhs == rhs || (iconst_of(body, prev_rhs).is_some() && iconst_of(body, prev_rhs) == iconst_of(body, rhs));
+                    same_rhs.then(|| merge_edge_cc(prev_cc, cc)).flatten()
+                });
+                if let Some(merged) = matched {
+                    common = Some((merged, prev_rhs));
+                } else if cfg.dominates(preds[p_i], block) {
+                    deferred.push(p_i);
+                } else {
                     ok = false;
                     break;
-                };
-                common = Some((merged, prev_rhs));
+                }
             } else {
+                let first = cmps[p_i]
+                    .iter()
+                    .find_map(|&cmp| edge_rel_for(body, cmp, v).filter(|&(_, rhs)| !is_back || rhs != param));
+                if let Some((cc, rhs)) = first {
+                    common = Some((cc, rhs));
+                } else if cfg.dominates(preds[p_i], block) {
+                    deferred.push(p_i);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !has_entry {
+            ok = false;
+        }
+        if ok && !deferred.is_empty() {
+            if let Some((mut cc, rhs)) = common {
+                for p_i in deferred {
+                    let v = vals[p_i];
+                    if cfg.dominates(block, preds[p_i]) {
+                        let preserves = if v == param {
+                            true
+                        } else {
+                            cmps[p_i].iter().any(|&cmp| {
+                                edge_rel_for(body, cmp, v).is_some_and(|(back_cc, back_rhs)| {
+                                    back_rhs == param
+                                        && match cc {
+                                            IntCC::Ult | IntCC::Ule => matches!(back_cc, IntCC::Ult | IntCC::Ule | IntCC::Eq),
+                                            IntCC::Ugt | IntCC::Uge => matches!(back_cc, IntCC::Ugt | IntCC::Uge | IntCC::Eq),
+                                            IntCC::Slt | IntCC::Sle => matches!(back_cc, IntCC::Slt | IntCC::Sle | IntCC::Eq),
+                                            IntCC::Sgt | IntCC::Sge => matches!(back_cc, IntCC::Sgt | IntCC::Sge | IntCC::Eq),
+                                            IntCC::Eq => back_cc == IntCC::Eq,
+                                            IntCC::Ne => back_cc == IntCC::Eq,
+                                        }
+                                })
+                            })
+                        };
+                        if !preserves {
+                            ok = false;
+                            break;
+                        }
+                    } else if cfg.dominates(preds[p_i], block) {
+                        if facts.query(body, cc, v, rhs) == Some(true) {
+                            continue;
+                        }
+                        let weak = match cc {
+                            IntCC::Ult => Some(IntCC::Ule),
+                            IntCC::Ugt => Some(IntCC::Uge),
+                            IntCC::Slt => Some(IntCC::Sle),
+                            IntCC::Sgt => Some(IntCC::Sge),
+                            _ => None,
+                        };
+                        if let Some(wcc) = weak
+                            && facts.query(body, wcc, v, rhs) == Some(true)
+                        {
+                            cc = wcc;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
                 common = Some((cc, rhs));
+            } else {
+                ok = false;
             }
         }
         if ok
