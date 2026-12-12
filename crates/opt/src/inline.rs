@@ -2020,7 +2020,8 @@ fn should_inline(
             }
             crate::OptProfile::Speed => {
                 if in_loop && callee_has_loop {
-                    if !single && cost > 60 {
+                    let leaf_loop_cap = if !callee_has_hot_call && sites <= 4 { 110 } else { 60 };
+                    if !single && cost > leaf_loop_cap {
                         return false;
                     }
                     if single && caller_loop_size > 32 && cost > 160 {
@@ -2050,7 +2051,8 @@ fn should_inline(
                 if caller_size > 2_000 && (cost > 48 || callee_hot > 32 || callee_has_loop) && !small_callee_bypass {
                     return false;
                 }
-                if caller_size > 1_200 && callee_has_loop && cost > 64 {
+                let med_loop_cap = if !callee_has_hot_call && sites <= 4 { 110 } else { 64 };
+                if caller_size > 1_200 && callee_has_loop && cost > med_loop_cap {
                     return false;
                 }
             }

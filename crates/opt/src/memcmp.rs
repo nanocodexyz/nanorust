@@ -7,6 +7,8 @@ use nanorust_ir::{
 
 pub const MEMCMP_INLINE_BYTES_MAX: u64 = 64;
 pub const MEMCMP_ORDER_INLINE_BYTES_MAX: u64 = 8;
+pub const MEMCMP_ORDER_WIDE_BYTES_MAX: u64 = 32;
+const MEMCMP_ORDER_WIDE_SITES_MAX: usize = 8;
 
 fn iconst_of(body: &Body, v: Value) -> Option<u64> {
     match def_data(body, v)? {
@@ -439,9 +441,246 @@ fn expand_order_site(body: &mut Body, site: &MemcmpSite) {
     }
 }
 
-pub fn run(module: &Module, body: &mut Body) -> bool {
+fn expand_order_wide_site(body: &mut Body, site: &MemcmpSite) {
+    let chunks = chunk_plan(site.len);
+    assert!(chunks.len() >= 2 && chunks.len() <= 4);
+    let pos = body.blocks[site.block.index()]
+        .insts
+        .iter()
+        .position(|&i| i == site.inst)
+        .expect("memcmp call in block");
+    let dst = body.inst_results(site.inst)[0];
+    let cold = body.blocks[site.block.index()].cold;
+    let cont = body.make_block();
+    body.blocks[cont.index()].cold = cold;
+    let tail = body.blocks[site.block.index()].insts.split_off(pos + 1);
+    body.blocks[site.block.index()].insts.pop();
+    body.values[dst.index()].def = ValueDef::Param(cont, 0);
+    body.blocks[cont.index()].params.push(dst);
+    body.blocks[cont.index()].insts = tail;
+
+    let diff = body.make_block();
+    body.blocks[diff.index()].cold = cold;
+    let dx = body.append_block_param(diff, Type::I64);
+    let dy = body.append_block_param(diff, Type::I64);
+    {
+        let mut out = Vec::with_capacity(8);
+        let bx = new_value(
+            body,
+            &mut out,
+            InstData::Unary {
+                op: UnaryOp::Bswap,
+                arg: dx,
+            },
+            Type::I64,
+        );
+        let by = new_value(
+            body,
+            &mut out,
+            InstData::Unary {
+                op: UnaryOp::Bswap,
+                arg: dy,
+            },
+            Type::I64,
+        );
+        let gt = new_value(
+            body,
+            &mut out,
+            InstData::Icmp {
+                cond: IntCC::Ugt,
+                args: [bx, by],
+            },
+            Type::I8,
+        );
+        let lt = new_value(
+            body,
+            &mut out,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [bx, by],
+            },
+            Type::I8,
+        );
+        let zgt = new_value(
+            body,
+            &mut out,
+            InstData::Cast {
+                op: CastOp::Zext,
+                to: Type::I32,
+                arg: gt,
+            },
+            Type::I32,
+        );
+        let zlt = new_value(
+            body,
+            &mut out,
+            InstData::Cast {
+                op: CastOp::Zext,
+                to: Type::I32,
+                arg: lt,
+            },
+            Type::I32,
+        );
+        let res = new_value(
+            body,
+            &mut out,
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [zgt, zlt],
+            },
+            Type::I32,
+        );
+        let dest = body.make_block_call(cont, &[res]);
+        new_inst(body, &mut out, InstData::Jump { dest }, &[]);
+        body.blocks[diff.index()].insts = out;
+    }
+
+    let mut step_blocks = Vec::with_capacity(chunks.len());
+    step_blocks.push(site.block);
+    for _ in 1..chunks.len() {
+        let b = body.make_block();
+        body.blocks[b.index()].cold = cold;
+        step_blocks.push(b);
+    }
+
+    let flags = MemFlags::aligned(1);
+    for (i, &(offset, ty)) in chunks.iter().enumerate() {
+        let mut out = Vec::with_capacity(10);
+        let la = new_value(
+            body,
+            &mut out,
+            InstData::Load {
+                ty,
+                flags,
+                offset,
+                addr: site.a,
+            },
+            ty,
+        );
+        let lb = new_value(
+            body,
+            &mut out,
+            InstData::Load {
+                ty,
+                flags,
+                offset,
+                addr: site.b,
+            },
+            ty,
+        );
+        if i + 1 < chunks.len() {
+            assert_eq!(ty, Type::I64);
+            let eq = new_value(
+                body,
+                &mut out,
+                InstData::Icmp {
+                    cond: IntCC::Eq,
+                    args: [la, lb],
+                },
+                Type::I8,
+            );
+            let then_dest = body.make_block_call(step_blocks[i + 1], &[]);
+            let else_dest = body.make_block_call(diff, &[la, lb]);
+            new_inst(
+                body,
+                &mut out,
+                InstData::Brif {
+                    cond: eq,
+                    then_dest,
+                    else_dest,
+                },
+                &[],
+            );
+        } else if ty == Type::I64 {
+            let dest = body.make_block_call(diff, &[la, lb]);
+            new_inst(body, &mut out, InstData::Jump { dest }, &[]);
+        } else {
+            assert_eq!(ty, Type::I32);
+            let ba = new_value(
+                body,
+                &mut out,
+                InstData::Unary {
+                    op: UnaryOp::Bswap,
+                    arg: la,
+                },
+                Type::I32,
+            );
+            let bb = new_value(
+                body,
+                &mut out,
+                InstData::Unary {
+                    op: UnaryOp::Bswap,
+                    arg: lb,
+                },
+                Type::I32,
+            );
+            let gt = new_value(
+                body,
+                &mut out,
+                InstData::Icmp {
+                    cond: IntCC::Ugt,
+                    args: [ba, bb],
+                },
+                Type::I8,
+            );
+            let lt = new_value(
+                body,
+                &mut out,
+                InstData::Icmp {
+                    cond: IntCC::Ult,
+                    args: [ba, bb],
+                },
+                Type::I8,
+            );
+            let zgt = new_value(
+                body,
+                &mut out,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I32,
+                    arg: gt,
+                },
+                Type::I32,
+            );
+            let zlt = new_value(
+                body,
+                &mut out,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I32,
+                    arg: lt,
+                },
+                Type::I32,
+            );
+            let res = new_value(
+                body,
+                &mut out,
+                InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: [zgt, zlt],
+                },
+                Type::I32,
+            );
+            let dest = body.make_block_call(cont, &[res]);
+            new_inst(body, &mut out, InstData::Jump { dest }, &[]);
+        }
+        body.blocks[step_blocks[i].index()].insts.extend(out);
+    }
+
+    let lpos = body.layout.iter().position(|&b| b == site.block).expect("site block in layout");
+    let mut inserted_blocks = Vec::with_capacity(chunks.len() + 1);
+    inserted_blocks.push(diff);
+    inserted_blocks.push(cont);
+    inserted_blocks.extend_from_slice(&step_blocks[1..]);
+    body.layout.splice((lpos + 1)..(lpos + 1), inserted_blocks);
+}
+
+pub fn run(module: &Module, body: &mut Body, profile: crate::OptProfile) -> bool {
+    let allow_wide_order = !profile.is_size() && body.blocks.len() <= 512;
     let mut sites = Vec::new();
+    let mut wide_sites = Vec::new();
     for &block in &body.layout {
+        let block_cold = body.blocks[block.index()].cold;
         for &inst in &body.blocks[block.index()].insts {
             let Some((dst, a, b, len)) = is_memcmp_call(module, body, inst) else {
                 continue;
@@ -464,10 +703,24 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
                     len,
                     cmps: None,
                 });
+            } else if allow_wide_order
+                && !block_cold
+                && wide_sites.len() < MEMCMP_ORDER_WIDE_SITES_MAX
+                && len <= MEMCMP_ORDER_WIDE_BYTES_MAX
+                && matches!(len, 12 | 16 | 20 | 24 | 28 | 32)
+            {
+                wide_sites.push(MemcmpSite {
+                    block,
+                    inst,
+                    a,
+                    b,
+                    len,
+                    cmps: None,
+                });
             }
         }
     }
-    if sites.is_empty() {
+    if sites.is_empty() && wide_sites.is_empty() {
         return false;
     }
     for site in &sites {
@@ -476,6 +729,9 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
         } else {
             expand_order_site(body, site);
         }
+    }
+    for site in wide_sites.iter().rev() {
+        expand_order_wide_site(body, site);
     }
     true
 }

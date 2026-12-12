@@ -1623,14 +1623,16 @@ impl<'a> Lower<'a> {
         };
         if let Some(hasher_trait) = self.world.path_def("core::hash::Hasher")
             && let Some(m) = self.world.trait_method(hasher_trait, method_name)
-            && let Some((impl_fn, _)) = self.world.resolve_trait_call(m, &[h_ty])
-            && !self.world.ext.def_src.contains_key(&impl_fn)
+            && let Some((impl_fn, rlist)) = self.world.resolve_trait_call(m, &[h_ty])
         {
-            let args = self.world.tys.tuple(&[h_ty]);
-            let abi = self.abi_for(m, args, expr)?;
-            let h_mut = self.world.tys.reference(h_ty, true);
-            let _ = self.call_args(&abi, &[(V::Scalar(h_slot), h_mut), (val, int_ty)], Tys::UNIT)?;
-            return Ok(true);
+            let rargs = self.world.tys.tuple(&rlist);
+            if !self.world.ext.def_src.contains_key(&impl_fn) || self.world.ext_mono(impl_fn, rargs).is_some() {
+                let args = self.world.tys.tuple(&[h_ty]);
+                let abi = self.abi_for(m, args, expr)?;
+                let h_mut = self.world.tys.reference(h_ty, true);
+                let _ = self.call_args(&abi, &[(V::Scalar(h_slot), h_mut), (val, int_ty)], Tys::UNIT)?;
+                return Ok(true);
+            }
         }
         let lay = self.lay(int_ty)?;
         let tmp = self.slot(lay.size.max(1), lay.align)?;
@@ -2447,6 +2449,44 @@ impl<'a> Lower<'a> {
         let name = self.world.name(def).to_string();
         let recv_ty = values[0].1;
         let rk = self.world.tys.kind(recv_ty);
+
+        if name == "hash"
+            && values.len() == 2
+            && ret_ty == Tys::UNIT
+            && rk.is_ref()
+            && self.world.tys.kind(values[1].1) == K::RefMut
+            && self.world.path(def) == "core::hash::Hash::hash"
+        {
+            let h_ty = self.world.tys.inner(values[1].1);
+            let mut inner = self.world.tys.inner(recv_ty);
+            while self.world.tys.kind(inner).is_ref() {
+                inner = self.world.tys.inner(inner);
+            }
+            let ik = self.world.tys.kind(inner);
+            let builtin = ik.is_int()
+                || matches!(ik, K::Bool | K::Char | K::Str)
+                || (ik == K::Adt && self.world.prelude_def("String", true) == Some(self.world.tys.a(inner)))
+                || (ik == K::Tuple
+                    && self
+                        .world
+                        .tys
+                        .args_small(inner)
+                        .iter()
+                        .all(|&ft| self.can_hash_inner_ty(ft, h_ty).unwrap_or(false)));
+            if builtin
+                && let Some(hasher_trait) = self.world.path_def("core::hash::Hasher")
+                && let Some(w_method) = self.world.trait_method(hasher_trait, "write")
+                && let Some((w_fn, w_args)) = self.world.resolve_trait_call(w_method, &[h_ty])
+            {
+                let w_tuple = self.world.tys.tuple(&w_args);
+                if !self.world.ext.def_src.contains_key(&w_fn) || self.world.ext_mono(w_fn, w_tuple).is_some() {
+                    let h_slot = self.scalar(values[1].0, values[1].1)?;
+                    if self.emit_hash_value(values[0].0, recv_ty, h_slot, h_ty, expr)? {
+                        return Ok(Some(V::Zst));
+                    }
+                }
+            }
+        }
 
         if values.len() == 2
             && ret_ty == Tys::BOOL

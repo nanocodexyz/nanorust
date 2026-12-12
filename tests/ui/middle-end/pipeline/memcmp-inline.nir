@@ -38,11 +38,23 @@ block0(v0: ptr, v1: ptr):
 }
 
 ; CHECK-LABEL: func f3 "cmp32_order"
-; CHECK: call f0
+; CHECK-NOT: call f0
+; CHECK: load.i64
+; CHECK: bswap.i64
 ; CHECK: return
 func f3 "cmp32_order" export default c (ptr, ptr) -> (i32) {
 block0(v0: ptr, v1: ptr):
     v2 = iconst.ptr 32
+    v3 = call f0(v0, v1, v2)
+    return v3
+}
+
+; CHECK-LABEL: func f4 "cmp40_order"
+; CHECK: call f0
+; CHECK: return
+func f4 "cmp40_order" export default c (ptr, ptr) -> (i32) {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.ptr 40
     v3 = call f0(v0, v1, v2)
     return v3
 }

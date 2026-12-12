@@ -349,7 +349,7 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    let memcmp_changed = memcmp::run(module, body);
+    let memcmp_changed = memcmp::run(module, body, profile);
     if memcmp_changed {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);

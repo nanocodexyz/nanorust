@@ -2312,6 +2312,150 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
     }
 }
 
+fn simplify_truthy_cond(body: &Body, facts: &Facts, repl: &Repl, mut cond: Value) -> (Value, bool) {
+    let mut inverted = false;
+    for _ in 0..4 {
+        let cur = repl.get(cond);
+        match def_data(body, cur) {
+            Some(InstData::Cast {
+                op: CastOp::Bitcast,
+                to,
+                arg,
+            }) if to.is_int() && body.value_type(arg).is_int() && to.bytes() == body.value_type(arg).bytes() => {
+                cond = arg;
+            }
+            Some(InstData::Cast {
+                op: CastOp::Zext | CastOp::Sext,
+                to,
+                arg,
+            }) if to.is_int() && body.value_type(arg).is_int() => {
+                cond = arg;
+            }
+            Some(InstData::Select { args: [sc, t, f] }) => {
+                let sc = repl.get(sc);
+                let t = repl.get(t);
+                let f = repl.get(f);
+                if !body.value_type(sc).is_int() {
+                    return (cur, inverted);
+                }
+                let t_zero = facts.exact_const(body, t) == Some(0);
+                let f_zero = facts.exact_const(body, f) == Some(0);
+                let t_nz = facts.is_nonzero(t) || facts.is_nonnull_stack_ptr(body, t) || {
+                    let r = facts.eval_range(body, t, 0);
+                    r.is_valid() && r.lo >= 1
+                };
+                let f_nz = facts.is_nonzero(f) || facts.is_nonnull_stack_ptr(body, f) || {
+                    let r = facts.eval_range(body, f, 0);
+                    r.is_valid() && r.lo >= 1
+                };
+                if t_nz && f_zero {
+                    cond = sc;
+                } else if t_zero && f_nz {
+                    cond = sc;
+                    inverted = !inverted;
+                } else {
+                    return (cur, inverted);
+                }
+            }
+            _ => return (cur, inverted),
+        }
+    }
+    (repl.get(cond), inverted)
+}
+
+fn resolve_known_select(body: &Body, facts: &Facts, repl: &Repl, mut v: Value) -> Value {
+    for _ in 0..4 {
+        let cur = repl.get(v);
+        let Some(InstData::Select { args: [sc, t, f] }) = def_data(body, cur) else {
+            return cur;
+        };
+        let sc = repl.get(sc);
+        let truth = facts
+            .flag(sc)
+            .or_else(|| facts.is_nonzero(sc).then_some(true))
+            .or_else(|| facts.exact_const(body, sc).map(|k| k != 0))
+            .or_else(|| {
+                if let Some(InstData::Icmp { cond, args }) = def_data(body, sc) {
+                    facts.query(body, cond, repl.get(args[0]), repl.get(args[1]))
+                } else {
+                    None
+                }
+            });
+        match truth {
+            Some(true) => v = t,
+            Some(false) => v = f,
+            None => return cur,
+        }
+    }
+    repl.get(v)
+}
+
+fn rewrite_select_list(body: &mut Body, facts: &Facts, repl: &Repl, range: std::ops::Range<usize>) -> bool {
+    let mut updated = false;
+    for index in range {
+        let cur = body.pool[index];
+        let next = resolve_known_select(body, facts, repl, cur);
+        if next != cur {
+            body.pool[index] = next;
+            updated = true;
+        }
+    }
+    updated
+}
+
+fn rewrite_select_call(body: &mut Body, facts: &Facts, repl: &Repl, call: BlockCall) -> bool {
+    let range = body.block_calls[call.index()].args.range();
+    rewrite_select_list(body, facts, repl, range)
+}
+
+fn rewrite_inst_selects(body: &mut Body, inst: Inst, facts: &Facts, repl: &Repl) -> bool {
+    let mut updated = false;
+    let mut data = body.insts[inst.index()];
+    Body::map_direct_args(&mut data, |value| {
+        let next = resolve_known_select(body, facts, repl, value);
+        if next != value {
+            updated = true;
+        }
+        next
+    });
+    if updated {
+        body.insts[inst.index()] = data;
+    }
+    match data {
+        InstData::Call { args, .. } | InstData::TailCall { args, .. } | InstData::Return { args } => {
+            updated |= rewrite_select_list(body, facts, repl, args.range());
+        }
+        InstData::Invoke { args, .. } | InstData::X86 { args, .. } | InstData::Arm { args, .. } => {
+            updated |= rewrite_select_list(body, facts, repl, args.range());
+        }
+        _ => {}
+    }
+    match data {
+        InstData::Jump { dest } => {
+            updated |= rewrite_select_call(body, facts, repl, dest);
+        }
+        InstData::Brif { then_dest, else_dest, .. } => {
+            updated |= rewrite_select_call(body, facts, repl, then_dest);
+            updated |= rewrite_select_call(body, facts, repl, else_dest);
+        }
+        InstData::Invoke { normal, cleanup, .. } => {
+            updated |= rewrite_select_call(body, facts, repl, normal);
+            updated |= rewrite_select_call(body, facts, repl, cleanup);
+        }
+        InstData::Switch { table, .. } => {
+            let count = body.jump_tables[table.index()].cases.len();
+            for index in 0..count {
+                let call = body.jump_tables[table.index()].cases[index].1;
+                updated |= rewrite_select_call(body, facts, repl, call);
+            }
+            let default = body.jump_tables[table.index()].default;
+            updated |= rewrite_select_call(body, facts, repl, default);
+        }
+        _ => {}
+    }
+    updated
+}
+
 fn simplify_brif_select_args(body: &mut Body, repl: &Repl, cond: Value, dest: BlockCall, truth: bool) -> bool {
     let target_cond = repl.get(cond);
     let data = body.block_call(dest);
@@ -3008,6 +3152,9 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
             out.clear();
             for inst in scratch.iter().copied() {
                 repl.rewrite_inst(body, inst);
+                if rewrite_inst_selects(body, inst, facts, &repl) {
+                    changed = true;
+                }
                 match body.insts[inst.index()] {
                     InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. } => {
                         facts.mark_nonzero(body.inst_results(inst)[0]);
@@ -3210,7 +3357,41 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                             continue;
                         }
                     }
-                    InstData::Select { args } => {
+                    InstData::Select { mut args } => {
+                        let (sc, inv) = simplify_truthy_cond(body, facts, &repl, args[0]);
+                        if sc != args[0] || inv {
+                            args = if inv { [sc, args[2], args[1]] } else { [sc, args[1], args[2]] };
+                            body.insts[inst.index()] = InstData::Select { args };
+                            changed = true;
+                        }
+                        if let Some(InstData::Select { args: inner }) = def_data(body, args[1])
+                            && repl.get(inner[0]) == args[0]
+                        {
+                            let it = repl.get(inner[1]);
+                            let iff = repl.get(inner[2]);
+                            if iff == args[2] {
+                                repl.set(body.inst_results(inst)[0], args[1]);
+                                changed = true;
+                                continue;
+                            }
+                            args[1] = it;
+                            body.insts[inst.index()] = InstData::Select { args };
+                            changed = true;
+                        }
+                        if let Some(InstData::Select { args: inner }) = def_data(body, args[2])
+                            && repl.get(inner[0]) == args[0]
+                        {
+                            let it = repl.get(inner[1]);
+                            let iff = repl.get(inner[2]);
+                            if it == args[1] {
+                                repl.set(body.inst_results(inst)[0], args[2]);
+                                changed = true;
+                                continue;
+                            }
+                            args[2] = iff;
+                            body.insts[inst.index()] = InstData::Select { args };
+                            changed = true;
+                        }
                         let truth = facts
                             .flag(args[0])
                             .or_else(|| facts.is_nonzero(args[0]).then_some(true))
@@ -3296,12 +3477,79 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                             changed = true;
                             continue;
                         }
+                        if matches!(cond, IntCC::Eq | IntCC::Ne) {
+                            let target = if facts.exact_const(body, args[1]) == Some(0) {
+                                Some(args[0])
+                            } else if facts.exact_const(body, args[0]) == Some(0) {
+                                Some(args[1])
+                            } else {
+                                None
+                            };
+                            if let Some(tv) = target {
+                                let (sc, inv) = simplify_truthy_cond(body, facts, &repl, tv);
+                                if sc != tv || inv {
+                                    let same = (cond == IntCC::Ne) ^ inv;
+                                    let sc_ty = body.value_type(sc);
+                                    let sc_bool = sc_ty == Type::I8 && {
+                                        let r = facts.eval_range(body, sc, 0);
+                                        r.is_valid() && r.hi <= 1
+                                    };
+                                    let res = body.inst_results(inst)[0];
+                                    if same && sc_bool {
+                                        repl.set(res, sc);
+                                        changed = true;
+                                        continue;
+                                    }
+                                    if same {
+                                        let zero = iconst(body, &mut out, sc_ty, 0);
+                                        body.insts[inst.index()] = InstData::Icmp {
+                                            cond: IntCC::Ne,
+                                            args: [sc, zero],
+                                        };
+                                        changed = true;
+                                    } else if sc_bool && let Some(InstData::Icmp { cond: icc, args: iargs }) = def_data(body, sc) {
+                                        body.insts[inst.index()] = InstData::Icmp {
+                                            cond: crate::fold::invert_cond(icc),
+                                            args: [repl.get(iargs[0]), repl.get(iargs[1])],
+                                        };
+                                        changed = true;
+                                    } else if sc_bool {
+                                        let one = iconst(body, &mut out, Type::I8, 1);
+                                        body.insts[inst.index()] = InstData::Binary {
+                                            op: BinaryOp::Bxor,
+                                            args: [sc, one],
+                                        };
+                                        changed = true;
+                                    } else {
+                                        let zero = iconst(body, &mut out, sc_ty, 0);
+                                        body.insts[inst.index()] = InstData::Icmp {
+                                            cond: IntCC::Eq,
+                                            args: [sc, zero],
+                                        };
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                     InstData::Brif {
-                        cond,
-                        then_dest,
-                        else_dest,
+                        mut cond,
+                        mut then_dest,
+                        mut else_dest,
                     } => {
+                        let (sc, inv) = simplify_truthy_cond(body, facts, &repl, cond);
+                        if sc != cond || inv {
+                            cond = sc;
+                            if inv {
+                                std::mem::swap(&mut then_dest, &mut else_dest);
+                            }
+                            body.insts[inst.index()] = InstData::Brif {
+                                cond,
+                                then_dest,
+                                else_dest,
+                            };
+                            changed = true;
+                        }
                         let truth = facts
                             .flag(cond)
                             .or_else(|| facts.is_nonzero(cond).then_some(true))

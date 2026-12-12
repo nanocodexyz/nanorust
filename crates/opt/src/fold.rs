@@ -988,6 +988,57 @@ impl Folder<'_> {
                         },
                     );
                 }
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Bxor,
+                    args: bargs,
+                }) = def_data(body, args[0])
+                {
+                    let inner_c = if iconst_of(body, bargs[1]) == Some(1) {
+                        Some(bargs[0])
+                    } else if iconst_of(body, bargs[0]) == Some(1) {
+                        Some(bargs[1])
+                    } else {
+                        None
+                    };
+                    if let Some(ic) = inner_c
+                        && body.value_type(ic) == Type::I8
+                        && unsigned_bounds(body, ic, 0).1 <= 1
+                    {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Select {
+                                args: [ic, args[2], args[1]],
+                            },
+                        );
+                    }
+                }
+                if let Some(InstData::Icmp { cond: c0, args: a0 }) = def_data(body, args[0]) {
+                    if let Some(InstData::Select { args: inner }) = def_data(body, args[1])
+                        && let Some(InstData::Icmp { cond: c1, args: a1 }) = def_data(body, inner[0])
+                        && ((a0 == a1 && c0 == invert_cond(c1)) || (a0[0] == a1[1] && a0[1] == a1[0] && c0 == invert_cond(swap_cond(c1))))
+                    {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Select {
+                                args: [args[0], inner[2], args[2]],
+                            },
+                        );
+                    }
+                    if let Some(InstData::Select { args: inner }) = def_data(body, args[2])
+                        && let Some(InstData::Icmp { cond: c1, args: a1 }) = def_data(body, inner[0])
+                        && ((a0 == a1 && c0 == invert_cond(c1)) || (a0[0] == a1[1] && a0[1] == a1[0] && c0 == invert_cond(swap_cond(c1))))
+                    {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Select {
+                                args: [args[0], args[1], inner[1]],
+                            },
+                        );
+                    }
+                }
                 if let Some(InstData::Cast {
                     op: CastOp::Zext | CastOp::Sext,
                     arg: inner,
@@ -1012,6 +1063,18 @@ impl Folder<'_> {
                         || (cond == IntCC::Eq && iconst_of(body, args[1]) == Some(k) && args[2] == cmp[0])
                     {
                         return self.replace(body, inst, cmp[0]);
+                    }
+                    if cond == IntCC::Eq
+                        && let Some(v) = iconst_of(body, args[1])
+                        && eval_under_eq(body, args[2], cmp[0], k, 0) == Some(v)
+                    {
+                        return self.replace(body, inst, args[2]);
+                    }
+                    if cond == IntCC::Ne
+                        && let Some(v) = iconst_of(body, args[2])
+                        && eval_under_eq(body, args[1], cmp[0], k, 0) == Some(v)
+                    {
+                        return self.replace(body, inst, args[1]);
                     }
                     if cond == IntCC::Eq
                         && iconst_of(body, args[1]).is_none()

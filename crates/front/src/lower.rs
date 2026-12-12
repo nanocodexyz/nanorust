@@ -7289,6 +7289,9 @@ impl<'a> Lower<'a> {
                     let vals: Vec<V> = arg_vals.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
                 }
+                if let Some(v) = self.try_lower_std_call(def, arg_vals, ret_ty, closure)? {
+                    return Ok(v);
+                }
                 let args_tuple = self.world.tys.tuple(&fargs);
                 let abi = self.abi_for(def, args_tuple, closure)?;
                 self.call_args(&abi, arg_vals, ret_ty)
@@ -7641,6 +7644,11 @@ impl<'a> Lower<'a> {
             K::FnPtr => self.call_fn_ptr_values_with_pad(callee_val, callee_ty, arg_vals, ret_ty, pad_override, expr),
             K::FnDef => {
                 let def = self.world.tys.a(callee_ty);
+                if pad_override.is_none()
+                    && let Some(v) = self.try_lower_std_call(def, arg_vals, ret_ty, expr)?
+                {
+                    return Ok(v);
+                }
                 let fargs = self.world.tys.args_small(callee_ty);
                 let args_tuple = self.world.tys.tuple(&fargs);
                 let abi = self.abi_for(def, args_tuple, expr)?;
@@ -7869,6 +7877,9 @@ impl<'a> Lower<'a> {
                     let vals: Vec<V> = values.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
                 }
+                if let Some(v) = self.try_lower_std_call(def, &values, ret_ty, expr)? {
+                    return Ok(v);
+                }
                 let fargs = self.world.tys.args_small(call_ty);
                 let args_tuple = self.world.tys.tuple(&fargs);
                 let abi = self.abi_for(def, args_tuple, expr)?;
@@ -8003,6 +8014,9 @@ impl<'a> Lower<'a> {
                 if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn[def as usize] {
                     let vals: Vec<V> = values.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
+                }
+                if let Some(v) = self.try_lower_std_call(def, &values, ret_ty, expr)? {
+                    return Ok(v);
                 }
                 let fargs = self.world.tys.args_small(cty);
                 let args_tuple = self.world.tys.tuple(&fargs);
