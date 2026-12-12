@@ -1160,7 +1160,8 @@ pub fn record(
         if let Some(target) = &target {
             script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&target.to_string_lossy()));
         }
-        let (digests, _) = crate::neutral::collect_workspace_digests(&units.crates, ws_str, &script_excluded_dirs, &script_excluded_files);
+        let (digests, _) = crate::neutral::collect_workspace_digests(&units.crates, ws_str, &script_excluded_dirs, &script_excluded_files)
+            .unwrap_or_default();
         if digests.is_empty() {
             let _ = fs::remove_file(&neutral_file);
         } else {

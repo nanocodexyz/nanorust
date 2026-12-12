@@ -1,7 +1,7 @@
 # Compiler UI tests
 
 Run `scripts/ui` from the repository root. The runner builds the pinned rustc
-backend and the `nanorust-ir` CLI, then runs LLVM lit. Put Python 3, `lit` (or
+backend, `nanorust` driver and `nanorust-ir` CLI, then runs LLVM lit. Put Python 3, `lit` (or
 `llvm-lit`), `FileCheck`, and `llvm-objdump` on `PATH`. The full
 `scripts/check` gate also runs this suite.
 
@@ -20,6 +20,7 @@ files shared by tests in an `Inputs/` directory.
 
 | Directory | Tool and output |
 | --- | --- |
+| `frontend/cache/` | Rebuild edited sources with `%rustc %backend` or `%nanorust build`. Keep the target, home and store under per-test temporary paths. |
 | `frontend/mir/` | `%rustc --emit=mir` prints rustc's MIR to a file. |
 | `frontend/diagnostics/` | `%rustc` reports diagnostics for Rust source. |
 | `frontend/mir-to-nir/` | `%rustc %backend` with `NANORUST_DUMP_IR` and `NANORUST_LOWER_ONLY=1` dumps and verifies the backend's lowered IR. |

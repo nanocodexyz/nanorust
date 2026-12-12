@@ -1,0 +1,10 @@
+[package]
+name = "cache_fixture"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[[bin]]
+name = "cache_fixture"
+path = "main.rs"

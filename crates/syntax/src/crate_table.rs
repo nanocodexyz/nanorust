@@ -4,6 +4,7 @@ use crate::hash::{Hasher, hash_bytes};
 use crate::identity::{self, Change, Item};
 use crate::token::{Edition, T};
 use nanorust_sim_core::{Canary, armed};
+use std::collections::BTreeSet;
 
 pub const RECORD_MAGIC: [u8; 8] = *b"NRSYNID1";
 pub const RECORD_VERSION: u32 = 1;
@@ -55,6 +56,7 @@ pub struct Table {
     pub cfg: String,
     pub files: Vec<SourceFile>,
     pub entries: Vec<Entry>,
+    pub literal_includes: Option<BTreeSet<String>>,
 }
 
 struct Pending {
@@ -306,21 +308,37 @@ fn macro_modules(source: &str, file: &File, items: &[Item], item: &Item, out: &m
     }
 }
 
-fn literal_includes(source: &str, file: &File, out: &mut Vec<String>) {
+fn literal_includes(source: &str, file: &File, out: &mut Vec<String>) -> bool {
     let tokens = &file.tokens;
     let text = |at: usize| &source[tokens.start[at] as usize..tokens.end[at] as usize];
-    let count = tokens.kind.len();
-    for at in 0..count.saturating_sub(5) {
-        if tokens.kind[at] == T::Ident
-            && matches!(text(at), "include" | "include_str" | "include_bytes")
-            && tokens.kind[at + 1] == T::Bang
-            && tokens.kind[at + 2] == T::OpenParen
-            && matches!(tokens.kind[at + 3], T::Str | T::RawStr)
-            && tokens.kind[at + 4] == T::CloseParen
+    let mut resolved = true;
+    for at in 0..tokens.kind.len().saturating_sub(2) {
+        if !matches!(tokens.kind[at], T::Ident | T::RawIdent) || tokens.kind[at + 1] != T::Bang {
+            continue;
+        }
+        let name = text(at).trim_start_matches("r#");
+        if !matches!(name, "include" | "include_str" | "include_bytes") {
+            continue;
+        }
+        let args = &tokens.kind[at + 2..];
+        if name == "include" {
+            resolved = false;
+        }
+        if let [open, T::Str | T::RawStr, tail @ ..] = args
+            && open.is_open()
+            && tail
+                .strip_prefix(&[T::Comma])
+                .unwrap_or(tail)
+                .first()
+                .is_some_and(|kind| kind.is_close())
+            && (args[1] == T::RawStr || !text(at + 3).contains('\\'))
         {
             out.push(unquote(text(at + 3)));
+        } else {
+            resolved = false;
         }
     }
+    resolved
 }
 
 fn unique(seen: &mut std::collections::BTreeMap<String, u32>, key: String) -> String {
@@ -337,6 +355,7 @@ pub fn build(root: &str, edition: Edition, cfg: &str, sources: &mut dyn Sources)
         cfg: cfg.to_string(),
         files: Vec::new(),
         entries: Vec::new(),
+        literal_includes: Some(BTreeSet::new()),
     };
     let mut queue = vec![Pending {
         path: root.clone(),
@@ -454,9 +473,14 @@ pub fn build(root: &str, edition: Edition, cfg: &str, sources: &mut dyn Sources)
         }
         let file_dir = parent(&path).to_string();
         includes.clear();
-        literal_includes(&source, &file, &mut includes);
+        if !literal_includes(&source, &file, &mut includes) {
+            table.literal_includes = None;
+        }
         for include in &includes {
             let included = normalize(&join(&file_dir, include));
+            if let Some(paths) = &mut table.literal_includes {
+                paths.insert(included.clone());
+            }
             let content = sources.read(&included).map(|bytes| hash_bytes(&bytes));
             let key = unique(&mut seen, format!("{prefix}#include {include}"));
             table.entries.push(Entry {

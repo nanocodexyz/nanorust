@@ -1965,7 +1965,10 @@ fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes:
                 dirty_crates.push((source, edition));
             }
         }
-        let (updated, included) = crate::neutral::collect_workspace_digests(&dirty_crates, ws_str, &[], &BTreeSet::new());
+        let Some((updated, included)) = crate::neutral::collect_workspace_digests(&dirty_crates, ws_str, &[], &BTreeSet::new()) else {
+            let _ = fs::remove_file(neutral_file);
+            return;
+        };
         for path in &included {
             digests.remove(path);
         }
