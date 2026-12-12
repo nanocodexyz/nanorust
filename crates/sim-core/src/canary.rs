@@ -138,6 +138,7 @@ pub enum Canary {
     OptSroaAliasBounds,
     OptCopyFactCallArg,
     OptMagicDivide,
+    OptFoldCompareWrap,
     LtoCrossCguIcfSpec,
     RegallocEdgeMoveCycle,
     IncrMultiCrateDepGraph,
@@ -343,6 +344,7 @@ impl Canary {
         Canary::OptSroaAliasBounds,
         Canary::OptCopyFactCallArg,
         Canary::OptMagicDivide,
+        Canary::OptFoldCompareWrap,
         Canary::LtoCrossCguIcfSpec,
         Canary::RegallocEdgeMoveCycle,
         Canary::IncrMultiCrateDepGraph,
@@ -505,6 +507,7 @@ impl Canary {
             Canary::OptSroaAliasBounds => "opt-sroa-alias-bounds",
             Canary::OptCopyFactCallArg => "opt-copy-fact-call-arg",
             Canary::OptMagicDivide => "opt-magic-divide",
+            Canary::OptFoldCompareWrap => "opt-fold-compare-wrap",
             Canary::LtoCrossCguIcfSpec => "lto-cross-cgu-icf-spec",
             Canary::RegallocEdgeMoveCycle => "regalloc-edge-move-cycle",
             Canary::IncrMultiCrateDepGraph => "incr-multi-crate-dep-graph",
@@ -587,7 +590,7 @@ impl Canary {
             | Canary::ExportStaleShard => Check::Export,
             Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
-            Canary::OptMagicDivide => Check::Smt,
+            Canary::OptMagicDivide | Canary::OptFoldCompareWrap => Check::Smt,
             Canary::OptFold
             | Canary::OptDce
             | Canary::OptCfg

@@ -1,4 +1,4 @@
-use super::{Terms, Verdict, bv, iconst_of, low, mul_wide, refinement, sext, solve, sort, terms, violation, zext};
+use super::{Terms, Verdict, body_of, bv, declare, iconst_of, low, mul_wide, refinement, sext, solve, terms, violation, zext};
 use crate::ir::check::interpret;
 use crate::{Stats, Violation};
 use nanorust_ir::{BinaryOp, Body, InstData, Module, Type, Value, parse_module, print_module, verify_module};
@@ -111,10 +111,6 @@ fn divisors(seed: u64, bits: u32) -> Vec<u128> {
     out
 }
 
-fn body_of(module: &Module) -> &Body {
-    module.funcs[0].body.as_ref().expect("division body")
-}
-
 pub fn check(seed: u64, bitwuzla: &Path, stats: &mut Stats) -> Result<(), Violation> {
     for ty in [Type::I32, Type::I64] {
         for divisor in divisors(seed, ty.bits()) {
@@ -160,12 +156,6 @@ fn multiply_high(body: &Body) -> Option<(BinaryOp, Value, u128)> {
         }
     }
     found
-}
-
-fn declare(vars: &[(&str, u32)]) -> String {
-    vars.iter()
-        .map(|(name, bits)| format!("(declare-const {name} {})\n", sort(*bits)))
-        .collect()
 }
 
 fn differ(lhs: &str, rhs: &str) -> String {

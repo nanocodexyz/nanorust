@@ -65,6 +65,8 @@ pub struct Stats {
     pub skipped: BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
     pub edits: BTreeMap<String, (u64, u64, u64)>,
+    pub smt_templates: BTreeMap<String, (u64, u64, u64)>,
+    pub smt_rewrites: BTreeMap<(String, String), (u64, u64)>,
     pub notes: Vec<String>,
 }
 
@@ -103,6 +105,17 @@ impl Stats {
             entry.1 += rebuilt;
             entry.2 += functions;
         }
+        for (template, (bodies, steps, proven)) in other.smt_templates {
+            let entry = self.smt_templates.entry(template).or_insert((0, 0, 0));
+            entry.0 += bodies;
+            entry.1 += steps;
+            entry.2 += proven;
+        }
+        for (rewrite, (fired, proven)) in other.smt_rewrites {
+            let entry = self.smt_rewrites.entry(rewrite).or_insert((0, 0));
+            entry.0 += fired;
+            entry.1 += proven;
+        }
         self.notes.extend(other.notes);
         self.skipped.extend(other.skipped);
     }
@@ -115,6 +128,12 @@ impl Stats {
         }
         for (edit, (steps, rebuilt, functions)) in &self.edits {
             out.push_str(&format!("edit {edit} {steps} {rebuilt} {functions}\n"));
+        }
+        for (template, (bodies, steps, proven)) in &self.smt_templates {
+            out.push_str(&format!("smt_template {template} {bodies} {steps} {proven}\n"));
+        }
+        for ((rewrite, ty), (fired, proven)) in &self.smt_rewrites {
+            out.push_str(&format!("smt_rewrite {fired} {proven} {ty} {rewrite}\n"));
         }
         for note in &self.notes {
             out.push_str(&format!("note {note}\n"));
@@ -147,6 +166,21 @@ impl Stats {
                 entry.0 += steps.parse::<u64>().unwrap_or(0);
                 entry.1 += rebuilt.parse::<u64>().unwrap_or(0);
                 entry.2 += functions.parse::<u64>().unwrap_or(0);
+            }
+        } else if let Some(rest) = line.strip_prefix("smt_template ") {
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if let [template, bodies, steps, proven] = fields[..] {
+                let entry = self.smt_templates.entry(template.to_string()).or_insert((0, 0, 0));
+                entry.0 += bodies.parse::<u64>().unwrap_or(0);
+                entry.1 += steps.parse::<u64>().unwrap_or(0);
+                entry.2 += proven.parse::<u64>().unwrap_or(0);
+            }
+        } else if let Some(rest) = line.strip_prefix("smt_rewrite ") {
+            let fields: Vec<&str> = rest.splitn(4, ' ').collect();
+            if let [fired, proven, ty, rewrite] = fields[..] {
+                let entry = self.smt_rewrites.entry((rewrite.to_string(), ty.to_string())).or_insert((0, 0));
+                entry.0 += fired.parse::<u64>().unwrap_or(0);
+                entry.1 += proven.parse::<u64>().unwrap_or(0);
             }
         } else if let Some(rest) = line.strip_prefix("note ") {
             self.notes.push(rest.to_string());
@@ -190,6 +224,21 @@ impl Stats {
                 .map(|(edit, (steps, rebuilt, functions))| format!("{edit} {rebuilt}/{steps} ({functions} fn)"))
                 .collect();
             out.push_str(&format!("crates rebuilt per edit (functions generated): {}\n", rows.join(", ")));
+        }
+        if !self.smt_templates.is_empty() {
+            let rows: Vec<String> = self
+                .smt_templates
+                .iter()
+                .map(|(template, (bodies, steps, proven))| format!("{template} {proven}/{steps} ({bodies} bodies)"))
+                .collect();
+            out.push_str(&format!("fold steps proven per template (bodies generated): {}\n", rows.join(", ")));
+        }
+        let mut rewrites: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for ((rewrite, ty), (fired, proven)) in &self.smt_rewrites {
+            rewrites.entry(rewrite).or_default().push(format!("{ty} {proven}/{fired}"));
+        }
+        for (rewrite, types) in rewrites {
+            out.push_str(&format!("rewrite {rewrite}, proven/fired: {}\n", types.join(", ")));
         }
         for note in &self.notes {
             out.push_str(&format!("{note}\n"));

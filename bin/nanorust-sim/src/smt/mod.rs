@@ -1,8 +1,9 @@
+mod algebra;
 mod div;
 
 use crate::machine::{Tools, with_input};
 use crate::{Stats, Violation};
-use nanorust_ir::{BinaryOp, Body, CastOp, InstData, IntCC, OverflowOp, UnaryOp, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Body, CastOp, InstData, IntCC, Module, OverflowOp, UnaryOp, Value, ValueDef};
 use nanorust_sim_core::Check;
 use std::fmt::Write;
 use std::path::Path;
@@ -28,7 +29,8 @@ pub fn check(seed: u64, tools: &Tools, stats: &mut Stats) -> Result<(), Violatio
         stats.skipped.insert("smt: no bitwuzla found".to_string());
         return Ok(());
     };
-    div::check(seed, bitwuzla, stats)
+    div::check(seed, bitwuzla, stats)?;
+    algebra::check(seed, bitwuzla, stats)
 }
 
 pub fn violation(kind: &str, seed: u64, detail: String, reproducer: Option<String>) -> Violation {
@@ -91,6 +93,12 @@ pub fn bv(value: u128, bits: u32) -> String {
 
 pub fn sort(bits: u32) -> String {
     format!("(_ BitVec {bits})")
+}
+
+pub fn declare(vars: &[(&str, u32)]) -> String {
+    vars.iter()
+        .map(|(name, bits)| format!("(declare-const {name} {})\n", sort(*bits)))
+        .collect()
 }
 
 pub fn zext(term: &str, from: u32, to: u32) -> String {
@@ -263,6 +271,10 @@ fn icmp(cond: IntCC, lhs: &str, rhs: &str) -> String {
         IntCC::Uge => "bvuge",
     };
     format!("({name} {lhs} {rhs})")
+}
+
+pub fn body_of(module: &Module) -> &Body {
+    module.funcs[0].body.as_ref().expect("function body")
 }
 
 pub fn iconst_of(body: &Body, value: Value) -> Option<u128> {
