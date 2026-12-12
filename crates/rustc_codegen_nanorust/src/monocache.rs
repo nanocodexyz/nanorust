@@ -4,7 +4,7 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{CrateNum, DefId, DefIndex, DefPathHash, LOCAL_CRATE, LocalDefId};
-use rustc_middle::mono::{CodegenUnit, CollectionMode, MonoItem, MonoItemData, MonoItemPartitions, Visibility};
+use rustc_middle::mono::{CodegenUnit, CollectionMode, InstantiationMode, MonoItem, MonoItemData, MonoItemPartitions, Visibility};
 use rustc_middle::ty::codec::{TyDecoder, TyEncoder};
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_serialize::opaque::MemDecoder;
@@ -13,8 +13,9 @@ use rustc_serialize::{Decodable, Decoder, Encodable, Encoder};
 use rustc_span::{AttrId, BlobDecoder, ByteSymbol, ExpnId, Span, SpanDecoder, SpanEncoder, Symbol, SyntaxContext};
 use std::hash::{DefaultHasher, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const MAGIC: &[u8; 16] = b"nanorust-mono-v2";
+pub const MAGIC: &[u8; 16] = b"nanorust-mono-v3";
 pub const PERSISTENT_EXTENSION: &str = "nanorust-mono";
 pub const FILE_NAME: &str = "nanorust-mono.bin";
 pub const FILE_BYTES_MAX: u64 = 1 << 31;
@@ -283,6 +284,12 @@ pub fn session(tcx: TyCtxt<'_>) -> u64 {
     hasher.write(tcx.sess.cfg_version.as_bytes());
     hasher.write(std::env::var("NANORUST_SPLIT_CGUS").unwrap_or_default().as_bytes());
     hasher.write_u8(u8::from(tcx.incr_comp_session.is_some()));
+    let exports = tcx.with_stable_hashing_context(|mut hcx| {
+        let mut stable = StableHasher::new();
+        tcx.reachable_non_generics(LOCAL_CRATE).stable_hash(&mut hcx, &mut stable);
+        stable.finish::<Fingerprint>()
+    });
+    hasher.write(&exports.to_le_bytes());
     hasher.finish()
 }
 
@@ -419,13 +426,18 @@ fn item_fingerprint<'tcx>(tcx: TyCtxt<'tcx>, items: &[rustc_span::Spanned<MonoIt
 
 pub fn uses<'tcx>(tcx: TyCtxt<'tcx>, item: &MonoItem<'tcx>) -> Option<Fingerprint> {
     let MonoItem::Fn(instance) = item else { return None };
-    instance.def_id().as_local()?;
     let skips = std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_SKIPS_USES);
     let (used, mentioned) = tcx.items_of_instance((*instance, CollectionMode::UsedItems)).ok()?;
     if skips {
         return Some(Fingerprint::ZERO);
     }
-    Some(item_fingerprint(tcx, used).combine(item_fingerprint(tcx, mentioned)))
+    let mode = match item.instantiation_mode(tcx) {
+        InstantiationMode::LocalCopy => 0,
+        InstantiationMode::GloballyShared { may_conflict: false } => 1,
+        InstantiationMode::GloballyShared { may_conflict: true } => 2,
+    };
+    let references = item_fingerprint(tcx, used).combine(item_fingerprint(tcx, mentioned));
+    Some(references.combine(Fingerprint::new(mode, 0)))
 }
 
 fn checksum(bytes: &[u8]) -> u64 {
@@ -684,11 +696,6 @@ pub fn refreshed<'tcx>(
     edited: &FxHashSet<DefPathHash>,
 ) -> Cache<'tcx> {
     if !edited.is_empty() {
-        for index in 0..cache.items.len() {
-            if edited_item(&cache, index, edited) {
-                cache.uses[index] = uses(tcx, &cache.items[index]);
-            }
-        }
         let sizes: FxHashMap<u32, usize> = (0..cache.items.len())
             .filter(|index| edited_item(&cache, *index, edited))
             .filter_map(|index| match cache.items[index] {
@@ -754,7 +761,7 @@ pub enum Verdict {
 
 pub fn judge<'tcx>(tcx: TyCtxt<'tcx>, cache: &Cache<'tcx>, owners: &FxHashMap<DefPathHash, OwnerHashes>) -> Verdict {
     if cache.session != session(tcx) {
-        return Verdict::Recompute("compiler or options changed");
+        return Verdict::Recompute("compiler, options or reachable exports changed");
     }
     if cache.upstream != upstream(tcx) {
         return Verdict::Recompute("upstream crates changed");
@@ -789,13 +796,16 @@ pub fn judge<'tcx>(tcx: TyCtxt<'tcx>, cache: &Cache<'tcx>, owners: &FxHashMap<De
     if edited.is_empty() {
         return Verdict::Reuse(edited);
     }
-    for (index, (item, before)) in cache.items.iter().zip(&cache.uses).enumerate() {
-        if !edited_item(cache, index, &edited) {
-            continue;
+    let changed = AtomicBool::new(false);
+    rustc_data_structures::sync::par_range(0..cache.items.len(), |index| {
+        let item = &cache.items[index];
+        let before = cache.uses[index];
+        if matches!(item, MonoItem::Fn(_)) && !changed.load(Ordering::Relaxed) && (before.is_none() || uses(tcx, item) != before) {
+            changed.store(true, Ordering::Relaxed);
         }
-        if before.is_none() || uses(tcx, item) != *before {
-            return Verdict::Recompute("an edited function uses different items");
-        }
+    });
+    if changed.into_inner() {
+        return Verdict::Recompute("function references or instantiation mode changed");
     }
     Verdict::Reuse(edited)
 }
