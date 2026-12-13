@@ -1,10 +1,10 @@
 use crate::encode::logical_immediate;
 use crate::inst::{
     AddOp, Barrier, BarrierOption, BitfieldOp, CselOp, Extend, FpBinOp, FpToIntOp, FpUnOp, Inst, LogicImmOp, LogicOp, MemOp, MemSize,
-    MulOp, Op1, Op2, Shift,
+    MulOp, Op1, Op2, RmwOp as LseOp, Shift,
 };
 use crate::lower::{Fused, Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, mov_imm_single, size_of, store_op, unsupported};
-use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, use_, v, x};
+use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, mod_, use_, v, x};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{
@@ -3442,6 +3442,54 @@ impl Lower<'_> {
         }
         let value = self.get_one(args[1])?;
         let old = self.result(inst, 0).one();
+        if self.lse
+            && let Some((lse_op, adjust)) = lse_rmw(kind)
+        {
+            let size = size_of(ty);
+            let operand = match adjust {
+                Some(_) if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64LseRmwSkipsAdjust) => value,
+                Some(adjust) => {
+                    let adjusted = self.int();
+                    let inst = match adjust {
+                        LseAdjust::Negate => Inst::AddShifted {
+                            op: AddOp::Sub,
+                            flags: false,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: x(1),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        },
+                        LseAdjust::Invert => Inst::Logical {
+                            op: LogicOp::Orn,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: x(1),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        },
+                    };
+                    self.rr(inst, adjusted, value);
+                    adjusted
+                }
+                None => value,
+            };
+            self.op(
+                Inst::AtomicRmw {
+                    op: lse_op,
+                    size: mem_size(ty),
+                    acquire: ordering_acquires(order),
+                    release: ordering_releases(order),
+                    rs: x(0),
+                    rt: x(1),
+                    rn: x(2),
+                },
+                &[use_(operand), def(old), use_(addr)],
+            );
+            return Ok(());
+        }
         let temp = self.int();
         let status = self.int();
         for reg in [old, temp, status] {
@@ -3542,20 +3590,43 @@ impl Lower<'_> {
         let expected = self.get_one(args[1])?;
         let new = self.get_one(args[2])?;
         let old = self.result(inst, 0).one();
-        let status = self.int();
-        self.mov_imm(old, 0, Size::W);
-        self.mov_imm(status, 0, Size::W);
-        self.push(MInst::CasLoop {
-            size: mem_size(ty),
-            acquire: ordering_acquires(success) || ordering_acquires(failure),
-            release: ordering_releases(success),
-            old,
-            status,
-            addr,
-            expected,
-            new,
-        });
-        if self.body.inst_results(inst).len() > 1 {
+        let acquire = ordering_acquires(success) || ordering_acquires(failure);
+        let release = ordering_releases(success);
+        let mut compare = expected;
+        if self.lse {
+            self.copy(RegClass::Int, old, expected);
+            self.op(
+                Inst::Cas {
+                    size: mem_size(ty),
+                    acquire,
+                    release,
+                    rs: x(0),
+                    rt: x(1),
+                    rn: x(2),
+                },
+                &[mod_(old), use_(new), use_(addr)],
+            );
+            if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CasLseComparesClobbered) {
+                compare = old;
+            }
+        } else {
+            let status = self.int();
+            self.mov_imm(old, 0, Size::W);
+            self.mov_imm(status, 0, Size::W);
+            self.push(MInst::CasLoop {
+                size: mem_size(ty),
+                acquire,
+                release,
+                old,
+                status,
+                addr,
+                expected,
+                new,
+            });
+        }
+        let results = self.body.inst_results(inst);
+        if results.len() > 1 && self.use_count(results[1]) > 0 {
+            let expected = compare;
             let flag = self.result(inst, 1).one();
             let size = size_of(ty);
             match ty {
@@ -4457,3 +4528,25 @@ fn shifted(address: MemAddr, by: i64) -> MemAddr {
 const KERNEL_LIMBS: usize = 4;
 
 const KERNEL_BITS: u64 = 256;
+
+#[derive(Clone, Copy)]
+enum LseAdjust {
+    Negate,
+    Invert,
+}
+
+fn lse_rmw(kind: RmwKind) -> Option<(LseOp, Option<LseAdjust>)> {
+    Some(match kind {
+        RmwKind::Xchg => (LseOp::Swp, None),
+        RmwKind::Add => (LseOp::Add, None),
+        RmwKind::Sub => (LseOp::Add, Some(LseAdjust::Negate)),
+        RmwKind::And => (LseOp::Clr, Some(LseAdjust::Invert)),
+        RmwKind::Or => (LseOp::Set, None),
+        RmwKind::Xor => (LseOp::Eor, None),
+        RmwKind::Smax => (LseOp::Smax, None),
+        RmwKind::Smin => (LseOp::Smin, None),
+        RmwKind::Umax => (LseOp::Umax, None),
+        RmwKind::Umin => (LseOp::Umin, None),
+        RmwKind::Nand => return None,
+    })
+}

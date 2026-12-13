@@ -110,6 +110,7 @@ pub mod features {
     pub const PCLMULQDQ: u64 = 1 << 12;
     pub const FMA: u64 = 1 << 13;
     pub const NEON: u64 = 1 << 32;
+    pub const LSE: u64 = 1 << 33;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

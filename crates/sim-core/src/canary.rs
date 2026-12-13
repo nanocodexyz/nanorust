@@ -228,6 +228,8 @@ pub enum Canary {
     Simd64HighLane,
     FoldConstLaneIgnoresIndex,
     Aarch64CallFloatClobbersPartial,
+    Aarch64CasLseComparesClobbered,
+    Aarch64LseRmwSkipsAdjust,
 }
 
 impl Check {
@@ -481,6 +483,8 @@ impl Canary {
         Canary::Simd64HighLane,
         Canary::FoldConstLaneIgnoresIndex,
         Canary::Aarch64CallFloatClobbersPartial,
+        Canary::Aarch64CasLseComparesClobbered,
+        Canary::Aarch64LseRmwSkipsAdjust,
     ];
 
     pub fn name(self) -> &'static str {
@@ -693,6 +697,8 @@ impl Canary {
             Canary::Simd64HighLane => "simd64-high-lane",
             Canary::FoldConstLaneIgnoresIndex => "fold-const-lane-ignores-index",
             Canary::Aarch64CallFloatClobbersPartial => "aarch64-call-float-clobbers-partial",
+            Canary::Aarch64CasLseComparesClobbered => "aarch64-cas-lse-compares-clobbered",
+            Canary::Aarch64LseRmwSkipsAdjust => "aarch64-lse-rmw-skips-adjust",
         }
     }
 
@@ -781,7 +787,7 @@ impl Canary {
             | Canary::HostsetFollowsDevDeps
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
-            Canary::MergedBranchSkipsAddend => Check::Native,
+            Canary::MergedBranchSkipsAddend | Canary::Aarch64CasLseComparesClobbered | Canary::Aarch64LseRmwSkipsAdjust => Check::Native,
             Canary::ObjectElfSymbolValue | Canary::Aarch64PairWindowAlias | Canary::Aarch64ColdBlockFallthrough => Check::Objects,
             Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
@@ -913,9 +919,11 @@ impl Canary {
 
     pub fn needs_host(self) -> Option<&'static str> {
         match self {
-            Canary::Aarch64PreserveNoneOrder | Canary::Aarch64PreserveNoneSaves | Canary::Aarch64CallFloatClobbersPartial => {
-                (!cfg!(target_arch = "aarch64")).then_some("aarch64")
-            }
+            Canary::Aarch64PreserveNoneOrder
+            | Canary::Aarch64PreserveNoneSaves
+            | Canary::Aarch64CallFloatClobbersPartial
+            | Canary::Aarch64CasLseComparesClobbered
+            | Canary::Aarch64LseRmwSkipsAdjust => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }

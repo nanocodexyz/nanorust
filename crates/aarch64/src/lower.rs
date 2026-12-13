@@ -367,6 +367,7 @@ pub struct Lower<'a> {
     reachable: DenseBitSet<Block>,
     pinned: DenseBitSet<IrInst>,
     def_block: IndexVec<IrInst, u32>,
+    pub lse: bool,
 }
 
 impl<'a> Lower<'a> {
@@ -479,6 +480,7 @@ impl<'a> Lower<'a> {
             reachable: reset_bits(&mut spare.reachable, body.blocks.len()),
             pinned: DenseBitSet::new_empty(0),
             def_block: IndexVec::new(),
+            lse: function.target_features & nanorust_ir::features::LSE != 0,
         };
         lower.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
         lower.forward.extend(body.blocks.indices());

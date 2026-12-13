@@ -2200,6 +2200,7 @@ pub fn feature_bit(name: &str) -> u64 {
         "pclmulqdq" => PCLMULQDQ,
         "fma" => FMA,
         "neon" => NEON,
+        "lse" => LSE,
         _ => 0,
     }
 }

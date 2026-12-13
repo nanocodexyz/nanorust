@@ -10,6 +10,8 @@ use nanorust_sim_core::{Check, Prng};
 
 pub const FUEL: u64 = 2_000_000;
 pub const CALLS_PER_EXPORT: u64 = 3;
+pub const LSE_SALT: u64 = 0x15e0_ca5a_5eed_0001;
+pub const LSE_PER_MILLE: u64 = 500;
 
 fn violation(kind: &str, seed: u64, detail: String, module: &Module) -> Violation {
     let native = kind.starts_with("Native") || kind.starts_with("Backend");
@@ -795,7 +797,8 @@ pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut
     super::workloads::check_nullable_noalias(seed, settings, stats)?;
     super::workloads::check_debug_non_rpo_liveness(seed, settings, stats)?;
     crate::link_gc::check_parallel_link_small_sections(seed, stats)?;
-    let generated = generate(seed);
+    let mut generated = generate(seed);
+    host_lse(seed, &mut generated.module);
     let module = &generated.module;
     let calls = calls_for(seed, module, &generated.exports);
     let text = nir_text(module, &calls, seed);
@@ -869,4 +872,26 @@ pub fn run_nir_file(path: &std::path::Path, work: &std::path::Path, machine: boo
         println!("{}: {}", outcome.class(), outcome.detail());
     }
     matches!(outcome, NativeOutcome::Ran(_) | NativeOutcome::RanPartly(..))
+}
+
+fn host_lse(seed: u64, module: &mut Module) {
+    if !host_has_lse() {
+        return;
+    }
+    let mut prng = Prng::new(seed ^ LSE_SALT);
+    for function in module.funcs.iter_mut() {
+        if prng.chance(LSE_PER_MILLE) {
+            function.target_features |= nanorust_ir::features::LSE;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn host_has_lse() -> bool {
+    std::arch::is_aarch64_feature_detected!("lse")
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn host_has_lse() -> bool {
+    false
 }
