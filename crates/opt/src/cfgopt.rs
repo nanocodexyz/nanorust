@@ -2065,6 +2065,35 @@ thread_local! {
     static CONST_SINK_SCRATCH: std::cell::RefCell<ConstSinkScratch> = const { std::cell::RefCell::new(ConstSinkScratch::new()) };
 }
 
+fn mark_loop_blocks(body: &Body, cfg: &Cfg, in_loop: &mut DenseBitSet<Block>, work: &mut Vec<Block>, blocks: usize) {
+    in_loop.clear_to(blocks);
+    work.clear();
+    for &b in &cfg.rpo {
+        let bo = cfg.order[b];
+        if let Some(term) = body.terminator(b) {
+            crate::cfg::for_each_successor(body, term, |call| {
+                let target = body.block_calls[call].block;
+                if cfg.reachable(target) && cfg.order[target] <= bo {
+                    in_loop.insert(target);
+                    if in_loop.insert(b) {
+                        work.push(b);
+                    }
+                    while let Some(cur) = work.pop() {
+                        if cur == target {
+                            continue;
+                        }
+                        for &pred in cfg.preds(cur) {
+                            if cfg.reachable(pred) && cfg.order[pred] >= cfg.order[target] && in_loop.insert(pred) {
+                                work.push(pred);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
 fn dom_lca(cfg: &Cfg, mut a: Block, mut b: Block) -> Block {
     while a != b {
         if cfg.order[a] > cfg.order[b] {
@@ -2090,37 +2119,13 @@ pub fn sink_constants(body: &mut Body) -> bool {
     }
     let cfg = crate::cfg::borrow_cfg(body);
     CONST_SINK_SCRATCH.with(|cell| {
-        let mut sc = cell.borrow_mut();
+        let mut guard = cell.borrow_mut();
+        let sc = &mut *guard;
         let nb = body.blocks.len();
         let nv = body.values.len();
         sc.val_lca.clear();
         sc.val_lca.resize(nv, NO_BLOCK);
-        sc.in_loop.clear_to(nb);
-        sc.work.clear();
-        for &b in &cfg.rpo {
-            let bo = cfg.order[b];
-            if let Some(term) = body.terminator(b) {
-                crate::cfg::for_each_successor(body, term, |call| {
-                    let target = body.block_calls[call].block;
-                    if cfg.reachable(target) && cfg.order[target] <= bo {
-                        sc.in_loop.insert(target);
-                        if sc.in_loop.insert(b) {
-                            sc.work.push(b);
-                        }
-                        while let Some(cur) = sc.work.pop() {
-                            if cur == target {
-                                continue;
-                            }
-                            for &pred in cfg.preds(cur) {
-                                if cfg.reachable(pred) && cfg.order[pred] >= cfg.order[target] && sc.in_loop.insert(pred) {
-                                    sc.work.push(pred);
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        }
+        mark_loop_blocks(body, &cfg, &mut sc.in_loop, &mut sc.work, nb);
         for &b in &cfg.rpo {
             for &inst in &body.blocks[b].insts {
                 body.for_each_arg(inst, |v| {
@@ -2164,6 +2169,119 @@ pub fn sink_constants(body: &mut Body) -> bool {
             i -= 1;
             let (target, inst) = sc.moves[i];
             body.blocks[target].insts.insert(0, inst);
+        }
+        true
+    })
+}
+
+struct CmpSinkScratch {
+    def_block: IndexVec<Value, Block>,
+    kept: DenseBitSet<Value>,
+    in_loop: DenseBitSet<Block>,
+    work: Vec<Block>,
+    sinks: Vec<(Value, Block)>,
+}
+
+impl CmpSinkScratch {
+    const fn new() -> Self {
+        Self {
+            def_block: IndexVec::new(),
+            kept: DenseBitSet::new(),
+            in_loop: DenseBitSet::new(),
+            work: Vec::new(),
+            sinks: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static CMP_SINK_SCRATCH: std::cell::RefCell<CmpSinkScratch> = const { std::cell::RefCell::new(CmpSinkScratch::new()) };
+}
+
+pub fn sink_compares(body: &mut Body) -> bool {
+    if body.layout.len() <= 1 {
+        return false;
+    }
+    let cfg = crate::cfg::borrow_cfg(body);
+    CMP_SINK_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let sc = &mut *guard;
+        let nv = body.values.len();
+        sc.def_block.clear();
+        sc.def_block.resize(nv, NO_BLOCK);
+        let mut any = false;
+        for &b in &cfg.rpo {
+            for &inst in &body.blocks[b].insts {
+                if let InstData::Icmp { args, .. } = body.insts[inst]
+                    && body.value_type(args[0]).is_int()
+                    && body.value_type(args[0]) != Type::I128
+                {
+                    sc.def_block[body.inst_results(inst)[0]] = b;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        mark_loop_blocks(body, &cfg, &mut sc.in_loop, &mut sc.work, body.blocks.len());
+        sc.kept.clear_to(nv);
+        sc.sinks.clear();
+        for &b in &body.layout {
+            let stays = !cfg.reachable(b) || sc.in_loop.contains(b) || body.blocks[b].catch;
+            for &inst in &body.blocks[b].insts {
+                body.for_each_arg(inst, |value| {
+                    let def = sc.def_block[value];
+                    if def == NO_BLOCK {
+                        return;
+                    }
+                    if def == b || stays {
+                        sc.kept.insert(value);
+                    } else if sc.sinks.last() != Some(&(value, b)) {
+                        sc.sinks.push((value, b));
+                    }
+                });
+            }
+        }
+        if sc.sinks.is_empty() {
+            return false;
+        }
+        sc.sinks.sort_unstable();
+        sc.sinks.dedup();
+        let after_use = armed(Canary::OptSinkCompareAfterUse);
+        let mut repl = Repl::new(body);
+        for &(value, block) in &sc.sinks {
+            let ValueDef::Result(def, _) = body.values[value].def else {
+                continue;
+            };
+            let Some(first) = body.blocks[block].insts.iter().position(|&inst| {
+                let mut uses = false;
+                body.for_each_arg(inst, |arg| uses |= arg == value);
+                uses
+            }) else {
+                continue;
+            };
+            let position = if after_use { first + 1 } else { first };
+            let copy = body.make_inst(body.insts[def], &[body.value_type(value)]);
+            body.blocks[block].insts.insert(position, copy);
+            repl.set(value, body.inst_results(copy)[0]);
+            for at in first..body.blocks[block].insts.len() {
+                let inst = body.blocks[block].insts[at];
+                if inst != copy {
+                    repl.rewrite_inst(body, inst);
+                }
+            }
+            repl.unset(value);
+        }
+        for index in 0..sc.sinks.len() {
+            let value = sc.sinks[index].0;
+            if sc.kept.contains(value) || (index > 0 && sc.sinks[index - 1].0 == value) {
+                continue;
+            }
+            if let ValueDef::Result(def, _) = body.values[value].def {
+                let home = sc.def_block[value];
+                body.blocks[home].insts.retain(|&inst| inst != def);
+            }
         }
         true
     })

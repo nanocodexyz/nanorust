@@ -42,6 +42,12 @@ impl Repl {
         self.changed = true;
     }
 
+    pub fn unset(&mut self, from: Value) {
+        if from.index() < self.map.len() {
+            self.map[from] = from;
+        }
+    }
+
     pub fn rewrite_inst(&self, body: &mut Body, inst: Inst) {
         if !self.changed {
             return;

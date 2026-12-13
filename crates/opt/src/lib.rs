@@ -634,6 +634,9 @@ fn late(
         }
         post_changed = true;
     }
+    if branchy(body) && cfgopt::sink_compares(body) {
+        post_changed = true;
+    }
     if branchy(body) && cfgopt::sink_constants(body) {
         post_changed = true;
     }

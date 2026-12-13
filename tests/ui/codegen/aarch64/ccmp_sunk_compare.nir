@@ -1,0 +1,56 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%t.nir" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <_dup2>:
+; CHECK: cmp [[LEN:x[0-9]+]], #0x400
+; CHECK-NEXT: ccmp [[LEN]], #0x2, #0x0, ne
+; CHECK-NEXT: b.lo
+; CHECK-NOT: cset
+; CHECK: ret
+; CHECK: cmp [[LEN]], #0x400
+; CHECK: csel
+func f0 "dup2" export default c (i64, ptr noalias(32768), i64, ptr noalias(288)) -> (i64, i64) {
+block0(v0: i64, v1: ptr, v2: i64, v3: ptr):
+    v4 = iconst.i64 3
+    v5 = iconst.i64 -3
+    v6 = iconst.i64 2047
+    v7 = band.i64 v0, v6
+    v8 = iconst.i8 32
+    v9 = iadd.i64 v2, v5
+    v10 = icmp uge v2, v4
+    brif v10, block1, block4(v8)
+block1:
+    v11 = iconst.i64 2
+    v12 = iconst.i64 1024
+    v13 = icmp ult v7, v11
+    v14 = icmp eq v7, v12
+    v15 = bor.i8 v13, v14
+    brif v15, block5, block2
+block2:
+    v16 = iconst.ptr 5
+    v17 = iconst.i64 2049
+    v18 = bitcast.ptr v7
+    v19 = ishl.ptr v18, v16
+    v20 = iadd.ptr v1, v19
+    v21 = load.i64 [v20 + -64] align 8
+    v22 = load.i64 [v20 + -56] align 8
+    v23 = load.i64 [v20 + -48] align 8
+    v24 = load.i64 [v20 + -40] align 8
+    store v21, [v20 + 0] align 8
+    store v22, [v20 + 8] align 8
+    store v23, [v20 + 16] align 8
+    store v24, [v20 + 24] align 8
+    v25 = iadd.i64 v0, v17
+    jump block3(v25)
+block3(v26: i64):
+    return v26, v9
+block4(v27: i8) cold:
+    store v27, [v3 + 285] align 1
+    jump block3(v7)
+block5 cold:
+    v28 = iconst.i8 45
+    v29 = iconst.i8 44
+    v30 = select.i8 v14, v28, v29
+    jump block4(v30)
+}

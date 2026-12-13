@@ -229,6 +229,7 @@ pub enum Canary {
     FoldConstLaneIgnoresIndex,
     Aarch64CallFloatClobbersPartial,
     Aarch64CasLseComparesClobbered,
+    OptSinkCompareAfterUse,
     Aarch64LseRmwSkipsAdjust,
 }
 
@@ -484,6 +485,7 @@ impl Canary {
         Canary::FoldConstLaneIgnoresIndex,
         Canary::Aarch64CallFloatClobbersPartial,
         Canary::Aarch64CasLseComparesClobbered,
+        Canary::OptSinkCompareAfterUse,
         Canary::Aarch64LseRmwSkipsAdjust,
     ];
 
@@ -698,6 +700,7 @@ impl Canary {
             Canary::FoldConstLaneIgnoresIndex => "fold-const-lane-ignores-index",
             Canary::Aarch64CallFloatClobbersPartial => "aarch64-call-float-clobbers-partial",
             Canary::Aarch64CasLseComparesClobbered => "aarch64-cas-lse-compares-clobbered",
+            Canary::OptSinkCompareAfterUse => "opt-sink-compare-after-use",
             Canary::Aarch64LseRmwSkipsAdjust => "aarch64-lse-rmw-skips-adjust",
         }
     }
@@ -756,6 +759,7 @@ impl Canary {
             | Canary::OptNoAlias
             | Canary::OptFill
             | Canary::OptClusterIgnoresOverlap
+            | Canary::OptSinkCompareAfterUse
             | Canary::OptUnrollSideExitEscapes
             | Canary::OptUnrollRelativeOrder
             | Canary::FoldBaseEqIgnoresOffset
