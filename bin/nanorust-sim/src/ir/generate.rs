@@ -58,6 +58,12 @@ pub const DIVISORS: [u128; 16] = [
 
 pub const SCALARS: [Type; 7] = [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128, Type::F32, Type::F64];
 pub const ABI_SCALARS: [Type; 6] = [Type::I8, Type::I16, Type::I32, Type::I64, Type::F32, Type::F64];
+pub const FLAG_ADD_SEED_SALT: u64 = 0x666c_6167_6164_0001;
+pub const FLAG_ADD_PER_MILLE: u64 = 300;
+pub const FLAG_ADD_MATCH_PER_MILLE: u64 = 700;
+pub const FLAG_ADD_REGISTER_PER_MILLE: u64 = 300;
+pub const FLAG_ADD_NEGATIVE_PER_MILLE: u64 = 300;
+pub const FLAG_ADD_CONSTANTS: [u128; 8] = [1, 3, 7, 4095, 4096, 0x5000, 0x7ff000, 0x12345];
 
 pub struct Generated {
     pub module: Module,
@@ -94,6 +100,7 @@ struct FunctionGen<'a> {
     prng: &'a mut Prng,
     arm_prng: &'a mut Prng,
     kernel_prng: &'a mut Prng,
+    flag_prng: &'a mut Prng,
     kernels: bool,
     pool: Vec<Value>,
     slots: Vec<StackSlot>,
@@ -112,6 +119,7 @@ pub fn generate(seed: u64) -> Generated {
     let mut prng = Prng::new(seed);
     let mut arm_prng = Prng::new(seed ^ ARM_SEED_SALT);
     let mut kernel_prng = Prng::new(seed ^ KERNEL_SEED_SALT);
+    let mut flag_prng = Prng::new(seed ^ FLAG_ADD_SEED_SALT);
     let kernels = kernel_prng.chance(KERNEL_MODULE_PER_MILLE);
     let features = Features {
         wide: prng.chance(500),
@@ -193,6 +201,7 @@ pub fn generate(seed: u64) -> Generated {
             prng: &mut prng,
             arm_prng: &mut arm_prng,
             kernel_prng: &mut kernel_prng,
+            flag_prng: &mut flag_prng,
             kernels,
             pool,
             slots: Vec::new(),
@@ -1137,7 +1146,13 @@ impl FunctionGen<'_> {
     fn diamond(&mut self, builder: &mut FunctionBuilder, depth: u32) {
         let mut types = self.merge_types();
         types.push(Type::I64);
-        let cond = self.condition(builder);
+        let mut cond = self.condition(builder);
+        if self.flag_prng.chance(FLAG_ADD_PER_MILLE)
+            && let Some((tested, sum)) = self.flag_add(builder)
+        {
+            cond = tested;
+            self.pool.push(sum);
+        }
         let saved = self.pool.len();
         let then_block = builder.create_block();
         let else_block = builder.create_block();
@@ -1146,6 +1161,49 @@ impl FunctionGen<'_> {
         self.enter(builder, then_block, depth, merge, &types);
         self.enter(builder, else_block, depth, merge, &types);
         self.land(builder, merge, saved);
+    }
+
+    fn flag_add(&mut self, builder: &mut FunctionBuilder) -> Option<(Value, Value)> {
+        let ty = *self.flag_prng.pick(&[Type::I32, Type::I64]);
+        let candidates = self.of_type(builder, ty);
+        if candidates.is_empty() {
+            return None;
+        }
+        let a = candidates[self.flag_prng.index(candidates.len())];
+        let cond = *self.flag_prng.pick(IntCC::ALL);
+        let matched = self.flag_prng.chance(FLAG_ADD_MATCH_PER_MILLE);
+        if self.flag_prng.chance(FLAG_ADD_REGISTER_PER_MILLE) {
+            let b = candidates[self.flag_prng.index(candidates.len())];
+            let sum = if matched {
+                builder.binary(BinaryOp::Isub, a, b)
+            } else {
+                builder.binary(BinaryOp::Isub, b, a)
+            };
+            return Some((builder.icmp(cond, a, b), sum));
+        }
+        let signed_constant = |prng: &mut Prng| {
+            let value = *prng.pick(&FLAG_ADD_CONSTANTS) & ty.mask();
+            if prng.chance(FLAG_ADD_NEGATIVE_PER_MILLE) {
+                value.wrapping_neg() & ty.mask()
+            } else {
+                value
+            }
+        };
+        let c = signed_constant(self.flag_prng);
+        let compared = builder.iconst(ty, c);
+        let tested = builder.icmp(cond, a, compared);
+        let sum = match (matched, self.flag_prng.chance(500)) {
+            (true, true) => {
+                let addend = builder.iconst(ty, c.wrapping_neg() & ty.mask());
+                builder.binary(BinaryOp::Iadd, a, addend)
+            }
+            (true, false) => builder.binary(BinaryOp::Isub, a, compared),
+            (false, _) => {
+                let addend = builder.iconst(ty, signed_constant(self.flag_prng));
+                builder.binary(BinaryOp::Iadd, a, addend)
+            }
+        };
+        Some((tested, sum))
     }
 
     fn switch(&mut self, builder: &mut FunctionBuilder, depth: u32) {

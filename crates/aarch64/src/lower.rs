@@ -251,6 +251,9 @@ pub enum Fused {
         carry_in_flags: bool,
         carry_out_in_flags: bool,
     },
+    FlagAdd {
+        add: IrInst,
+    },
 }
 
 #[derive(Default)]
@@ -368,6 +371,7 @@ pub struct Lower<'a> {
     pinned: DenseBitSet<IrInst>,
     def_block: IndexVec<IrInst, u32>,
     pub lse: bool,
+    pub flag_add: Option<IrInst>,
 }
 
 impl<'a> Lower<'a> {
@@ -481,6 +485,7 @@ impl<'a> Lower<'a> {
             pinned: DenseBitSet::new_empty(0),
             def_block: IndexVec::new(),
             lse: function.target_features & nanorust_ir::features::LSE != 0,
+            flag_add: None,
         };
         lower.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
         lower.forward.extend(body.blocks.indices());
@@ -2277,6 +2282,86 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
             }
+        }
+        let planted_any_addend = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64FlagAddIgnoresAddend);
+        for block in &body.layout {
+            if !lower.reachable.contains(*block) {
+                continue;
+            }
+            let Some((&last, rest)) = body.blocks[*block].insts.split_last() else {
+                continue;
+            };
+            let InstData::Brif { cond, .. } = body.insts[last] else {
+                continue;
+            };
+            let tested = lower.resolve(cond);
+            let ValueDef::Result(cmp, 0) = body.values[tested].def else {
+                continue;
+            };
+            let InstData::Icmp { cond: cc, args } = body.insts[cmp] else {
+                continue;
+            };
+            let ty = lower.value_type(args[0]);
+            if lower.use_counts[tested] != 1
+                || def_block[cmp] != block.index() as u32
+                || lower.absorbed.contains(cmp)
+                || lower.has_fused.contains(cmp)
+                || !matches!(ty, Type::I32 | Type::I64)
+                || lower.is_absorbed_value(args[0])
+                || lower.is_absorbed_value(args[1])
+            {
+                continue;
+            }
+            let mask = ty.mask();
+            let (minuend, subtrahend) = match (lower.const_of(args[0]), lower.const_of(args[1])) {
+                (Some(_), Some(_)) => continue,
+                (None, Some(c)) => (args[0], Some(c)),
+                (Some(c), None) => (args[1], Some(c)),
+                (None, None) => (args[0], None),
+            };
+            let masked_band = matches!(cc, nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne)
+                && args.iter().any(|&arg| {
+                    matches!(
+                        lower.defining(arg),
+                        Some(InstData::Binary {
+                            op: nanorust_ir::BinaryOp::Band,
+                            ..
+                        })
+                    )
+                });
+            if subtrahend.is_some_and(|c| c & mask == 0) || masked_band {
+                continue;
+            }
+            let minuend = lower.resolve(minuend);
+            let Some(add) = rest.iter().copied().find(|&inst| {
+                let InstData::Binary { op, args: aargs } = body.insts[inst] else {
+                    return false;
+                };
+                if lower.value_type(aargs[0]) != ty || lower.resolve(aargs[0]) != minuend {
+                    return false;
+                }
+                match (op, subtrahend) {
+                    (nanorust_ir::BinaryOp::Iadd, Some(c)) => lower
+                        .const_of(aargs[1])
+                        .is_some_and(|k| planted_any_addend || k.wrapping_add(c) & mask == 0),
+                    (nanorust_ir::BinaryOp::Isub, Some(c)) => lower.const_of(aargs[1]).is_some_and(|k| k.wrapping_sub(c) & mask == 0),
+                    (nanorust_ir::BinaryOp::Isub, None) => lower.resolve(aargs[1]) == lower.resolve(args[1]),
+                    _ => false,
+                }
+            }) else {
+                continue;
+            };
+            let sum = lower.resolve(body.inst_results(add)[0]);
+            let used_here = rest.iter().any(|&inst| {
+                let mut uses = false;
+                body.for_each_arg(inst, |arg| uses |= lower.resolve(arg) == sum);
+                uses
+            });
+            if used_here || lower.absorbed.contains(add) || lower.has_fused.contains(add) || pinned.contains(add) {
+                continue;
+            }
+            lower.absorbed.insert(add);
+            lower.set_fused(&cmp, Fused::FlagAdd { add });
         }
         lower.pinned = pinned;
         lower.def_block = def_block;

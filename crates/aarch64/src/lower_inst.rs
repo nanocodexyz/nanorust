@@ -295,46 +295,73 @@ impl Lower<'_> {
     }
 
     fn cmp_rr(&mut self, size: Size, a: VReg, b: VReg) {
-        let inst = Inst::AddShifted {
-            op: AddOp::Sub,
-            flags: true,
-            size,
-            rd: Hw::ZR,
-            rn: x(0),
-            rm: x(1),
-            shift: Shift::Lsl,
-            amount: 0,
-        };
-        self.op(inst, &[use_(a), use_(b)]);
+        self.sub_flags_rr(size, None, a, b);
     }
 
     pub(crate) fn cmp_imm(&mut self, size: Size, a: VReg, imm: u64) {
+        self.sub_flags_imm(size, None, a, imm);
+    }
+
+    fn sub_flags_rr(&mut self, size: Size, rd: Option<VReg>, a: VReg, b: VReg) {
+        let inst = |rd, rn, rm| Inst::AddShifted {
+            op: AddOp::Sub,
+            flags: true,
+            size,
+            rd,
+            rn,
+            rm,
+            shift: Shift::Lsl,
+            amount: 0,
+        };
+        match rd {
+            Some(rd) => self.op(inst(x(0), x(1), x(2)), &[def(rd), use_(a), use_(b)]),
+            None => self.op(inst(Hw::ZR, x(0), x(1)), &[use_(a), use_(b)]),
+        }
+    }
+
+    fn sub_flags_imm(&mut self, size: Size, rd: Option<VReg>, a: VReg, imm: u64) {
         if imm < 4096 {
-            let inst = Inst::AddImm {
-                op: AddOp::Sub,
-                flags: true,
-                size,
-                rd: Hw::ZR,
-                rn: x(0),
-                imm12: imm as u16,
-                shift12: false,
-            };
-            self.op(inst, &[use_(a)]);
+            self.add_imm_flags(AddOp::Sub, size, rd, a, imm as u16, false);
         } else if imm & 0xfff == 0 && (imm >> 12) < 4096 {
-            let inst = Inst::AddImm {
-                op: AddOp::Sub,
-                flags: true,
-                size,
-                rd: Hw::ZR,
-                rn: x(0),
-                imm12: (imm >> 12) as u16,
-                shift12: true,
-            };
-            self.op(inst, &[use_(a)]);
+            self.add_imm_flags(AddOp::Sub, size, rd, a, (imm >> 12) as u16, true);
         } else {
             let b = self.imm_reg(imm, size);
-            self.cmp_rr(size, a, b);
+            self.sub_flags_rr(size, rd, a, b);
         }
+    }
+
+    fn add_imm_flags(&mut self, op: AddOp, size: Size, rd: Option<VReg>, a: VReg, imm12: u16, shift12: bool) {
+        let inst = |rd, rn| Inst::AddImm {
+            op,
+            flags: true,
+            size,
+            rd,
+            rn,
+            imm12,
+            shift12,
+        };
+        match rd {
+            Some(rd) => self.op(inst(x(0), x(1)), &[def(rd), use_(a)]),
+            None => self.op(inst(Hw::ZR, x(0)), &[use_(a)]),
+        }
+    }
+
+    fn compare_planned(&mut self, cmp: IrInst, cond: IntCC, left: Value, right: Value) -> Lowered<Cond> {
+        if let Some(Fused::FlagAdd { add }) = self.fused_of(cmp) {
+            self.flag_add = Some(add);
+        }
+        let test = self.compare(cond, left, right)?;
+        if let Some(add) = self.flag_add.take()
+            && let InstData::Binary { op, args } = self.body.insts[add]
+        {
+            self.lower_binary(add, op, args)?;
+        }
+        Ok(test)
+    }
+
+    fn flag_rd(&mut self) -> Option<VReg> {
+        let add = self.flag_add.take()?;
+        Some(self.result(add, 0).one())
     }
 
     fn test_nonzero(&mut self, value: Value) -> Lowered<Cond> {
@@ -450,6 +477,7 @@ impl Lower<'_> {
         let signed = signed_cc(cond);
         let a = self.get_one(left)?;
         let a = if narrow { self.extended(a, ty, signed, Size::W) } else { a };
+        let rd = if narrow { None } else { self.flag_rd() };
         if let Some(imm) = self.const_of(right) {
             let value = if signed {
                 ty.sign_extend(imm) as i64 as u64
@@ -460,33 +488,15 @@ impl Lower<'_> {
             let value = value & width_mask;
             let negated = value.wrapping_neg() & width_mask;
             if value < 4096 || (value & 0xfff == 0 && (value >> 12) < 4096) {
-                self.cmp_imm(size, a, value);
+                self.sub_flags_imm(size, rd, a, value);
                 return Ok(int_cond(cond));
             }
             if negated != 0 && negated < 4096 {
-                let inst = Inst::AddImm {
-                    op: AddOp::Add,
-                    flags: true,
-                    size,
-                    rd: Hw::ZR,
-                    rn: x(0),
-                    imm12: negated as u16,
-                    shift12: false,
-                };
-                self.op(inst, &[use_(a)]);
+                self.add_imm_flags(AddOp::Add, size, rd, a, negated as u16, false);
                 return Ok(int_cond(cond));
             }
             if negated != 0 && negated & 0xfff == 0 && (negated >> 12) < 4096 {
-                let inst = Inst::AddImm {
-                    op: AddOp::Add,
-                    flags: true,
-                    size,
-                    rd: Hw::ZR,
-                    rn: x(0),
-                    imm12: (negated >> 12) as u16,
-                    shift12: true,
-                };
-                self.op(inst, &[use_(a)]);
+                self.add_imm_flags(AddOp::Add, size, rd, a, (negated >> 12) as u16, true);
                 return Ok(int_cond(cond));
             }
         }
@@ -510,7 +520,7 @@ impl Lower<'_> {
             };
             self.op(inst, &[use_(a), use_(b)]);
         } else {
-            self.cmp_rr(size, a, b);
+            self.sub_flags_rr(size, rd, a, b);
         }
         Ok(int_cond(cond))
     }
@@ -672,7 +682,12 @@ impl Lower<'_> {
             return Ok(None);
         }
         match self.defining(cond).copied() {
-            Some(InstData::Icmp { cond: cc, args }) if self.deferred.remove(resolved) => Ok(Some(self.compare(cc, args[0], args[1])?)),
+            Some(InstData::Icmp { cond: cc, args }) if self.deferred.remove(resolved) => {
+                let nanorust_ir::ValueDef::Result(cmp, _) = self.body.values[resolved].def else {
+                    unreachable!("a compare result is an instruction result");
+                };
+                Ok(Some(self.compare_planned(cmp, cc, args[0], args[1])?))
+            }
             Some(InstData::Fcmp { cond: cc, args }) if self.deferred.remove(resolved) => {
                 let FloatTest::One(test) = float_cond(cc) else {
                     unreachable!("two-condition float compares are never deferred");
@@ -770,7 +785,7 @@ impl Lower<'_> {
                 if self.defer_compare(inst) {
                     return Ok(());
                 }
-                let test = self.compare(cond, args[0], args[1])?;
+                let test = self.compare_planned(inst, cond, args[0], args[1])?;
                 let dst = self.result(inst, 0).one();
                 self.cset(dst, test);
                 self.note_compare(inst, test);
@@ -1028,6 +1043,7 @@ impl Lower<'_> {
                 if self.flag_conds[resolved].is_none()
                     && self.use_count(cond) == 1
                     && self.deferred.contains(resolved)
+                    && !self.has_fused_value(cond)
                     && let Some(InstData::Icmp { cond: cc, args }) = self.defining(cond).copied()
                 {
                     let cmp_ty = self.value_type(args[0]);
@@ -1887,7 +1903,8 @@ impl Lower<'_> {
                 | Fused::CombineLanes64 { .. }
                 | Fused::InsertLaneFromVec { .. }
                 | Fused::DupLane { .. }
-                | Fused::AddCarry { .. } => unreachable!("handled outside scalar lower_binary"),
+                | Fused::AddCarry { .. }
+                | Fused::FlagAdd { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(

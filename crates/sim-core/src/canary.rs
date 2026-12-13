@@ -231,6 +231,7 @@ pub enum Canary {
     Aarch64CasLseComparesClobbered,
     OptSinkCompareAfterUse,
     Aarch64LseRmwSkipsAdjust,
+    Aarch64FlagAddIgnoresAddend,
 }
 
 impl Check {
@@ -487,6 +488,7 @@ impl Canary {
         Canary::Aarch64CasLseComparesClobbered,
         Canary::OptSinkCompareAfterUse,
         Canary::Aarch64LseRmwSkipsAdjust,
+        Canary::Aarch64FlagAddIgnoresAddend,
     ];
 
     pub fn name(self) -> &'static str {
@@ -702,6 +704,7 @@ impl Canary {
             Canary::Aarch64CasLseComparesClobbered => "aarch64-cas-lse-compares-clobbered",
             Canary::OptSinkCompareAfterUse => "opt-sink-compare-after-use",
             Canary::Aarch64LseRmwSkipsAdjust => "aarch64-lse-rmw-skips-adjust",
+            Canary::Aarch64FlagAddIgnoresAddend => "aarch64-flag-add-ignores-addend",
         }
     }
 
@@ -791,7 +794,10 @@ impl Canary {
             | Canary::HostsetFollowsDevDeps
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
-            Canary::MergedBranchSkipsAddend | Canary::Aarch64CasLseComparesClobbered | Canary::Aarch64LseRmwSkipsAdjust => Check::Native,
+            Canary::MergedBranchSkipsAddend
+            | Canary::Aarch64CasLseComparesClobbered
+            | Canary::Aarch64LseRmwSkipsAdjust
+            | Canary::Aarch64FlagAddIgnoresAddend => Check::Native,
             Canary::ObjectElfSymbolValue | Canary::Aarch64PairWindowAlias | Canary::Aarch64ColdBlockFallthrough => Check::Objects,
             Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
@@ -927,7 +933,8 @@ impl Canary {
             | Canary::Aarch64PreserveNoneSaves
             | Canary::Aarch64CallFloatClobbersPartial
             | Canary::Aarch64CasLseComparesClobbered
-            | Canary::Aarch64LseRmwSkipsAdjust => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            | Canary::Aarch64LseRmwSkipsAdjust
+            | Canary::Aarch64FlagAddIgnoresAddend => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }
