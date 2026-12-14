@@ -1584,11 +1584,26 @@ fn incoming(
     }
     match crate::util::def_data(body, value)? {
         InstData::Icmp { cond, args } => {
-            let a = incoming(body, cfg, block, args[0], edge_args, edge, depth + 1)?;
-            let b = incoming(body, cfg, block, args[1], edge_args, edge, depth + 1)?;
+            let a = incoming(body, cfg, block, args[0], edge_args, edge, depth + 1);
+            let b = match a {
+                Some(_) => incoming(body, cfg, block, args[1], edge_args, edge, depth + 1),
+                None => param_index(body, block, args[1])
+                    .and_then(|index| iconst_of(body, edge_args[index]))
+                    .map(Known::Const),
+            };
             let ty = body.value_type(args[0]);
-            match (a, b, cond) {
-                (Known::Const(x), Known::Const(y), _) => Some(Known::Const(u128::from(crate::fold::eval_icmp(ty, cond, x, y)))),
+            let constant = |known: Option<Known>| match known {
+                Some(Known::Const(k)) => Some(k),
+                _ => None,
+            };
+            let (ka, kb) = match (constant(a), constant(b)) {
+                (Some(k), None) if armed(Canary::OptThreadExtremeIgnoresOrder) => (None, Some(k)),
+                pair => pair,
+            };
+            if let Some(r) = crate::fold::icmp_extreme(ty, cond, ka, kb) {
+                return Some(Known::Const(u128::from(r)));
+            }
+            match (a?, b?, cond) {
                 (Known::NonZero, Known::Const(0), IntCC::Eq) | (Known::Const(0), Known::NonZero, IntCC::Eq) => Some(Known::Const(0)),
                 (Known::NonZero, Known::Const(0), IntCC::Ne) | (Known::Const(0), Known::NonZero, IntCC::Ne) => Some(Known::Const(1)),
                 _ => None,

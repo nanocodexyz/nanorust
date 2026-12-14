@@ -232,6 +232,7 @@ pub enum Canary {
     OptSinkCompareAfterUse,
     Aarch64LseRmwSkipsAdjust,
     Aarch64FlagAddIgnoresAddend,
+    OptThreadExtremeIgnoresOrder,
 }
 
 impl Check {
@@ -489,6 +490,7 @@ impl Canary {
         Canary::OptSinkCompareAfterUse,
         Canary::Aarch64LseRmwSkipsAdjust,
         Canary::Aarch64FlagAddIgnoresAddend,
+        Canary::OptThreadExtremeIgnoresOrder,
     ];
 
     pub fn name(self) -> &'static str {
@@ -705,6 +707,7 @@ impl Canary {
             Canary::OptSinkCompareAfterUse => "opt-sink-compare-after-use",
             Canary::Aarch64LseRmwSkipsAdjust => "aarch64-lse-rmw-skips-adjust",
             Canary::Aarch64FlagAddIgnoresAddend => "aarch64-flag-add-ignores-addend",
+            Canary::OptThreadExtremeIgnoresOrder => "opt-thread-extreme-ignores-order",
         }
     }
 
@@ -763,6 +766,7 @@ impl Canary {
             | Canary::OptFill
             | Canary::OptClusterIgnoresOverlap
             | Canary::OptSinkCompareAfterUse
+            | Canary::OptThreadExtremeIgnoresOrder
             | Canary::OptUnrollSideExitEscapes
             | Canary::OptUnrollRelativeOrder
             | Canary::FoldBaseEqIgnoresOffset

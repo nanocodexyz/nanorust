@@ -187,6 +187,29 @@ pub fn eval_icmp(ty: Type, cond: IntCC, a: u128, b: u128) -> bool {
     }
 }
 
+pub fn icmp_extreme(ty: Type, cond: IntCC, a: Option<u128>, b: Option<u128>) -> Option<bool> {
+    let (cond, k) = match (a, b) {
+        (Some(x), Some(y)) => return Some(eval_icmp(ty, cond, x, y)),
+        (None, Some(k)) => (cond, k & ty.mask()),
+        (Some(k), None) => (swap_cond(cond), k & ty.mask()),
+        (None, None) => return None,
+    };
+    let umax = ty.mask();
+    let smax = umax >> 1;
+    let smin = smax + 1;
+    match cond {
+        IntCC::Uge if k == 0 => Some(true),
+        IntCC::Ult if k == 0 => Some(false),
+        IntCC::Ule if k == umax => Some(true),
+        IntCC::Ugt if k == umax => Some(false),
+        IntCC::Sge if k == smin => Some(true),
+        IntCC::Slt if k == smin => Some(false),
+        IntCC::Sle if k == smax => Some(true),
+        IntCC::Sgt if k == smax => Some(false),
+        _ => None,
+    }
+}
+
 fn eval_fcmp(ty: Type, cond: FloatCC, a: u64, b: u64) -> bool {
     let (x, y) = if ty == Type::F32 {
         (f64::from(f32::from_bits(a as u32)), f64::from(f32::from_bits(b as u32)))
@@ -2114,10 +2137,11 @@ impl Folder<'_> {
                 },
             );
         }
+        if let Some(r) = icmp_extreme(ty, cond, None, cb) {
+            return self.const_result(body, inst, Type::I8, u128::from(r));
+        }
         if cb == Some(0) {
             match cond {
-                IntCC::Ult => return self.const_result(body, inst, Type::I8, 0),
-                IntCC::Uge => return self.const_result(body, inst, Type::I8, 1),
                 IntCC::Ule => return self.mutate(body, inst, InstData::Icmp { cond: IntCC::Eq, args }),
                 IntCC::Ugt => return self.mutate(body, inst, InstData::Icmp { cond: IntCC::Ne, args }),
                 _ => {}
@@ -2134,13 +2158,6 @@ impl Folder<'_> {
                     args: [args[0], zero],
                 },
             );
-        }
-        if cb == Some(ty.mask()) {
-            match cond {
-                IntCC::Ugt => return self.const_result(body, inst, Type::I8, 0),
-                IntCC::Ule => return self.const_result(body, inst, Type::I8, 1),
-                _ => {}
-            }
         }
         if let Some(k) = cb {
             if k == 0 && matches!(cond, IntCC::Eq | IntCC::Ne) {
