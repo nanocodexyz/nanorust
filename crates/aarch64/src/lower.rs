@@ -254,6 +254,11 @@ pub enum Fused {
     FlagAdd {
         add: IrInst,
     },
+    BitTest {
+        src: Value,
+        amount: Option<Value>,
+        bit: u8,
+    },
 }
 
 #[derive(Default)]
@@ -815,6 +820,48 @@ impl<'a> Lower<'a> {
                                 a2,
                             },
                         );
+                    } else if let Some(band) = can_absorb(&lower, cond)
+                        && let InstData::Binary {
+                            op: nanorust_ir::BinaryOp::Band,
+                            args: bargs,
+                        } = body.insts[band]
+                        && matches!(lower.value_type(bargs[0]), Type::I8 | Type::I16 | Type::I32 | Type::I64)
+                    {
+                        let mask = lower.value_type(bargs[0]).mask();
+                        let test =
+                            [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(src, tested)| {
+                                if lower.is_absorbed_value(src) {
+                                    return None;
+                                }
+                                if let Some(imm) = lower.const_of(tested) {
+                                    let bits = (imm & mask) as u64;
+                                    return bits.is_power_of_two().then_some((src, None, bits.trailing_zeros() as u8));
+                                }
+                                let shl = can_absorb(&lower, tested)?;
+                                let InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Ishl,
+                                    args: sargs,
+                                } = body.insts[shl]
+                                else {
+                                    return None;
+                                };
+                                (lower.const_of(sargs[0]).is_some_and(|one| one & mask == 1) && !lower.is_absorbed_value(sargs[1]))
+                                    .then_some((src, Some((shl, sargs[1])), 0))
+                            });
+                        if let Some((src, shift, bit)) = test {
+                            lower.absorbed.insert(band);
+                            if let Some((shl, _)) = shift {
+                                lower.absorbed.insert(shl);
+                            }
+                            let amount = shift.map(|(_, amount)| amount);
+                            for val in std::iter::once(src).chain(amount) {
+                                let resolved = if has_aliases { body.resolve(val) } else { val };
+                                if let ValueDef::Result(def, _) = body.values[resolved].def {
+                                    pinned.insert(def);
+                                }
+                            }
+                            lower.set_fused(&band, Fused::BitTest { src, amount, bit });
+                        }
                     }
                     continue;
                 }
@@ -3891,6 +3938,22 @@ impl<'a> Lower<'a> {
         let resolved = self.resolve(value);
         match self.body.values[resolved].def {
             ValueDef::Result(inst, 0) => self.absorbed.contains(inst),
+            _ => false,
+        }
+    }
+
+    pub fn shift_amount_in_range(&self, amount: Value, bits: u32) -> bool {
+        if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64NarrowShiftSkipsMask) {
+            return true;
+        }
+        let mask = self.value_type(amount).mask();
+        let below = |value: Value| self.const_of(value).is_some_and(|imm| imm & mask < u128::from(bits));
+        match self.defining(amount) {
+            Some(InstData::Iconst { .. }) => below(amount),
+            Some(&InstData::Binary {
+                op: nanorust_ir::BinaryOp::Band,
+                args,
+            }) => below(args[0]) || below(args[1]),
             _ => false,
         }
     }

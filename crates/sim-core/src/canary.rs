@@ -233,6 +233,7 @@ pub enum Canary {
     Aarch64LseRmwSkipsAdjust,
     Aarch64FlagAddIgnoresAddend,
     OptThreadExtremeIgnoresOrder,
+    Aarch64NarrowShiftSkipsMask,
 }
 
 impl Check {
@@ -491,6 +492,7 @@ impl Canary {
         Canary::Aarch64LseRmwSkipsAdjust,
         Canary::Aarch64FlagAddIgnoresAddend,
         Canary::OptThreadExtremeIgnoresOrder,
+        Canary::Aarch64NarrowShiftSkipsMask,
     ];
 
     pub fn name(self) -> &'static str {
@@ -708,6 +710,7 @@ impl Canary {
             Canary::Aarch64LseRmwSkipsAdjust => "aarch64-lse-rmw-skips-adjust",
             Canary::Aarch64FlagAddIgnoresAddend => "aarch64-flag-add-ignores-addend",
             Canary::OptThreadExtremeIgnoresOrder => "opt-thread-extreme-ignores-order",
+            Canary::Aarch64NarrowShiftSkipsMask => "aarch64-narrow-shift-skips-mask",
         }
     }
 
@@ -801,7 +804,8 @@ impl Canary {
             Canary::MergedBranchSkipsAddend
             | Canary::Aarch64CasLseComparesClobbered
             | Canary::Aarch64LseRmwSkipsAdjust
-            | Canary::Aarch64FlagAddIgnoresAddend => Check::Native,
+            | Canary::Aarch64FlagAddIgnoresAddend
+            | Canary::Aarch64NarrowShiftSkipsMask => Check::Native,
             Canary::ObjectElfSymbolValue | Canary::Aarch64PairWindowAlias | Canary::Aarch64ColdBlockFallthrough => Check::Objects,
             Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
@@ -938,7 +942,8 @@ impl Canary {
             | Canary::Aarch64CallFloatClobbersPartial
             | Canary::Aarch64CasLseComparesClobbered
             | Canary::Aarch64LseRmwSkipsAdjust
-            | Canary::Aarch64FlagAddIgnoresAddend => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            | Canary::Aarch64FlagAddIgnoresAddend
+            | Canary::Aarch64NarrowShiftSkipsMask => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }

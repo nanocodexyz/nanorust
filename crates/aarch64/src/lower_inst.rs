@@ -1040,6 +1040,49 @@ impl Lower<'_> {
             } => {
                 let ty = self.value_type(cond);
                 let resolved = self.resolve(cond);
+                if let nanorust_ir::ValueDef::Result(def, 0) = self.body.values[resolved].def
+                    && let Some(Fused::BitTest { src, amount, bit }) = self.fused_of(def)
+                {
+                    let value = self.get_one(src)?;
+                    let rt = match amount {
+                        None => value,
+                        Some(amount) => {
+                            let src_ty = self.value_type(src);
+                            let bits = src_ty.bits();
+                            let raw = match self.get(amount)? {
+                                Vals::One(reg) => reg,
+                                Vals::Two(lo, _) => lo,
+                            };
+                            let shift = if bits >= 32 || self.shift_amount_in_range(amount, bits) {
+                                raw
+                            } else {
+                                let masked = self.int();
+                                self.logic_imm(LogicImmOp::And, Size::W, masked, raw, u64::from(bits - 1));
+                                masked
+                            };
+                            let shifted = self.int();
+                            self.dp2(
+                                Op2::Lsrv,
+                                if src_ty == Type::I64 { Size::X } else { Size::W },
+                                shifted,
+                                value,
+                                shift,
+                            );
+                            shifted
+                        }
+                    };
+                    let taken = self.block_target(then_dest, false)?;
+                    let not_taken = self.block_target(else_dest, false)?;
+                    self.push(MInst::TbzJump {
+                        nonzero: true,
+                        rt: Reg::Virtual(rt),
+                        bit,
+                        taken,
+                        not_taken,
+                    });
+                    self.end();
+                    return Ok(());
+                }
                 if self.flag_conds[resolved].is_none()
                     && self.use_count(cond) == 1
                     && self.deferred.contains(resolved)
@@ -1904,7 +1947,8 @@ impl Lower<'_> {
                 | Fused::InsertLaneFromVec { .. }
                 | Fused::DupLane { .. }
                 | Fused::AddCarry { .. }
-                | Fused::FlagAdd { .. } => unreachable!("handled outside scalar lower_binary"),
+                | Fused::FlagAdd { .. }
+                | Fused::BitTest { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(
@@ -2286,7 +2330,8 @@ impl Lower<'_> {
                         Vals::One(reg) => reg,
                         Vals::Two(lo, _) => lo,
                     };
-                    self.shift_var(op, ty, dst, a, b);
+                    let in_range = self.shift_amount_in_range(args[1], u32::from(bits));
+                    self.shift_var(op, ty, dst, a, b, in_range);
                 }
             }
             _ => unreachable!("float binary handled above"),
@@ -2340,7 +2385,7 @@ impl Lower<'_> {
         }
     }
 
-    fn shift_var(&mut self, op: BinaryOp, ty: Type, dst: VReg, a: VReg, b: VReg) {
+    fn shift_var(&mut self, op: BinaryOp, ty: Type, dst: VReg, a: VReg, b: VReg, in_range: bool) {
         let size = size_of(ty);
         let bits = ty.bits() as u8;
         if bits >= 32 {
@@ -2367,8 +2412,13 @@ impl Lower<'_> {
             }
             return;
         }
-        let amount = self.int();
-        self.logic_imm(LogicImmOp::And, Size::W, amount, b, u64::from(bits - 1));
+        let amount = if in_range {
+            b
+        } else {
+            let masked = self.int();
+            self.logic_imm(LogicImmOp::And, Size::W, masked, b, u64::from(bits - 1));
+            masked
+        };
         match op {
             BinaryOp::Ishl => self.dp2(Op2::Lslv, Size::W, dst, a, amount),
             BinaryOp::Ushr => {

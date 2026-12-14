@@ -64,6 +64,10 @@ pub const FLAG_ADD_MATCH_PER_MILLE: u64 = 700;
 pub const FLAG_ADD_REGISTER_PER_MILLE: u64 = 300;
 pub const FLAG_ADD_NEGATIVE_PER_MILLE: u64 = 300;
 pub const FLAG_ADD_CONSTANTS: [u128; 8] = [1, 3, 7, 4095, 4096, 0x5000, 0x7ff000, 0x12345];
+pub const BIT_TEST_SEED_SALT: u64 = 0x6269_7474_6573_0001;
+pub const BIT_TEST_PER_MILLE: u64 = 250;
+pub const BIT_TEST_CONSTANT_PER_MILLE: u64 = 300;
+pub const BIT_TEST_MASKED_PER_MILLE: u64 = 400;
 
 pub struct Generated {
     pub module: Module,
@@ -101,6 +105,7 @@ struct FunctionGen<'a> {
     arm_prng: &'a mut Prng,
     kernel_prng: &'a mut Prng,
     flag_prng: &'a mut Prng,
+    bit_prng: &'a mut Prng,
     kernels: bool,
     pool: Vec<Value>,
     slots: Vec<StackSlot>,
@@ -120,6 +125,7 @@ pub fn generate(seed: u64) -> Generated {
     let mut arm_prng = Prng::new(seed ^ ARM_SEED_SALT);
     let mut kernel_prng = Prng::new(seed ^ KERNEL_SEED_SALT);
     let mut flag_prng = Prng::new(seed ^ FLAG_ADD_SEED_SALT);
+    let mut bit_prng = Prng::new(seed ^ BIT_TEST_SEED_SALT);
     let kernels = kernel_prng.chance(KERNEL_MODULE_PER_MILLE);
     let features = Features {
         wide: prng.chance(500),
@@ -202,6 +208,7 @@ pub fn generate(seed: u64) -> Generated {
             arm_prng: &mut arm_prng,
             kernel_prng: &mut kernel_prng,
             flag_prng: &mut flag_prng,
+            bit_prng: &mut bit_prng,
             kernels,
             pool,
             slots: Vec::new(),
@@ -1152,6 +1159,10 @@ impl FunctionGen<'_> {
         {
             cond = tested;
             self.pool.push(sum);
+        } else if self.bit_prng.chance(BIT_TEST_PER_MILLE)
+            && let Some(tested) = self.bit_test(builder)
+        {
+            cond = tested;
         }
         let saved = self.pool.len();
         let then_block = builder.create_block();
@@ -1204,6 +1215,34 @@ impl FunctionGen<'_> {
             }
         };
         Some((tested, sum))
+    }
+
+    fn bit_test(&mut self, builder: &mut FunctionBuilder) -> Option<Value> {
+        let ty = *self.bit_prng.pick(&[Type::I8, Type::I16, Type::I32, Type::I64]);
+        let candidates = self.of_type(builder, ty);
+        if candidates.is_empty() {
+            return None;
+        }
+        let x = candidates[self.bit_prng.index(candidates.len())];
+        if self.bit_prng.chance(BIT_TEST_CONSTANT_PER_MILLE) {
+            let bit = self.bit_prng.below(u64::from(ty.bits()));
+            let mask = builder.iconst(ty, 1u128 << bit);
+            return Some(builder.binary(BinaryOp::Band, x, mask));
+        }
+        let amount_ty = *self.bit_prng.pick(&[Type::I8, Type::I32, Type::I64]);
+        let amounts = self.of_type(builder, amount_ty);
+        if amounts.is_empty() {
+            return None;
+        }
+        let mut amount = amounts[self.bit_prng.index(amounts.len())];
+        if self.bit_prng.chance(BIT_TEST_MASKED_PER_MILLE) {
+            let width = u128::from(ty.bits()) * u128::from(*self.bit_prng.pick(&[1u32, 1, 2]));
+            let mask = builder.iconst(amount_ty, width - 1);
+            amount = builder.binary(BinaryOp::Band, amount, mask);
+        }
+        let one = builder.iconst(ty, 1);
+        let bit = builder.binary(BinaryOp::Ishl, one, amount);
+        Some(builder.binary(BinaryOp::Band, x, bit))
     }
 
     fn switch(&mut self, builder: &mut FunctionBuilder, depth: u32) {
