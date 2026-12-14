@@ -172,7 +172,7 @@ fn match_vector_shift(
     off: usize,
     sources: &IndexSlice<Value, Option<LaneSource>>,
 ) -> Option<(VectorShiftOp, Lanes, Value, ShiftAmt)> {
-    for lanes in [Lanes::I32x4, Lanes::I16x8, Lanes::I64x2] {
+    for lanes in [Lanes::I32x4, Lanes::I16x8, Lanes::I64x2, Lanes::I8x16] {
         let count = lanes.count() as usize;
         let lane_ty = lanes.lane();
         let lane_bytes = lane_ty.bytes() as usize;

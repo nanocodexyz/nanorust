@@ -3772,6 +3772,9 @@ impl Function<'_> {
                 );
             }
             InstData::VectorShift { op, lanes, args } => {
+                if lanes == Lanes::I8x16 {
+                    return unsupported("i8x16 vector shift");
+                }
                 let amount_ty = self.ty(args[1]);
                 let shift_idx = vector_shift_op_index(op);
                 let l_idx = lanes_index(lanes);

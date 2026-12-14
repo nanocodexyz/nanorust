@@ -2,7 +2,7 @@ use super::ast::{Stmt, Ty};
 use super::expr::Gen;
 
 pub const SIMD_ITEMS: &str = r#"pub mod vx {
-    pub const OPS: u8 = 32;
+    pub const OPS: u8 = 35;
 
     fn l16(a: [u8; 16]) -> [u16; 8] {
         core::array::from_fn(|i| u16::from_le_bytes([a[2 * i], a[2 * i + 1]]))
@@ -83,6 +83,9 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
             28 => f64x(core::array::from_fn(|i| x64[i] ^ y64[i].rotate_left(1))),
             29 => core::array::from_fn(|i| a[i] ^ b[i] ^ ext5(a, b)[i]),
             30 => core::array::from_fn(|i| a[i] ^ (b[i] & !ext5(a, b)[i])),
+            31 => core::array::from_fn(|i| a[i] << 4),
+            32 => core::array::from_fn(|i| a[i] >> 3),
+            33 => core::array::from_fn(|i| ((a[i] as i8) >> 2) as u8),
             _ => core::array::from_fn(|i| a[i] | b[i]),
         }
     }
@@ -94,7 +97,7 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
     #[cfg(target_arch = "x86_64")]
     pub fn op(k: u8, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
         use core::arch::x86_64::*;
-        if (27..31).contains(&(k % OPS)) {
+        if (27..34).contains(&(k % OPS)) {
             return scalar(k, a, b);
         }
         unsafe {
@@ -209,6 +212,9 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
                 30 => vbcaxq_u8(x, y, vextq_u8::<5>(x, y)),
                 #[cfg(not(target_feature = "sha3"))]
                 27..=30 => return scalar(k, a, b),
+                31 => vshlq_n_u8::<4>(x),
+                32 => vshrq_n_u8::<3>(x),
+                33 => vreinterpretq_u8_s8(vshrq_n_s8::<2>(vreinterpretq_s8_u8(x))),
                 _ => vorrq_u8(x, y),
             };
             let mut o = [0u8; 16];
@@ -280,6 +286,7 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
 "#;
 
 pub const SIMD_CHAIN_MAX: u64 = 6;
+pub const SIMD_OPS: u64 = 35;
 pub const SIMD_FILL_MAX: u64 = 60;
 
 impl Gen {
@@ -296,7 +303,7 @@ impl Gen {
         let x = self.expr(&Ty::u64(), 2);
         let y = self.expr(&Ty::u64(), 2);
         let ops: Vec<String> = (0..self.between(1, SIMD_CHAIN_MAX))
-            .map(|_| format!("{}u8", self.prng.below(32)))
+            .map(|_| format!("{}u8", self.prng.below(SIMD_OPS)))
             .collect();
         let ops = ops.join(", ");
         out.push(Stmt::line(

@@ -241,8 +241,8 @@ named_enum!(VectorShiftOp {
 impl VectorShiftOp {
     pub fn legal(self, lanes: Lanes) -> bool {
         match self {
-            VectorShiftOp::Shl | VectorShiftOp::ShrU => matches!(lanes, Lanes::I16x8 | Lanes::I32x4 | Lanes::I64x2),
-            VectorShiftOp::ShrS => matches!(lanes, Lanes::I16x8 | Lanes::I32x4),
+            VectorShiftOp::Shl | VectorShiftOp::ShrU => matches!(lanes, Lanes::I8x16 | Lanes::I16x8 | Lanes::I32x4 | Lanes::I64x2),
+            VectorShiftOp::ShrS => matches!(lanes, Lanes::I8x16 | Lanes::I16x8 | Lanes::I32x4),
         }
     }
 

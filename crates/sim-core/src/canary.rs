@@ -234,6 +234,7 @@ pub enum Canary {
     Aarch64FlagAddIgnoresAddend,
     OptThreadExtremeIgnoresOrder,
     Aarch64NarrowShiftSkipsMask,
+    X86ByteShiftSkipsMask,
 }
 
 impl Check {
@@ -493,6 +494,7 @@ impl Canary {
         Canary::Aarch64FlagAddIgnoresAddend,
         Canary::OptThreadExtremeIgnoresOrder,
         Canary::Aarch64NarrowShiftSkipsMask,
+        Canary::X86ByteShiftSkipsMask,
     ];
 
     pub fn name(self) -> &'static str {
@@ -711,6 +713,7 @@ impl Canary {
             Canary::Aarch64FlagAddIgnoresAddend => "aarch64-flag-add-ignores-addend",
             Canary::OptThreadExtremeIgnoresOrder => "opt-thread-extreme-ignores-order",
             Canary::Aarch64NarrowShiftSkipsMask => "aarch64-narrow-shift-skips-mask",
+            Canary::X86ByteShiftSkipsMask => "x86-byte-shift-skips-mask",
         }
     }
 
@@ -842,6 +845,7 @@ impl Canary {
             | Canary::X86RbpUnderFramePointer
             | Canary::X86LoadFoldPastStore
             | Canary::X86VectorConstantHalves
+            | Canary::X86ByteShiftSkipsMask
             | Canary::X86TailDuplicateFallthrough
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
@@ -965,6 +969,7 @@ impl Canary {
             | Canary::X86RbpUnderFramePointer
             | Canary::X86LoadFoldPastStore
             | Canary::X86VectorConstantHalves
+            | Canary::X86ByteShiftSkipsMask
             | Canary::X86TailDuplicateFallthrough
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
