@@ -68,6 +68,10 @@ pub const BIT_TEST_SEED_SALT: u64 = 0x6269_7474_6573_0001;
 pub const BIT_TEST_PER_MILLE: u64 = 250;
 pub const BIT_TEST_CONSTANT_PER_MILLE: u64 = 300;
 pub const BIT_TEST_MASKED_PER_MILLE: u64 = 400;
+pub const VECTOR_IDIOM_SEED_SALT: u64 = 0x7665_6369_6469_0001;
+pub const VECTOR_SELECT_PER_MILLE: u64 = 150;
+pub const VECTOR_SELECT_UNSIGNED_PER_MILLE: u64 = 500;
+pub const VECTOR_SELECT_SIGN_BIAS_PER_MILLE: u64 = 850;
 
 pub struct Generated {
     pub module: Module,
@@ -106,6 +110,7 @@ struct FunctionGen<'a> {
     kernel_prng: &'a mut Prng,
     flag_prng: &'a mut Prng,
     bit_prng: &'a mut Prng,
+    vector_prng: &'a mut Prng,
     kernels: bool,
     pool: Vec<Value>,
     slots: Vec<StackSlot>,
@@ -126,6 +131,7 @@ pub fn generate(seed: u64) -> Generated {
     let mut kernel_prng = Prng::new(seed ^ KERNEL_SEED_SALT);
     let mut flag_prng = Prng::new(seed ^ FLAG_ADD_SEED_SALT);
     let mut bit_prng = Prng::new(seed ^ BIT_TEST_SEED_SALT);
+    let mut vector_prng = Prng::new(seed ^ VECTOR_IDIOM_SEED_SALT);
     let kernels = kernel_prng.chance(KERNEL_MODULE_PER_MILLE);
     let features = Features {
         wide: prng.chance(500),
@@ -209,6 +215,7 @@ pub fn generate(seed: u64) -> Generated {
             kernel_prng: &mut kernel_prng,
             flag_prng: &mut flag_prng,
             bit_prng: &mut bit_prng,
+            vector_prng: &mut vector_prng,
             kernels,
             pool,
             slots: Vec::new(),
@@ -598,6 +605,9 @@ impl FunctionGen<'_> {
 
     fn vector(&mut self, builder: &mut FunctionBuilder) -> Value {
         let a = self.vector_value(builder);
+        if self.vector_prng.chance(VECTOR_SELECT_PER_MILLE) {
+            return self.vector_select(builder, a);
+        }
         let lanes = *self.prng.pick(Lanes::ALL);
         match self.prng.weighted(&[8, 3, 2, 3, 2, 2, 2, 1]) {
             0 => {
@@ -1215,6 +1225,41 @@ impl FunctionGen<'_> {
             }
         };
         Some((tested, sum))
+    }
+
+    fn vector_select(&mut self, builder: &mut FunctionBuilder, a: Value) -> Value {
+        let lanes = *self.vector_prng.pick(&[Lanes::I8x16, Lanes::I16x8, Lanes::I32x4, Lanes::I64x2]);
+        let b = self.vector_value(builder);
+        let (mut u, mut v) = if self.vector_prng.chance(500) { (a, b) } else { (b, a) };
+        if self.vector_prng.chance(VECTOR_SELECT_UNSIGNED_PER_MILLE) {
+            let bits = lanes.lane_bits();
+            let bit = if self.vector_prng.chance(VECTOR_SELECT_SIGN_BIAS_PER_MILLE) {
+                bits - 1
+            } else {
+                self.vector_prng.below(u64::from(bits)) as u32
+            };
+            let lane = builder.iconst(lanes.lane(), 1u128 << bit);
+            let bias = builder.splat(lanes, lane);
+            u = builder.vector(VectorOp::Xor, Lanes::I64x2, u, bias);
+            v = builder.vector(VectorOp::Xor, Lanes::I64x2, bias, v);
+        }
+        let mut mask = builder.vector(VectorOp::CmpGtS, lanes, u, v);
+        if self.vector_prng.chance(500) {
+            let ones = builder.iconst(Type::V128, u128::MAX);
+            mask = builder.vector(VectorOp::Xor, Lanes::I64x2, mask, ones);
+        }
+        let (x, y) = if self.vector_prng.chance(500) { (a, b) } else { (b, a) };
+        let take = if self.vector_prng.chance(500) {
+            builder.vector(VectorOp::And, Lanes::I64x2, mask, x)
+        } else {
+            builder.vector(VectorOp::And, Lanes::I8x16, x, mask)
+        };
+        let keep = builder.vector(VectorOp::AndNot, Lanes::I64x2, mask, y);
+        if self.vector_prng.chance(500) {
+            builder.vector(VectorOp::Or, Lanes::I64x2, take, keep)
+        } else {
+            builder.vector(VectorOp::Or, Lanes::I32x4, keep, take)
+        }
     }
 
     fn bit_test(&mut self, builder: &mut FunctionBuilder) -> Option<Value> {

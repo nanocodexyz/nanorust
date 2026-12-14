@@ -1009,6 +1009,12 @@ impl Folder<'_> {
                 }
                 Action::Keep
             }
+            InstData::Vector {
+                op: VectorOp::Or, args, ..
+            } => match select_min_max(body, args) {
+                Some(data) => self.mutate(body, inst, data),
+                None => Action::Keep,
+            },
             InstData::Movemask { lanes, arg } => {
                 if let Some(InstData::Vector {
                     op: VectorOp::CmpGtS,
@@ -3360,6 +3366,101 @@ fn const_vector(body: &Body, value: Value) -> Option<u128> {
         }
         _ => None,
     }
+}
+
+fn bit_select(body: &Body, args: [Value; 2]) -> Option<(Value, Value, Value)> {
+    for (take, keep) in [(args[0], args[1]), (args[1], args[0])] {
+        let Some(InstData::Vector {
+            op: VectorOp::And,
+            args: [a, b],
+            ..
+        }) = def_data(body, take)
+        else {
+            continue;
+        };
+        let Some(InstData::Vector {
+            op: VectorOp::AndNot,
+            args: [mask, other],
+            ..
+        }) = def_data(body, keep)
+        else {
+            continue;
+        };
+        let (a, b, mask, other) = (body.resolve(a), body.resolve(b), body.resolve(mask), body.resolve(other));
+        if a == mask {
+            return Some((mask, b, other));
+        }
+        if b == mask {
+            return Some((mask, a, other));
+        }
+    }
+    None
+}
+
+fn unbiased(body: &Body, value: Value, lanes: Lanes) -> Option<Value> {
+    let Some(InstData::Vector {
+        op: VectorOp::Xor,
+        args: [a, b],
+        ..
+    }) = def_data(body, value)
+    else {
+        return None;
+    };
+    let sign = (0..lanes.count()).fold(0, |bits, index| lanes.set(bits, index, 1 << (lanes.lane_bits() - 1)));
+    if const_vector(body, b) == Some(sign) {
+        return Some(body.resolve(a));
+    }
+    if const_vector(body, a) == Some(sign) {
+        return Some(body.resolve(b));
+    }
+    None
+}
+
+fn select_min_max(body: &Body, args: [Value; 2]) -> Option<InstData> {
+    let (mask, x, y) = bit_select(body, args)?;
+    let (cond, x, y) = match def_data(body, mask)? {
+        InstData::Vector {
+            op: VectorOp::Xor,
+            args: [a, b],
+            ..
+        } if const_vector(body, b) == Some(u128::MAX) => (body.resolve(a), y, x),
+        InstData::Vector {
+            op: VectorOp::Xor,
+            args: [a, b],
+            ..
+        } if const_vector(body, a) == Some(u128::MAX) => (body.resolve(b), y, x),
+        _ => (mask, x, y),
+    };
+    let InstData::Vector {
+        op: VectorOp::CmpGtS,
+        lanes,
+        args: [u, v],
+    } = def_data(body, cond)?
+    else {
+        return None;
+    };
+    let (u, v) = (body.resolve(u), body.resolve(v));
+    let unsigned = unbiased(body, u, lanes).zip(unbiased(body, v, lanes)).map(|(u, v)| (u, v, true));
+    for (u, v, unsigned) in unsigned.into_iter().chain([(u, v, false)]) {
+        let max = if (u, v) == (x, y) {
+            true
+        } else if (u, v) == (y, x) {
+            false
+        } else {
+            continue;
+        };
+        let unsigned = unsigned && !armed(Canary::OptMinMaxIgnoresBias);
+        let op = match (max, unsigned) {
+            (true, true) => VectorOp::MaxU,
+            (false, true) => VectorOp::MinU,
+            (true, false) => VectorOp::MaxS,
+            (false, false) => VectorOp::MinS,
+        };
+        if op.legal(lanes) {
+            return Some(InstData::Vector { op, lanes, args: [x, y] });
+        }
+    }
+    None
 }
 
 fn unreachable_only(body: &Body, block: Block) -> bool {

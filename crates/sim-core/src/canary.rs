@@ -235,6 +235,7 @@ pub enum Canary {
     OptThreadExtremeIgnoresOrder,
     Aarch64NarrowShiftSkipsMask,
     X86ByteShiftSkipsMask,
+    OptMinMaxIgnoresBias,
 }
 
 impl Check {
@@ -495,6 +496,7 @@ impl Canary {
         Canary::OptThreadExtremeIgnoresOrder,
         Canary::Aarch64NarrowShiftSkipsMask,
         Canary::X86ByteShiftSkipsMask,
+        Canary::OptMinMaxIgnoresBias,
     ];
 
     pub fn name(self) -> &'static str {
@@ -714,6 +716,7 @@ impl Canary {
             Canary::OptThreadExtremeIgnoresOrder => "opt-thread-extreme-ignores-order",
             Canary::Aarch64NarrowShiftSkipsMask => "aarch64-narrow-shift-skips-mask",
             Canary::X86ByteShiftSkipsMask => "x86-byte-shift-skips-mask",
+            Canary::OptMinMaxIgnoresBias => "opt-min-max-ignores-bias",
         }
     }
 
@@ -792,7 +795,8 @@ impl Canary {
             | Canary::SimplifySkipsUnroll
             | Canary::GvnPreIgnoresJoinStores
             | Canary::FoldDropsTrappingEdge
-            | Canary::FoldConstLaneIgnoresIndex => Check::Opt,
+            | Canary::FoldConstLaneIgnoresIndex
+            | Canary::OptMinMaxIgnoresBias => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv

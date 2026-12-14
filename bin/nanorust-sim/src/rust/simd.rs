@@ -2,7 +2,7 @@ use super::ast::{Stmt, Ty};
 use super::expr::Gen;
 
 pub const SIMD_ITEMS: &str = r#"pub mod vx {
-    pub const OPS: u8 = 35;
+    pub const OPS: u8 = 37;
 
     fn l16(a: [u8; 16]) -> [u16; 8] {
         core::array::from_fn(|i| u16::from_le_bytes([a[2 * i], a[2 * i + 1]]))
@@ -86,6 +86,8 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
             31 => core::array::from_fn(|i| a[i] << 4),
             32 => core::array::from_fn(|i| a[i] >> 3),
             33 => core::array::from_fn(|i| ((a[i] as i8) >> 2) as u8),
+            34 => core::array::from_fn(|i| a[i].max(b[i])),
+            35 => f16(core::array::from_fn(|i| (x16[i] as i16).min(y16[i] as i16) as u16)),
             _ => core::array::from_fn(|i| a[i] | b[i]),
         }
     }
@@ -131,6 +133,8 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
                 24 => _mm_srai_epi16::<5>(x),
                 25 => _mm_bslli_si128::<3>(x),
                 26 => _mm_cmpeq_epi32(x, y),
+                34 => _mm_max_epu8(x, y),
+                35 => _mm_min_epi16(x, y),
                 _ => _mm_or_si128(x, y),
             };
             let mut o = [0u8; 16];
@@ -215,6 +219,8 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
                 31 => vshlq_n_u8::<4>(x),
                 32 => vshrq_n_u8::<3>(x),
                 33 => vreinterpretq_u8_s8(vshrq_n_s8::<2>(vreinterpretq_s8_u8(x))),
+                34 => vmaxq_u8(x, y),
+                35 => vreinterpretq_u8_s16(vminq_s16(s16x, s16y)),
                 _ => vorrq_u8(x, y),
             };
             let mut o = [0u8; 16];
@@ -286,7 +292,7 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
 "#;
 
 pub const SIMD_CHAIN_MAX: u64 = 6;
-pub const SIMD_OPS: u64 = 35;
+pub const SIMD_OPS: u64 = 37;
 pub const SIMD_FILL_MAX: u64 = 60;
 
 impl Gen {
