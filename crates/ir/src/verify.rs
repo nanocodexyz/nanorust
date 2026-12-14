@@ -1276,6 +1276,13 @@ impl<'a, 's> Checker<'a, 's> {
                 self.expect_type(inst, arg, Type::V128)?;
                 self.expect_results(inst, &[Type::I32])
             }
+            InstData::VectorReduce { op, lanes, arg } => {
+                if !op.legal(lanes) {
+                    return fail(location, VerifyReason::TypeInvalid { ty: Type::V128 });
+                }
+                self.expect_type(inst, arg, Type::V128)?;
+                self.expect_results(inst, &[lanes.lane()])
+            }
             InstData::Arm { op, args } => {
                 let values = body.list(args);
                 if values.len() != op.arity() {

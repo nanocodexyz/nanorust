@@ -291,7 +291,8 @@ impl Body {
             | InstData::Cast { arg, .. }
             | InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
-            | InstData::Movemask { arg, .. } => f(*arg),
+            | InstData::Movemask { arg, .. }
+            | InstData::VectorReduce { arg, .. } => f(*arg),
             InstData::Vector { args, .. }
             | InstData::VectorShift { args, .. }
             | InstData::InsertLane { args, .. }
@@ -347,7 +348,8 @@ impl Body {
             | InstData::Cast { arg, .. }
             | InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
-            | InstData::Movemask { arg, .. } => *arg = f(*arg),
+            | InstData::Movemask { arg, .. }
+            | InstData::VectorReduce { arg, .. } => *arg = f(*arg),
             InstData::Vector { args, .. }
             | InstData::VectorShift { args, .. }
             | InstData::InsertLane { args, .. }

@@ -371,9 +371,13 @@ pub enum Op2 {
     Sqxtun,
     Addv,
     AddpScalar,
+    Smaxv,
+    Sminv,
+    Umaxv,
+    Uminv,
 }
 
-pub const OPS2: [Op2; 8] = [
+pub const OPS2: [Op2; 12] = [
     Op2::Not,
     Op2::Neg,
     Op2::CmltZero,
@@ -382,6 +386,10 @@ pub const OPS2: [Op2; 8] = [
     Op2::Sqxtun,
     Op2::Addv,
     Op2::AddpScalar,
+    Op2::Smaxv,
+    Op2::Sminv,
+    Op2::Umaxv,
+    Op2::Uminv,
 ];
 
 impl Op2 {
@@ -394,7 +402,7 @@ impl Op2 {
             Op2::Not => &BYTES,
             Op2::Neg | Op2::CmltZero => &ARRANGEMENTS,
             Op2::Xtn | Op2::Sqxtn | Op2::Sqxtun => &NARROW,
-            Op2::Addv => &ACROSS,
+            Op2::Addv | Op2::Smaxv | Op2::Sminv | Op2::Umaxv | Op2::Uminv => &ACROSS,
             Op2::AddpScalar => &PAIR,
         }
     }
@@ -414,6 +422,10 @@ impl Op2 {
                 Op2::Sqxtun => arr.q() | size | misc(1, 0b10010),
                 Op2::Addv => arr.q() | size | 0x0e31_b800,
                 Op2::AddpScalar => 0x5ef1_b800,
+                Op2::Smaxv => arr.q() | size | 0x0e30_a800,
+                Op2::Sminv => arr.q() | size | 0x0e31_a800,
+                Op2::Umaxv => arr.q() | size | 0x2e30_a800,
+                Op2::Uminv => arr.q() | size | 0x2e31_a800,
             })
     }
 
@@ -432,6 +444,10 @@ impl Op2 {
             Op2::Sqxtn => narrow("sqxtn"),
             Op2::Sqxtun => narrow("sqxtun"),
             Op2::Addv => format!("addv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Smaxv => format!("smaxv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Sminv => format!("sminv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Umaxv => format!("umaxv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Uminv => format!("uminv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
             Op2::AddpScalar => format!("addp {}, {n}.2d", rd.vector_name('d')),
         }
     }

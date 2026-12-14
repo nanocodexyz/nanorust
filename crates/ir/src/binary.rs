@@ -6,7 +6,7 @@ use crate::module::{
     AbiParam, CallConv, Data, DataInit, Function, InlineHint, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility,
 };
 use crate::types::Type;
-use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
+use crate::vector::{ArmOp, Lanes, VectorOp, VectorReduceOp, VectorShiftOp, X86Op};
 use std::cell::RefCell;
 use std::fmt;
 
@@ -471,6 +471,12 @@ impl Writer {
                 self.u8(41);
                 self.uv(kernel as u64);
                 self.list(args);
+            }
+            InstData::VectorReduce { op, lanes, arg } => {
+                self.u8(42);
+                self.uv(op as u64);
+                self.uv(lanes as u64);
+                self.u32(arg.0);
             }
         }
     }
@@ -1253,6 +1259,11 @@ impl<'a> Reader<'a> {
             41 => InstData::Kernel {
                 kernel: self.named(Kernel::ALL)?,
                 args: self.list()?,
+            },
+            42 => InstData::VectorReduce {
+                op: self.named(VectorReduceOp::ALL)?,
+                lanes: self.named(Lanes::ALL)?,
+                arg: self.value()?,
             },
             _ => return self.fail("bad instruction tag"),
         })

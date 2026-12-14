@@ -558,6 +558,10 @@ impl FunctionBuilder {
         self.ins1(InstData::Movemask { lanes, arg }, Type::I32)
     }
 
+    pub fn vector_reduce(&mut self, op: crate::vector::VectorReduceOp, lanes: crate::vector::Lanes, arg: Value) -> Value {
+        self.ins1(InstData::VectorReduce { op, lanes, arg }, lanes.lane())
+    }
+
     pub fn x86(&mut self, op: crate::vector::X86Op, args: &[Value], imm: u8) -> Value {
         let args = self.body.make_list(args);
         self.ins1(InstData::X86 { op, imm, args }, op.result_type())

@@ -841,6 +841,10 @@ impl Keyer {
                         sink.push_u64(res_hdr | (42 << 8) | ((kernel as u64) << 16));
                         self.hash_val_list(body, args, &mut sink);
                     }
+                    InstData::VectorReduce { op, lanes, arg } => {
+                        let a = self.canon_val(body, arg);
+                        sink.push_u64(res_hdr | (43 << 8) | ((op as u64) << 16) | ((lanes as u64) << 24) | (u64::from(a) << 32));
+                    }
                 }
             }
         }

@@ -771,6 +771,7 @@ fn is_pure_no_mem(data: &InstData) -> bool {
             | InstData::InsertLane { .. }
             | InstData::Shuffle { .. }
             | InstData::Movemask { .. }
+            | InstData::VectorReduce { .. }
             | InstData::Vector { .. }
             | InstData::VectorShift { .. }
     )
@@ -1027,6 +1028,15 @@ impl Folder<'_> {
                     return self.mutate(body, inst, InstData::Movemask { lanes, arg: rhs });
                 }
                 Action::Keep
+            }
+            InstData::VectorReduce { op, lanes, arg } => {
+                let Some(mut bits) = const_vector(body, arg) else {
+                    return Action::Keep;
+                };
+                if armed(Canary::FoldReduceSkipsLane) {
+                    bits = lanes.set(bits, lanes.count() - 1, lanes.get(bits, 0));
+                }
+                self.const_result(body, inst, lanes.lane(), op.eval(lanes, bits))
             }
             InstData::ExtractLane { lanes, lane, arg } => {
                 let Some(bits) = const_vector(body, arg) else {

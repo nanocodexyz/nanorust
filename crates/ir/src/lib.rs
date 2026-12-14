@@ -32,7 +32,7 @@ pub use parse::{ParseError, ParseReason, parse_module, parse_module_threads};
 pub use print::{print_function, print_module};
 pub use prune::{PruneScratch, PruneStats, internalize_and_prune, internalize_and_prune_with};
 pub use types::Type;
-pub use vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op, shuffle};
+pub use vector::{ArmOp, Lanes, VectorOp, VectorReduceOp, VectorShiftOp, X86Op, shuffle};
 pub use verify::{
     Location, VerifyError, VerifyReason, VerifyScratch, verify_decls, verify_function, verify_function_scratch, verify_module,
     verify_module_threads,

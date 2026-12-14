@@ -153,6 +153,7 @@ pub fn is_pure(data: &InstData) -> bool {
             | InstData::InsertLane { .. }
             | InstData::Shuffle { .. }
             | InstData::Movemask { .. }
+            | InstData::VectorReduce { .. }
     )
 }
 

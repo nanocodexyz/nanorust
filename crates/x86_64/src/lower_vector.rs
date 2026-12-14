@@ -4,7 +4,7 @@ use crate::minst::{Amode, Extend, MInst, xmm_reg};
 use crate::packed::{MovmskOp, PackedImmOp, PackedOp, PackedShiftOp};
 use crate::regs::{Cond, Width};
 use nanorust_codegen::{Reg, RegClass, VReg};
-use nanorust_ir::{Inst, Lanes, Type, Value, VectorOp, VectorShiftOp, X86Op, features};
+use nanorust_ir::{Inst, Lanes, Type, Value, VectorOp, VectorReduceOp, VectorShiftOp, X86Op, features};
 use nanorust_sim_core::{Canary, armed};
 
 fn virt(reg: VReg) -> Reg {
@@ -828,6 +828,40 @@ impl Lower<'_> {
         self.push(MInst::VectorLoad {
             dst: virt(dst),
             src: Amode::Slot { slot, offset: 0 },
+        });
+        Ok(())
+    }
+
+    pub fn lower_vector_reduce(&mut self, inst: Inst, op: VectorReduceOp, lanes: Lanes, arg: Value) -> Lowered<()> {
+        let vector = self.get_one(arg)?;
+        let dst = self.result(inst, 0).one();
+        let mut acc = vector;
+        if op == VectorReduceOp::Add && lanes == Lanes::I8x16 {
+            let zero = self.vector_const(0);
+            let sums = self.packed(PackedOp::Psadbw, acc, zero);
+            let high = self.pshufd(sums, 0x4e);
+            acc = self.vector_op(VectorOp::Add, Lanes::I64x2, sums, high)?;
+        } else {
+            let lane_bytes = lanes.lane_bits() / 8;
+            let mut bytes = 8;
+            while bytes >= lane_bytes {
+                if bytes == lane_bytes && armed(Canary::X86ReduceSkipsStep) {
+                    break;
+                }
+                let high = match bytes {
+                    8 => self.pshufd(acc, 0x4e),
+                    4 => self.pshufd(acc, 0xb1),
+                    _ => self.shift_imm(PackedShiftOp::Psrldq, acc, bytes as u8),
+                };
+                acc = self.vector_op(op.lane_op(), lanes, acc, high)?;
+                bytes /= 2;
+            }
+        }
+        let width = if lanes == Lanes::I64x2 { Width::W64 } else { Width::W32 };
+        self.push(MInst::MovFromXmm {
+            width,
+            dst: virt(dst),
+            src: virt(acc),
         });
         Ok(())
     }

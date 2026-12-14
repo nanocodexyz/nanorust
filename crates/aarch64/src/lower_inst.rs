@@ -1281,6 +1281,7 @@ impl Lower<'_> {
             InstData::InsertLane { lanes, lane, args } => self.lower_insert_lane(inst, lanes, lane, args),
             InstData::Shuffle { args, mask } => self.lower_shuffle(inst, args, mask),
             InstData::Movemask { lanes, arg } => self.lower_movemask(inst, lanes, arg),
+            InstData::VectorReduce { op, lanes, arg } => self.lower_vector_reduce(inst, op, lanes, arg),
             InstData::Arm { op, args } => {
                 let body = self.body;
                 let args = body.list(args);

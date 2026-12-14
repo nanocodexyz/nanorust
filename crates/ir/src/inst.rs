@@ -1,7 +1,7 @@
 use crate::entity::{BlockCall, DataId, FuncId, JumpTable, SigId, StackSlot, Value};
 use crate::kernel::Kernel;
 use crate::types::{Type, named_enum};
-use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
+use crate::vector::{ArmOp, Lanes, VectorOp, VectorReduceOp, VectorShiftOp, X86Op};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct ValueList {
@@ -361,6 +361,11 @@ pub enum InstData {
         lanes: Lanes,
         arg: Value,
     },
+    VectorReduce {
+        op: VectorReduceOp,
+        lanes: Lanes,
+        arg: Value,
+    },
     X86 {
         op: X86Op,
         imm: u8,
@@ -451,6 +456,7 @@ impl InstData {
             InstData::InsertLane { .. } => "insert_lane",
             InstData::Shuffle { .. } => "shuffle",
             InstData::Movemask { .. } => "movemask",
+            InstData::VectorReduce { op, .. } => op.name(),
             InstData::X86 { .. } => "x86",
             InstData::Arm { .. } => "arm",
             InstData::Kernel { .. } => "kernel",

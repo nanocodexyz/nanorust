@@ -285,7 +285,9 @@ pub(crate) fn print_inst(out: &mut String, body: &Body, inst: Inst) {
         InstData::Vector { lanes, args, .. } | InstData::VectorShift { lanes, args, .. } => {
             write!(out, "{name}.{lanes} {}, {}", args[0], args[1])
         }
-        InstData::Splat { lanes, arg } | InstData::Movemask { lanes, arg } => write!(out, "{name}.{lanes} {arg}"),
+        InstData::Splat { lanes, arg } | InstData::Movemask { lanes, arg } | InstData::VectorReduce { lanes, arg, .. } => {
+            write!(out, "{name}.{lanes} {arg}")
+        }
         InstData::ExtractLane { lanes, lane, arg } => write!(out, "{name}.{lanes} {arg}, {lane}"),
         InstData::InsertLane { lanes, lane, args } => write!(out, "{name}.{lanes} {}, {}, {lane}", args[0], args[1]),
         InstData::Shuffle { args, mask } => {

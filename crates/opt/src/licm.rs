@@ -383,6 +383,7 @@ fn is_rotatable_inst(data: &InstData) -> bool {
             | InstData::ExtractLane { .. }
             | InstData::InsertLane { .. }
             | InstData::Movemask { .. }
+            | InstData::VectorReduce { .. }
             | InstData::Shuffle { .. }
             | InstData::Vector { .. }
             | InstData::VectorShift { .. }

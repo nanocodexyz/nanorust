@@ -2651,6 +2651,18 @@ fn funcs_structurally_equal(
                     a.shuffles[m1 as usize] == b.shuffles[m2 as usize] && eq_val(a1[0], a2[0]) && eq_val(a1[1], a2[1])
                 }
                 (InstData::Movemask { lanes: l1, arg: a1 }, InstData::Movemask { lanes: l2, arg: a2 }) => l1 == l2 && eq_val(a1, a2),
+                (
+                    InstData::VectorReduce {
+                        op: o1,
+                        lanes: l1,
+                        arg: a1,
+                    },
+                    InstData::VectorReduce {
+                        op: o2,
+                        lanes: l2,
+                        arg: a2,
+                    },
+                ) => o1 == o2 && l1 == l2 && eq_val(a1, a2),
                 (InstData::X86 { op: o1, imm: i1, args: a1 }, InstData::X86 { op: o2, imm: i2, args: a2 }) => {
                     o1 == o2 && i1 == i2 && eq_list(a1, a2)
                 }

@@ -1,7 +1,7 @@
 use nanorust_ir::{
     AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, Callee, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC,
     Kernel, Lanes, Linkage, MemFlags, Module, OverflowOp, ParamKind, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp,
-    VectorShiftOp, Visibility, X86Op,
+    VectorReduceOp, VectorShiftOp, Visibility, X86Op,
 };
 use nanorust_sim_core::Prng;
 
@@ -72,6 +72,8 @@ pub const VECTOR_IDIOM_SEED_SALT: u64 = 0x7665_6369_6469_0001;
 pub const VECTOR_SELECT_PER_MILLE: u64 = 150;
 pub const VECTOR_SELECT_UNSIGNED_PER_MILLE: u64 = 500;
 pub const VECTOR_SELECT_SIGN_BIAS_PER_MILLE: u64 = 850;
+pub const VECTOR_REDUCE_PER_MILLE: u64 = 150;
+pub const VECTOR_REDUCE_CONSTANT_PER_MILLE: u64 = 250;
 
 pub struct Generated {
     pub module: Module,
@@ -607,6 +609,17 @@ impl FunctionGen<'_> {
         let a = self.vector_value(builder);
         if self.vector_prng.chance(VECTOR_SELECT_PER_MILLE) {
             return self.vector_select(builder, a);
+        }
+        if self.vector_prng.chance(VECTOR_REDUCE_PER_MILLE) {
+            let lanes = *self.vector_prng.pick(&[Lanes::I8x16, Lanes::I16x8, Lanes::I32x4, Lanes::I64x2]);
+            let op = *self.vector_prng.pick(VectorReduceOp::ALL);
+            let arg = if self.vector_prng.chance(VECTOR_REDUCE_CONSTANT_PER_MILLE) {
+                let imm = (u128::from(self.vector_prng.next_u64()) << 64) | u128::from(self.vector_prng.next_u64());
+                builder.iconst(Type::V128, imm)
+            } else {
+                a
+            };
+            return builder.vector_reduce(op, lanes, arg);
         }
         let lanes = *self.prng.pick(Lanes::ALL);
         match self.prng.weighted(&[8, 3, 2, 3, 2, 2, 2, 1]) {

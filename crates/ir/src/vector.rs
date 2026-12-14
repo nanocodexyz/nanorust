@@ -276,6 +276,45 @@ impl VectorShiftOp {
     }
 }
 
+named_enum!(VectorReduceOp {
+    Add = "vreduce_add",
+    MinS = "vreduce_min_s",
+    MinU = "vreduce_min_u",
+    MaxS = "vreduce_max_s",
+    MaxU = "vreduce_max_u",
+    And = "vreduce_and",
+    Or = "vreduce_or",
+    Xor = "vreduce_xor",
+});
+
+impl VectorReduceOp {
+    pub fn legal(self, lanes: Lanes) -> bool {
+        !lanes.is_float()
+    }
+
+    pub fn lane_op(self) -> VectorOp {
+        match self {
+            VectorReduceOp::Add => VectorOp::Add,
+            VectorReduceOp::MinS => VectorOp::MinS,
+            VectorReduceOp::MinU => VectorOp::MinU,
+            VectorReduceOp::MaxS => VectorOp::MaxS,
+            VectorReduceOp::MaxU => VectorOp::MaxU,
+            VectorReduceOp::And => VectorOp::And,
+            VectorReduceOp::Or => VectorOp::Or,
+            VectorReduceOp::Xor => VectorOp::Xor,
+        }
+    }
+
+    pub fn eval(self, lanes: Lanes, vector: u128) -> u128 {
+        assert!(self.legal(lanes));
+        let op = self.lane_op();
+        let mask = lanes.lane().mask();
+        (1..lanes.count()).fold(lanes.get(vector, 0), |acc, index| {
+            op.eval(lanes, acc, lanes.get(vector, index)) & mask
+        })
+    }
+}
+
 named_enum!(ArmOp {
     Aese = "aese",
     Aesd = "aesd",

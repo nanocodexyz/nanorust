@@ -360,7 +360,8 @@ fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut In
         | InstData::AtomicLoad { addr: arg, .. }
         | InstData::Splat { arg, .. }
         | InstData::ExtractLane { arg, .. }
-        | InstData::Movemask { arg, .. } => mark(arg),
+        | InstData::Movemask { arg, .. }
+        | InstData::VectorReduce { arg, .. } => mark(arg),
         InstData::Binary { args, .. }
         | InstData::Overflow { args, .. }
         | InstData::Icmp { args, .. }
@@ -992,6 +993,12 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: FuncId, scratch: &m
                     mix(&mut h, 41 | ((kernel as u64) << 8));
                     hash_val_list(&mut h, body, args, scratch, no_aliases);
                 }
+                InstData::VectorReduce { op, lanes, arg } => {
+                    mix(
+                        &mut h,
+                        42 | ((op as u64) << 8) | ((lanes as u64) << 16) | (u64::from(scratch.canon_val(body, arg, no_aliases)) << 32),
+                    );
+                }
             }
         }
     }
@@ -1437,6 +1444,18 @@ fn bodies_canon_eq(
                 (InstData::Movemask { lanes: l1, arg: a1 }, InstData::Movemask { lanes: l2, arg: a2 }) => {
                     l1 == l2 && s1.canon_val(b1, a1, na1) == s2.canon_val(b2, a2, na2)
                 }
+                (
+                    InstData::VectorReduce {
+                        op: o1,
+                        lanes: l1,
+                        arg: a1,
+                    },
+                    InstData::VectorReduce {
+                        op: o2,
+                        lanes: l2,
+                        arg: a2,
+                    },
+                ) => o1 == o2 && l1 == l2 && s1.canon_val(b1, a1, na1) == s2.canon_val(b2, a2, na2),
                 (
                     InstData::X86 {
                         op: o1,

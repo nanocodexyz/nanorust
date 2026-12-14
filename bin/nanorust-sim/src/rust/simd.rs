@@ -2,7 +2,7 @@ use super::ast::{Stmt, Ty};
 use super::expr::Gen;
 
 pub const SIMD_ITEMS: &str = r#"pub mod vx {
-    pub const OPS: u8 = 37;
+    pub const OPS: u8 = 43;
 
     fn l16(a: [u8; 16]) -> [u16; 8] {
         core::array::from_fn(|i| u16::from_le_bytes([a[2 * i], a[2 * i + 1]]))
@@ -88,6 +88,12 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
             33 => core::array::from_fn(|i| ((a[i] as i8) >> 2) as u8),
             34 => core::array::from_fn(|i| a[i].max(b[i])),
             35 => f16(core::array::from_fn(|i| (x16[i] as i16).min(y16[i] as i16) as u16)),
+            36 => [*a.iter().max().unwrap(); 16],
+            37 => [*a.iter().min().unwrap(); 16],
+            38 => f32x([x32.iter().fold(0u32, |s, v| s.wrapping_add(*v)); 4]),
+            39 => f16([x16.iter().map(|v| *v as i16).max().unwrap() as u16; 8]),
+            40 => [a.iter().fold(0u8, |s, v| s.wrapping_add(*v)); 16],
+            41 => f64x([x64[0].wrapping_add(x64[1]); 2]),
             _ => core::array::from_fn(|i| a[i] | b[i]),
         }
     }
@@ -99,7 +105,7 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
     #[cfg(target_arch = "x86_64")]
     pub fn op(k: u8, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
         use core::arch::x86_64::*;
-        if (27..34).contains(&(k % OPS)) {
+        if (27..34).contains(&(k % OPS)) || (36..42).contains(&(k % OPS)) {
             return scalar(k, a, b);
         }
         unsafe {
@@ -221,6 +227,12 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
                 33 => vreinterpretq_u8_s8(vshrq_n_s8::<2>(vreinterpretq_s8_u8(x))),
                 34 => vmaxq_u8(x, y),
                 35 => vreinterpretq_u8_s16(vminq_s16(s16x, s16y)),
+                36 => vdupq_n_u8(vmaxvq_u8(x)),
+                37 => vdupq_n_u8(vminvq_u8(x)),
+                38 => vreinterpretq_u8_u32(vdupq_n_u32(vaddvq_u32(vreinterpretq_u32_u8(x)))),
+                39 => vreinterpretq_u8_s16(vdupq_n_s16(vmaxvq_s16(s16x))),
+                40 => vdupq_n_u8(vaddvq_u8(x)),
+                41 => vreinterpretq_u8_u64(vdupq_n_u64(vaddvq_u64(vreinterpretq_u64_u8(x)))),
                 _ => vorrq_u8(x, y),
             };
             let mut o = [0u8; 16];
@@ -292,7 +304,7 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
 "#;
 
 pub const SIMD_CHAIN_MAX: u64 = 6;
-pub const SIMD_OPS: u64 = 37;
+pub const SIMD_OPS: u64 = 43;
 pub const SIMD_FILL_MAX: u64 = 60;
 
 impl Gen {

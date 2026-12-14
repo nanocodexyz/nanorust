@@ -4,7 +4,7 @@ use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, I
 use crate::kernel::Kernel;
 use crate::module::{AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility};
 use crate::types::Type;
-use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
+use crate::vector::{ArmOp, Lanes, VectorOp, VectorReduceOp, VectorShiftOp, X86Op};
 use nanorust_index::DenseBitSet;
 use std::fmt;
 
@@ -1335,6 +1335,7 @@ impl Parser<'_> {
         }
         let lane_op = VectorOp::from_name(name).is_some()
             || VectorShiftOp::from_name(name).is_some()
+            || VectorReduceOp::from_name(name).is_some()
             || matches!(name, "splat" | "extract_lane" | "insert_lane" | "movemask");
         if !lane_op {
             return Ok(None);
@@ -1359,6 +1360,15 @@ impl Parser<'_> {
                     args: self.two(state)?,
                 },
                 vec![Type::V128],
+            )
+        } else if let Some(op) = VectorReduceOp::from_name(name) {
+            (
+                InstData::VectorReduce {
+                    op,
+                    lanes,
+                    arg: self.value(state)?,
+                },
+                vec![lanes.lane()],
             )
         } else {
             match name {

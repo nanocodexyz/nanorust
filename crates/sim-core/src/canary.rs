@@ -236,6 +236,9 @@ pub enum Canary {
     Aarch64NarrowShiftSkipsMask,
     X86ByteShiftSkipsMask,
     OptMinMaxIgnoresBias,
+    FoldReduceSkipsLane,
+    Aarch64ReduceUnsignedAsSigned,
+    X86ReduceSkipsStep,
 }
 
 impl Check {
@@ -497,6 +500,9 @@ impl Canary {
         Canary::Aarch64NarrowShiftSkipsMask,
         Canary::X86ByteShiftSkipsMask,
         Canary::OptMinMaxIgnoresBias,
+        Canary::FoldReduceSkipsLane,
+        Canary::Aarch64ReduceUnsignedAsSigned,
+        Canary::X86ReduceSkipsStep,
     ];
 
     pub fn name(self) -> &'static str {
@@ -717,6 +723,9 @@ impl Canary {
             Canary::Aarch64NarrowShiftSkipsMask => "aarch64-narrow-shift-skips-mask",
             Canary::X86ByteShiftSkipsMask => "x86-byte-shift-skips-mask",
             Canary::OptMinMaxIgnoresBias => "opt-min-max-ignores-bias",
+            Canary::FoldReduceSkipsLane => "fold-reduce-skips-lane",
+            Canary::Aarch64ReduceUnsignedAsSigned => "aarch64-reduce-unsigned-as-signed",
+            Canary::X86ReduceSkipsStep => "x86-reduce-skips-step",
         }
     }
 
@@ -796,7 +805,8 @@ impl Canary {
             | Canary::GvnPreIgnoresJoinStores
             | Canary::FoldDropsTrappingEdge
             | Canary::FoldConstLaneIgnoresIndex
-            | Canary::OptMinMaxIgnoresBias => Check::Opt,
+            | Canary::OptMinMaxIgnoresBias
+            | Canary::FoldReduceSkipsLane => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv
@@ -812,7 +822,8 @@ impl Canary {
             | Canary::Aarch64CasLseComparesClobbered
             | Canary::Aarch64LseRmwSkipsAdjust
             | Canary::Aarch64FlagAddIgnoresAddend
-            | Canary::Aarch64NarrowShiftSkipsMask => Check::Native,
+            | Canary::Aarch64NarrowShiftSkipsMask
+            | Canary::Aarch64ReduceUnsignedAsSigned => Check::Native,
             Canary::ObjectElfSymbolValue | Canary::Aarch64PairWindowAlias | Canary::Aarch64ColdBlockFallthrough => Check::Objects,
             Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
@@ -850,6 +861,7 @@ impl Canary {
             | Canary::X86LoadFoldPastStore
             | Canary::X86VectorConstantHalves
             | Canary::X86ByteShiftSkipsMask
+            | Canary::X86ReduceSkipsStep
             | Canary::X86TailDuplicateFallthrough
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
@@ -951,7 +963,8 @@ impl Canary {
             | Canary::Aarch64CasLseComparesClobbered
             | Canary::Aarch64LseRmwSkipsAdjust
             | Canary::Aarch64FlagAddIgnoresAddend
-            | Canary::Aarch64NarrowShiftSkipsMask => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            | Canary::Aarch64NarrowShiftSkipsMask
+            | Canary::Aarch64ReduceUnsignedAsSigned => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }
@@ -974,6 +987,7 @@ impl Canary {
             | Canary::X86LoadFoldPastStore
             | Canary::X86VectorConstantHalves
             | Canary::X86ByteShiftSkipsMask
+            | Canary::X86ReduceSkipsStep
             | Canary::X86TailDuplicateFallthrough
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign

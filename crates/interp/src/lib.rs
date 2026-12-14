@@ -982,6 +982,10 @@ impl<'m, H: Host> Interp<'m, H> {
                         }
                         set1(&mut values, out);
                     }
+                    InstData::VectorReduce { op, lanes, arg } => {
+                        let r = op.eval(lanes, get(&values, arg));
+                        set1(&mut values, r);
+                    }
                     InstData::Arm { op, args } => {
                         let operands: Vec<u128> = body.list(args).iter().map(|value| get(&values, *value)).collect();
                         set1(&mut values, op.eval(&operands));

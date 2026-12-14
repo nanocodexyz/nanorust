@@ -1,0 +1,82 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <add_u8>:
+; CHECK-NEXT: addv b[[R:[0-9]+]], v0.16b
+; CHECK-NEXT: umov w0, v[[R]].b[0]
+; CHECK-NEXT: ret
+func f0 "add_u8" export default c (v128) -> (i8) {
+block0(v0: v128):
+    v1 = vreduce_add.i8x16 v0
+    return v1
+}
+
+; CHECK-LABEL: <max_u32>:
+; CHECK-NEXT: umaxv s[[R:[0-9]+]], v0.4s
+; CHECK-NEXT: mov w0, v[[R]].s[0]
+; CHECK-NEXT: ret
+func f1 "max_u32" export default c (v128) -> (i32) {
+block0(v0: v128):
+    v1 = vreduce_max_u.i32x4 v0
+    return v1
+}
+
+; CHECK-LABEL: <min_s16>:
+; CHECK-NEXT: sminv h[[R:[0-9]+]], v0.8h
+; CHECK-NEXT: umov w0, v[[R]].h[0]
+; CHECK-NEXT: ret
+func f2 "min_s16" export default c (v128) -> (i16) {
+block0(v0: v128):
+    v1 = vreduce_min_s.i16x8 v0
+    return v1
+}
+
+; CHECK-LABEL: <xor_u64>:
+; CHECK-NEXT: ext v[[T:[0-9]+]].16b, v0.16b, v0.16b, #0x8
+; CHECK-NEXT: eor v[[R:[0-9]+]].16b, v0.16b, v[[T]].16b
+; CHECK-NEXT: mov x0, v[[R]].d[0]
+; CHECK-NEXT: ret
+func f3 "xor_u64" export default c (v128) -> (i64) {
+block0(v0: v128):
+    v1 = vreduce_xor.i64x2 v0
+    return v1
+}
+
+; CHECK-LABEL: <or_u8>:
+; CHECK-NEXT: ext {{.*}} #0x8
+; CHECK-NEXT: orr
+; CHECK-NEXT: ext {{.*}} #0x4
+; CHECK-NEXT: orr
+; CHECK-NEXT: ext {{.*}} #0x2
+; CHECK-NEXT: orr
+; CHECK-NEXT: ext {{.*}} #0x1
+; CHECK-NEXT: orr
+; CHECK-NEXT: umov w0, v{{[0-9]+}}.b[0]
+; CHECK-NEXT: ret
+func f4 "or_u8" export default c (v128) -> (i8) {
+block0(v0: v128):
+    v1 = vreduce_or.i8x16 v0
+    return v1
+}
+
+; CHECK-LABEL: <max_u64>:
+; CHECK-NEXT: ext {{.*}} #0x8
+; CHECK-NEXT: cmhi {{.*}}.2d
+; CHECK-NEXT: bsl
+; CHECK-NEXT: mov x0, v{{[0-9]+}}.d[0]
+; CHECK-NEXT: ret
+func f5 "max_u64" export default c (v128) -> (i64) {
+block0(v0: v128):
+    v1 = vreduce_max_u.i64x2 v0
+    return v1
+}
+
+; CHECK-LABEL: <add_u64>:
+; CHECK-NEXT: addp d[[R:[0-9]+]], v0.2d
+; CHECK-NEXT: mov x0, v[[R]].d[0]
+; CHECK-NEXT: ret
+func f6 "add_u64" export default c (v128) -> (i64) {
+block0(v0: v128):
+    v1 = vreduce_add.i64x2 v0
+    return v1
+}

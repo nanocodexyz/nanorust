@@ -230,6 +230,7 @@ impl Lower<'_> {
             InstData::InsertLane { lanes, lane, args } => self.lower_insert_lane(inst, lanes, lane, args),
             InstData::Shuffle { args, mask } => self.lower_shuffle(inst, args, mask),
             InstData::Movemask { lanes, arg } => self.lower_movemask(inst, lanes, arg),
+            InstData::VectorReduce { op, lanes, arg } => self.lower_vector_reduce(inst, op, lanes, arg),
             InstData::X86 { op, imm, args } => self.lower_x86(inst, op, imm, args),
             InstData::Arm { op, .. } => unsupported(format!("arm operation {op} on x86-64")),
             InstData::Kernel { kernel, .. } => unsupported(format!("kernel {kernel} on x86-64")),

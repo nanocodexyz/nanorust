@@ -568,7 +568,8 @@ fn for_each_inst_val(body: &Body, inst: &InstData, mut f: impl FnMut(Value)) {
         | InstData::Switch { arg, .. }
         | InstData::Splat { arg, .. }
         | InstData::ExtractLane { arg, .. }
-        | InstData::Movemask { arg, .. } => f(arg),
+        | InstData::Movemask { arg, .. }
+        | InstData::VectorReduce { arg, .. } => f(arg),
         InstData::Binary { args, .. }
         | InstData::Overflow { args, .. }
         | InstData::Icmp { args, .. }
@@ -2767,6 +2768,11 @@ fn splice_callee(
                 mask: scratch.shuffle_map[mask as usize],
             },
             InstData::Movemask { lanes, arg } => InstData::Movemask {
+                lanes,
+                arg: map_val(arg, callee, &scratch.val_map),
+            },
+            InstData::VectorReduce { op, lanes, arg } => InstData::VectorReduce {
+                op,
                 lanes,
                 arg: map_val(arg, callee, &scratch.val_map),
             },

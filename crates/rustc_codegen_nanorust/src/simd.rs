@@ -1,6 +1,8 @@
 use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::{CPlace, CValue, CValueInner};
-use nanorust_ir::{BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, X86Op};
+use nanorust_ir::{
+    BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, VectorReduceOp, X86Op,
+};
 use nanorust_sim_core::{Canary, armed};
 use rustc_abi::BackendRepr;
 use rustc_middle::mir::interpret::GlobalAlloc;
@@ -2111,6 +2113,46 @@ fn try_v128<'tcx>(
             let a = v128(fx, values[0])?;
             let b = v128(fx, values[1])?;
             fx.b.shuffle(a, b, mask)
+        }
+        "simd_reduce_add_ordered"
+        | "simd_reduce_add_unordered"
+        | "simd_reduce_and"
+        | "simd_reduce_or"
+        | "simd_reduce_xor"
+        | "simd_reduce_min"
+        | "simd_reduce_max"
+        | "simd_reduce_any"
+        | "simd_reduce_all" => {
+            let Some(lanes) = source_lanes else {
+                return Ok(false);
+            };
+            let elem = first.layout.ty.simd_size_and_type(fx.tcx).1;
+            if lanes.is_float() || dest_vector || !matches!(elem.kind(), ty::Int(_) | ty::Uint(_)) {
+                return Ok(false);
+            }
+            let is_signed = signed(elem);
+            let op = match name {
+                "simd_reduce_add_ordered" | "simd_reduce_add_unordered" => VectorReduceOp::Add,
+                "simd_reduce_and" | "simd_reduce_all" => VectorReduceOp::And,
+                "simd_reduce_or" | "simd_reduce_any" => VectorReduceOp::Or,
+                "simd_reduce_xor" => VectorReduceOp::Xor,
+                "simd_reduce_min" if is_signed => VectorReduceOp::MinS,
+                "simd_reduce_min" => VectorReduceOp::MinU,
+                _ if is_signed => VectorReduceOp::MaxS,
+                _ => VectorReduceOp::MaxU,
+            };
+            let a = v128(fx, values[0])?;
+            let mut acc = fx.b.vector_reduce(op, lanes, a);
+            if name == "simd_reduce_add_ordered" && values.len() > 1 {
+                let start = values[1].load_scalar(fx)?;
+                acc = fx.b.binary(BinaryOp::Iadd, start, acc);
+            }
+            if matches!(name, "simd_reduce_any" | "simd_reduce_all") {
+                let zero = fx.b.iconst(lanes.lane(), 0);
+                acc = fx.b.icmp(IntCC::Ne, acc, zero);
+            }
+            write_scalar(fx, dest, acc)?;
+            return Ok(true);
         }
         _ => return Ok(false),
     };

@@ -3835,6 +3835,7 @@ impl Function<'_> {
             InstData::Movemask { lanes, arg } => {
                 e.put(Shape::Movemask, 0, lanes_index(lanes), [self.v(arg), 0, result, 0], 0, None);
             }
+            InstData::VectorReduce { .. } => return unsupported("vector reduce"),
             InstData::Shuffle { args, mask } => {
                 let bytes = self.body.shuffles[mask as usize];
                 let a = self.v(args[0]);
