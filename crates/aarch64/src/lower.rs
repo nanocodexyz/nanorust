@@ -19,6 +19,13 @@ pub use nanorust_abi::{Lowered, Unsupported, unsupported};
 type SymbolIds = nanorust_ir::FastMap<RelocTarget, Sym>;
 
 pub const BLOCK_NONE: u32 = u32::MAX;
+const HELD_LOOP_INSTS_MAX: u32 = 128;
+const HELD_LOOP_CONSTANTS_MAX: u32 = 8;
+
+struct HeldLoop {
+    blocks: DenseBitSet<Block>,
+    fits: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum RelocTarget {
@@ -292,6 +299,9 @@ pub struct Scratch {
     reachable: DenseBitSet<Block>,
     pinned: DenseBitSet<IrInst>,
     def_block: IndexVec<IrInst, u32>,
+    held: DenseBitSet<Value>,
+    held_used: DenseBitSet<Value>,
+    held_insts: Vec<(Value, u32, u32)>,
 }
 
 fn reset<T: Clone>(buffer: &mut Vec<T>, len: usize, value: T) -> Vec<T> {
@@ -377,6 +387,10 @@ pub struct Lower<'a> {
     def_block: IndexVec<IrInst, u32>,
     pub lse: bool,
     pub flag_add: Option<IrInst>,
+    held: DenseBitSet<Value>,
+    held_used: DenseBitSet<Value>,
+    held_insts: Vec<(Value, u32, u32)>,
+    held_loops: Vec<HeldLoop>,
 }
 
 impl<'a> Lower<'a> {
@@ -491,6 +505,10 @@ impl<'a> Lower<'a> {
             def_block: IndexVec::new(),
             lse: function.target_features & nanorust_ir::features::LSE != 0,
             flag_add: None,
+            held: reset_bits(&mut spare.held, body.values.len()),
+            held_used: reset_bits(&mut spare.held_used, body.values.len()),
+            held_insts: emptied(&mut spare.held_insts),
+            held_loops: Vec::new(),
         };
         lower.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
         lower.forward.extend(body.blocks.indices());
@@ -2412,6 +2430,7 @@ impl<'a> Lower<'a> {
         }
         lower.pinned = pinned;
         lower.def_block = def_block;
+        lower.plan_held_constants();
         Ok(lower)
     }
 
@@ -2553,6 +2572,10 @@ impl<'a> Lower<'a> {
         }
     }
 
+    pub fn is_held(&self, value: Value) -> bool {
+        self.held.contains(value)
+    }
+
     pub fn is_remat(&self, value: Value) -> bool {
         matches!(
             self.defining(value),
@@ -2568,6 +2591,12 @@ impl<'a> Lower<'a> {
 
     pub fn get(&mut self, value: Value) -> Lowered<Vals> {
         let value = self.resolve(value);
+        if self.held.contains(value) && self.held_here(value) {
+            if !nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64HeldConstantDropped) {
+                self.held_used.insert(value);
+            }
+            return Ok(self.result_vals(value));
+        }
         if self.is_remat(value) {
             let data = *self.defining(value).expect("remat values have a definition");
             let ty = self.body.value_type(value);
@@ -2900,6 +2929,7 @@ impl<'a> Lower<'a> {
             let (pad, cleanup) = self.pending_pads[position];
             self.lower_landing_pad(pad, cleanup)?;
         }
+        self.drop_unused_held();
         self.patch_blocks();
         for pad in self.catch_pads.iter_mut() {
             *pad = self.block_positions[*pad as usize];
@@ -2943,6 +2973,9 @@ impl<'a> Lower<'a> {
                 reachable: self.reachable,
                 pinned: self.pinned,
                 def_block: self.def_block,
+                held: self.held,
+                held_used: self.held_used,
+                held_insts: self.held_insts,
             },
         })
     }
@@ -2974,6 +3007,270 @@ impl<'a> Lower<'a> {
         for edge in &mut self.func.edges {
             edge.block = positions[edge.block as usize];
         }
+    }
+
+    fn plan_held_constants(&mut self) {
+        let body = self.body;
+        let mut cyclic = false;
+        for block in &body.layout {
+            if self.reachable.contains(*block) {
+                body.for_each_successor_block(*block, |succ| cyclic |= succ.index() <= block.index());
+            }
+        }
+        if !cyclic {
+            return;
+        }
+        let mut candidates = false;
+        'scan: for block in &body.layout {
+            if !self.reachable.contains(*block) {
+                continue;
+            }
+            for &inst in &body.blocks[*block].insts {
+                if let InstData::Iconst { .. } = body.insts[inst]
+                    && self.held_candidate(body.inst_results(inst)[0]).is_some()
+                {
+                    candidates = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !candidates {
+            return;
+        }
+        self.find_held_loops();
+        if self.held_loops.is_empty() {
+            return;
+        }
+        for block in &body.layout {
+            if !self.reachable.contains(*block)
+                || self.block_is_cold(*block)
+                || !self.held_loops.iter().any(|held_loop| held_loop.blocks.contains(*block))
+            {
+                continue;
+            }
+            for &inst in &body.blocks[*block].insts {
+                body.for_each_arg(inst, |arg| {
+                    let value = self.resolve(arg);
+                    if let Some(def) = self.held_candidate(value)
+                        && self.held_crosses(*block, def)
+                    {
+                        self.held.insert(value);
+                    }
+                });
+            }
+        }
+    }
+
+    fn find_held_loops(&mut self) {
+        let body = self.body;
+        let entry = body.layout[0];
+        let blocks = body.blocks.len();
+        let mut succ_list: Vec<Block> = Vec::new();
+        let mut succ_range: IndexVec<Block, (u32, u32)> = IndexVec::from_elem_n((0, 0), blocks);
+        for block in body.blocks.indices() {
+            let start = succ_list.len() as u32;
+            body.for_each_successor_block(block, |succ| succ_list.push(succ));
+            succ_range[block] = (start, succ_list.len() as u32);
+        }
+        let mut state: IndexVec<Block, u8> = IndexVec::from_elem_n(0, blocks);
+        let mut stack = vec![(entry, succ_range[entry].0)];
+        let mut back_edges: Vec<(Block, Block)> = Vec::new();
+        state[entry] = 1;
+        while let Some(top) = stack.last_mut() {
+            let (block, next) = *top;
+            if next < succ_range[block].1 {
+                top.1 += 1;
+                let target = succ_list[next as usize];
+                match state[target] {
+                    0 => {
+                        state[target] = 1;
+                        stack.push((target, succ_range[target].0));
+                    }
+                    1 => back_edges.push((block, target)),
+                    _ => {}
+                }
+            } else {
+                state[block] = 2;
+                stack.pop();
+            }
+        }
+        if back_edges.is_empty() {
+            return;
+        }
+        let mut pred_range: IndexVec<Block, (u32, u32)> = IndexVec::from_elem_n((0, 0), blocks);
+        for block in body.blocks.indices() {
+            if state[block] == 2 {
+                let (start, end) = succ_range[block];
+                for &succ in &succ_list[start as usize..end as usize] {
+                    pred_range[succ].1 += 1;
+                }
+            }
+        }
+        let mut total = 0u32;
+        for block in body.blocks.indices() {
+            let count = pred_range[block].1;
+            pred_range[block] = (total, total);
+            total += count;
+        }
+        let mut pred_list: Vec<Block> = vec![entry; total as usize];
+        for block in body.blocks.indices() {
+            if state[block] == 2 {
+                let (start, end) = succ_range[block];
+                for &succ in &succ_list[start as usize..end as usize] {
+                    let slot = &mut pred_range[succ].1;
+                    pred_list[*slot as usize] = block;
+                    *slot += 1;
+                }
+            }
+        }
+        back_edges.sort_unstable_by_key(|&(latch, header)| (header.index(), latch.index()));
+        let mut work: Vec<Block> = Vec::new();
+        let mut index = 0usize;
+        while index < back_edges.len() {
+            let header = back_edges[index].1;
+            let mut end = index + 1;
+            while end < back_edges.len() && back_edges[end].1 == header {
+                end += 1;
+            }
+            let mut members = DenseBitSet::new_empty(blocks);
+            members.insert(header);
+            work.clear();
+            for &(latch, _) in &back_edges[index..end] {
+                if members.insert(latch) {
+                    work.push(latch);
+                }
+            }
+            let mut reducible = true;
+            while let Some(block) = work.pop() {
+                let (start, end) = pred_range[block];
+                for &pred in &pred_list[start as usize..end as usize] {
+                    if members.insert(pred) {
+                        if pred == entry {
+                            reducible = false;
+                        }
+                        work.push(pred);
+                    }
+                }
+            }
+            index = end;
+            if !reducible {
+                continue;
+            }
+            let mut insts_count = 0u32;
+            let mut calls = false;
+            let mut constants: Vec<Value> = Vec::new();
+            for block in members.iter() {
+                if self.block_is_cold(block) {
+                    continue;
+                }
+                insts_count = insts_count.saturating_add(body.blocks[block].insts.len() as u32);
+                if insts_count > HELD_LOOP_INSTS_MAX {
+                    break;
+                }
+                for &inst in &body.blocks[block].insts {
+                    calls |= matches!(
+                        body.insts[inst],
+                        InstData::Call { .. }
+                            | InstData::Invoke { .. }
+                            | InstData::Memcpy { .. }
+                            | InstData::Memmove { .. }
+                            | InstData::Memset { .. }
+                    );
+                    body.for_each_arg(inst, |arg| {
+                        let value = self.resolve(arg);
+                        if self.held_candidate(value).is_some_and(|def| !members.contains(def)) && !constants.contains(&value) {
+                            constants.push(value);
+                        }
+                    });
+                }
+            }
+            let fits = !calls && insts_count <= HELD_LOOP_INSTS_MAX && constants.len() as u32 <= HELD_LOOP_CONSTANTS_MAX;
+            self.held_loops.push(HeldLoop { blocks: members, fits });
+        }
+    }
+
+    fn held_candidate(&self, value: Value) -> Option<Block> {
+        let ValueDef::Result(inst, 0) = self.body.values[value].def else {
+            return None;
+        };
+        let InstData::Iconst { ty, imm } = self.body.insts[inst] else {
+            return None;
+        };
+        if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr)
+            || mov_imm_single(imm as u64, size_of(ty))
+            || self.absorbed.contains(inst)
+        {
+            return None;
+        }
+        self.held_def_block(value)
+    }
+
+    fn held_def_block(&self, value: Value) -> Option<Block> {
+        let ValueDef::Result(inst, 0) = self.body.values[value].def else {
+            return None;
+        };
+        let block = self.def_block[inst];
+        (block != u32::MAX).then(|| Block::new(block as usize))
+    }
+
+    fn held_crosses(&self, block: Block, def: Block) -> bool {
+        let mut crosses = false;
+        for held_loop in &self.held_loops {
+            if held_loop.blocks.contains(block) && !held_loop.blocks.contains(def) {
+                if !held_loop.fits {
+                    return false;
+                }
+                crosses = true;
+            }
+        }
+        crosses
+    }
+
+    fn held_here(&self, value: Value) -> bool {
+        let block = self.body.layout[self.current_layout_index as usize];
+        !self.block_is_cold(block) && self.held_def_block(value).is_some_and(|def| self.held_crosses(block, def))
+    }
+
+    pub fn lower_held(&mut self, value: Value, data: &InstData) -> Lowered<()> {
+        let vals = self.result_vals(value);
+        let start = self.func.insts.len() as u32;
+        self.materialize(data, vals)?;
+        self.held_insts.push((value, start, self.func.insts.len() as u32));
+        Ok(())
+    }
+
+    fn drop_unused_held(&mut self) {
+        let held_used = &self.held_used;
+        let dropped: Vec<(u32, u32)> = self
+            .held_insts
+            .iter()
+            .filter(|&&(value, _, _)| !held_used.contains(value))
+            .map(|&(_, start, end)| (start, end))
+            .collect();
+        if dropped.is_empty() {
+            return;
+        }
+        let shift = |position: u32| -> u32 {
+            dropped
+                .iter()
+                .filter(|&&(_, end)| end <= position)
+                .map(|&(start, end)| end - start)
+                .sum()
+        };
+        for block in &mut self.func.blocks {
+            block.insts_start -= shift(block.insts_start);
+            block.insts_end -= shift(block.insts_end);
+        }
+        let mut index = 0u32;
+        let mut range = 0usize;
+        self.func.insts.retain(|_| {
+            while range < dropped.len() && dropped[range].1 <= index {
+                range += 1;
+            }
+            let keep = range == dropped.len() || index < dropped[range].0;
+            index += 1;
+            keep
+        });
     }
 
     fn uses_machine_params(&self, block: Block) -> bool {

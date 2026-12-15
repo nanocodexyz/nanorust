@@ -752,11 +752,14 @@ impl Lower<'_> {
         }
         let data = self.body.insts[inst];
         match data {
-            InstData::Iconst { .. }
-            | InstData::Fconst { .. }
-            | InstData::StackAddr { .. }
-            | InstData::FuncAddr { .. }
-            | InstData::DataAddr { .. } => Ok(()),
+            InstData::Iconst { .. } => {
+                let value = self.body.inst_results(inst)[0];
+                if self.is_held(value) {
+                    self.lower_held(value, &data)?;
+                }
+                Ok(())
+            }
+            InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::FuncAddr { .. } | InstData::DataAddr { .. } => Ok(()),
             InstData::Unary { op, arg } => self.lower_unary(inst, op, arg),
             InstData::Binary { op, args } => {
                 if let Some(fused @ Fused::AddCarry { .. }) = self.fused_of(inst) {
